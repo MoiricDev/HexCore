@@ -17,6 +17,7 @@ hexcore-verification.workspace = true
 hexcore-workspace.workspace = true
 llm-acumen.workspace = true
 llm-openai-compat.workspace = true
+telemetry-fabrico11y.workspace = true
 
 [dev-dependencies]
 dhat.workspace = true
