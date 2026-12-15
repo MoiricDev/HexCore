@@ -152,7 +152,11 @@ impl BiTemporalReplayJournal {
                 prev_mut.valid_to = Some(event.effective_epoch);
             }
             closed_premise_ids.push(prev_id);
-            self.cascade_invalidate(prev_id, event.effective_epoch, &mut invalidated_dependent_ids);
+            self.cascade_invalidate(
+                prev_id,
+                event.effective_epoch,
+                &mut invalidated_dependent_ids,
+            );
         }
 
         let premise_id = PremiseId(self.next_id);
@@ -278,12 +282,7 @@ impl BiTemporalReplayJournal {
         Ok(fresh.state_digest())
     }
 
-    fn cascade_invalidate(
-        &mut self,
-        root: PremiseId,
-        close_epoch: u64,
-        out: &mut Vec<PremiseId>,
-    ) {
+    fn cascade_invalidate(&mut self, root: PremiseId, close_epoch: u64, out: &mut Vec<PremiseId>) {
         let mut queue = VecDeque::new();
         queue.push_back(root);
         while let Some(curr) = queue.pop_front() {

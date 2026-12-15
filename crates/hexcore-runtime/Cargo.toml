@@ -15,9 +15,8 @@ hexcore-sandbox.workspace = true
 hexcore-topology.workspace = true
 hexcore-verification.workspace = true
 hexcore-workspace.workspace = true
+llm-acumen.workspace = true
 llm-openai-compat.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 
 [dev-dependencies]
 dhat.workspace = true

@@ -148,7 +148,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(p, 32_768);
-        assert_eq!(
+        assert!(
             d.observe(NoisyInterventionReceipt {
                 receipt_id: 2,
                 intervened_x: true,
@@ -157,8 +157,7 @@ mod tests {
                 sensor_noise_ppm: 150_000,
             })
             .unwrap()
-                > 32_768,
-            true
+                > 32_768
         );
     }
 }

@@ -435,11 +435,10 @@ dependencies = [
  "hexcore-topology",
  "hexcore-verification",
  "hexcore-workspace",
+ "llm-acumen",
  "llm-fake",
  "llm-openai-compat",
  "proptest",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1613,8 +1612,6 @@ dependencies = [
  "hexcore-workspace",
  "llm-fake",
  "llm-openai-compat",
- "serde",
- "serde_json",
  "telemetry-fabrico11y",
 ]
 

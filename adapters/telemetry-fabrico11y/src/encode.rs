@@ -261,10 +261,30 @@ pub fn encode_turn_log_json(obs: &TurnObservation) -> Result<String, String> {
 /// Encodes per-turn metric `Data` payloads (`O(1)` — fixed 5 metrics).
 pub fn encode_turn_metrics_json(obs: &TurnObservation) -> Vec<String> {
     let specs = [
-        ("hexcore.tokens.input", "tokens", obs.tokens.billed_input as f64, "counter"),
-        ("hexcore.tokens.cached_read", "tokens", obs.tokens.cached_read as f64, "counter"),
-        ("hexcore.tokens.reasoning", "tokens", obs.tokens.reasoning_tokens as f64, "counter"),
-        ("hexcore.tokens.visible_output", "tokens", obs.tokens.visible_output_tokens as f64, "counter"),
+        (
+            "hexcore.tokens.input",
+            "tokens",
+            obs.tokens.billed_input as f64,
+            "counter",
+        ),
+        (
+            "hexcore.tokens.cached_read",
+            "tokens",
+            obs.tokens.cached_read as f64,
+            "counter",
+        ),
+        (
+            "hexcore.tokens.reasoning",
+            "tokens",
+            obs.tokens.reasoning_tokens as f64,
+            "counter",
+        ),
+        (
+            "hexcore.tokens.visible_output",
+            "tokens",
+            obs.tokens.visible_output_tokens as f64,
+            "counter",
+        ),
         ("hexcore.turn.ttft_ns", "ns", obs.ttft_ns as f64, "gauge"),
     ];
     specs
