@@ -19,15 +19,29 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
+pub mod bitemporal_replay;
 pub mod fast_weight;
+pub mod imprint_export;
 pub mod ledger_wal;
+pub mod noisy_do;
 pub mod store;
 pub mod wake_sleep;
 pub mod world_model;
+pub use bitemporal_replay::{
+    BiTemporalPremise, BiTemporalReplayJournal, ObservationRevisionEvent, PremiseId, ReplayError,
+    RevisionReceipt,
+};
 pub use fast_weight::{
     FastWeightWorldModel, LATENT_DIM, MAX_FAST_WEIGHT_CHECKPOINTS, MAX_PROTOTYPES, digest_to_latent,
 };
+pub use imprint_export::{
+    GROUNDED_CANARY_MANIFEST_SCHEMA_V1, GroundedCanaryManifest, ImprintExportBundle,
+    ImprintExportError, SLEEP_DISTILL_BATCH_SCHEMA_V1,
+};
 pub use ledger_wal::WalLedgerStore;
+pub use noisy_do::{
+    CausalStructure, NoisyDoDisambiguator, NoisyDoError, NoisyInterventionReceipt,
+};
 pub use store::{
     BiTemporalTriple, EpisodicRecord, MAX_EPISODIC_RECORDS, MAX_TRIPLES, ManageConsolidationReport,
     MemoryStoreError, PersistentMemoryStore, RecallHit, VECTOR_DIM, cosine_q16,

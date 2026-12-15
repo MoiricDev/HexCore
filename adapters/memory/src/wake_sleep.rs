@@ -35,7 +35,20 @@ use hexcore_ports::world_model::{
 };
 
 use crate::fast_weight::{FastWeightWorldModel, LATENT_DIM, digest_to_latent};
+pub use crate::imprint_export::{
+    GROUNDED_CANARY_MANIFEST_SCHEMA_V1, GroundedCanaryManifest, ImprintExportBundle,
+    ImprintExportError, SLEEP_DISTILL_BATCH_SCHEMA_V1,
+};
+pub use crate::noisy_do::{
+    CausalStructure, NoisyDoDisambiguator, NoisyDoError, NoisyInterventionReceipt,
+};
 use crate::store::{ManageConsolidationReport, MemoryStoreError, PersistentMemoryStore, RecallHit};
+pub use crate::imprint_export::{
+    GroundedCanaryManifest, ImprintExportBundle, ImprintExportError,
+};
+pub use crate::noisy_do::{
+    CausalStructure, NoisyDoDisambiguator, NoisyDoError, NoisyInterventionReceipt,
+};
 use crate::world_model::{
     CausalRuleHypothesis, HypothesisWorldModel, LocusProbeSpec, MAX_CHECKPOINTS, WorldModelError,
 };
@@ -162,6 +175,23 @@ impl WakeSleepWorldModel {
         self.memory.query_hybrid(query, top_k, true)
     }
 
+    /// **E4 Canary-Gated Imprint Export:** Evaluates held-out [`GroundedCanary`] checks and exports
+    /// a `SleepDistillBatch v1` JSONL bundle containing strictly `Observed | Verified` triples with
+    /// `valid_to == None` (`0` `Conjectured` rows) plus a [`GroundedCanaryManifest`] (`O(T + C)`).
+    pub fn export_imprint_batch(
+        &self,
+        base_tensor_sha256: &str,
+        tier_manifest_sha256: &str,
+        canaries: &[GroundedCanary],
+    ) -> Result<ImprintExportBundle, ImprintExportError> {
+        crate::imprint_export::build_imprint_export_bundle(
+            self,
+            base_tensor_sha256,
+            tier_manifest_sha256,
+            canaries,
+        )
+    }
+
     /// **Sleep Phase:** Runs verifier-gated Manage consolidation in memory, distills grounded active
     /// triples into a rank-8 low-rank slow-weight adapter (`DeltaW = B * A`), exports JSONL SFT/LoRA
     /// rows, checks held-out canaries across active substrates, and compacts the on-disk WAL strictly
@@ -261,6 +291,21 @@ impl WakeSleepWorldModel {
             new_digest: self.current_digest,
             lora_jsonl_lines,
         })
+    }
+
+    /// Exports strictly `Observed | Verified` & `valid_to.is_none()` triples into `sleep_distill_batch.v1` (`O(T log T + C)`).
+    pub fn export_imprint_batch(
+        &self,
+        base_tensor_sha256: &str,
+        tier_manifest_sha256: &str,
+        canaries: &[GroundedCanary],
+    ) -> Result<ImprintExportBundle, ImprintExportError> {
+        crate::imprint_export::export_imprint_batch_impl(
+            self,
+            base_tensor_sha256,
+            tier_manifest_sha256,
+            canaries,
+        )
     }
 }
 
@@ -400,7 +445,7 @@ impl WorldModelPort for WakeSleepWorldModel {
         Ok(self.save_composite_checkpoint())
     }
 
-    fn evaluate_canaries(&self, canaries: &[GroundedCanary]) -> CanaryVerdict {
+    pub(crate) fn evaluate_canaries(&self, canaries: &[GroundedCanary]) -> CanaryVerdict {
         let mut passed = 0usize;
         let mut failed = 0usize;
         let check_fw = !self.fast_weight.prototypes_is_empty();
