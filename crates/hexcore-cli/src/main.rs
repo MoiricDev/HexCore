@@ -177,6 +177,8 @@ fn dispatch_wave8_eval(opts: Wave8EvalCliOptions) -> Result<(), String> {
         model_id: opts
             .model
             .unwrap_or_else(|| String::from("acumen-sovereign")),
+        base_sha256: opts.base_sha256,
+        tier_sha256: opts.tier_sha256,
         allow_ephemeral_dev: opts.allow_ephemeral_dev,
         max_cases: opts.max_cases,
     };

@@ -169,6 +169,8 @@ pub struct Wave8EvalCliOptions {
     pub e20v1: Option<String>,
     pub out: String,
     pub model: Option<String>,
+    pub base_sha256: Option<String>,
+    pub tier_sha256: Option<String>,
     pub max_cases: usize,
     pub allow_ephemeral_dev: bool,
 }
@@ -856,6 +858,8 @@ where
     let mut e20v1 = None;
     let mut out = String::from("./wave8-eval-out");
     let mut model = None;
+    let mut base_sha256 = None;
+    let mut tier_sha256 = None;
     let mut max_cases = 0usize;
     let mut allow_ephemeral_dev = false;
 
@@ -874,6 +878,18 @@ where
             "--e20v1" => e20v1 = Some(iter.next().ok_or("--e20v1 requires a JSONL path")?),
             "--out" => out = iter.next().ok_or("--out requires a directory path")?,
             "--model" => model = Some(iter.next().ok_or("--model requires a model id")?),
+            "--base-sha256" => {
+                base_sha256 = Some(
+                    iter.next()
+                        .ok_or("--base-sha256 requires a 64-hex digest")?,
+                );
+            }
+            "--tier-sha256" => {
+                tier_sha256 = Some(
+                    iter.next()
+                        .ok_or("--tier-sha256 requires a 64-hex digest")?,
+                );
+            }
             "--max-cases" => {
                 let raw = iter.next().ok_or("--max-cases requires an integer")?;
                 max_cases = raw
@@ -896,6 +912,8 @@ where
             e20v1,
             out,
             model,
+            base_sha256,
+            tier_sha256,
             max_cases,
             allow_ephemeral_dev,
         },
@@ -999,7 +1017,8 @@ pub const fn usage_text() -> &'static str {
         "              [--show-reasoning | --no-reasoning] <prompt>\n",
         "  hexcore wave8-eval --exp <s1|s2|s3> [--acumen-socket <sock>] [--dev-url <url>]\n",
         "                     [--spindle-socket <sock>] [--e20v1 <path>] --out <dir>\n",
-        "                     [--model <id>] [--max-cases <n>] [--allow-ephemeral-dev]\n",
+        "                     [--model <id>] [--base-sha256 <hex>] [--tier-sha256 <hex>]\n",
+        "                     [--max-cases <n>] [--allow-ephemeral-dev]\n",
         "  hexcore ci [--llm-fake] <work_item>\n",
         "  hexcore tui [--llm-fake] [--provider fireworks|local] [--model <id>]\n",
         "              [--repo <alias>=<dir>]... [--max-turns <n>] [--allow-write]\n",
@@ -1203,6 +1222,8 @@ mod tests {
                     e20v1: None,
                     out: String::from("/data/tmp/out"),
                     model: None,
+                    base_sha256: None,
+                    tier_sha256: None,
                     max_cases: 20,
                     allow_ephemeral_dev: false,
                 }

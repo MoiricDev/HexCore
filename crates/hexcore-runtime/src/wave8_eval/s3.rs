@@ -6,19 +6,19 @@
 //! Space complexity: `O(N_cases + B_resp + C_spindle)`.
 
 use std::fs;
+use std::time::Instant;
 
 use hexcore_kernel::json::push_json_escaped;
 use hexcore_kernel::voc::{EpistemicStepFrame, VocAction, VocHaltConfig, VocThinkMonitor};
-use hexcore_ports::model::StratifiedPrompt;
 use hexcore_ports::telemetry::TelemetryPort;
 use telemetry_fabrico11y::DirectSpindleSink;
 
 use super::{
-    Wave8EvalConfig, collect_output_text, is_think_closed, load_e20v1_cases, make_uds_client,
+    Wave8EvalConfig, collect_output_text, is_think_closed, load_e20v1_cases,
+    make_uds_chatml_prompt, make_uds_client,
 };
 
-const ZONE1_S3: &[u8] =
-    b"You are a concise sovereign Linux assistant. Think briefly inside <think>...</think> and then emit the final answer.";
+const ZONE1_S3: &str = "You are a concise sovereign Linux assistant. Think briefly inside <think>...</think> and then emit the final answer.";
 
 /// Executes `Exp S3`, streams sovereign `Data::JsonLog` telemetry to `--spindle-socket` when set,
 /// and writes `<out_dir>/exp-s3-receipt.json`.
@@ -33,7 +33,9 @@ pub fn run_exp_s3(cfg: &Wave8EvalConfig) -> Result<String, String> {
 
     let mut voc_think_closed = 0usize;
     let mut cap_think_closed = 0usize;
-    let mut voc_halts = 0usize;
+    let mut voc_nonempty_visible = 0usize;
+    let mut cap_nonempty_visible = 0usize;
+    let mut voc_monitor_triggers = 0usize;
     let mut cycle_halts = 0usize;
     let mut converged_halts = 0usize;
     let mut voc_steps_total = 0usize;
@@ -44,12 +46,14 @@ pub fn run_exp_s3(cfg: &Wave8EvalConfig) -> Result<String, String> {
         let corr_id = format!("wave8-s3-{}", case.id);
         let run_id = format!("exp-s3-case-{idx:03}");
 
-        // Arm A: Fixed 128-token cap without VoC halting.
-        let cap_prompt = StratifiedPrompt::flat(
-            ZONE1_S3.to_vec(),
-            b"session:wave8-exp-s3-cap128".to_vec(),
+        let sys = case.system.as_deref().unwrap_or(ZONE1_S3);
+
+        // Arm A: Fixed 128-token cap without VoC force-close (ChatML-framed for serve-uds).
+        let cap_prompt = make_uds_chatml_prompt(
+            sys,
+            &case.prompt,
+            &cfg.model_id,
             31,
-            case.prompt.as_bytes().to_vec(),
             128,
             (idx * 2 + 1) as u64,
         );
@@ -62,38 +66,52 @@ pub fn run_exp_s3(cfg: &Wave8EvalConfig) -> Result<String, String> {
         if is_think_closed(&cap_vis, &cap_reas) {
             cap_think_closed += 1;
         }
+        if !cap_vis.trim().is_empty() {
+            cap_nonempty_visible += 1;
+        }
 
-        // Arm B: Live VocThinkMonitor + voc_force_close_think over Acumen UDS.
-        let voc_prompt = StratifiedPrompt::flat(
-            ZONE1_S3.to_vec(),
-            b"session:wave8-exp-s3-voc".to_vec(),
+        // Arm B: Live VocThinkMonitor telemetry + Acumen `voc_force_close_think: true` so Acumen
+        // injects `</think>\n\n` and finishes the visible answer without prematurely closing UDS.
+        let voc_prompt = make_uds_chatml_prompt(
+            sys,
+            &case.prompt,
+            &cfg.model_id,
             32,
-            case.prompt.as_bytes().to_vec(),
             512,
             (idx * 2 + 2) as u64,
         );
         let mut monitor = VocThinkMonitor::new(VocHaltConfig::default());
-        let mut last_action = VocAction::ContinueThink;
-        let (voc_deltas, halted_early) = voc_client
+        let mut trigger_action = VocAction::ContinueThink;
+        let mut voc_triggered = false;
+        let turn_start = Instant::now();
+        let (voc_deltas, _) = voc_client
             .stream_turn_with_voc(&voc_prompt, |frame| {
                 let decision = monitor.step(frame);
-                last_action = decision.action;
-                decision.action == VocAction::ContinueThink
+                if !voc_triggered && decision.action != VocAction::ContinueThink {
+                    voc_triggered = true;
+                    trigger_action = decision.action;
+                }
+                true
             })
             .map_err(|e| format!("s3 voc {}: {e:?}", case.id))?;
+        let turn_elapsed_ms = (turn_start.elapsed().as_millis() as u64).max(1);
         let voc_frames = voc_client.last_step_frames();
+        let turn_tokens_total = voc_frames.len() as u64;
         voc_steps_total += voc_frames.len();
-        if halted_early {
-            voc_halts += 1;
-            match last_action {
+        if voc_triggered {
+            voc_monitor_triggers += 1;
+            match trigger_action {
                 VocAction::HaltRepetitiveCycle => cycle_halts += 1,
                 VocAction::HaltConverged => converged_halts += 1,
                 _ => {}
             }
         }
         let (voc_vis, voc_reas) = collect_output_text(&voc_deltas);
-        if is_think_closed(&voc_vis, &voc_reas) || halted_early {
+        if is_think_closed(&voc_vis, &voc_reas) {
             voc_think_closed += 1;
+        }
+        if !voc_vis.trim().is_empty() {
+            voc_nonempty_visible += 1;
         }
 
         if let Some(sink) = &spindle {
@@ -102,7 +120,7 @@ pub fn run_exp_s3(cfg: &Wave8EvalConfig) -> Result<String, String> {
             } else {
                 "warranted"
             };
-            let voc_label = voc_action_label(last_action);
+            let voc_label = voc_action_label(trigger_action);
             if let Some(last_frame) = voc_frames.last() {
                 let r = emit_sovereign_frame(
                     sink,
@@ -111,6 +129,8 @@ pub fn run_exp_s3(cfg: &Wave8EvalConfig) -> Result<String, String> {
                     last_frame,
                     warrant_status,
                     voc_label,
+                    turn_tokens_total,
+                    turn_elapsed_ms,
                 );
                 if r.accepted {
                     spindle_emitted += 1;
@@ -129,6 +149,8 @@ pub fn run_exp_s3(cfg: &Wave8EvalConfig) -> Result<String, String> {
                         ("acumen.t0_hits", 0),
                         ("acumen.t1_hits", 0),
                         ("acumen.t2_hits", 0),
+                        ("tokens.total", turn_tokens_total),
+                        ("execution.duration_ms", turn_elapsed_ms),
                     ],
                 );
                 if r.accepted {
@@ -144,11 +166,11 @@ pub fn run_exp_s3(cfg: &Wave8EvalConfig) -> Result<String, String> {
     };
 
     let total_cases = cases.len();
-    let mut json = String::with_capacity(512);
+    let mut json = String::with_capacity(640);
     json.push_str(r#"{"experiment":"exp_s3","model_id":"#);
     push_json_escaped(&mut json, &cfg.model_id);
     json.push_str(&format!(
-        r#","total_cases":{total_cases},"cap128_think_closed":{cap_think_closed},"voc_think_closed":{voc_think_closed},"voc_halts":{voc_halts},"cycle_halts":{cycle_halts},"converged_halts":{converged_halts},"cap128_total_frames":{cap_steps_total},"voc_total_frames":{voc_steps_total},"spindle_emitted":{spindle_emitted},"spindle_flushed":{spindle_flushed}}}"#
+        r#","total_cases":{total_cases},"cap128_think_closed":{cap_think_closed},"cap128_nonempty_visible":{cap_nonempty_visible},"voc_think_closed":{voc_think_closed},"voc_nonempty_visible":{voc_nonempty_visible},"voc_monitor_triggers":{voc_monitor_triggers},"cycle_halts":{cycle_halts},"converged_halts":{converged_halts},"cap128_total_frames":{cap_steps_total},"voc_total_frames":{voc_steps_total},"spindle_emitted":{spindle_emitted},"spindle_flushed":{spindle_flushed}}}"#
     ));
 
     let receipt_path = cfg.out_dir.join("exp-s3-receipt.json");
@@ -157,6 +179,7 @@ pub fn run_exp_s3(cfg: &Wave8EvalConfig) -> Result<String, String> {
     Ok(json)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_sovereign_frame(
     sink: &DirectSpindleSink,
     corr_id: &str,
@@ -164,6 +187,8 @@ fn emit_sovereign_frame(
     frame: &EpistemicStepFrame,
     warrant_status: &str,
     voc_action: &str,
+    tokens_total: u64,
+    duration_ms: u64,
 ) -> hexcore_ports::telemetry::CustodyReceipt {
     let d8_hex = format!("{:016x}", frame.d8_step_hash);
     sink.record_sovereign_json_log(
@@ -192,6 +217,8 @@ fn emit_sovereign_frame(
                 "acumen.vsa_cycle_q16",
                 u64::from(frame.think_cycle_hamming_q16),
             ),
+            ("tokens.total", tokens_total),
+            ("execution.duration_ms", duration_ms),
         ],
     )
 }
