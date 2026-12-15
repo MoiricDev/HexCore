@@ -701,6 +701,11 @@ impl PersistentMemoryStore {
             .collect()
     }
 
+    /// Iterates all bi-temporal triples (active and closed) in deterministic ID order (`O(1)` iterator creation).
+    pub fn all_triples(&self) -> impl Iterator<Item = &BiTemporalTriple> {
+        self.triples.values()
+    }
+
     /// Returns the bounded episodic ring buffer (`O(1)`).
     #[must_use]
     pub const fn episodic_records(&self) -> &VecDeque<EpisodicRecord> {
