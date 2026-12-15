@@ -20,9 +20,11 @@ use hexcore_ports::containment::SandboxBootstrapPort;
 use hexcore_ports::model::{ModelStreamDelta, StopReason};
 use hexcore_ports::surface::WorkItemId;
 use hexcore_ports::telemetry::{NoopTelemetryPort, TelemetryPort};
+use hexcore_runtime::wave8_eval::{Wave8EvalConfig, Wave8Exp, run_wave8_eval};
 use hexcore_runtime::{
-    ContextHierarchy, InteractiveSurfaceDriver, ModelRouter, SessionConfig, SessionDriver,
-    SurfaceChannel, canonicalize_repos, scaffold_context_dir,
+    AcumenClient, AcumenConfig, AcumenTransportMode, ContextHierarchy, InteractiveSurfaceDriver,
+    ModelRouter, SessionConfig, SessionDriver, SurfaceChannel, canonicalize_repos,
+    scaffold_context_dir,
 };
 use hexcore_surface_tui::{TuiConfig, run_tui};
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
@@ -35,7 +37,7 @@ use telemetry_fabrico11y::{FabricSpindlePipeline, resolve_spindle_socket};
 use crate::bootstrap::CliSandboxBootstrap;
 use crate::cli::{
     AuthCommand, CliAction, CliMode, ConfigCommand, ContextCommand, DaemonOptions, ModelsOptions,
-    RunOptions, TuiOptions,
+    RunOptions, TuiOptions, Wave8EvalCliOptions,
 };
 
 const DEFAULT_SYSTEM_PROMPT: &str =
@@ -107,6 +109,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        CliAction::Execute(CliMode::Wave8Eval(opts)) => match dispatch_wave8_eval(*opts) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("hexcore wave8-eval error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         CliAction::Execute(CliMode::Tui(opts)) => match dispatch_tui(*opts) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -154,6 +163,26 @@ fn main() -> ExitCode {
         }
         CliAction::Execute(mode) => dispatch_unimplemented_surface(mode),
     }
+}
+
+fn dispatch_wave8_eval(opts: Wave8EvalCliOptions) -> Result<(), String> {
+    let exp = Wave8Exp::parse(&opts.exp)?;
+    let cfg = Wave8EvalConfig {
+        exp,
+        acumen_socket: opts.acumen_socket.map(std::path::PathBuf::from),
+        dev_url: opts.dev_url,
+        spindle_socket: opts.spindle_socket.map(std::path::PathBuf::from),
+        e20v1_path: opts.e20v1.map(std::path::PathBuf::from),
+        out_dir: std::path::PathBuf::from(opts.out),
+        model_id: opts
+            .model
+            .unwrap_or_else(|| String::from("acumen-sovereign")),
+        allow_ephemeral_dev: opts.allow_ephemeral_dev,
+        max_cases: opts.max_cases,
+    };
+    let receipt_json = run_wave8_eval(&cfg)?;
+    println!("{receipt_json}");
+    Ok(())
 }
 
 fn dispatch_auth(cmd: AuthCommand) -> Result<(), String> {
@@ -482,6 +511,40 @@ fn dispatch_run(opts: RunOptions) -> Result<(), String> {
         return res;
     }
 
+    if let Some(acumen_sock) = opts.acumen_socket {
+        let model_id = opts
+            .model
+            .or(saved.model)
+            .unwrap_or_else(|| String::from("acumen-local"));
+        let mut client = AcumenClient::new(AcumenConfig {
+            transport: AcumenTransportMode::UnixSocket {
+                path: std::path::PathBuf::from(&acumen_sock),
+                allow_ephemeral_dev: opts.allow_ephemeral_dev,
+            },
+            model_id: model_id.clone(),
+            read_timeout_ms: 30_000,
+        })
+        .map_err(|err| format!("acumen UDS client init failed: {err:?}"))?;
+        let mut session_cfg = SessionConfig::new(
+            "cli-run",
+            system,
+            &opts.prompt,
+            "acumen-uds",
+            &model_id,
+            opts.max_turns,
+            max_tokens,
+            repos,
+            opts.allow_write,
+            false,
+        );
+        session_cfg.limit_nusd = limit_nusd;
+        session_cfg.hierarchy = hierarchy;
+        let mut router = ModelRouter::new(&mut client);
+        let res = drive_and_render(&mut router, &session_cfg, &*telemetry, show_reasoning);
+        let _ = telemetry.flush();
+        return res;
+    }
+
     let preset = opts
         .provider
         .or(saved.provider)
@@ -802,6 +865,53 @@ fn dispatch_interactive_surface(
         return res;
     }
 
+    if let Some(acumen_sock) = opts.acumen_socket {
+        let model_id = opts
+            .model
+            .or(saved.model)
+            .unwrap_or_else(|| String::from("acumen-local"));
+        let mut client = AcumenClient::new(AcumenConfig {
+            transport: AcumenTransportMode::UnixSocket {
+                path: std::path::PathBuf::from(&acumen_sock),
+                allow_ephemeral_dev: opts.allow_ephemeral_dev,
+            },
+            model_id: model_id.clone(),
+            read_timeout_ms: 30_000,
+        })
+        .map_err(|err| format!("acumen UDS client init failed: {err:?}"))?;
+        let mut session_cfg = SessionConfig::new(
+            "cli-tui",
+            system,
+            "",
+            "acumen-uds",
+            &model_id,
+            opts.max_turns,
+            max_tokens,
+            repos,
+            opts.allow_write,
+            false,
+        );
+        session_cfg.limit_nusd = limit_nusd;
+        session_cfg.hierarchy = hierarchy;
+        let tui_cfg = TuiConfig {
+            work_item_id: work_item_id.0,
+            provider_label: String::from("acumen-uds"),
+            model_label: model_id,
+            posture_label,
+            show_reasoning,
+        };
+        let res = run_tui_with_worker(
+            &channel,
+            tui_cfg,
+            &session_cfg,
+            &spent_nusd,
+            &*telemetry,
+            &mut client,
+        );
+        let _ = telemetry.flush();
+        return res;
+    }
+
     let preset = opts
         .provider
         .or(saved.provider)
@@ -966,6 +1076,8 @@ mod tests {
             allow_write: false,
             budget_usd: 1.00,
             fabric_socket: None,
+            acumen_socket: None,
+            allow_ephemeral_dev: false,
             no_fabric: true,
             context_dir: None,
             no_hierarchy: true,
@@ -995,6 +1107,8 @@ mod tests {
             allow_write: false,
             budget_usd: 1.00,
             fabric_socket: None,
+            acumen_socket: None,
+            allow_ephemeral_dev: false,
             no_fabric: true,
             context_dir: None,
             no_hierarchy: true,
@@ -1029,6 +1143,8 @@ mod tests {
             allow_write: false,
             budget_usd: 1.00,
             fabric_socket: None,
+            acumen_socket: None,
+            allow_ephemeral_dev: false,
             no_fabric: true,
             context_dir: Some(tmp.to_string_lossy().into_owned()),
             no_hierarchy: false,
