@@ -19,3 +19,5 @@ pub mod lease;
 pub mod ledger;
 pub mod step;
 pub mod telemetry;
+pub mod voc;
+pub mod warrant;
