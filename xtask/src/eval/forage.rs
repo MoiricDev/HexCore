@@ -915,14 +915,18 @@ fn evaluate_arm_live(
         .decide(&prompt, &schema, SamplingPolicy::deterministic())
         .map_err(|e| format!("live decide failed: {e:?}"))?;
     let total_tokens = resp.usage.billed_input + resp.usage.billed_output;
-    let parsed: serde_json::Value = serde_json::from_str(&resp.output.raw_json)
+    let parsed = hexcore_kernel::json::Json::parse(&resp.output.raw_json)
         .map_err(|e| format!("invalid live json: {e}"))?;
     let mut pred_map: BTreeMap<String, String> = BTreeMap::new();
-    if let Some(arr) = parsed.get("answers").and_then(|v| v.as_array()) {
+    if let Some(arr) = parsed
+        .field("answers")
+        .and_then(hexcore_kernel::json::Json::as_array)
+    {
         for item in arr {
             if let (Some(q), Some(o)) = (
-                item.get("q").and_then(|v| v.as_str()),
-                item.get("outcome").and_then(|v| v.as_str()),
+                item.field("q").and_then(hexcore_kernel::json::Json::as_str),
+                item.field("outcome")
+                    .and_then(hexcore_kernel::json::Json::as_str),
             ) {
                 pred_map.insert(q.to_owned(), o.to_owned());
             }

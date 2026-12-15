@@ -39,9 +39,7 @@ pub use imprint_export::{
     ImprintExportError, SLEEP_DISTILL_BATCH_SCHEMA_V1,
 };
 pub use ledger_wal::WalLedgerStore;
-pub use noisy_do::{
-    CausalStructure, NoisyDoDisambiguator, NoisyDoError, NoisyInterventionReceipt,
-};
+pub use noisy_do::{CausalStructure, NoisyDoDisambiguator, NoisyDoError, NoisyInterventionReceipt};
 pub use store::{
     BiTemporalTriple, EpisodicRecord, MAX_EPISODIC_RECORDS, MAX_TRIPLES, ManageConsolidationReport,
     MemoryStoreError, PersistentMemoryStore, RecallHit, VECTOR_DIM, cosine_q16,

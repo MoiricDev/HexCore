@@ -110,7 +110,8 @@ pub(crate) fn build_imprint_export_bundle(
             EpistemicStatus::Derived | EpistemicStatus::Invalidated => continue,
         };
 
-        let mut warrant_preimage = Vec::with_capacity(96 + triple.subject.len() + triple.object.len());
+        let mut warrant_preimage =
+            Vec::with_capacity(96 + triple.subject.len() + triple.object.len());
         warrant_preimage.extend_from_slice(&wm_digest);
         warrant_preimage.extend_from_slice(&triple.id.to_le_bytes());
         warrant_preimage.extend_from_slice(&triple.source_seq.to_le_bytes());
@@ -126,7 +127,10 @@ pub(crate) fn build_imprint_export_bundle(
         line.push_str(r#","prompt":"#);
         push_json_escaped(
             &mut line,
-            &format!("Explain relation: {} -> {}", triple.subject, triple.predicate),
+            &format!(
+                "Explain relation: {} -> {}",
+                triple.subject, triple.predicate
+            ),
         );
         line.push_str(r#","completion":"#);
         push_json_escaped(&mut line, &triple.object);
@@ -180,7 +184,10 @@ fn encode_canary_manifest_json(
         if idx > 0 {
             out.push(',');
         }
-        out.push_str(&format!(r#"{{"locus_id":{},"state_action_digest":"#, c.locus_id.0));
+        out.push_str(&format!(
+            r#"{{"locus_id":{},"state_action_digest":"#,
+            c.locus_id.0
+        ));
         push_json_escaped(&mut out, &hex32(&c.state_action_digest));
         out.push_str(r#","expected_observation_digest":"#);
         push_json_escaped(&mut out, &hex32(&c.expected_observation_digest));

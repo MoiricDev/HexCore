@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use hexcore_arena::{SessionSpillStore, StepArena};
 use hexcore_kernel::epistemic::{ObligationId, OracleWarrantProof};
-use hexcore_kernel::json::Json;
+use hexcore_kernel::json::{Json, push_json_escaped};
 use hexcore_kernel::lease::ActiveLeaseProof;
 use hexcore_ports::blackboard::{CounterexampleWitness, OracleKind};
 use hexcore_ports::containment::{
@@ -29,7 +29,6 @@ use hexcore_verification::{extract_counterexample_witness, verify_differential_f
 use hexcore_workspace::WorkspaceTools;
 use hexcore_workspace::exec::{self, MAX_INLINE_SUMMARY_BYTES};
 use hexcore_workspace::patch::{self, PatchHunk};
-use serde::Serialize;
 
 use crate::hierarchy::ContextHierarchy;
 use crate::workspace_tools::{ArenaSpillBridge, is_safe_rel_path, json_error, resolve_repo_entry};
@@ -66,7 +65,6 @@ pub fn profile_probe_tool_spec() -> ToolSpec {
     }
 }
 
-#[derive(Serialize)]
 struct VerifyProbeReport {
     ok: bool,
     repo: String,
@@ -81,7 +79,43 @@ struct VerifyProbeReport {
     diagnostics_preview: String,
 }
 
-#[derive(Serialize)]
+impl VerifyProbeReport {
+    /// Serializes this probe report via `hexcore_kernel::json` (`O(B)` time & space).
+    fn to_json_string(&self) -> String {
+        let mut out = String::with_capacity(256 + self.diagnostics_preview.len());
+        out.push_str(r#"{"ok":"#);
+        out.push_str(if self.ok { "true" } else { "false" });
+        out.push_str(r#","repo":"#);
+        push_json_escaped(&mut out, &self.repo);
+        out.push_str(r#","mode":"#);
+        push_json_escaped(&mut out, &self.mode);
+        out.push_str(r#","program":"#);
+        push_json_escaped(&mut out, &self.program);
+        out.push_str(r#","args":["#);
+        for (idx, arg) in self.args.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            push_json_escaped(&mut out, arg);
+        }
+        out.push_str(&format!(
+            r#"],"exit_code":{},"staged_ephemerally":{},"staged_file_count":{},"spilled_handle":"#,
+            self.exit_code, self.staged_ephemerally, self.staged_file_count
+        ));
+        match self.spilled_handle {
+            Some(h) => out.push_str(&h.to_string()),
+            None => out.push_str("null"),
+        }
+        out.push_str(&format!(
+            r#","truncated":{},"diagnostics_preview":"#,
+            self.truncated
+        ));
+        push_json_escaped(&mut out, &self.diagnostics_preview);
+        out.push('}');
+        out
+    }
+}
+
 struct ProfileProbeReport {
     ok: bool,
     repo: String,
@@ -95,6 +129,39 @@ struct ProfileProbeReport {
     spilled_handle: Option<u64>,
     truncated: bool,
     output_preview: String,
+}
+
+impl ProfileProbeReport {
+    /// Serializes this profile report via `hexcore_kernel::json` (`O(B)` time & space).
+    fn to_json_string(&self) -> String {
+        let mut out = String::with_capacity(256 + self.output_preview.len());
+        out.push_str(r#"{"ok":"#);
+        out.push_str(if self.ok { "true" } else { "false" });
+        out.push_str(r#","repo":"#);
+        push_json_escaped(&mut out, &self.repo);
+        out.push_str(r#","program":"#);
+        push_json_escaped(&mut out, &self.program);
+        out.push_str(&format!(
+            r#","runs":{},"min_us":{},"median_us":{},"max_us":{},"last_exit_code":{},"total_bytes":{},"spilled_handle":"#,
+            self.runs,
+            self.min_us,
+            self.median_us,
+            self.max_us,
+            self.last_exit_code,
+            self.total_bytes
+        ));
+        match self.spilled_handle {
+            Some(h) => out.push_str(&h.to_string()),
+            None => out.push_str("null"),
+        }
+        out.push_str(&format!(
+            r#","truncated":{},"output_preview":"#,
+            self.truncated
+        ));
+        push_json_escaped(&mut out, &self.output_preview);
+        out.push('}');
+        out
+    }
 }
 
 struct FilePatchSpec {
@@ -205,10 +272,7 @@ pub(crate) fn exec_verify_probe<S: OsSandboxPort>(
         gate_proof,
         &confined_proof,
     ) {
-        Ok((report, _receipt, _raw_summary)) => match serde_json::to_string(&report) {
-            Ok(json) => (json, report.ok, false),
-            Err(e) => (json_error(&format!("serialize failed: {e}")), false, false),
-        },
+        Ok((report, _receipt, _raw_summary)) => (report.to_json_string(), report.ok, false),
         Err(err_json) => (err_json, false, false),
     }
 }
@@ -628,10 +692,7 @@ where
         truncated,
         output_preview: clamp_preview(&summary, MAX_INLINE_SUMMARY_BYTES),
     };
-    match serde_json::to_string(&report) {
-        Ok(json) => (json, exit_code == 0, false),
-        Err(e) => (json_error(&format!("serialize failed: {e}")), false, false),
-    }
+    (report.to_json_string(), exit_code == 0, false)
 }
 
 fn cleanup_dir(path: PathBuf) {

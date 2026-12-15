@@ -25,6 +25,8 @@ use hexcore_ports::model::{
     StratifiedPrompt,
 };
 
+pub use crate::warrant_gate::{ToolSlotEnforcement, enforce_tool_slot_warrants};
+
 /// Constant Zone 1 prefix shared across all [`DynDecisionPort::decide_dyn`] calls so
 /// adapter prefix-immutability checks hold across sequential Pass 1 and Pass 3 invocations
 /// while preserving KV-cache prefix reuse on `PinnedEngine` servers.

@@ -19,8 +19,6 @@ telemetry-fabrico11y.workspace = true
 hexcore-verification.workspace = true
 hexcore-sandbox.workspace = true
 hexcore-workspace.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 
 [lints]
 workspace = true

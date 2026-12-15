@@ -43,12 +43,6 @@ pub use crate::noisy_do::{
     CausalStructure, NoisyDoDisambiguator, NoisyDoError, NoisyInterventionReceipt,
 };
 use crate::store::{ManageConsolidationReport, MemoryStoreError, PersistentMemoryStore, RecallHit};
-pub use crate::imprint_export::{
-    GroundedCanaryManifest, ImprintExportBundle, ImprintExportError,
-};
-pub use crate::noisy_do::{
-    CausalStructure, NoisyDoDisambiguator, NoisyDoError, NoisyInterventionReceipt,
-};
 use crate::world_model::{
     CausalRuleHypothesis, HypothesisWorldModel, LocusProbeSpec, MAX_CHECKPOINTS, WorldModelError,
 };
@@ -292,21 +286,6 @@ impl WakeSleepWorldModel {
             lora_jsonl_lines,
         })
     }
-
-    /// Exports strictly `Observed | Verified` & `valid_to.is_none()` triples into `sleep_distill_batch.v1` (`O(T log T + C)`).
-    pub fn export_imprint_batch(
-        &self,
-        base_tensor_sha256: &str,
-        tier_manifest_sha256: &str,
-        canaries: &[GroundedCanary],
-    ) -> Result<ImprintExportBundle, ImprintExportError> {
-        crate::imprint_export::export_imprint_batch_impl(
-            self,
-            base_tensor_sha256,
-            tier_manifest_sha256,
-            canaries,
-        )
-    }
 }
 
 /// Deterministic truncated rank-`r` factorization `B * A` via deflated power iteration (`O(r * D^2)`).
@@ -445,7 +424,7 @@ impl WorldModelPort for WakeSleepWorldModel {
         Ok(self.save_composite_checkpoint())
     }
 
-    pub(crate) fn evaluate_canaries(&self, canaries: &[GroundedCanary]) -> CanaryVerdict {
+    fn evaluate_canaries(&self, canaries: &[GroundedCanary]) -> CanaryVerdict {
         let mut passed = 0usize;
         let mut failed = 0usize;
         let check_fw = !self.fast_weight.prototypes_is_empty();

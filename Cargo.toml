@@ -52,8 +52,6 @@ hexcore-verification = { path = "adapters/verification" }
 hexcore-workspace = { path = "adapters/workspace" }
 ratatui = "0.29"
 crossterm = "0.28"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 proptest = "1"
 dhat = "0.3"
 
