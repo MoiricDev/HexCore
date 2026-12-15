@@ -19,6 +19,7 @@ use llm_acumen::{AcumenClient, AcumenConfig, AcumenTransportMode};
 
 pub use cases::EvalCase;
 pub(crate) use cases::load_e20v1_cases;
+pub use tool_extract::extract_model_tool_args;
 
 /// Experiment selector for `hexcore wave8-eval`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
