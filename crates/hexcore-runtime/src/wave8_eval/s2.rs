@@ -102,10 +102,10 @@ pub fn run_exp_s2(cfg: &Wave8EvalConfig) -> Result<String, String> {
     )
     .map_err(|e| format!("write `{}`: {e}", manifest_path.display()))?;
 
-    // 4. Evaluate 4 arms against Acumen (UDS with ChatML framing if provided, else loopback dev-url).
+    // 4. Evaluate 4 arms against Acumen (UDS with ChatML + voc_force_close_think if provided, else loopback dev-url).
     let use_uds = cfg.acumen_socket.is_some();
     let mut client = if use_uds {
-        make_uds_client(cfg, false)?
+        make_uds_client(cfg, true)?
     } else {
         make_dev_client(cfg)?
     };
@@ -127,9 +127,9 @@ pub fn run_exp_s2(cfg: &Wave8EvalConfig) -> Result<String, String> {
     let mut arm_nonempty = [false; 4];
     for (idx, (_, query)) in arms.iter().enumerate() {
         let prompt = if use_uds {
-            make_uds_chatml_prompt(ZONE1_S2, query, &cfg.model_id, 2, 128, (idx + 1) as u64)
+            make_uds_chatml_prompt(ZONE1_S2, query, &cfg.model_id, 2, 512, (idx + 1) as u64)
         } else {
-            make_dev_chat_prompt(ZONE1_S2, query, 2, 128, (idx + 1) as u64)
+            make_dev_chat_prompt(ZONE1_S2, query, 2, 512, (idx + 1) as u64)
         };
         let deltas = client
             .stream_turn(
