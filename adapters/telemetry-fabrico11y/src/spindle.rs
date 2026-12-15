@@ -97,6 +97,45 @@ impl DirectSpindleSink {
         self.dropped_backpressure.load(Ordering::Relaxed)
     }
 
+    /// Enqueues a flat FabricO11y `Data::JsonLog` observation carrying sovereign telemetry fields
+    /// (`acumen.*`, `hexcore.*`) non-blockingly (`O(F)` encoding, `O(1)` caller `try_send`).
+    pub fn record_sovereign_json_log(
+        &self,
+        str_fields: &[(&str, &str)],
+        u64_fields: &[(&str, u64)],
+    ) -> CustodyReceipt {
+        let total = str_fields.len() + u64_fields.len();
+        if total == 0 || total > crate::encode::MAX_JSON_LOG_FIELDS {
+            return err_receipt(format!(
+                "sovereign json_log field count {total} out of 1..={}",
+                crate::encode::MAX_JSON_LOG_FIELDS
+            ));
+        }
+        let mut out = String::with_capacity(256 + total * 24);
+        out.push_str("{\"kind\":\"json_log\",\"fields\":{");
+        let mut first = true;
+        for &(k, v) in str_fields {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            hexcore_ports::json::push_json_escaped(&mut out, k);
+            out.push(':');
+            hexcore_ports::json::push_json_escaped(&mut out, v);
+        }
+        for &(k, v) in u64_fields {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            hexcore_ports::json::push_json_escaped(&mut out, k);
+            out.push(':');
+            out.push_str(&v.to_string());
+        }
+        out.push_str("}}");
+        self.enqueue_data(out)
+    }
+
     fn enqueue_data(&self, data_json: String) -> CustodyReceipt {
         let seq = self.queued_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let t0 = Instant::now();
