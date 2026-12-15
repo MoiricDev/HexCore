@@ -27,7 +27,6 @@ use hexcore_workspace::read::{
 };
 use hexcore_workspace::search::{self, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_HITS, SearchOptions};
 use hexcore_workspace::{SpillHandle, SpillLineWindow, SpillStore, WorkspaceError, WorkspaceTools};
-use serde::Serialize;
 
 use crate::hierarchy::{ContextHierarchy, HierarchyPolicyEvaluator};
 use crate::probes::{
@@ -964,7 +963,6 @@ fn exec_read_outline(args_json: &str, repos: &BTreeMap<String, PathBuf>) -> (Str
     }
 }
 
-#[derive(Serialize)]
 struct SymbolMatchEntry {
     rel_path: String,
     kind: &'static str,
@@ -977,12 +975,44 @@ struct SymbolMatchEntry {
     content: String,
 }
 
-#[derive(Serialize)]
 struct ReadSymbolReport {
     ok: bool,
     repo: String,
     symbol: String,
     matches: Vec<SymbolMatchEntry>,
+}
+
+impl ReadSymbolReport {
+    /// Serializes this symbol report via `hexcore_kernel::json` (`O(B)` time & space).
+    fn to_json_string(&self) -> String {
+        let mut out = String::with_capacity(192 + self.matches.len() * 192);
+        out.push_str(r#"{"ok":"#);
+        out.push_str(if self.ok { "true" } else { "false" });
+        out.push_str(r#","repo":"#);
+        push_json_escaped(&mut out, &self.repo);
+        out.push_str(r#","symbol":"#);
+        push_json_escaped(&mut out, &self.symbol);
+        out.push_str(r#","matches":["#);
+        for (idx, m) in self.matches.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(r#"{"rel_path":"#);
+            push_json_escaped(&mut out, &m.rel_path);
+            out.push_str(r#","kind":"#);
+            push_json_escaped(&mut out, m.kind);
+            out.push_str(r#","name":"#);
+            push_json_escaped(&mut out, &m.name);
+            out.push_str(&format!(
+                r#","decl_start_line":{},"decl_end_line":{},"start_line":{},"end_line":{},"truncated":{},"content":"#,
+                m.decl_start_line, m.decl_end_line, m.start_line, m.end_line, m.truncated
+            ));
+            push_json_escaped(&mut out, &m.content);
+            out.push('}');
+        }
+        out.push_str("]}");
+        out
+    }
 }
 
 fn exec_read_symbol(
@@ -1034,23 +1064,18 @@ fn exec_read_symbol(
                 symbol: symbol.to_owned(),
                 matches: entries,
             };
-            match serde_json::to_string(&report) {
-                Ok(json) => (json, true, false),
-                Err(e) => (json_error(&format!("serialize failed: {e}")), false, false),
-            }
+            (report.to_json_string(), true, false)
         }
         Err(err) => (json_error(&err.to_string()), false, false),
     }
 }
 
-#[derive(Serialize)]
 struct MilestoneManifestEntry {
     id: String,
     completed: bool,
     command: String,
 }
 
-#[derive(Serialize)]
 struct HierarchyManifestEntry {
     active_initiative: Option<String>,
     out_of_scope_prefixes: Vec<String>,
@@ -1058,12 +1083,66 @@ struct HierarchyManifestEntry {
     milestones: Vec<MilestoneManifestEntry>,
 }
 
-#[derive(Serialize)]
 struct WorkspaceManifestReport {
     ok: bool,
     repo_aliases: Vec<String>,
     default_repo: Option<String>,
     hierarchy: Option<HierarchyManifestEntry>,
+}
+
+impl WorkspaceManifestReport {
+    /// Serializes this manifest report via `hexcore_kernel::json` (`O(B)` time & space).
+    fn to_json_string(&self) -> String {
+        let mut out = String::with_capacity(256);
+        out.push_str(r#"{"ok":"#);
+        out.push_str(if self.ok { "true" } else { "false" });
+        out.push_str(r#","repo_aliases":["#);
+        push_str_slice(&mut out, &self.repo_aliases);
+        out.push_str(r#"],"default_repo":"#);
+        push_opt_str(&mut out, self.default_repo.as_deref());
+        out.push_str(r#","hierarchy":"#);
+        match &self.hierarchy {
+            None => out.push_str("null"),
+            Some(h) => {
+                out.push_str(r#"{"active_initiative":"#);
+                push_opt_str(&mut out, h.active_initiative.as_deref());
+                out.push_str(r#","out_of_scope_prefixes":["#);
+                push_str_slice(&mut out, &h.out_of_scope_prefixes);
+                out.push_str(r#"],"allowed_paths":["#);
+                push_str_slice(&mut out, &h.allowed_paths);
+                out.push_str(r#"],"milestones":["#);
+                for (idx, m) in h.milestones.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(r#"{"id":"#);
+                    push_json_escaped(&mut out, &m.id);
+                    out.push_str(&format!(r#","completed":{},"command":"#, m.completed));
+                    push_json_escaped(&mut out, &m.command);
+                    out.push('}');
+                }
+                out.push_str("]}");
+            }
+        }
+        out.push('}');
+        out
+    }
+}
+
+fn push_str_slice(out: &mut String, items: &[String]) {
+    for (idx, s) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_escaped(out, s);
+    }
+}
+
+fn push_opt_str(out: &mut String, val: Option<&str>) {
+    match val {
+        Some(s) => push_json_escaped(out, s),
+        None => out.push_str("null"),
+    }
 }
 
 fn exec_workspace_manifest(
@@ -1092,10 +1171,7 @@ fn exec_workspace_manifest(
         default_repo,
         hierarchy: hierarchy_entry,
     };
-    match serde_json::to_string(&report) {
-        Ok(json) => (json, true, false),
-        Err(e) => (json_error(&format!("serialize failed: {e}")), false, false),
-    }
+    (report.to_json_string(), true, false)
 }
 
 fn search_subpaths(parsed: &Json, default_search_roots: &[String]) -> Vec<String> {

@@ -15,6 +15,7 @@ pub mod probes;
 pub mod session;
 pub mod surface_driver;
 pub mod transducer;
+pub mod warrant_gate;
 pub mod workspace_tools;
 
 pub use composite::{CompositeOutcome, CompositeRunner, CompositeStatus};
@@ -29,6 +30,7 @@ pub use hierarchy::{
     build_deterministic_handoff, enforce_handoff_word_limit, scaffold_context_dir,
     verify_milestone_tool_spec, write_handoff_atomic,
 };
+pub use llm_acumen::{AcumenClient, AcumenConfig, AcumenTransportMode};
 pub use pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nusd};
 pub use probes::{profile_probe_tool_spec, verify_probe_tool_spec};
 pub use session::{
@@ -40,6 +42,7 @@ pub use transducer::{
     ClaimEpistemicStatus, GroundedClaim, GroundedReport, QueryPlan, TransducerIntent,
     detect_output_integrity_fault, resolve_observed_symbol_matches,
 };
+pub use warrant_gate::{ToolSlotEnforcement, enforce_tool_slot_warrants};
 pub use workspace_tools::{
     ArenaSpillBridge, build_workspace_policy_gate, canonicalize_repos, is_safe_rel_path,
     resolve_confined_path, verify_citations, verify_grounded_citations, workspace_tool_specs,

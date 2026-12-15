@@ -7,23 +7,56 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde::Serialize;
+use hexcore_kernel::json::push_json_escaped;
 
 use crate::{CheckResult, Status, report_results, run_cargo, tool_available};
 
-#[derive(Serialize)]
 struct ProfileCheckJson {
     name: &'static str,
     status: &'static str,
     scope: String,
 }
 
-#[derive(Serialize)]
 struct ProfileReceiptJson {
     profile_mode: &'static str,
     bench_iters: u32,
     dhat_summary: Option<String>,
     checks: Vec<ProfileCheckJson>,
+}
+
+impl ProfileReceiptJson {
+    /// Serializes this profiling receipt to pretty JSON (`O(B)` time & aux space).
+    fn to_json_pretty(&self) -> String {
+        let mut out = String::with_capacity(512);
+        out.push_str("{\n  \"profile_mode\": ");
+        push_json_escaped(&mut out, self.profile_mode);
+        out.push_str(&format!(
+            ",\n  \"bench_iters\": {},\n  \"dhat_summary\": ",
+            self.bench_iters
+        ));
+        match &self.dhat_summary {
+            Some(s) => push_json_escaped(&mut out, s),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\n  \"checks\": [");
+        for (i, c) in self.checks.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("\n    {\n      \"name\": ");
+            push_json_escaped(&mut out, c.name);
+            out.push_str(",\n      \"status\": ");
+            push_json_escaped(&mut out, c.status);
+            out.push_str(",\n      \"scope\": ");
+            push_json_escaped(&mut out, &c.scope);
+            out.push_str("\n    }");
+        }
+        if !self.checks.is_empty() {
+            out.push_str("\n  ");
+        }
+        out.push_str("]\n}");
+        out
+    }
 }
 
 /// Runs release-symbol profiling benchmarks, DHAT allocation audit, and optional CPU `perf` sampling.
@@ -164,8 +197,7 @@ pub(crate) fn run_profile(
                 })
                 .collect(),
         };
-        let encoded = serde_json::to_string_pretty(&receipt)
-            .map_err(|e| format!("failed to serialize profile receipt: {e}"))?;
+        let encoded = receipt.to_json_pretty();
         fs::write(dir.join("profile-receipt.json"), encoded)
             .map_err(|e| format!("failed to write profile-receipt.json: {e}"))?;
     }

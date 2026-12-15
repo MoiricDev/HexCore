@@ -130,7 +130,9 @@ impl SpindleFrameTransport for UnixSpindleTransport {
             ));
         }
         if payload.ends_with(b"\n") {
-            return Err(String::from("spindle frame must never use trailing newline"));
+            return Err(String::from(
+                "spindle frame must never use trailing newline",
+            ));
         }
         match self.exchange_once(payload) {
             Ok(body) => Ok(body),
