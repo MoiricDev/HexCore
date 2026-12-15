@@ -439,6 +439,7 @@ dependencies = [
  "llm-fake",
  "llm-openai-compat",
  "proptest",
+ "telemetry-fabrico11y",
 ]
 
 [[package]]

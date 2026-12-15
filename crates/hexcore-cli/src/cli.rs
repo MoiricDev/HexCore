@@ -76,6 +76,8 @@ pub struct RunOptions {
     pub allow_write: bool,
     pub budget_usd: f64,
     pub fabric_socket: Option<String>,
+    pub acumen_socket: Option<String>,
+    pub allow_ephemeral_dev: bool,
     pub no_fabric: bool,
     pub context_dir: Option<String>,
     pub no_hierarchy: bool,
@@ -101,6 +103,8 @@ pub struct TuiOptions {
     pub allow_write: bool,
     pub budget_usd: f64,
     pub fabric_socket: Option<String>,
+    pub acumen_socket: Option<String>,
+    pub allow_ephemeral_dev: bool,
     pub no_fabric: bool,
     pub context_dir: Option<String>,
     pub no_hierarchy: bool,
@@ -126,6 +130,8 @@ impl Default for TuiOptions {
             allow_write: false,
             budget_usd: 1.00,
             fabric_socket: None,
+            acumen_socket: None,
+            allow_ephemeral_dev: false,
             no_fabric: false,
             context_dir: None,
             no_hierarchy: false,
@@ -133,11 +139,26 @@ impl Default for TuiOptions {
     }
 }
 
+/// Options for `hexcore wave8-eval --exp s1|s2|s3 ...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wave8EvalCliOptions {
+    pub exp: String,
+    pub acumen_socket: Option<String>,
+    pub dev_url: Option<String>,
+    pub spindle_socket: Option<String>,
+    pub e20v1: Option<String>,
+    pub out: String,
+    pub model: Option<String>,
+    pub max_cases: usize,
+    pub allow_ephemeral_dev: bool,
+}
+
 /// Driving surface, auth/config/models/context command, or internal sandbox re-exec mode.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliMode {
     Tui(Box<TuiOptions>),
     Run(Box<RunOptions>),
+    Wave8Eval(Box<Wave8EvalCliOptions>),
     Ci { work_item: String, llm_fake: bool },
     Auth(AuthCommand),
     Config(ConfigCommand),
@@ -185,6 +206,7 @@ where
         "context" => parse_context(iter),
         "models" => parse_models(iter),
         "run" => parse_run(iter, None),
+        "wave8-eval" => parse_wave8_eval(iter),
         "ci" => parse_ci(iter),
         "--internal-sandbox-reexec" => parse_reexec(iter),
         flag if flag.starts_with('-') => Err(format!("unknown flag `{flag}` (use --help)")),
@@ -487,6 +509,8 @@ where
         allow_write: run.allow_write,
         budget_usd: run.budget_usd,
         fabric_socket: run.fabric_socket,
+        acumen_socket: run.acumen_socket,
+        allow_ephemeral_dev: run.allow_ephemeral_dev,
         no_fabric: run.no_fabric,
         context_dir: run.context_dir,
         no_hierarchy: run.no_hierarchy,
@@ -514,6 +538,8 @@ where
     let mut allow_write = false;
     let mut budget_usd = 1.00_f64;
     let mut fabric_socket = None;
+    let mut acumen_socket = None;
+    let mut allow_ephemeral_dev = false;
     let mut no_fabric = false;
     let mut context_dir = None;
     let mut no_hierarchy = false;
@@ -633,6 +659,13 @@ where
                         .ok_or("--fabric-socket requires a socket path")?,
                 );
             }
+            "--acumen-socket" => {
+                acumen_socket = Some(
+                    iter.next()
+                        .ok_or("--acumen-socket requires a socket path")?,
+                );
+            }
+            "--allow-ephemeral-dev" => allow_ephemeral_dev = true,
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown flag `{flag}`"));
             }
@@ -670,10 +703,69 @@ where
         allow_write,
         budget_usd,
         fabric_socket,
+        acumen_socket,
+        allow_ephemeral_dev,
         no_fabric,
         context_dir,
         no_hierarchy,
     }))))
+}
+
+fn parse_wave8_eval<I>(mut iter: I) -> Result<CliAction, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut exp: Option<String> = None;
+    let mut acumen_socket = None;
+    let mut dev_url = None;
+    let mut spindle_socket = None;
+    let mut e20v1 = None;
+    let mut out = String::from("./wave8-eval-out");
+    let mut model = None;
+    let mut max_cases = 0usize;
+    let mut allow_ephemeral_dev = false;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--exp" => exp = Some(iter.next().ok_or("--exp requires `s1`, `s2`, or `s3`")?),
+            "--acumen-socket" => {
+                acumen_socket = Some(iter.next().ok_or("--acumen-socket requires a path")?);
+            }
+            "--dev-url" => {
+                dev_url = Some(iter.next().ok_or("--dev-url requires `127.0.0.1:<port>`")?);
+            }
+            "--spindle-socket" | "--fabric-socket" => {
+                spindle_socket = Some(iter.next().ok_or("--spindle-socket requires a path")?);
+            }
+            "--e20v1" => e20v1 = Some(iter.next().ok_or("--e20v1 requires a JSONL path")?),
+            "--out" => out = iter.next().ok_or("--out requires a directory path")?,
+            "--model" => model = Some(iter.next().ok_or("--model requires a model id")?),
+            "--max-cases" => {
+                let raw = iter.next().ok_or("--max-cases requires an integer")?;
+                max_cases = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-cases `{raw}`"))?;
+            }
+            "--allow-ephemeral-dev" => allow_ephemeral_dev = true,
+            other => return Err(format!("unknown wave8-eval argument `{other}`")),
+        }
+    }
+    let Some(exp) = exp else {
+        return Err(String::from("wave8-eval requires --exp s1|s2|s3"));
+    };
+    Ok(CliAction::Execute(CliMode::Wave8Eval(Box::new(
+        Wave8EvalCliOptions {
+            exp,
+            acumen_socket,
+            dev_url,
+            spindle_socket,
+            e20v1,
+            out,
+            model,
+            max_cases,
+            allow_ephemeral_dev,
+        },
+    ))))
 }
 
 fn parse_ci<I>(iter: I) -> Result<CliAction, String>
@@ -768,8 +860,12 @@ pub const fn usage_text() -> &'static str {
         "              [--repo <alias>=<dir>]... [--max-turns <n>] [--allow-write]\n",
         "              [--context-dir <dir> | --no-hierarchy]\n",
         "              [--budget-usd <usd>] [--fabric-socket <sock> | --no-fabric]\n",
+        "              [--acumen-socket <sock>] [--allow-ephemeral-dev]\n",
         "              [--system <text>] [--max-tokens <n>] [--ask-key] [--save-key]\n",
         "              [--show-reasoning | --no-reasoning] <prompt>\n",
+        "  hexcore wave8-eval --exp <s1|s2|s3> [--acumen-socket <sock>] [--dev-url <url>]\n",
+        "                     [--spindle-socket <sock>] [--e20v1 <path>] --out <dir>\n",
+        "                     [--model <id>] [--max-cases <n>] [--allow-ephemeral-dev]\n",
         "  hexcore ci [--llm-fake] <work_item>\n",
         "  hexcore tui [--llm-fake] [--provider fireworks|local] [--model <id>]\n",
         "              [--repo <alias>=<dir>]... [--max-turns <n>] [--allow-write]\n",
@@ -827,6 +923,8 @@ mod tests {
                 allow_write: false,
                 budget_usd: 1.00,
                 fabric_socket: None,
+                acumen_socket: None,
+                allow_ephemeral_dev: false,
                 no_fabric: false,
                 context_dir: None,
                 no_hierarchy: false,
@@ -871,6 +969,8 @@ mod tests {
                 allow_write: true,
                 budget_usd: 0.25,
                 fabric_socket: None,
+                acumen_socket: None,
+                allow_ephemeral_dev: false,
                 no_fabric: true,
                 context_dir: Some(String::from(".")),
                 no_hierarchy: false,
@@ -937,6 +1037,38 @@ mod tests {
                 work_item: String::from("task.json"),
                 llm_fake: false,
             }))
+        );
+        assert_eq!(
+            parse_args(
+                [
+                    "wave8-eval",
+                    "--exp",
+                    "s3",
+                    "--acumen-socket",
+                    "/run/acumen/acumen.sock",
+                    "--spindle-socket",
+                    "/run/spindle/spindle.sock",
+                    "--out",
+                    "/data/tmp/out",
+                    "--max-cases",
+                    "20"
+                ]
+                .into_iter()
+                .map(str::to_owned)
+            ),
+            Ok(CliAction::Execute(CliMode::Wave8Eval(Box::new(
+                super::Wave8EvalCliOptions {
+                    exp: String::from("s3"),
+                    acumen_socket: Some(String::from("/run/acumen/acumen.sock")),
+                    dev_url: None,
+                    spindle_socket: Some(String::from("/run/spindle/spindle.sock")),
+                    e20v1: None,
+                    out: String::from("/data/tmp/out"),
+                    model: None,
+                    max_cases: 20,
+                    allow_ephemeral_dev: false,
+                }
+            ))))
         );
     }
 
