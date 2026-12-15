@@ -19,16 +19,16 @@ use hexcore_memory::bitemporal_replay::{BiTemporalReplayJournal, ObservationRevi
 use hexcore_memory::noisy_do::{CausalStructure, NoisyDoDisambiguator, NoisyInterventionReceipt};
 use hexcore_memory::world_model::{CausalRuleHypothesis, LocusProbeSpec};
 use hexcore_memory::{ImprintExportBundle, WakeSleepWorldModel};
-use hexcore_ports::model::{
-    DeliberativeStreamPort, SamplingPolicy, StratifiedPrompt, ToolGrammarMode,
-};
+use hexcore_ports::model::{DeliberativeStreamPort, SamplingPolicy, ToolGrammarMode};
 use hexcore_ports::verification::sha256_bytes;
 use hexcore_ports::world_model::{GroundedCanary, ObservationRef, WorldModelPort};
 
-use super::{Wave8EvalConfig, collect_output_text, make_dev_client, make_uds_client};
+use super::{
+    Wave8EvalConfig, collect_output_text, make_dev_chat_prompt, make_dev_client,
+    make_uds_chatml_prompt, make_uds_client, resolve_sha256_or_default,
+};
 
-const ZONE1_S2: &[u8] =
-    b"You are a bitemporal causal verifier. Answer concisely using only active grounded observations.";
+const ZONE1_S2: &str = "You are a bitemporal causal verifier. Answer concisely using only active grounded observations.";
 
 /// Executes `Exp S2`, writes `SleepDistillBatch v1` JSONL + `GroundedCanary` manifest +
 /// `exp-s2-receipt.json` under `cfg.out_dir`.
@@ -84,7 +84,9 @@ pub fn run_exp_s2(cfg: &Wave8EvalConfig) -> Result<String, String> {
         && causal_dis.posterior_causal_q16() > 50_000;
 
     // 3. E4 Canary-gated WakeSleepWorldModel::export_imprint_batch vs unfiltered negative control.
-    let (bundle, unfiltered_rows) = build_s2_imprint_export()?;
+    let base_sha = resolve_sha256_or_default("--base-sha256", cfg.base_sha256.as_deref(), 'a')?;
+    let tier_sha = resolve_sha256_or_default("--tier-sha256", cfg.tier_sha256.as_deref(), 'b')?;
+    let (bundle, unfiltered_rows) = build_s2_imprint_export(&base_sha, &tier_sha)?;
     let batch_path = cfg.out_dir.join("sleep-distill-batch.v1.jsonl");
     let manifest_path = cfg.out_dir.join("grounded-canary-manifest.v1.json");
     let jsonl_body = if bundle.jsonl_lines.is_empty() {
@@ -100,8 +102,9 @@ pub fn run_exp_s2(cfg: &Wave8EvalConfig) -> Result<String, String> {
     )
     .map_err(|e| format!("write `{}`: {e}", manifest_path.display()))?;
 
-    // 4. Evaluate 4 arms against Acumen (UDS if provided, else loopback dev-url).
-    let mut client = if cfg.acumen_socket.is_some() {
+    // 4. Evaluate 4 arms against Acumen (UDS with ChatML framing if provided, else loopback dev-url).
+    let use_uds = cfg.acumen_socket.is_some();
+    let mut client = if use_uds {
         make_uds_client(cfg, false)?
     } else {
         make_dev_client(cfg)?
@@ -123,14 +126,11 @@ pub fn run_exp_s2(cfg: &Wave8EvalConfig) -> Result<String, String> {
     ];
     let mut arm_nonempty = [false; 4];
     for (idx, (_, query)) in arms.iter().enumerate() {
-        let prompt = StratifiedPrompt::flat(
-            ZONE1_S2.to_vec(),
-            b"session:wave8-exp-s2".to_vec(),
-            2,
-            query.as_bytes().to_vec(),
-            128,
-            (idx + 1) as u64,
-        );
+        let prompt = if use_uds {
+            make_uds_chatml_prompt(ZONE1_S2, query, &cfg.model_id, 2, 128, (idx + 1) as u64)
+        } else {
+            make_dev_chat_prompt(ZONE1_S2, query, 2, 128, (idx + 1) as u64)
+        };
         let deltas = client
             .stream_turn(
                 &prompt,
@@ -155,6 +155,10 @@ pub fn run_exp_s2(cfg: &Wave8EvalConfig) -> Result<String, String> {
         bundle.skipped_closed
     ));
     push_json_escaped(&mut json, &batch_path.display().to_string());
+    json.push_str(r#","base_sha256":"#);
+    push_json_escaped(&mut json, &base_sha);
+    json.push_str(r#","tier_sha256":"#);
+    push_json_escaped(&mut json, &tier_sha);
     json.push_str(r#","canary_manifest":"#);
     push_json_escaped(&mut json, &manifest_path.display().to_string());
     json.push_str(&format!(
@@ -168,7 +172,10 @@ pub fn run_exp_s2(cfg: &Wave8EvalConfig) -> Result<String, String> {
     Ok(json)
 }
 
-fn build_s2_imprint_export() -> Result<(ImprintExportBundle, usize), String> {
+fn build_s2_imprint_export(
+    base_sha: &str,
+    tier_sha: &str,
+) -> Result<(ImprintExportBundle, usize), String> {
     let mut ws = WakeSleepWorldModel::in_memory();
     let sa = sha256_bytes(b"valve:open");
     let obs_ok = sha256_bytes(b"flow:steady");
@@ -291,10 +298,8 @@ fn build_s2_imprint_export() -> Result<(ImprintExportBundle, usize), String> {
         .map_err(|e| e.to_string())?;
 
     let unfiltered_rows = ws.memory.all_triples().count();
-    let base_sha = "a".repeat(64);
-    let tier_sha = "b".repeat(64);
     let bundle = ws
-        .export_imprint_batch(&base_sha, &tier_sha, &canaries)
+        .export_imprint_batch(base_sha, tier_sha, &canaries)
         .map_err(|e| format!("export_imprint_batch: {e:?}"))?;
     Ok((bundle, unfiltered_rows))
 }

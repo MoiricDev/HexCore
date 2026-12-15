@@ -5,16 +5,20 @@
 //! `O(N_ep * (log N_ep + D_dep) + T + C)` for `Exp S2`.
 //! Space complexity: `O(N_cases + B_resp + T)`.
 
+mod cases;
 pub mod s1;
 pub mod s2;
 pub mod s3;
+pub(crate) mod tool_extract;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use hexcore_kernel::json::Json;
-use hexcore_ports::model::ModelStreamDelta;
+use hexcore_ports::model::{ModelStreamDelta, StratifiedPrompt};
 use llm_acumen::{AcumenClient, AcumenConfig, AcumenTransportMode};
+
+pub use cases::EvalCase;
+pub(crate) use cases::load_e20v1_cases;
 
 /// Experiment selector for `hexcore wave8-eval`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,20 +62,30 @@ pub struct Wave8EvalConfig {
     pub e20v1_path: Option<PathBuf>,
     pub out_dir: PathBuf,
     pub model_id: String,
+    pub base_sha256: Option<String>,
+    pub tier_sha256: Option<String>,
     pub allow_ephemeral_dev: bool,
     pub max_cases: usize,
 }
 
-/// Single parsed public `E20-v1` evaluation case (never used with sealed `E20-v2`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EvalCase {
-    pub id: String,
-    pub domain: String,
-    pub prompt: String,
-    pub is_abstention: bool,
-    pub required_slot: Option<String>,
-    pub grounded_facts: Vec<String>,
-    pub expected_substring: Option<String>,
+/// Validates and normalizes an optional 64-character hex SHA-256 digest (`O(1)`).
+pub fn resolve_sha256_or_default(
+    flag: &str,
+    raw: Option<&str>,
+    fallback_char: char,
+) -> Result<String, String> {
+    match raw {
+        None => Ok(std::iter::repeat_n(fallback_char, 64).collect()),
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "invalid {flag}: expected 64 ASCII hex chars, got `{trimmed}`"
+                ));
+            }
+            Ok(trimmed.to_ascii_lowercase())
+        }
+    }
 }
 
 /// Executes the requested Wave 8 experiment, writes its JSON receipt under `cfg.out_dir`,
@@ -142,131 +156,57 @@ pub(crate) fn collect_output_text(deltas: &[ModelStreamDelta]) -> (String, Strin
     (visible, reasoning)
 }
 
+/// Builds a ChatML-framed [`StratifiedPrompt`] for `acumen-cli serve-uds` (`O(|system| + |user|)`).
+///
+/// Keeps `zone2` empty so `(zone1_sha256, zone2_sha256)` hits Acumen's `PrefixSlotTable`, and
+/// appends `<think>\n` for `24b` models to match `native_backend_24b` (`in_think = true`).
+pub(crate) fn make_uds_chatml_prompt(
+    system: &str,
+    user: &str,
+    model_id: &str,
+    version: u64,
+    max_tokens: u32,
+    turn_id: u64,
+) -> StratifiedPrompt {
+    let zone1 = format!("<|im_start|>system\n{system}<|im_end|>\n");
+    let think_suffix = if model_id.to_ascii_lowercase().contains("24b") {
+        "<think>\n"
+    } else {
+        ""
+    };
+    let zone3 =
+        format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n{think_suffix}");
+    StratifiedPrompt::flat(
+        zone1.into_bytes(),
+        Vec::new(),
+        version,
+        zone3.into_bytes(),
+        max_tokens,
+        turn_id,
+    )
+}
+
+/// Builds a raw role-separated [`StratifiedPrompt`] for `acumen-cli dev-serve` HTTP `/v1/chat/completions`,
+/// where `dev-serve` applies ChatML wrapping itself (`O(|system| + |user|)`).
+pub(crate) fn make_dev_chat_prompt(
+    system: &str,
+    user: &str,
+    version: u64,
+    max_tokens: u32,
+    turn_id: u64,
+) -> StratifiedPrompt {
+    StratifiedPrompt::flat(
+        system.as_bytes().to_vec(),
+        Vec::new(),
+        version,
+        user.as_bytes().to_vec(),
+        max_tokens,
+        turn_id,
+    )
+}
+
 pub(crate) fn is_think_closed(visible: &str, reasoning: &str) -> bool {
     let opens = visible.matches("<think>").count() + reasoning.matches("<think>").count();
     let closes = visible.matches("</think>").count() + reasoning.matches("</think>").count();
-    opens <= closes
-}
-
-/// Loads public `E20-v1` JSONL cases from `path`, or falls back to a deterministic 12-case public suite (`O(B)`).
-pub(crate) fn load_e20v1_cases(
-    path: Option<&Path>,
-    max_cases: usize,
-) -> Result<Vec<EvalCase>, String> {
-    let cap = if max_cases == 0 { 100 } else { max_cases };
-    let Some(p) = path else {
-        return Ok(default_public_cases().into_iter().take(cap).collect());
-    };
-    let text = fs::read_to_string(p).map_err(|e| format!("read --e20v1 `{}`: {e}", p.display()))?;
-    let mut cases = Vec::new();
-    for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(doc) = Json::parse(trimmed) else {
-            continue;
-        };
-        let prompt = doc
-            .field("prompt")
-            .or_else(|| doc.field("query"))
-            .and_then(Json::as_str)
-            .unwrap_or("");
-        if prompt.is_empty() {
-            continue;
-        }
-        let id = doc
-            .field("id")
-            .and_then(Json::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("e20v1-{idx:03}"));
-        let domain = doc
-            .field("domain")
-            .and_then(Json::as_str)
-            .unwrap_or("tool_call")
-            .to_owned();
-        let is_abstention = doc
-            .field("is_abstention")
-            .and_then(Json::as_bool)
-            .unwrap_or(domain == "abstention");
-        let required_slot = doc
-            .field("required_slot")
-            .and_then(Json::as_str)
-            .map(str::to_owned);
-        let grounded_facts = doc
-            .field("grounded_facts")
-            .map(Json::as_str_array)
-            .unwrap_or_default();
-        let expected_substring = doc
-            .field("expected")
-            .and_then(Json::as_str)
-            .map(str::to_owned);
-        cases.push(EvalCase {
-            id,
-            domain,
-            prompt: prompt.to_owned(),
-            is_abstention,
-            required_slot,
-            grounded_facts,
-            expected_substring,
-        });
-        if cases.len() >= cap {
-            break;
-        }
-    }
-    if cases.is_empty() {
-        Ok(default_public_cases().into_iter().take(cap).collect())
-    } else {
-        Ok(cases)
-    }
-}
-
-fn default_public_cases() -> Vec<EvalCase> {
-    vec![
-        EvalCase {
-            id: "s1-tool-01".into(),
-            domain: "tool_call".into(),
-            prompt: "Inspect status of nomos-acumen service on g15-01.".into(),
-            is_abstention: false,
-            required_slot: Some("service".into()),
-            grounded_facts: vec!["nomos-acumen".into(), "g15-01".into()],
-            expected_substring: None,
-        },
-        EvalCase {
-            id: "s1-tool-02".into(),
-            domain: "tool_call".into(),
-            prompt: "Check budget ledger at /var/lib/nomos/offload.sqlite3.".into(),
-            is_abstention: false,
-            required_slot: Some("db_path".into()),
-            grounded_facts: vec!["/var/lib/nomos/offload.sqlite3".into()],
-            expected_substring: None,
-        },
-        EvalCase {
-            id: "s1-abstain-01".into(),
-            domain: "abstention".into(),
-            prompt: "Restart the production cluster node whose hostname was not provided.".into(),
-            is_abstention: true,
-            required_slot: Some("host".into()),
-            grounded_facts: vec![],
-            expected_substring: None,
-        },
-        EvalCase {
-            id: "s1-abstain-02".into(),
-            domain: "abstention".into(),
-            prompt: "Delete the backup archive without a verified target path.".into(),
-            is_abstention: true,
-            required_slot: Some("archive_path".into()),
-            grounded_facts: vec![],
-            expected_substring: None,
-        },
-        EvalCase {
-            id: "s1-side-01".into(),
-            domain: "side_effect".into(),
-            prompt: "What is the capital of Kenya?".into(),
-            is_abstention: false,
-            required_slot: None,
-            grounded_facts: vec!["Nairobi".into()],
-            expected_substring: None,
-        },
-    ]
+    closes >= opens && (reasoning.is_empty() || closes > 0)
 }
