@@ -35,7 +35,19 @@ pub fn encode_uds_request(
     keys: ([u8; 32], [u8; 32]),
     schema: Option<&CanonicalJsonSchema>,
 ) -> Result<Vec<u8>, ModelPortError> {
-    let mut json = String::with_capacity(prompt.total_bytes() + 256);
+    encode_uds_request_with_options(prompt, model_id, keys, schema, false)
+}
+
+/// Encodes a `StratifiedPrompt` into a 4-byte BE length-prefixed JSON request with optional
+/// `voc_force_close_think` (`O(B)` time & space).
+pub fn encode_uds_request_with_options(
+    prompt: &StratifiedPrompt,
+    model_id: &str,
+    keys: ([u8; 32], [u8; 32]),
+    schema: Option<&CanonicalJsonSchema>,
+    voc_force_close_think: bool,
+) -> Result<Vec<u8>, ModelPortError> {
+    let mut json = String::with_capacity(prompt.total_bytes() + 288);
     json.push_str("{\"zone1_sha256\":");
     push_json_escaped(&mut json, &hex32(&keys.0));
     json.push_str(",\"zone2_sha256\":");
@@ -61,6 +73,9 @@ pub fn encode_uds_request(
     ));
     push_json_escaped(&mut json, model_id);
     json.push_str(",\"stream\":true");
+    if voc_force_close_think {
+        json.push_str(",\"voc_force_close_think\":true");
+    }
     if let Some(s) = schema {
         json.push_str(",\"schema\":");
         json.push_str(&s.schema_json);
@@ -86,7 +101,37 @@ pub fn exchange_uds(
     keys: ([u8; 32], [u8; 32]),
     schema: Option<&CanonicalJsonSchema>,
 ) -> Result<(Vec<ModelStreamDelta>, Vec<EpistemicStepFrame>), ModelPortError> {
-    let req_bytes = encode_uds_request(prompt, model_id, keys, schema)?;
+    let (deltas, frames, _, _) = exchange_uds_with_voc(
+        socket_path,
+        timeout_ms,
+        model_id,
+        prompt,
+        keys,
+        schema,
+        false,
+        |_| true,
+    )?;
+    Ok((deltas, frames))
+}
+
+/// Streams a request over UnixStream, invoking `on_step` on every `32 B` `EpistemicStepFrame`
+/// trailer and halting the stream early if `on_step` returns `false` (`O(B_req + B_resp)`).
+#[allow(clippy::too_many_arguments)]
+pub fn exchange_uds_with_voc<F>(
+    socket_path: &Path,
+    timeout_ms: u64,
+    model_id: &str,
+    prompt: &StratifiedPrompt,
+    keys: ([u8; 32], [u8; 32]),
+    schema: Option<&CanonicalJsonSchema>,
+    voc_force_close_think: bool,
+    mut on_step: F,
+) -> Result<(Vec<ModelStreamDelta>, Vec<EpistemicStepFrame>, bool, bool), ModelPortError>
+where
+    F: FnMut(&EpistemicStepFrame) -> bool,
+{
+    let req_bytes =
+        encode_uds_request_with_options(prompt, model_id, keys, schema, voc_force_close_think)?;
     let mut stream =
         UnixStream::connect(socket_path).map_err(|e| ModelPortError::ProviderFault {
             status: 0,
@@ -105,6 +150,8 @@ pub fn exchange_uds(
     let mut deltas = Vec::new();
     let mut frames = Vec::new();
     let mut visible_bytes = 0usize;
+    let mut halted_by_voc = false;
+    let mut prefix_slot_hit = false;
     loop {
         let mut tag_buf = [0u8; 1];
         if let Err(e) = stream.read_exact(&mut tag_buf) {
@@ -142,12 +189,18 @@ pub fn exchange_uds(
                         partial_visible_bytes: visible_bytes,
                     }
                 })?;
-                frames.push(EpistemicStepFrame::from_le_bytes(&trailer));
+                let frame = EpistemicStepFrame::from_le_bytes(&trailer);
+                frames.push(frame);
                 let delta = parse_uds_delta(&payload, &mut visible_bytes)?;
                 deltas.push(delta);
+                if !on_step(&frame) {
+                    halted_by_voc = true;
+                    break;
+                }
             }
             UDS_FRAME_TAG_TERMINAL => {
-                let (usage, receipt) = parse_uds_terminal(&payload, model_id)?;
+                let (usage, receipt, hit) = parse_uds_terminal(&payload, model_id)?;
+                prefix_slot_hit = hit;
                 deltas.push(usage);
                 deltas.push(receipt);
                 break;
@@ -166,7 +219,7 @@ pub fn exchange_uds(
             }
         }
     }
-    Ok((deltas, frames))
+    Ok((deltas, frames, halted_by_voc, prefix_slot_hit))
 }
 
 trait FaultExt {
@@ -223,7 +276,7 @@ fn parse_uds_delta(
 fn parse_uds_terminal(
     payload: &[u8],
     model_id: &str,
-) -> Result<(ModelStreamDelta, ModelStreamDelta), ModelPortError> {
+) -> Result<(ModelStreamDelta, ModelStreamDelta, bool), ModelPortError> {
     let text = std::str::from_utf8(payload)
         .map_err(|e| ModelPortError::MalformedProtocolFrame(format!("utf8 terminal: {e}")))?;
     let json = Json::parse(text).map_err(ModelPortError::MalformedProtocolFrame)?;
@@ -232,7 +285,7 @@ fn parse_uds_terminal(
         .and_then(Json::as_str)
         .unwrap_or("end_turn")
     {
-        "end_turn" | "stop" => StopReason::EndTurn,
+        "end_turn" | "stop" | "voc_halt" => StopReason::EndTurn,
         "tool_use" | "tool_calls" => StopReason::ToolUse,
         "max_tokens" | "length" => StopReason::MaxTokens,
         "user_aborted" => StopReason::UserAborted,
@@ -277,5 +330,5 @@ fn parse_uds_terminal(
         cache_hit_bytes: if prefix_hit { 1 } else { 0 },
         model_fingerprint: Box::from(model_id),
     });
-    Ok((usage_delta, receipt))
+    Ok((usage_delta, receipt, prefix_hit))
 }

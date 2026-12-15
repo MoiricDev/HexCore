@@ -132,6 +132,8 @@ pub struct AcumenClient {
     descriptor: ModelDescriptor,
     last_prefix_keys: Option<([u8; 32], [u8; 32])>,
     last_step_frames: Vec<EpistemicStepFrame>,
+    last_prefix_slot_hit: bool,
+    voc_force_close_think: bool,
 }
 
 impl AcumenClient {
@@ -162,7 +164,20 @@ impl AcumenClient {
             descriptor,
             last_prefix_keys: None,
             last_step_frames: Vec::new(),
+            last_prefix_slot_hit: false,
+            voc_force_close_think: false,
         })
+    }
+
+    /// Enables or disables `voc_force_close_think` on UDS inference requests (`O(1)`).
+    pub fn set_voc_force_close_think(&mut self, enabled: bool) {
+        self.voc_force_close_think = enabled;
+    }
+
+    /// Returns whether the most recent UDS turn hit Acumen's `PrefixSlotTable` (`O(1)`).
+    #[must_use]
+    pub const fn last_prefix_slot_hit(&self) -> bool {
+        self.last_prefix_slot_hit
     }
 
     /// Returns the SHA-256 `(zone1, zone2)` prefix keys from the most recent turn (`O(1)`).
@@ -177,34 +192,67 @@ impl AcumenClient {
         self.last_step_frames.clone()
     }
 
+    /// Streams a turn over UDS with a live `EpistemicStepFrame` callback (`O(B_req + B_resp)`).
+    ///
+    /// Returns `(deltas, halted_by_voc)`. Returning `false` from `on_step` halts the UDS stream early.
+    pub fn stream_turn_with_voc<F>(
+        &mut self,
+        prompt: &StratifiedPrompt,
+        on_step: F,
+    ) -> Result<(Vec<ModelStreamDelta>, bool), ModelPortError>
+    where
+        F: FnMut(&EpistemicStepFrame) -> bool,
+    {
+        self.execute_inner(prompt, None, on_step)
+    }
+
     fn execute(
         &mut self,
         prompt: &StratifiedPrompt,
         schema: Option<&CanonicalJsonSchema>,
     ) -> Result<Vec<ModelStreamDelta>, ModelPortError> {
+        Ok(self.execute_inner(prompt, schema, |_| true)?.0)
+    }
+
+    fn execute_inner<F>(
+        &mut self,
+        prompt: &StratifiedPrompt,
+        schema: Option<&CanonicalJsonSchema>,
+        on_step: F,
+    ) -> Result<(Vec<ModelStreamDelta>, bool), ModelPortError>
+    where
+        F: FnMut(&EpistemicStepFrame) -> bool,
+    {
         let keys = compute_prefix_slot_keys(prompt);
         self.last_prefix_keys = Some(keys);
         self.last_step_frames.clear();
+        self.last_prefix_slot_hit = false;
         match &self.config.transport {
             AcumenTransportMode::UnixSocket { path, .. } => {
-                let (deltas, frames) = wire::exchange_uds(
+                let (deltas, frames, halted, hit) = wire::exchange_uds_with_voc(
                     path,
                     self.config.read_timeout_ms,
                     &self.config.model_id,
                     prompt,
                     keys,
                     schema,
+                    self.voc_force_close_think,
+                    on_step,
                 )?;
                 self.last_step_frames = frames;
-                Ok(deltas)
+                self.last_prefix_slot_hit = hit;
+                Ok((deltas, halted))
             }
-            AcumenTransportMode::LoopbackDevHttp { addr } => http_dev::exchange_loopback_http(
-                addr,
-                self.config.read_timeout_ms,
-                &self.config.model_id,
-                prompt,
-                schema,
-            ),
+            AcumenTransportMode::LoopbackDevHttp { addr } => Ok((
+                http_dev::exchange_loopback_http(
+                    addr,
+                    self.config.read_timeout_ms,
+                    &self.config.model_id,
+                    prompt,
+                    schema,
+                )?,
+                false,
+            )),
         }
     }
 }
