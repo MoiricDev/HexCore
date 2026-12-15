@@ -15,6 +15,7 @@ pub use hexcore_kernel::context::{
 };
 use hexcore_kernel::json::Json;
 pub use hexcore_kernel::telemetry::TokenBreakdown;
+pub use hexcore_kernel::voc::{EPISTEMIC_STEP_FRAME_BYTES, EpistemicStepFrame};
 
 pub use crate::compaction::{CompactionRequest, DynCompressionPort, SpanCompressionPort};
 
