@@ -13,6 +13,7 @@ use hexcore_app::{
     grade_council_disagreement, parse_tool_envelope, push_json_escaped, sha256_digest,
 };
 
+use crate::cmd_cows;
 use crate::cmd_workflows;
 use crate::pipe_io::{
     OutputFormat, PipeError, decode_sha256_hex, emit_rejection, hex_encode, next_arg, opt_bool,
@@ -30,6 +31,7 @@ pub(crate) fn run(subcommand: &str, args: &[String], dialects: &DialectRegistry)
         "reasoning" => cmd_workflows::run_reasoning(args),
         "voc" => cmd_workflows::run_voc(args),
         "prefix" => cmd_workflows::run_prefix(args),
+        "cows" => cmd_cows::run_cows(args, dialects),
         other => Err(PipeError::Usage(format!(
             "unknown composable subcommand `{other}`"
         ))),
@@ -354,7 +356,7 @@ fn run_dialect_resolve(args: &[String], dialects: &DialectRegistry) -> Result<()
     write_output_line(output_path.as_deref(), &rendered)
 }
 
-fn resolve_parser<'a>(
+pub(crate) fn resolve_parser<'a>(
     dialect_name: Option<&str>,
     dialects: &'a DialectRegistry,
 ) -> Result<(&'static str, &'a dyn ToolCallParser), PipeError> {

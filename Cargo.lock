@@ -972,7 +972,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "signet-kernel"
 version = "0.1.0"
-source = "git+ssh://git@github.com/kmosoti/Signet.git?rev=d908d33793bb2e91313e0d17b973524165ea9dbe#d908d33793bb2e91313e0d17b973524165ea9dbe"
+source = "git+ssh://git@github.com/kmosoti/Signet.git?rev=f5cbac23031d21378033e612e17d95c80e12a3f2#f5cbac23031d21378033e612e17d95c80e12a3f2"
 
 [[package]]
 name = "simd_cesu8"

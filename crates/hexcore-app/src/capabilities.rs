@@ -153,9 +153,36 @@ pub const CAPABILITY_DESCRIPTORS: &[CapabilityDescriptor] = &[
         output_schema: "JSON evaluation receipt",
         complexity: "O(C * T) over C cases and T turns",
     },
+    CapabilityDescriptor {
+        id: "cows-warrant-speculation",
+        owner: "hexcore-kernel::cows::gate_speculative_tree",
+        layer: "kernel",
+        status: "active",
+        api_surface: "hexcore_app::gate_speculative_tree",
+        cli_command: "hexcore cows gate",
+        input_schema: "Strict JSON {nodes[1..=8], grounded_facts?, dialect?, grammar?, strip_unwarranted_optional?}",
+        output_schema: "JSON CowsGateReport with commit_node_ids & 0 B rollback_bytes_copied (exit 3 if all ungrounded)",
+        complexity: "O(B^2 + sum_i (L_i + P_i * (log P_i + log |F_i|))) time, O(B + sum_i (L_i + P_i)) space",
+    },
+    CapabilityDescriptor {
+        id: "nocturnal-trace-harvest",
+        owner: "hexcore-kernel::cows::harvest_rejection_trace",
+        layer: "kernel",
+        status: "active",
+        api_surface: "hexcore_app::harvest_rejection_trace",
+        cli_command: "hexcore cows harvest",
+        input_schema: "Strict JSON CowsGateReport or {rejected_zero_copy, context_sha256|prompt_corpus?, seed?}",
+        output_schema: "JSON NocturnalHarvestReport with SkillEngram SGNTSIG frames (< 64 KiB SGNTCAPS/HWW)",
+        complexity: "O(R log R + sum_j L_j) time, O(R + sum_j L_j) space (R <= 256)",
+    },
 ];
 
 /// Parses a complete UTF-8 RFC 8259 JSON document via `hexcore-kernel::json::Json` (`O(B)`).
 pub fn parse_json_document(raw: &str) -> Result<Json, String> {
     Json::parse(raw)
+}
+
+/// Parses a complete UTF-8 RFC 8259 JSON document while rejecting duplicate object keys at any depth (`O(B)`).
+pub fn parse_json_document_strict(raw: &str) -> Result<Json, String> {
+    Json::parse_strict(raw)
 }

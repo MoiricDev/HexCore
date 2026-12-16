@@ -14,6 +14,7 @@ extern crate alloc;
 pub mod agenda;
 pub mod context;
 pub mod council;
+pub mod cows;
 pub mod epistemic;
 pub mod json;
 pub mod lease;

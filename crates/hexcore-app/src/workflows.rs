@@ -11,6 +11,12 @@ use hexcore_kernel::council::{
     CouncilDisagreementGrader, CouncilError, CouncilGradeReport, DeterministicVerifierRules,
     TeacherTrace,
 };
+use hexcore_kernel::cows::{
+    CowsError, CowsGateReport, CowsSpeculationRequest, NocturnalHarvestReport,
+    NocturnalHarvestRequest, gate_speculative_tree as kernel_gate_speculative_tree,
+    gate_speculative_tree_with_resolver as kernel_gate_speculative_tree_with_resolver,
+    harvest_rejection_trace as kernel_harvest_rejection_trace,
+};
 use hexcore_kernel::prefix_slot::{
     PREFIX_SLOT_CAPACITY, PrefixRestorePlan, PrefixSlotEntry, PrefixSlotKey, PrefixSlotTable,
 };
@@ -21,9 +27,11 @@ use hexcore_kernel::reasoning_budget::{
 use hexcore_kernel::step::{CoreInput, CoreState, StepError, StepOutcome, step};
 use hexcore_kernel::telemetry::EnergyJoules;
 use hexcore_kernel::tool_call::{
-    ToolCallDecision, ToolCallEnvelope, ToolCallParseError, ToolCallParser, ToolGrammar,
-    validate_tool_call_envelope,
+    JsonObjectToolCallParser, ToolCallDecision, ToolCallEnvelope, ToolCallParseError,
+    ToolCallParser, ToolGrammar, validate_tool_call_envelope,
 };
+
+use crate::dialect_registry::DialectRegistry;
 use hexcore_kernel::voc::{
     EpistemicStepFrame, StepEnergySample, ThermodynamicAction, ThermodynamicBudgetConfig,
     ThermodynamicDecision, VocHaltConfig, VocThermodynamicMonitor,
@@ -307,4 +315,52 @@ pub fn step_kernel_session(
     input: CoreInput,
 ) -> Result<StepOutcome, StepError> {
     step(state, input)
+}
+
+/// Evaluates a `B = 1..=8` speculative `MTP` draft tree against slot warrants and tool-call
+/// envelopes, returning the longest warrant-approved commit path (`commit_node_ids`) and
+/// zero-copy rejected branches (`rollback_bytes_copied == 0`).
+///
+/// Complexity: `O(B^2 + sum_i (L_i + P_i * (log P_i + log |F_i|)))` time,
+/// `O(B + sum_i (L_i + P_i))` auxiliary space.
+pub fn gate_speculative_tree(
+    request: &CowsSpeculationRequest,
+    parser: &dyn ToolCallParser,
+) -> Result<CowsGateReport, CowsError> {
+    kernel_gate_speculative_tree(request, parser)
+}
+
+/// Evaluates a `B = 1..=8` speculative draft tree resolving each node's dialect parser via
+/// [`DialectRegistry`] (falling back to `default_parser` when a node's dialect is empty).
+///
+/// Complexity: `O(B^2 + sum_i (L_i + P_i * (log P_i + log |F_i|)))` time,
+/// `O(B + sum_i (L_i + P_i))` auxiliary space.
+pub fn gate_speculative_tree_with_registry(
+    request: &CowsSpeculationRequest,
+    default_parser: &dyn ToolCallParser,
+    registry: &DialectRegistry,
+) -> Result<CowsGateReport, CowsError> {
+    kernel_gate_speculative_tree_with_resolver(request, |dialect| {
+        let trimmed = dialect.trim();
+        if trimmed.is_empty() {
+            return Some(default_parser);
+        }
+        if matches!(trimmed, "json" | "generic") {
+            return Some(&JsonObjectToolCallParser);
+        }
+        registry
+            .find_by_family(trimmed)
+            .map(|adapter| adapter.tool_call_parser())
+    })
+}
+
+/// Converts rejected `COWS` branches into deterministic `signet_kernel::wire::AssociativeSignature256`
+/// (`SkillEngram`) `SGNTSIG\0` frames and structured disagreement records ready for `< 64 KiB`
+/// ternary `SGNTCAPS` / `HWW` distillation.
+///
+/// Complexity: `O(R log R + sum_j L_j)` time, `O(R + sum_j L_j)` auxiliary space.
+pub fn harvest_rejection_trace(
+    request: &NocturnalHarvestRequest,
+) -> Result<NocturnalHarvestReport, CowsError> {
+    kernel_harvest_rejection_trace(request)
 }

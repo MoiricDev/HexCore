@@ -14,7 +14,9 @@ pub mod catalog;
 pub mod dialect_registry;
 pub mod workflows;
 
-pub use capabilities::{CAPABILITY_DESCRIPTORS, CapabilityDescriptor, parse_json_document};
+pub use capabilities::{
+    CAPABILITY_DESCRIPTORS, CapabilityDescriptor, parse_json_document, parse_json_document_strict,
+};
 pub use catalog::{
     default_usable_input_tokens, resolve_custody_and_fidelity, resolve_model_descriptor,
     resolve_model_dialect,
@@ -30,6 +32,16 @@ pub use hexcore_kernel::council::{
     GradedTeacherOutcome, Sha256Hasher, TeacherCouncilReceipt, TeacherTrace, TeacherVote,
     compute_council_receipt_sha256, decode_teacher_council_receipt, encode_teacher_council_receipt,
     sha256_digest, verify_teacher_council_receipt,
+};
+pub use hexcore_kernel::cows::{
+    ASSOC_SIG_BITS, ASSOC_SIG_MAGIC, ASSOC_SIG_TOTAL_LEN, ASSOC_SIG_VERSION, ASSOC_SIG_WORDS,
+    AssociativeDomain, AssociativeSignature256, COWS_DEFAULT_SIMHASH_SEED, COWS_MAX_BRANCH_WIDTH,
+    COWS_MIN_BRANCH_WIDTH, CowsArgBinding, CowsBranchStatus, CowsDraftNode, CowsError,
+    CowsGateReport, CowsNodeEvaluation, CowsRejectedBranch, CowsSlotSpec, CowsSpeculationRequest,
+    NOCTURNAL_CAPSULE_BUDGET_BYTES, NOCTURNAL_MAX_HARVEST_BATCH, NOCTURNAL_TARGET_CAPSULE_FORMAT,
+    NOCTURNAL_TARGET_DISTILL_MODE, NocturnalDisagreementRecord, NocturnalHarvestReport,
+    NocturnalHarvestRequest, compute_associative_signature, compute_associative_signature_tokens,
+    decode_associative_signature, encode_associative_signature, hamming_distance_words,
 };
 pub use hexcore_kernel::json::{Json, json_quote, push_json_escaped};
 pub use hexcore_kernel::ledger::{RequestId, TurnId, WorkItemId};
@@ -63,6 +75,7 @@ pub use hexcore_ports::dialect::ModelDialectAdapterPort;
 pub use workflows::{
     OwnedToolArgBinding, OwnedToolSlotSpec, PrefixOpOutcome, PrefixPlanReport, PrefixSlotOperation,
     ReasoningBudgetReport, ToolEnvelopeReport, VocEvaluationReport, assess_warrants,
-    assess_warrants_owned, evaluate_voc, grade_council_disagreement, parse_tool_envelope,
-    plan_prefix_slots, step_kernel_session, step_reasoning_budget,
+    assess_warrants_owned, evaluate_voc, gate_speculative_tree,
+    gate_speculative_tree_with_registry, grade_council_disagreement, harvest_rejection_trace,
+    parse_tool_envelope, plan_prefix_slots, step_kernel_session, step_reasoning_budget,
 };
