@@ -50,8 +50,6 @@ hexcore-surface-web = { path = "adapters/surface-web" }
 hexcore-topology = { path = "adapters/topology" }
 hexcore-verification = { path = "adapters/verification" }
 hexcore-workspace = { path = "adapters/workspace" }
-ratatui = "0.29"
-crossterm = "0.28"
 proptest = "1"
 dhat = "0.3"
 

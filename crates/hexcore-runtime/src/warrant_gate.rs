@@ -111,9 +111,8 @@ pub fn enforce_and_repair_tool_slot_warrants(
             if let Some(slot_id) = prior_receipt.slot_id {
                 port.set_restore_slot_hint(Some((slot_id, prior_receipt.kv_epoch)));
             }
-            let mut repair_tail = Vec::with_capacity(
-                base_prompt.zone3_volatile_tail.len() + message.len() + 96,
-            );
+            let mut repair_tail =
+                Vec::with_capacity(base_prompt.zone3_volatile_tail.len() + message.len() + 96);
             repair_tail.extend_from_slice(&base_prompt.zone3_volatile_tail);
             repair_tail.extend_from_slice(b"\n\n");
             repair_tail.extend_from_slice(message.as_bytes());
@@ -130,13 +129,9 @@ pub fn enforce_and_repair_tool_slot_warrants(
                 port.decide_dyn(&repair_prompt, &schema, SamplingPolicy::deterministic())?;
             let post_receipt = port.last_prefix_slot_receipt();
 
-            let verified = enforce_tool_slot_warrants(
-                specs,
-                &decision.output.raw_json,
-                grounded_facts,
-                true,
-            )
-            .map_err(ModelPortError::InvalidSchema)?;
+            let verified =
+                enforce_tool_slot_warrants(specs, &decision.output.raw_json, grounded_facts, true)
+                    .map_err(ModelPortError::InvalidSchema)?;
             match verified {
                 ToolSlotEnforcement::Proceed {
                     sanitized_args_json,
