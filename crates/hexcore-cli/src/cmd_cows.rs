@@ -40,7 +40,7 @@ pub(crate) fn run_cows(args: &[String], dialects: &DialectRegistry) -> Result<()
     };
     match sub {
         "gate" => run_cows_gate(&args[1..], dialects),
-        "harvest" => run_cows_harvest(&args[1..]),
+        "harvest" => run_cows_harvest(&args[1..], dialects),
         "online-loop" => run_cows_online_loop(&args[1..], dialects),
         other => Err(PipeError::Usage(format!(
             "unknown `cows` subcommand `{other}`; expected `gate`, `harvest`, or `online-loop`"
@@ -212,9 +212,10 @@ fn run_cows_gate(args: &[String], dialects: &DialectRegistry) -> Result<(), Pipe
     }
 
     // Validate `--dialect` up front before reading stdin so bad flags fail fast with exit 2.
-    if let Some(d) = dialect_flag.as_deref() {
-        let _ = resolve_parser(Some(d), dialects)?;
-    }
+    let pinned_cli_dialect = match dialect_flag.as_deref() {
+        Some(d) => Some(resolve_parser(Some(d), dialects)?.0),
+        None => None,
+    };
 
     let fmt = format.unwrap_or_else(|| OutputFormat::auto_for(output_path.as_deref()));
     let raw = read_input_utf8(input_path.as_deref())?;
@@ -256,7 +257,7 @@ fn run_cows_gate(args: &[String], dialects: &DialectRegistry) -> Result<(), Pipe
     let context_sha256 = parse_optional_context_sha(&obj)?;
 
     let nodes_arr = strict_req_array(&obj, "nodes")?;
-    let nodes = parse_cows_nodes(nodes_arr, resolved_dialect, dialects)?;
+    let nodes = parse_cows_nodes(nodes_arr, resolved_dialect, pinned_cli_dialect, dialects)?;
 
     let req = CowsSpeculationRequest {
         nodes,
@@ -399,7 +400,7 @@ fn render_gate_fields_json(dialect: &str, report: &CowsGateReport) -> String {
     out
 }
 
-fn run_cows_harvest(args: &[String]) -> Result<(), PipeError> {
+fn run_cows_harvest(args: &[String], dialects: &DialectRegistry) -> Result<(), PipeError> {
     let mut input_path: Option<String> = None;
     let mut output_path: Option<String> = None;
     let mut format: Option<OutputFormat> = None;
@@ -541,7 +542,8 @@ fn run_cows_harvest(args: &[String]) -> Result<(), PipeError> {
                     "evaluation `depth` must be in 1..=8, got {depth}"
                 )));
             }
-            let _ = strict_req_str(e_obj, "dialect")?;
+            let eval_dialect = strict_req_str(e_obj, "dialect")?;
+            let _ = resolve_parser(Some(eval_dialect), dialects)?;
             let eval_status = strict_req_str(e_obj, "status")?;
             if !matches!(
                 eval_status,
@@ -575,7 +577,10 @@ fn run_cows_harvest(args: &[String]) -> Result<(), PipeError> {
     }
     let seed = seed_flag.or(json_seed).unwrap_or(COWS_DEFAULT_SIMHASH_SEED);
 
-    let default_dialect = strict_opt_str(&obj, "dialect")?.unwrap_or("json");
+    let default_dialect = match strict_opt_str(&obj, "dialect")? {
+        Some(d) => resolve_parser(Some(d), dialects)?.0,
+        None => "json",
+    };
     let chosen_reference = strict_opt_str(&obj, "chosen_reference")?.map(str::to_owned);
     let context_sha256 =
         parse_optional_context_sha(&obj)?.unwrap_or_else(|| sha256_digest(b"HEXCORE:COWS:HARVEST"));
@@ -630,9 +635,10 @@ fn run_cows_harvest(args: &[String]) -> Result<(), PipeError> {
         )?;
         let node_id = strict_req_u32(b_obj, "node_id")?;
         let parent_id = strict_opt_u32(b_obj, "parent_id")?;
-        let dialect = strict_opt_str(b_obj, "dialect")?
-            .unwrap_or(default_dialect)
-            .to_owned();
+        let dialect = match strict_opt_str(b_obj, "dialect")? {
+            Some(d) => resolve_parser(Some(d), dialects)?.0.to_owned(),
+            None => default_dialect.to_owned(),
+        };
         let tool_name = strict_opt_str(b_obj, "tool_name")?.map(str::to_owned);
         let candidate_text = strict_opt_str(b_obj, "candidate_text")?
             .unwrap_or("")
@@ -771,6 +777,7 @@ fn render_harvest_output(fmt: OutputFormat, report: &NocturnalHarvestReport) -> 
 fn parse_cows_nodes(
     nodes_arr: &[Json],
     resolved_dialect: &str,
+    pinned_cli_dialect: Option<&str>,
     dialects: &DialectRegistry,
 ) -> Result<Vec<CowsDraftNode>, PipeError> {
     if nodes_arr.len() > COWS_MAX_BRANCH_WIDTH {
@@ -811,6 +818,13 @@ fn parse_cows_nodes(
         let node_dialect = match strict_opt_str(n_obj, "dialect")? {
             Some(d) => {
                 let (canon, _) = resolve_parser(Some(d), dialects)?;
+                if let Some(pinned) = pinned_cli_dialect
+                    && canon != pinned
+                {
+                    return Err(PipeError::Usage(format!(
+                        "conflicting node dialect: node {node_id} specifies `{d}` while CLI --dialect pins `{pinned}`"
+                    )));
+                }
                 canon.to_owned()
             }
             None => resolved_dialect.to_owned(),
@@ -878,6 +892,7 @@ fn parse_cows_nodes(
 fn parse_turn_speculation_request(
     t_obj: &BTreeMap<String, Json>,
     default_dialect: &str,
+    pinned_cli_dialect: Option<&str>,
     dialects: &DialectRegistry,
     context_sha256: [u8; 32],
     label: &str,
@@ -896,6 +911,13 @@ fn parse_turn_speculation_request(
     let turn_dialect = match strict_opt_str(t_obj, "dialect")? {
         Some(d) => {
             let (canon, _) = resolve_parser(Some(d), dialects)?;
+            if let Some(pinned) = pinned_cli_dialect
+                && canon != pinned
+            {
+                return Err(PipeError::Usage(format!(
+                    "conflicting dialect in {label}: `{d}` disagrees with CLI --dialect `{pinned}`"
+                )));
+            }
             canon
         }
         None => default_dialect,
@@ -910,7 +932,7 @@ fn parse_turn_speculation_request(
     let strip_unwarranted_optional =
         strict_opt_bool(t_obj, "strip_unwarranted_optional")?.unwrap_or(true);
     let nodes_arr = strict_req_array(t_obj, "nodes")?;
-    let nodes = parse_cows_nodes(nodes_arr, turn_dialect, dialects)?;
+    let nodes = parse_cows_nodes(nodes_arr, turn_dialect, pinned_cli_dialect, dialects)?;
     Ok(CowsSpeculationRequest {
         nodes,
         grounded_facts: tree_facts,
@@ -1044,9 +1066,10 @@ fn run_cows_online_loop(args: &[String], dialects: &DialectRegistry) -> Result<(
         i += 1;
     }
 
-    if let Some(d) = dialect_flag.as_deref() {
-        let _ = resolve_parser(Some(d), dialects)?;
-    }
+    let pinned_cli_dialect = match dialect_flag.as_deref() {
+        Some(d) => Some(resolve_parser(Some(d), dialects)?.0),
+        None => None,
+    };
 
     let fmt = format.unwrap_or_else(|| OutputFormat::auto_for(output_path.as_deref()));
     let raw = read_input_utf8(input_path.as_deref())?;
@@ -1095,6 +1118,7 @@ fn run_cows_online_loop(args: &[String], dialects: &DialectRegistry) -> Result<(
     let turn1 = parse_turn_speculation_request(
         t1_obj,
         resolved_dialect,
+        pinned_cli_dialect,
         dialects,
         context_sha256,
         "cows online-loop turn1",
@@ -1147,6 +1171,7 @@ fn run_cows_online_loop(args: &[String], dialects: &DialectRegistry) -> Result<(
     let turn2 = parse_turn_speculation_request(
         t2_obj,
         resolved_dialect,
+        pinned_cli_dialect,
         dialects,
         context_sha256,
         "cows online-loop turn2",

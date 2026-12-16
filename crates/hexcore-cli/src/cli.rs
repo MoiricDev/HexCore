@@ -311,6 +311,76 @@ where
     Ok(CliAction::Execute(CliMode::Auth(cmd)))
 }
 
+fn next_flag_value<I>(iter: &mut I, flag: &str, missing_msg: &str) -> Result<String, String>
+where
+    I: Iterator<Item = String>,
+{
+    let val = iter.next().ok_or_else(|| missing_msg.to_owned())?;
+    if val == "--" || val.starts_with("--") {
+        return Err(format!("{flag} requires a value before `{val}`"));
+    }
+    Ok(val)
+}
+
+fn set_once_opt<T>(slot: &mut Option<T>, val: T, flag: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate flag `{flag}`"));
+    }
+    *slot = Some(val);
+    Ok(())
+}
+
+fn set_bool_flag_once(slot: &mut bool, flag: &str) -> Result<(), String> {
+    if *slot {
+        return Err(format!("duplicate flag `{flag}`"));
+    }
+    *slot = true;
+    Ok(())
+}
+
+fn validate_canonical_uint_str(raw: &str, flag: &str) -> Result<(), String> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid canonical integer for `{flag}`: `{raw}`"));
+    }
+    if raw.len() > 1 && raw.starts_with('0') {
+        return Err(format!("leading zero forbidden for `{flag}`: `{raw}`"));
+    }
+    Ok(())
+}
+
+fn parse_canonical_u32(raw: &str, flag: &str) -> Result<u32, String> {
+    validate_canonical_uint_str(raw, flag)?;
+    raw.parse::<u32>()
+        .map_err(|_| format!("invalid {flag} integer `{raw}`"))
+}
+
+fn parse_canonical_usize(raw: &str, flag: &str) -> Result<usize, String> {
+    validate_canonical_uint_str(raw, flag)?;
+    raw.parse::<usize>()
+        .map_err(|_| format!("invalid {flag} `{raw}`"))
+}
+
+fn parse_canonical_positive_f64(raw: &str, flag: &str) -> Result<f64, String> {
+    if raw.is_empty() || raw.starts_with('+') || raw.starts_with('-') {
+        return Err(format!("invalid {flag} `{raw}`"));
+    }
+    let significand = raw.split(['e', 'E']).next().unwrap_or(raw);
+    let int_part = significand.split('.').next().unwrap_or(significand);
+    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid {flag} `{raw}`"));
+    }
+    if int_part.len() > 1 && int_part.starts_with('0') {
+        return Err(format!("leading zero forbidden for `{flag}`: `{raw}`"));
+    }
+    let parsed = raw
+        .parse::<f64>()
+        .map_err(|_| format!("invalid {flag} `{raw}`"))?;
+    if !parsed.is_finite() || parsed <= 0.0 {
+        return Err(format!("{flag} must be a positive finite number"));
+    }
+    Ok(parsed)
+}
+
 fn parse_config<I>(mut iter: I) -> Result<CliAction, String>
 where
     I: Iterator<Item = String>,
@@ -345,62 +415,85 @@ where
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
                     "--provider" => {
-                        let raw = iter
-                            .next()
-                            .ok_or("--provider requires `fireworks` or `local`")?;
-                        provider = Some(ProviderPreset::parse(&raw)?);
+                        let raw = next_flag_value(
+                            &mut iter,
+                            "--provider",
+                            "--provider requires `fireworks` or `local`",
+                        )?;
+                        set_once_opt(&mut provider, ProviderPreset::parse(&raw)?, "--provider")?;
                         any_set = true;
                     }
                     "--model" => {
-                        let raw = iter.next().ok_or("--model requires a model identifier")?;
-                        model = Some(raw);
+                        let raw = next_flag_value(
+                            &mut iter,
+                            "--model",
+                            "--model requires a model identifier",
+                        )?;
+                        set_once_opt(&mut model, raw, "--model")?;
                         any_set = true;
                     }
                     "--base-url" => {
-                        let raw = iter.next().ok_or("--base-url requires a URL")?;
-                        base_url = Some(raw);
+                        let raw =
+                            next_flag_value(&mut iter, "--base-url", "--base-url requires a URL")?;
+                        set_once_opt(&mut base_url, raw, "--base-url")?;
                         any_set = true;
                     }
                     "--service-tier" => {
-                        let raw = iter
-                            .next()
-                            .ok_or("--service-tier requires `standard`, `spot`, or `priority`")?;
-                        service_tier = Some(ServiceTier::parse(&raw)?);
+                        let raw = next_flag_value(
+                            &mut iter,
+                            "--service-tier",
+                            "--service-tier requires `standard`, `spot`, or `priority`",
+                        )?;
+                        set_once_opt(
+                            &mut service_tier,
+                            ServiceTier::parse(&raw)?,
+                            "--service-tier",
+                        )?;
                         any_set = true;
                     }
                     "--spot-fallback" => {
-                        let raw = iter
-                            .next()
-                            .ok_or("--spot-fallback requires `none` or `standard`")?;
-                        spot_fallback = Some(SpotFallback::parse(&raw)?);
+                        let raw = next_flag_value(
+                            &mut iter,
+                            "--spot-fallback",
+                            "--spot-fallback requires `none` or `standard`",
+                        )?;
+                        set_once_opt(
+                            &mut spot_fallback,
+                            SpotFallback::parse(&raw)?,
+                            "--spot-fallback",
+                        )?;
                         any_set = true;
                     }
                     "--max-tokens" => {
-                        let raw = iter
-                            .next()
-                            .ok_or("--max-tokens requires a positive integer")?;
-                        let n = raw
-                            .parse::<u32>()
-                            .map_err(|_| format!("invalid --max-tokens integer `{raw}`"))?;
+                        let raw = next_flag_value(
+                            &mut iter,
+                            "--max-tokens",
+                            "--max-tokens requires a positive integer",
+                        )?;
+                        let n = parse_canonical_u32(&raw, "--max-tokens")?;
                         if n == 0 {
                             return Err(String::from("--max-tokens must be >= 1"));
                         }
-                        max_tokens = Some(n);
+                        set_once_opt(&mut max_tokens, n, "--max-tokens")?;
                         any_set = true;
                     }
                     "--max-retries" => {
-                        let raw = iter.next().ok_or("--max-retries requires an integer")?;
-                        let n = raw
-                            .parse::<u32>()
-                            .map_err(|_| format!("invalid --max-retries integer `{raw}`"))?;
-                        max_retries = Some(n);
+                        let raw = next_flag_value(
+                            &mut iter,
+                            "--max-retries",
+                            "--max-retries requires an integer",
+                        )?;
+                        let n = parse_canonical_u32(&raw, "--max-retries")?;
+                        set_once_opt(&mut max_retries, n, "--max-retries")?;
                         any_set = true;
                     }
                     "--show-reasoning" => {
-                        let raw = iter
-                            .next()
-                            .ok_or("--show-reasoning requires `true` or `false`")?;
-                        show_reasoning = Some(match raw.trim().to_ascii_lowercase().as_str() {
+                        let raw = next_flag_value(
+                            &mut iter,
+                            "--show-reasoning",
+                            "--show-reasoning requires `true` or `false`",
+                        )?;
+                        let val = match raw.trim().to_ascii_lowercase().as_str() {
                             "true" | "1" | "yes" => true,
                             "false" | "0" | "no" => false,
                             other => {
@@ -408,7 +501,8 @@ where
                                     "invalid --show-reasoning value `{other}`; expected `true` or `false`"
                                 ));
                             }
-                        });
+                        };
+                        set_once_opt(&mut show_reasoning, val, "--show-reasoning")?;
                         any_set = true;
                     }
                     other => return Err(format!("unknown flag for `config set`: `{other}`")),
@@ -447,18 +541,20 @@ where
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--provider" => {
-                let raw = iter
-                    .next()
-                    .ok_or("--provider requires `fireworks` or `local`")?;
-                provider = Some(ProviderPreset::parse(&raw)?);
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--provider",
+                    "--provider requires `fireworks` or `local`",
+                )?;
+                set_once_opt(&mut provider, ProviderPreset::parse(&raw)?, "--provider")?;
             }
             "--base-url" => {
-                let raw = iter.next().ok_or("--base-url requires a URL")?;
-                base_url = Some(raw);
+                let raw = next_flag_value(&mut iter, "--base-url", "--base-url requires a URL")?;
+                set_once_opt(&mut base_url, raw, "--base-url")?;
             }
             "--filter" => {
-                let raw = iter.next().ok_or("--filter requires a substring")?;
-                filter = Some(raw);
+                let raw = next_flag_value(&mut iter, "--filter", "--filter requires a substring")?;
+                set_once_opt(&mut filter, raw, "--filter")?;
             }
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown flag for `models`: `{flag}`"));
@@ -497,10 +593,17 @@ where
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
                     "--dir" => {
-                        dir = Some(iter.next().ok_or("--dir requires a directory path")?);
+                        let raw =
+                            next_flag_value(&mut iter, "--dir", "--dir requires a directory path")?;
+                        set_once_opt(&mut dir, raw, "--dir")?;
                     }
                     "--initiative" => {
-                        initiative = Some(iter.next().ok_or("--initiative requires a slug")?);
+                        let raw = next_flag_value(
+                            &mut iter,
+                            "--initiative",
+                            "--initiative requires a slug",
+                        )?;
+                        set_once_opt(&mut initiative, raw, "--initiative")?;
                     }
                     other => return Err(format!("unknown flag for `context init`: `{other}`")),
                 }
@@ -515,7 +618,9 @@ where
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
                     "--dir" => {
-                        dir = Some(iter.next().ok_or("--dir requires a directory path")?);
+                        let raw =
+                            next_flag_value(&mut iter, "--dir", "--dir requires a directory path")?;
+                        set_once_opt(&mut dir, raw, "--dir")?;
                     }
                     other => return Err(format!("unknown flag for `context status`: `{other}`")),
                 }
@@ -538,7 +643,8 @@ where
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--socket" => {
-                socket = Some(iter.next().ok_or("--socket requires a path")?);
+                let raw = next_flag_value(&mut iter, "--socket", "--socket requires a path")?;
+                set_once_opt(&mut socket, raw, "--socket")?;
             }
             other => return Err(format!("unknown flag for `attach`: `{other}`")),
         }
@@ -555,10 +661,12 @@ where
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--socket" => {
-                socket = Some(iter.next().ok_or("--socket requires a path")?);
+                let raw = next_flag_value(&mut iter, "--socket", "--socket requires a path")?;
+                set_once_opt(&mut socket, raw, "--socket")?;
             }
             "--url" => {
-                url_hint = Some(iter.next().ok_or("--url requires an http(s) URL")?);
+                let raw = next_flag_value(&mut iter, "--url", "--url requires an http(s) URL")?;
+                set_once_opt(&mut url_hint, raw, "--url")?;
             }
             other => return Err(format!("unknown flag for `pair`: `{other}`")),
         }
@@ -571,36 +679,44 @@ where
     I: Iterator<Item = String>,
 {
     let mut install_xdg = false;
-    let mut url = String::from("http://127.0.0.1:7420");
+    let mut url: Option<String> = None;
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--install" => install_xdg = true,
+            "--install" => set_bool_flag_once(&mut install_xdg, "--install")?,
             "--url" => {
-                url = iter.next().ok_or("--url requires an http(s) URL")?;
+                let raw = next_flag_value(&mut iter, "--url", "--url requires an http(s) URL")?;
+                set_once_opt(&mut url, raw, "--url")?;
             }
             other => return Err(format!("unknown flag for `desktop`: `{other}`")),
         }
     }
-    Ok(CliAction::Execute(CliMode::Desktop { install_xdg, url }))
+    Ok(CliAction::Execute(CliMode::Desktop {
+        install_xdg,
+        url: url.unwrap_or_else(|| String::from("http://127.0.0.1:7420")),
+    }))
 }
 
 fn parse_daemon<I>(mut iter: I) -> Result<CliAction, String>
 where
     I: Iterator<Item = String>,
 {
-    let mut bind_addr = String::from("127.0.0.1:7420");
+    let mut bind_addr: Option<String> = None;
     let mut socket_path = None;
     let mut require_loopback_auth = false;
     let mut passthrough = Vec::new();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--bind" => {
-                bind_addr = iter.next().ok_or("--bind requires `<ip>:<port>`")?;
+                let raw = next_flag_value(&mut iter, "--bind", "--bind requires `<ip>:<port>`")?;
+                set_once_opt(&mut bind_addr, raw, "--bind")?;
             }
             "--socket" => {
-                socket_path = Some(iter.next().ok_or("--socket requires a path")?);
+                let raw = next_flag_value(&mut iter, "--socket", "--socket requires a path")?;
+                set_once_opt(&mut socket_path, raw, "--socket")?;
             }
-            "--require-loopback-auth" => require_loopback_auth = true,
+            "--require-loopback-auth" => {
+                set_bool_flag_once(&mut require_loopback_auth, "--require-loopback-auth")?;
+            }
             _ => passthrough.push(arg),
         }
     }
@@ -609,7 +725,7 @@ where
     };
     Ok(CliAction::Execute(CliMode::Daemon(Box::new(
         DaemonOptions {
-            bind_addr,
+            bind_addr: bind_addr.unwrap_or_else(|| String::from("127.0.0.1:7420")),
             socket_path,
             require_loopback_auth,
             tui: *tui,
@@ -679,9 +795,9 @@ where
     let mut save_key = false;
     let mut show_reasoning = None;
     let mut repos: Vec<(String, String)> = Vec::new();
-    let mut max_turns = 8usize;
+    let mut max_turns: Option<usize> = None;
     let mut allow_write = false;
-    let mut budget_usd = 1.00_f64;
+    let mut budget_usd: Option<f64> = None;
     let mut fabric_socket = None;
     let mut acumen_socket = None;
     let mut allow_ephemeral_dev = false;
@@ -692,79 +808,92 @@ where
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--llm-fake" => llm_fake = true,
-            "--ask-key" => ask_key = true,
-            "--save-key" => save_key = true,
-            "--show-reasoning" => show_reasoning = Some(true),
-            "--no-reasoning" => show_reasoning = Some(false),
-            "--allow-write" => allow_write = true,
-            "--no-fabric" => no_fabric = true,
-            "--no-hierarchy" => no_hierarchy = true,
+            "--llm-fake" => set_bool_flag_once(&mut llm_fake, "--llm-fake")?,
+            "--ask-key" => set_bool_flag_once(&mut ask_key, "--ask-key")?,
+            "--save-key" => set_bool_flag_once(&mut save_key, "--save-key")?,
+            "--show-reasoning" => set_once_opt(&mut show_reasoning, true, "--show-reasoning")?,
+            "--no-reasoning" => set_once_opt(&mut show_reasoning, false, "--no-reasoning")?,
+            "--allow-write" => set_bool_flag_once(&mut allow_write, "--allow-write")?,
+            "--no-fabric" => set_bool_flag_once(&mut no_fabric, "--no-fabric")?,
+            "--no-hierarchy" => set_bool_flag_once(&mut no_hierarchy, "--no-hierarchy")?,
             "--context-dir" => {
-                context_dir = Some(
-                    iter.next()
-                        .ok_or("--context-dir requires a directory path")?,
-                );
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--context-dir",
+                    "--context-dir requires a directory path",
+                )?;
+                set_once_opt(&mut context_dir, raw, "--context-dir")?;
             }
             "--provider" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| String::from("--provider requires `fireworks` or `local`"))?;
-                provider = Some(ProviderPreset::parse(&raw)?);
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--provider",
+                    "--provider requires `fireworks` or `local`",
+                )?;
+                set_once_opt(&mut provider, ProviderPreset::parse(&raw)?, "--provider")?;
             }
             "--base-url" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| String::from("--base-url requires a URL"))?;
-                base_url = Some(raw);
+                let raw = next_flag_value(&mut iter, "--base-url", "--base-url requires a URL")?;
+                set_once_opt(&mut base_url, raw, "--base-url")?;
             }
             "--model" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| String::from("--model requires a model identifier"))?;
-                model = Some(raw);
+                let raw =
+                    next_flag_value(&mut iter, "--model", "--model requires a model identifier")?;
+                set_once_opt(&mut model, raw, "--model")?;
             }
             "--service-tier" => {
-                let raw = iter.next().ok_or_else(|| {
-                    String::from("--service-tier requires `standard`, `spot`, or `priority`")
-                })?;
-                service_tier = Some(ServiceTier::parse(&raw)?);
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--service-tier",
+                    "--service-tier requires `standard`, `spot`, or `priority`",
+                )?;
+                set_once_opt(
+                    &mut service_tier,
+                    ServiceTier::parse(&raw)?,
+                    "--service-tier",
+                )?;
             }
             "--spot-fallback" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| String::from("--spot-fallback requires `none` or `standard`"))?;
-                spot_fallback = Some(SpotFallback::parse(&raw)?);
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--spot-fallback",
+                    "--spot-fallback requires `none` or `standard`",
+                )?;
+                set_once_opt(
+                    &mut spot_fallback,
+                    SpotFallback::parse(&raw)?,
+                    "--spot-fallback",
+                )?;
             }
             "--max-retries" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| String::from("--max-retries requires an integer"))?;
-                let n = raw
-                    .parse::<u32>()
-                    .map_err(|_| format!("invalid --max-retries integer `{raw}`"))?;
-                max_retries = Some(n);
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--max-retries",
+                    "--max-retries requires an integer",
+                )?;
+                let n = parse_canonical_u32(&raw, "--max-retries")?;
+                set_once_opt(&mut max_retries, n, "--max-retries")?;
             }
             "--system" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| String::from("--system requires a prompt string"))?;
-                system = Some(raw);
+                let raw =
+                    next_flag_value(&mut iter, "--system", "--system requires a prompt string")?;
+                set_once_opt(&mut system, raw, "--system")?;
             }
             "--max-tokens" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| String::from("--max-tokens requires a positive integer"))?;
-                let n = raw
-                    .parse::<u32>()
-                    .map_err(|_| format!("invalid --max-tokens integer `{raw}`"))?;
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--max-tokens",
+                    "--max-tokens requires a positive integer",
+                )?;
+                let n = parse_canonical_u32(&raw, "--max-tokens")?;
                 if n == 0 {
                     return Err(String::from("--max-tokens must be >= 1"));
                 }
-                max_tokens = Some(n);
+                set_once_opt(&mut max_tokens, n, "--max-tokens")?;
             }
             "--repo" => {
-                let spec = iter.next().ok_or("--repo requires `<alias>=<directory>`")?;
+                let spec =
+                    next_flag_value(&mut iter, "--repo", "--repo requires `<alias>=<directory>`")?;
                 let (alias, dir) = spec
                     .split_once('=')
                     .ok_or_else(|| format!("invalid --repo `{spec}`; expected `<alias>=<dir>`"))?;
@@ -776,41 +905,45 @@ where
                 repos.push((alias.trim().to_owned(), dir.trim().to_owned()));
             }
             "--max-turns" => {
-                let raw = iter
-                    .next()
-                    .ok_or("--max-turns requires a positive integer")?;
-                max_turns = raw
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid --max-turns `{raw}`"))?;
-                if max_turns == 0 {
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--max-turns",
+                    "--max-turns requires a positive integer",
+                )?;
+                let n = parse_canonical_usize(&raw, "--max-turns")?;
+                if n == 0 {
                     return Err(String::from("--max-turns must be >= 1"));
                 }
+                set_once_opt(&mut max_turns, n, "--max-turns")?;
             }
             "--budget-usd" => {
-                let raw = iter.next().ok_or("--budget-usd requires a dollar amount")?;
-                let parsed = raw
-                    .parse::<f64>()
-                    .map_err(|_| format!("invalid --budget-usd `{raw}`"))?;
-                if !parsed.is_finite() || parsed <= 0.0 {
-                    return Err(String::from(
-                        "--budget-usd must be a positive finite number",
-                    ));
-                }
-                budget_usd = parsed;
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--budget-usd",
+                    "--budget-usd requires a dollar amount",
+                )?;
+                let parsed = parse_canonical_positive_f64(&raw, "--budget-usd")?;
+                set_once_opt(&mut budget_usd, parsed, "--budget-usd")?;
             }
             "--fabric-socket" => {
-                fabric_socket = Some(
-                    iter.next()
-                        .ok_or("--fabric-socket requires a socket path")?,
-                );
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--fabric-socket",
+                    "--fabric-socket requires a socket path",
+                )?;
+                set_once_opt(&mut fabric_socket, raw, "--fabric-socket")?;
             }
             "--acumen-socket" => {
-                acumen_socket = Some(
-                    iter.next()
-                        .ok_or("--acumen-socket requires a socket path")?,
-                );
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--acumen-socket",
+                    "--acumen-socket requires a socket path",
+                )?;
+                set_once_opt(&mut acumen_socket, raw, "--acumen-socket")?;
             }
-            "--allow-ephemeral-dev" => allow_ephemeral_dev = true,
+            "--allow-ephemeral-dev" => {
+                set_bool_flag_once(&mut allow_ephemeral_dev, "--allow-ephemeral-dev")?;
+            }
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown flag `{flag}`"));
             }
@@ -844,9 +977,9 @@ where
         save_key,
         show_reasoning,
         repos,
-        max_turns,
+        max_turns: max_turns.unwrap_or(8),
         allow_write,
-        budget_usd,
+        budget_usd: budget_usd.unwrap_or(1.00),
         fabric_socket,
         acumen_socket,
         allow_ephemeral_dev,
@@ -865,47 +998,81 @@ where
     let mut dev_url = None;
     let mut spindle_socket = None;
     let mut e20v1 = None;
-    let mut out = String::from("./wave8-eval-out");
+    let mut out: Option<String> = None;
     let mut model = None;
     let mut base_sha256 = None;
     let mut tier_sha256 = None;
-    let mut max_cases = 0usize;
+    let mut max_cases: Option<usize> = None;
     let mut allow_ephemeral_dev = false;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--exp" => exp = Some(iter.next().ok_or("--exp requires `s1`, `s2`, or `s3`")?),
+            "--exp" => {
+                let raw =
+                    next_flag_value(&mut iter, "--exp", "--exp requires `s1`, `s2`, or `s3`")?;
+                set_once_opt(&mut exp, raw, "--exp")?;
+            }
             "--acumen-socket" => {
-                acumen_socket = Some(iter.next().ok_or("--acumen-socket requires a path")?);
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--acumen-socket",
+                    "--acumen-socket requires a path",
+                )?;
+                set_once_opt(&mut acumen_socket, raw, "--acumen-socket")?;
             }
             "--dev-url" => {
-                dev_url = Some(iter.next().ok_or("--dev-url requires `127.0.0.1:<port>`")?);
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--dev-url",
+                    "--dev-url requires `127.0.0.1:<port>`",
+                )?;
+                set_once_opt(&mut dev_url, raw, "--dev-url")?;
             }
             "--spindle-socket" | "--fabric-socket" => {
-                spindle_socket = Some(iter.next().ok_or("--spindle-socket requires a path")?);
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--spindle-socket",
+                    "--spindle-socket requires a path",
+                )?;
+                set_once_opt(&mut spindle_socket, raw, "--spindle-socket")?;
             }
-            "--e20v1" => e20v1 = Some(iter.next().ok_or("--e20v1 requires a JSONL path")?),
-            "--out" => out = iter.next().ok_or("--out requires a directory path")?,
-            "--model" => model = Some(iter.next().ok_or("--model requires a model id")?),
+            "--e20v1" => {
+                let raw = next_flag_value(&mut iter, "--e20v1", "--e20v1 requires a JSONL path")?;
+                set_once_opt(&mut e20v1, raw, "--e20v1")?;
+            }
+            "--out" => {
+                let raw = next_flag_value(&mut iter, "--out", "--out requires a directory path")?;
+                set_once_opt(&mut out, raw, "--out")?;
+            }
+            "--model" => {
+                let raw = next_flag_value(&mut iter, "--model", "--model requires a model id")?;
+                set_once_opt(&mut model, raw, "--model")?;
+            }
             "--base-sha256" => {
-                base_sha256 = Some(
-                    iter.next()
-                        .ok_or("--base-sha256 requires a 64-hex digest")?,
-                );
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--base-sha256",
+                    "--base-sha256 requires a 64-hex digest",
+                )?;
+                set_once_opt(&mut base_sha256, raw, "--base-sha256")?;
             }
             "--tier-sha256" => {
-                tier_sha256 = Some(
-                    iter.next()
-                        .ok_or("--tier-sha256 requires a 64-hex digest")?,
-                );
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--tier-sha256",
+                    "--tier-sha256 requires a 64-hex digest",
+                )?;
+                set_once_opt(&mut tier_sha256, raw, "--tier-sha256")?;
             }
             "--max-cases" => {
-                let raw = iter.next().ok_or("--max-cases requires an integer")?;
-                max_cases = raw
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid --max-cases `{raw}`"))?;
+                let raw =
+                    next_flag_value(&mut iter, "--max-cases", "--max-cases requires an integer")?;
+                let n = parse_canonical_usize(&raw, "--max-cases")?;
+                set_once_opt(&mut max_cases, n, "--max-cases")?;
             }
-            "--allow-ephemeral-dev" => allow_ephemeral_dev = true,
+            "--allow-ephemeral-dev" => {
+                set_bool_flag_once(&mut allow_ephemeral_dev, "--allow-ephemeral-dev")?;
+            }
             other => return Err(format!("unknown wave8-eval argument `{other}`")),
         }
     }
@@ -919,11 +1086,11 @@ where
             dev_url,
             spindle_socket,
             e20v1,
-            out,
+            out: out.unwrap_or_else(|| String::from("./wave8-eval-out")),
             model,
             base_sha256,
             tier_sha256,
-            max_cases,
+            max_cases: max_cases.unwrap_or(0),
             allow_ephemeral_dev,
         },
     ))))
@@ -938,7 +1105,7 @@ where
 
     for arg in iter {
         match arg.as_str() {
-            "--llm-fake" => llm_fake = true,
+            "--llm-fake" => set_bool_flag_once(&mut llm_fake, "--llm-fake")?,
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown flag `{flag}`"));
             }
@@ -971,16 +1138,18 @@ where
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--pipe-fd" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| String::from("--pipe-fd requires an integer descriptor"))?;
-                let parsed: i32 = raw
-                    .parse()
-                    .map_err(|_| format!("invalid --pipe-fd integer `{raw}`"))?;
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--pipe-fd",
+                    "--pipe-fd requires an integer descriptor",
+                )?;
+                let parsed_u32 = parse_canonical_u32(&raw, "--pipe-fd")?;
+                let parsed = i32::try_from(parsed_u32)
+                    .map_err(|_| format!("--pipe-fd out of range: `{raw}`"))?;
                 if parsed < 3 {
                     return Err(format!("--pipe-fd must be >= 3, got {parsed}"));
                 }
-                pipe_fd = Some(parsed);
+                set_once_opt(&mut pipe_fd, parsed, "--pipe-fd")?;
             }
             other => return Err(format!("unexpected reexec flag `{other}`")),
         }

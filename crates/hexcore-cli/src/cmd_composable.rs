@@ -313,21 +313,18 @@ fn run_dialect_resolve(args: &[String], dialects: &DialectRegistry) -> Result<()
         i += 1;
     }
 
-    if input_path.is_some() && (model.is_some() || provider.is_some()) {
+    let reading_json = input_path.is_some() || model.is_none();
+    if reading_json && (model.is_some() || provider.is_some()) {
         return Err(PipeError::Usage(String::from(
-            "`dialect resolve` forbids combining --input with --model or --provider",
+            "`dialect resolve` forbids combining JSON input with --model or --provider",
         )));
     }
-    if input_path.is_some() || model.is_none() {
+    if reading_json {
         let raw = read_input_utf8(input_path.as_deref())?;
         let obj = parse_json_object(&raw)?;
         check_allowed_keys(&obj, &["model", "provider"], "dialect resolve request")?;
-        let json_model = req_str(&obj, "model")?.to_owned();
-        let json_provider = opt_str(&obj, "provider")?.map(str::to_owned);
-        model = Some(json_model);
-        if provider.is_none() {
-            provider = json_provider;
-        }
+        model = Some(req_str(&obj, "model")?.to_owned());
+        provider = opt_str(&obj, "provider")?.map(str::to_owned);
     }
 
     let model_id = model.ok_or_else(|| {
@@ -515,6 +512,7 @@ fn run_dialect_parse_tools(args: &[String], dialects: &DialectRegistry) -> Resul
             || obj.contains_key("grammar")
             || obj.contains_key("grounded_facts")
             || obj.contains_key("dialect")
+            || obj.contains_key("strip_unwarranted_optional")
             || !is_json_dialect;
         if requires_envelope_raw {
             check_allowed_keys(
@@ -547,6 +545,12 @@ fn run_dialect_parse_tools(args: &[String], dialects: &DialectRegistry) -> Resul
                 grounded_facts = Some(opt_str_list(&obj, "grounded_facts")?.into_iter().collect());
             }
             strip_opt = opt_bool(&obj, "strip_unwarranted_optional")?.unwrap_or(true);
+        } else {
+            check_allowed_keys(
+                &obj,
+                &["name", "arguments"],
+                "dialect parse-tools standalone tool call",
+            )?;
         }
     }
 
