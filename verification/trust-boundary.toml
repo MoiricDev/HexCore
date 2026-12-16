@@ -1,0 +1,51 @@
+# Trust-boundary policy for HexCore (Sovereign Hexagonal Standardization Blueprint).
+#
+# Specification and verifier paths are protected; commits touching them declare
+# `Trust-Boundary: specification` or `Trust-Boundary: verifier` and remain cleanly
+# separated from implementation commits.
+
+[protected.specification]
+paths = [
+    "docs/architecture/01-sans-io-hexagonal-architecture.md",
+    "docs/architecture/capabilities.toml",
+    "docs/philosophy.md",
+]
+
+[protected.verifier]
+paths = [
+    "xtask/",
+    "crates/*/tests/",
+    "adapters/*/tests/",
+    "verification/",
+    "crates/hexcore-kernel/PURITY.toml",
+    ".github/workflows/",
+    ".github/CODEOWNERS",
+    ".agents/",
+    ".cargo/",
+    "Cargo.toml",
+    "rust-toolchain.toml",
+]
+
+[implementation]
+paths = [
+    "crates/hexcore-kernel/src/",
+    "crates/hexcore-ports/src/",
+    "crates/hexcore-ui/src/",
+    "crates/hexcore-runtime/src/",
+    "crates/hexcore-cli/src/",
+    "adapters/arena/src/",
+    "adapters/dialect-lfm/src/",
+    "adapters/dialect-qwen4/src/",
+    "adapters/llm-acumen/src/",
+    "adapters/llm-fake/src/",
+    "adapters/llm-openai-compat/src/",
+    "adapters/memory/src/",
+    "adapters/sandbox/src/",
+    "adapters/surface-http/src/",
+    "adapters/surface-tui/src/",
+    "adapters/surface-web/src/",
+    "adapters/telemetry-fabrico11y/src/",
+    "adapters/topology/src/",
+    "adapters/verification/src/",
+    "adapters/workspace/src/",
+]

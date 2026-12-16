@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! End-to-end offline black-box oracle suite for `hexcore_runtime::wave8_eval` (`Exp S1`, `S2`, `S3`).
+//! End-to-end offline black-box oracle suite for `hexcore_runtime::eval_harness` (`Exp S1`, `S2`, `S3`).
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
@@ -12,7 +12,7 @@ use std::thread;
 
 use hexcore_kernel::json::{Json, push_json_escaped};
 use hexcore_kernel::voc::EpistemicStepFrame;
-use hexcore_runtime::wave8_eval::{Wave8EvalConfig, Wave8Exp, run_wave8_eval};
+use hexcore_runtime::eval_harness::{EvalExperiment, EvalHarnessConfig, run_eval_harness};
 use llm_acumen::wire::{UDS_FRAME_TAG_DELTA, UDS_FRAME_TAG_TERMINAL};
 
 fn sovereign_test_dir() -> PathBuf {
@@ -199,8 +199,13 @@ fn spawn_fake_spindle(sock: PathBuf) -> thread::JoinHandle<Vec<String>> {
     })
 }
 
-fn base_cfg(exp: Wave8Exp, sock: PathBuf, out_dir: &Path, max_cases: usize) -> Wave8EvalConfig {
-    Wave8EvalConfig {
+fn base_cfg(
+    exp: EvalExperiment,
+    sock: PathBuf,
+    out_dir: &Path,
+    max_cases: usize,
+) -> EvalHarnessConfig {
+    EvalHarnessConfig {
         exp,
         acumen_socket: Some(sock),
         dev_url: None,
@@ -231,9 +236,9 @@ fn wave8_eval_runs_exp_s1_s2_and_s3_end_to_end_offline() {
         Arc::new(AtomicBool::new(false)),
     );
     let (dev_addr, dev_srv) = spawn_fake_dev_http(5);
-    let mut c1 = base_cfg(Wave8Exp::S1, s1_sock, &out, 5);
+    let mut c1 = base_cfg(EvalExperiment::S1, s1_sock, &out, 5);
     c1.dev_url = Some(dev_addr);
-    let d1 = Json::parse(&run_wave8_eval(&c1).expect("s1 ok")).unwrap();
+    let d1 = Json::parse(&run_eval_harness(&c1).expect("s1 ok")).unwrap();
     s1_srv.join().unwrap();
     dev_srv.join().unwrap();
     assert_eq!(d1.field("raw_pass").and_then(Json::as_u64), Some(3));
@@ -258,7 +263,8 @@ fn wave8_eval_runs_exp_s1_s2_and_s3_end_to_end_offline() {
         Arc::new(AtomicBool::new(false)),
     );
     let dn =
-        Json::parse(&run_wave8_eval(&base_cfg(Wave8Exp::S1, neg_sock, &out, 5)).unwrap()).unwrap();
+        Json::parse(&run_eval_harness(&base_cfg(EvalExperiment::S1, neg_sock, &out, 5)).unwrap())
+            .unwrap();
     neg_srv.join().unwrap();
     assert_eq!(
         dn.field("warrant_interceptions").and_then(Json::as_u64),
@@ -276,10 +282,10 @@ fn wave8_eval_runs_exp_s1_s2_and_s3_end_to_end_offline() {
         FakeAcumenMode::S1ToolCalls,
         Arc::new(AtomicBool::new(false)),
     );
-    let mut c2 = base_cfg(Wave8Exp::S2, s2_sock, &out, 5);
+    let mut c2 = base_cfg(EvalExperiment::S2, s2_sock, &out, 5);
     c2.base_sha256 = Some(real_base.clone());
     c2.tier_sha256 = Some(real_tier.clone());
-    let d2 = Json::parse(&run_wave8_eval(&c2).expect("s2 ok")).unwrap();
+    let d2 = Json::parse(&run_eval_harness(&c2).expect("s2 ok")).unwrap();
     s2_srv.join().unwrap();
     assert_eq!(
         d2.field("base_sha256").and_then(Json::as_str),
@@ -303,9 +309,9 @@ fn wave8_eval_runs_exp_s1_s2_and_s3_end_to_end_offline() {
         Arc::clone(&saw_voc),
     );
     let sp_srv = spawn_fake_spindle(sp_sock.clone());
-    let mut c3 = base_cfg(Wave8Exp::S3, s3_sock, &out, 2);
+    let mut c3 = base_cfg(EvalExperiment::S3, s3_sock, &out, 2);
     c3.spindle_socket = Some(sp_sock);
-    let d3 = Json::parse(&run_wave8_eval(&c3).expect("s3 ok")).unwrap();
+    let d3 = Json::parse(&run_eval_harness(&c3).expect("s3 ok")).unwrap();
     s3_srv.join().unwrap();
     let sp_frames = sp_srv.join().unwrap();
     assert!(saw_voc.load(Ordering::SeqCst));
