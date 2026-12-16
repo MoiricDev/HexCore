@@ -1,0 +1,76 @@
+# Single-owner capability registry for HexCore (Sovereign Hexagonal Standardization Blueprint).
+#
+# Each entry maps a shared domain or port capability to one owning crate, layer,
+# and canonical symbol. Inner crates (`hexcore-kernel`, `hexcore-ports`,
+# `hexcore-runtime`) remain strictly model-agnostic; model-family wire dialects
+# live exclusively in outer `adapters/dialect-*` crates.
+
+[capabilities.json-codec]
+owner = "hexcore-kernel::json::Json"
+layer = "kernel"
+status = "active"
+consumers = ["hexcore-ports", "hexcore-runtime", "adapters/*", "xtask"]
+forbid_redefinition = ["pub enum Json"]
+
+[capabilities.slot-warrant-verifier]
+owner = "hexcore-kernel::warrant::assess_slot_warrants"
+layer = "kernel"
+status = "active"
+consumers = ["hexcore-kernel", "hexcore-runtime"]
+forbid_redefinition = ["pub fn assess_slot_warrants"]
+
+[capabilities.voc-thermodynamic-budgeter]
+owner = "hexcore-kernel::voc::VocThermodynamicMonitor"
+layer = "kernel"
+status = "active"
+consumers = ["hexcore-ports", "hexcore-runtime"]
+forbid_redefinition = ["pub struct VocThermodynamicMonitor", "pub struct VocThinkMonitor"]
+
+[capabilities.reasoning-budget-controller]
+owner = "hexcore-kernel::reasoning_budget::ReasoningBudgetController"
+layer = "kernel"
+status = "active"
+consumers = ["hexcore-ports", "hexcore-runtime"]
+forbid_redefinition = ["pub struct ReasoningBudgetController"]
+
+[capabilities.tool-call-envelope]
+owner = "hexcore-kernel::tool_call::ToolCallParser"
+layer = "kernel"
+status = "active"
+consumers = ["hexcore-ports", "hexcore-runtime", "hexcore-dialect-qwen4", "hexcore-dialect-lfm"]
+forbid_redefinition = ["pub trait ToolCallParser", "pub struct ToolCallEnvelope"]
+
+[capabilities.council-disagreement-grader]
+owner = "hexcore-kernel::council::CouncilDisagreementGrader"
+layer = "kernel"
+status = "active"
+consumers = ["hexcore-ports", "hexcore-runtime", "hexcore-dialect-qwen4"]
+forbid_redefinition = ["pub struct CouncilDisagreementGrader", "pub const COUNCIL_RECEIPT_MAGIC"]
+
+[capabilities.model-dialect-adapter-port]
+owner = "hexcore-ports::dialect::ModelDialectAdapterPort"
+layer = "ports"
+status = "active"
+consumers = ["hexcore-runtime", "hexcore-dialect-qwen4", "hexcore-dialect-lfm", "hexcore-cli"]
+forbid_redefinition = ["pub trait ModelDialectAdapterPort"]
+
+[capabilities.confined-fs-port]
+owner = "hexcore-ports::containment::ConfinedFsPort"
+layer = "ports"
+status = "active"
+consumers = ["hexcore-sandbox", "hexcore-workspace", "hexcore-runtime"]
+forbid_redefinition = ["pub trait ConfinedFsPort", "pub trait ConfinedByteReader"]
+
+[capabilities.dialect-registry]
+owner = "hexcore-runtime::dialect_registry::DialectRegistry"
+layer = "runtime"
+status = "active"
+consumers = ["hexcore-cli"]
+forbid_redefinition = ["pub struct DialectRegistry"]
+
+[capabilities.eval-harness]
+owner = "hexcore-runtime::eval_harness::run_eval_harness"
+layer = "runtime"
+status = "active"
+consumers = ["hexcore-cli"]
+forbid_redefinition = ["pub fn run_eval_harness"]
