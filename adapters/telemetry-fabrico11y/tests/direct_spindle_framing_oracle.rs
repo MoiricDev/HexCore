@@ -17,6 +17,19 @@ use telemetry_fabrico11y::{
     validate_spindle_socket_path,
 };
 
+fn sovereign_test_dir() -> PathBuf {
+    let preferred = Path::new("/data/tmp");
+    if preferred.is_dir() {
+        return preferred.to_path_buf();
+    }
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().expect("cwd"));
+    let dir = base.join(".hx-ci-socks");
+    std::fs::create_dir_all(&dir).expect("create sovereign test socket dir");
+    dir
+}
+
 fn sample_turn_obs() -> TurnObservation {
     TurnObservation {
         correlation_id: String::from("corr-1"),
@@ -81,10 +94,8 @@ fn spindle_socket_validator_rejects_ephemeral_and_traversal_paths() {
 
 #[test]
 fn direct_spindle_sink_writes_4byte_be_len_plus_stored_observation_v2_without_newline() {
-    let sock_path = PathBuf::from(format!(
-        "/data/tmp/hexcore-test-spindle-{}.sock",
-        std::process::id()
-    ));
+    let sock_path =
+        sovereign_test_dir().join(format!("hexcore-test-spindle-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path).expect("bind test spindle UDS");
 
@@ -183,8 +194,8 @@ fn direct_spindle_sink_drops_non_blocking_on_backpressure() {
         started_tx,
         release_rx,
     };
-    let sock_path = PathBuf::from(format!(
-        "/data/tmp/hexcore-test-spindle-bp-{}.sock",
+    let sock_path = sovereign_test_dir().join(format!(
+        "hexcore-test-spindle-bp-{}.sock",
         std::process::id()
     ));
 

@@ -21,6 +21,19 @@ use llm_acumen::{
     validate_acumen_socket_path, validate_loopback_dev_addr,
 };
 
+fn sovereign_test_dir() -> PathBuf {
+    let preferred = Path::new("/data/tmp");
+    if preferred.is_dir() {
+        return preferred.to_path_buf();
+    }
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().expect("cwd"));
+    let dir = base.join(".hx-ci-socks");
+    std::fs::create_dir_all(&dir).expect("create sovereign test socket dir");
+    dir
+}
+
 fn hex_lower_32(bytes: [u8; 32]) -> String {
     let mut out = String::with_capacity(64);
     for b in bytes {
@@ -58,10 +71,8 @@ fn socket_and_loopback_validators_reject_ephemeral_and_non_loopback() {
 
 #[test]
 fn uds_client_verifies_prefix_keys_and_decodes_delta_with_32b_step_frame() {
-    let sock_path = PathBuf::from(format!(
-        "/data/tmp/hexcore-test-acumen-{}.sock",
-        std::process::id()
-    ));
+    let sock_path =
+        sovereign_test_dir().join(format!("hexcore-test-acumen-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path).expect("bind test UDS socket");
 
