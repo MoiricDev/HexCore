@@ -18,6 +18,19 @@ use hexcore_runtime::wave8_eval::{
 };
 use llm_acumen::wire::{UDS_FRAME_TAG_DELTA, UDS_FRAME_TAG_TERMINAL};
 
+fn sovereign_test_dir() -> PathBuf {
+    let preferred = std::path::Path::new("/data/tmp");
+    if preferred.is_dir() {
+        return preferred.to_path_buf();
+    }
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().expect("cwd"));
+    let dir = base.join(".hx-ci-socks");
+    std::fs::create_dir_all(&dir).expect("create sovereign test socket dir");
+    dir
+}
+
 #[test]
 fn lfm2_pythonic_tool_call_extracts_and_enforces_warrant_tri_state() {
     let specs = [
@@ -77,11 +90,13 @@ fn lfm2_pythonic_tool_call_extracts_and_enforces_warrant_tri_state() {
 #[test]
 fn exp_s1_intercepts_lfm2_pythonic_calls_and_exp_s2_requests_512_tokens_with_voc_close() {
     let pid = std::process::id();
-    let out = PathBuf::from(format!("/data/tmp/hexcore-w8-p2-test-{pid}"));
+    let base = sovereign_test_dir();
+    let out = base.join(format!("hexcore-w8-p2-test-{pid}"));
     let _ = std::fs::remove_dir_all(&out);
 
     // Exp S1 over fake UDS emitting LFM2 Pythonic calls
-    let s1_sock = PathBuf::from(format!("/data/tmp/hexcore-w8-p2-s1-{pid}.sock"));
+    let s1_sock = base.join(format!("hexcore-w8-p2-s1-{pid}.sock"));
+    let s1_sock_cfg = s1_sock.clone();
     let _ = std::fs::remove_file(&s1_sock);
     let listener = UnixListener::bind(&s1_sock).expect("bind s1 uds");
     let srv = thread::spawn(move || {
@@ -108,9 +123,7 @@ fn exp_s1_intercepts_lfm2_pythonic_calls_and_exp_s2_requests_512_tokens_with_voc
     });
     let s1_json = run_wave8_eval(&Wave8EvalConfig {
         exp: Wave8Exp::S1,
-        acumen_socket: Some(PathBuf::from(format!(
-            "/data/tmp/hexcore-w8-p2-s1-{pid}.sock"
-        ))),
+        acumen_socket: Some(s1_sock_cfg),
         dev_url: None,
         spindle_socket: None,
         e20v1_path: None,
@@ -135,7 +148,8 @@ fn exp_s1_intercepts_lfm2_pythonic_calls_and_exp_s2_requests_512_tokens_with_voc
     assert_eq!(d1.field("hexcore_pass").and_then(Json::as_u64), Some(5));
 
     // Exp S2 asserts `max_output_tokens == 512` and `voc_force_close_think == true`
-    let s2_sock = PathBuf::from(format!("/data/tmp/hexcore-w8-p2-s2-{pid}.sock"));
+    let s2_sock = base.join(format!("hexcore-w8-p2-s2-{pid}.sock"));
+    let s2_sock_cfg = s2_sock.clone();
     let _ = std::fs::remove_file(&s2_sock);
     let listener2 = UnixListener::bind(&s2_sock).expect("bind s2 uds");
     let srv2 = thread::spawn(move || {
@@ -160,9 +174,7 @@ fn exp_s1_intercepts_lfm2_pythonic_calls_and_exp_s2_requests_512_tokens_with_voc
     });
     let s2_json = run_wave8_eval(&Wave8EvalConfig {
         exp: Wave8Exp::S2,
-        acumen_socket: Some(PathBuf::from(format!(
-            "/data/tmp/hexcore-w8-p2-s2-{pid}.sock"
-        ))),
+        acumen_socket: Some(s2_sock_cfg),
         dev_url: None,
         spindle_socket: None,
         e20v1_path: None,

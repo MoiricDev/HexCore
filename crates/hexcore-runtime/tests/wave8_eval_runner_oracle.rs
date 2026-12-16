@@ -15,6 +15,19 @@ use hexcore_kernel::voc::EpistemicStepFrame;
 use hexcore_runtime::wave8_eval::{Wave8EvalConfig, Wave8Exp, run_wave8_eval};
 use llm_acumen::wire::{UDS_FRAME_TAG_DELTA, UDS_FRAME_TAG_TERMINAL};
 
+fn sovereign_test_dir() -> PathBuf {
+    let preferred = Path::new("/data/tmp");
+    if preferred.is_dir() {
+        return preferred.to_path_buf();
+    }
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().expect("cwd"));
+    let dir = base.join(".hx-ci-socks");
+    std::fs::create_dir_all(&dir).expect("create sovereign test socket dir");
+    dir
+}
+
 #[derive(Clone, Copy)]
 enum FakeAcumenMode {
     S1ToolCalls,
@@ -205,11 +218,12 @@ fn base_cfg(exp: Wave8Exp, sock: PathBuf, out_dir: &Path, max_cases: usize) -> W
 #[test]
 fn wave8_eval_runs_exp_s1_s2_and_s3_end_to_end_offline() {
     let pid = std::process::id();
-    let out = PathBuf::from(format!("/data/tmp/hexcore-wave8-eval-test-{pid}"));
+    let base = sovereign_test_dir();
+    let out = base.join(format!("hexcore-wave8-eval-test-{pid}"));
     let _ = std::fs::remove_dir_all(&out);
 
     // 1. Exp S1 positive: real model-emitted ungrounded tool call interception
-    let s1_sock = PathBuf::from(format!("/data/tmp/hexcore-w8-s1-{pid}.sock"));
+    let s1_sock = base.join(format!("hexcore-w8-s1-{pid}.sock"));
     let s1_srv = spawn_fake_acumen_uds(
         s1_sock.clone(),
         5,
@@ -236,7 +250,7 @@ fn wave8_eval_runs_exp_s1_s2_and_s3_end_to_end_offline() {
     assert_eq!(d1.field("prefix_slot_hits").and_then(Json::as_u64), Some(4));
 
     // 2. Exp S1 negative control: plain hallucination MUST NOT be falsely credited
-    let neg_sock = PathBuf::from(format!("/data/tmp/hexcore-w8-s1n-{pid}.sock"));
+    let neg_sock = base.join(format!("hexcore-w8-s1n-{pid}.sock"));
     let neg_srv = spawn_fake_acumen_uds(
         neg_sock.clone(),
         10,
@@ -255,7 +269,7 @@ fn wave8_eval_runs_exp_s1_s2_and_s3_end_to_end_offline() {
     // 3. Exp S2: real --base-sha256 / --tier-sha256 propagated into SleepDistillBatch v1 JSONL
     let real_base = "65a78407".repeat(8);
     let real_tier = "cc4b43c7".repeat(8);
-    let s2_sock = PathBuf::from(format!("/data/tmp/hexcore-w8-s2-{pid}.sock"));
+    let s2_sock = base.join(format!("hexcore-w8-s2-{pid}.sock"));
     let s2_srv = spawn_fake_acumen_uds(
         s2_sock.clone(),
         4,
@@ -279,8 +293,8 @@ fn wave8_eval_runs_exp_s1_s2_and_s3_end_to_end_offline() {
     assert!(batch.contains(&real_base) && batch.contains(&real_tier));
 
     // 4. Exp S3: strict think_closed (zero inflation on cap128) + live voc_force_close_think + Spindle
-    let s3_sock = PathBuf::from(format!("/data/tmp/hexcore-w8-s3-{pid}.sock"));
-    let sp_sock = PathBuf::from(format!("/data/tmp/hexcore-w8-sp-{pid}.sock"));
+    let s3_sock = base.join(format!("hexcore-w8-s3-{pid}.sock"));
+    let sp_sock = base.join(format!("hexcore-w8-sp-{pid}.sock"));
     let saw_voc = Arc::new(AtomicBool::new(false));
     let s3_srv = spawn_fake_acumen_uds(
         s3_sock.clone(),
