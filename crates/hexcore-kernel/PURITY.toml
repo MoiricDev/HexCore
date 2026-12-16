@@ -1,0 +1,28 @@
+# Inner hexagon purity policy for HexCore (Sovereign Hexagonal Standardization Blueprint).
+#
+# Both `hexcore-kernel` and `hexcore-ports` compile strictly `#![no_std]` + `alloc`
+# with `#![forbid(unsafe_code)]`, zero build scripts, and zero external dependencies.
+
+[policy]
+no_std = true
+forbid_unsafe = true
+build_scripts = false
+model_agnostic = true
+forbidden_vendor_patterns = ["qwen4", "qwen_4", "lfm2", "lfm_2"]
+
+[crates.hexcore-kernel]
+allowed_workspace_deps = []
+allowed_external_deps = []
+
+[crates.hexcore-ports]
+allowed_workspace_deps = ["hexcore-kernel"]
+allowed_external_deps = []
+
+[deny]
+async-runtime = ["tokio", "async-std", "smol", "futures-executor", "actix-rt"]
+network = ["reqwest", "hyper", "hyper-util", "tonic", "ureq", "socket2", "mio", "quinn"]
+filesystem = ["tempfile", "walkdir", "notify", "fs_extra", "camino"]
+randomness = ["rand", "rand_core", "getrandom", "fastrand", "oorandom"]
+clock = ["chrono", "time", "instant", "coarsetime"]
+process = ["nix", "libc", "windows-sys", "rustix", "sysinfo", "procfs"]
+logging = ["log", "tracing", "env_logger", "slog"]
