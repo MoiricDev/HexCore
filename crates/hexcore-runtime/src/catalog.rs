@@ -139,6 +139,28 @@ pub fn resolve_model_dialect(provider: &str, model_id: &str) -> ModelDialect {
             tool_choice_mutates_prefix: true,
             supports_toolless_synthesis_turn: true,
         }
+    } else if lower.contains("qwen4") {
+        let is_non_thinking = lower.contains("instruct");
+        ModelDialect {
+            family_id: "qwen4",
+            signature_domain: SignatureDomain::None,
+            custody,
+            fidelity,
+            reasoning_wire_mode: if is_non_thinking {
+                ReasoningWireMode::None
+            } else {
+                ReasoningWireMode::SeparateField("reasoning_content")
+            },
+            user_msg_folds_prior_reasoning: !is_non_thinking,
+            convergence_policy: ConvergencePolicy::TwoStageEscalation,
+            tool_call_prior: ToolCallPrior::NativeParallel,
+            require_sticky_session_affinity: true,
+            omit_temperature_when_thinking: false,
+            system_role_name: "system",
+            honors_tool_choice_none: is_pinned || !is_third_party_cloud,
+            tool_choice_mutates_prefix: true,
+            supports_toolless_synthesis_turn: true,
+        }
     } else if lower.contains("qwen3") || lower.contains("qwq") {
         let is_non_thinking = lower.contains("instruct") || lower.contains("barb-qwen3");
         ModelDialect {
@@ -301,6 +323,7 @@ pub fn resolve_model_descriptor(provider: &str, model_id: &str) -> ModelDescript
 pub fn default_usable_input_tokens(model_id: &str) -> u64 {
     let lower = model_id.to_ascii_lowercase();
     if lower.contains("deepseek-v4")
+        || lower.contains("qwen4")
         || lower.contains("glm-5")
         || lower.contains("kimi-k3")
         || lower.contains("minimax-m3p1")
