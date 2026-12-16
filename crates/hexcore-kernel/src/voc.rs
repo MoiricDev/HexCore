@@ -1,7 +1,72 @@
-//! Value-of-Computation (VoC) think halting and 32-byte epistemic step frames.
+//! Value-of-Computation (VoC) think halting, 32-byte epistemic step frames,
+//! calibrated VSA cycle-distance thresholds, and `EpistemicThermodynamic`
+//! (`Joules / warranted answer`) budgeting.
+//!
+//! All arithmetic is deterministic `#![no_std]` fixed-point integer math
+//! (`O(1)` time, `O(1)` auxiliary space, `0` heap allocations per step).
 
 /// Fixed byte length of a serialized [`EpistemicStepFrame`].
 pub const EPISTEMIC_STEP_FRAME_BYTES: usize = 32;
+
+/// Normalized Hamming distance (`0.50` in Q16) between independent orthogonal bipolar VSA vectors.
+pub const VSA_ORTHOGONAL_HAMMING_Q16: u16 = 32_768;
+
+/// Calibrated VSA cycle-halting threshold (`~0.180` normalized Hamming distance in Q16)
+/// for `D = 8,192` bipolar SRHT hypervectors.
+///
+/// Catches noisy semantic repetition loops (typically `0.10..0.18` normalized Hamming
+/// under token/punctuation jitter) while staying `> 50 sigma` below random orthogonal
+/// reasoning transitions (`0.50`, `sigma = 364` Q16 at `D = 8,192`).
+pub const CALIBRATED_VSA_CYCLE_HAMMING_HALT_Q16: u16 = 11_796;
+
+/// Deterministic integer square root (`floor(sqrt(n))`). Complexity: `O(log n)` time, `O(1)` space.
+#[must_use]
+pub const fn isqrt_u64(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = 1u64 << ((64 - n.leading_zeros()).div_ceil(2));
+    loop {
+        let next = (x + n / x) / 2;
+        if next >= x {
+            return x;
+        }
+        x = next;
+    }
+}
+
+/// Calibrates `cycle_hamming_halt_q16` for bipolar VSA dimensionality `vsa_dim`, requiring
+/// at least `sigma_margin_q8 / 256` standard deviations of separation below the random
+/// orthogonal baseline (`32_768` Q16) while clamping to `loop_upper_q16`.
+///
+/// Complexity: `O(log vsa_dim)` time, `O(1)` auxiliary space.
+#[must_use]
+pub const fn calibrate_cycle_hamming_q16(
+    vsa_dim: u32,
+    sigma_margin_q8: u16,
+    loop_upper_q16: u16,
+) -> u16 {
+    let dim = if vsa_dim < 64 { 64 } else { vsa_dim };
+    let sqrt_d = isqrt_u64(dim as u64);
+    let sigma_q16 = (VSA_ORTHOGONAL_HAMMING_Q16 as u64) / if sqrt_d == 0 { 1 } else { sqrt_d };
+    let margin_q16 = (sigma_q16.saturating_mul(sigma_margin_q8 as u64)) >> 8;
+    let safe_ceiling = (VSA_ORTHOGONAL_HAMMING_Q16 as u64).saturating_sub(margin_q16);
+    let floor = 1_024u64;
+    let clamped_ceiling = if safe_ceiling < floor {
+        floor
+    } else {
+        safe_ceiling
+    };
+    let target = loop_upper_q16 as u64;
+    let bounded = if target < floor {
+        floor
+    } else if target > clamped_ceiling {
+        clamped_ceiling
+    } else {
+        target
+    };
+    bounded as u16
+}
 
 /// Per-step epistemic telemetry emitted during deliberative thinking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,11 +134,33 @@ pub struct VocHaltConfig {
 }
 
 impl Default for VocHaltConfig {
-    /// Returns default VoC thresholds. Complexity: `O(1)` time & aux space.
+    /// Returns calibrated default VoC thresholds for `D = 8,192` VSA. Complexity: `O(1)` time & aux space.
     fn default() -> Self {
         Self {
             max_think_steps: 256,
-            cycle_hamming_halt_q16: 8_192,
+            cycle_hamming_halt_q16: CALIBRATED_VSA_CYCLE_HAMMING_HALT_Q16,
+            min_cycle_streak: 3,
+            high_entropy_micronats: 1_800_000,
+            high_dispersion_ppm: 350_000,
+            prior_continue_floor_q16: 16_384,
+            prior_floor_min_steps: 4,
+            low_gain_halt_streak: 3,
+        }
+    }
+}
+
+impl VocHaltConfig {
+    /// Constructs a [`VocHaltConfig`] with `cycle_hamming_halt_q16` calibrated for `vsa_dim`
+    /// and a `sigma_margin_q8 / 256` standard-deviation guard below random orthogonal distance (`O(log D)`).
+    #[must_use]
+    pub const fn calibrated_vsa(vsa_dim: u32, sigma_margin_q8: u16) -> Self {
+        Self {
+            max_think_steps: 256,
+            cycle_hamming_halt_q16: calibrate_cycle_hamming_q16(
+                vsa_dim,
+                sigma_margin_q8,
+                CALIBRATED_VSA_CYCLE_HAMMING_HALT_Q16,
+            ),
             min_cycle_streak: 3,
             high_entropy_micronats: 1_800_000,
             high_dispersion_ppm: 350_000,
@@ -193,6 +280,320 @@ impl VocThinkMonitor {
     }
 }
 
+/// Measured silicon power and duration sample for one decoding step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StepEnergySample {
+    /// GPU board power draw in milliwatts (`mW`).
+    pub gpu_power_mw: u32,
+    /// CPU package power draw in milliwatts (`mW`).
+    pub cpu_power_mw: u32,
+    /// Step wall-clock duration in microseconds (`us`).
+    pub step_duration_us: u64,
+}
+
+impl StepEnergySample {
+    /// Computes deterministic step energy in microjoules (`uJ = mW * us / 1_000`).
+    ///
+    /// Complexity: `O(1)` time & aux space (`0` allocs, overflow-safe `u128` intermediate).
+    #[must_use]
+    pub const fn energy_uj(&self) -> u64 {
+        let total_mw = (self.gpu_power_mw as u128) + (self.cpu_power_mw as u128);
+        let uj = (total_mw * (self.step_duration_us as u128)) / 1_000;
+        if uj > (u64::MAX as u128) {
+            u64::MAX
+        } else {
+            uj as u64
+        }
+    }
+}
+
+/// Configuration for [`EpistemicThermodynamicBudgeter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThermodynamicBudgetConfig {
+    /// Hard per-turn energy ceiling in microjoules (`0` disables per-turn cap).
+    pub max_turn_energy_uj: u64,
+    /// Hard session-wide energy ceiling in microjoules (`0` disables session cap).
+    pub max_session_energy_uj: u64,
+    /// Minimum Q16 VoC score per Joule (`voc_score_q16 * 1_000_000 / step_energy_uj`)
+    /// required to continue thinking once the prior-floor window closes.
+    pub min_voc_per_joule_q16: u32,
+    /// Consecutive steps below `min_voc_per_joule_q16` before halting cleanly.
+    pub low_efficiency_halt_streak: u32,
+}
+
+impl Default for ThermodynamicBudgetConfig {
+    /// Returns default `EpistemicThermodynamic` budget thresholds (`120 J`/turn ceiling).
+    /// Complexity: `O(1)` time & aux space.
+    fn default() -> Self {
+        Self {
+            max_turn_energy_uj: 120_000_000,
+            max_session_energy_uj: 0,
+            min_voc_per_joule_q16: 4_096,
+            low_efficiency_halt_streak: 3,
+        }
+    }
+}
+
+/// Joint VoC + thermodynamic halting verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThermodynamicAction {
+    ContinueThink,
+    HaltConverged,
+    HaltRepetitiveCycle,
+    HaltBudgetExhausted,
+    HaltEnergyCapExceeded,
+    HaltDiminishingVocPerJoule,
+}
+
+impl ThermodynamicAction {
+    /// Returns canonical snake_case telemetry label (`O(1)`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ContinueThink => "continue_think",
+            Self::HaltConverged => "halt_converged",
+            Self::HaltRepetitiveCycle => "halt_repetitive_cycle",
+            Self::HaltBudgetExhausted => "halt_budget_exhausted",
+            Self::HaltEnergyCapExceeded => "halt_energy_cap_exceeded",
+            Self::HaltDiminishingVocPerJoule => "halt_diminishing_voc_per_joule",
+        }
+    }
+
+    /// Returns `true` when this action requests halting thinking (`O(1)`).
+    #[must_use]
+    pub const fn is_halt(self) -> bool {
+        !matches!(self, Self::ContinueThink)
+    }
+}
+
+/// Per-step decision produced by [`EpistemicThermodynamicBudgeter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThermodynamicDecision {
+    pub action: ThermodynamicAction,
+    pub voc_score_q16: u16,
+    pub voc_per_joule_q16: u32,
+    pub turn_energy_uj: u64,
+    pub prior_floor_active: bool,
+}
+
+/// Zero-allocation `EpistemicThermodynamic` budgeter tracking `Joules / warranted answer`
+/// and enforcing marginal VoC-per-Joule halting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpistemicThermodynamicBudgeter {
+    config: ThermodynamicBudgetConfig,
+    total_energy_uj: u64,
+    turn_energy_uj: u64,
+    tokens_generated: u64,
+    warranted_answers: u64,
+    unwarranted_answers: u64,
+    low_efficiency_streak: u32,
+}
+
+impl EpistemicThermodynamicBudgeter {
+    /// Creates a new budgeter (`O(1)` time & aux space, `0` allocs).
+    #[must_use]
+    pub const fn new(config: ThermodynamicBudgetConfig) -> Self {
+        Self {
+            config,
+            total_energy_uj: 0,
+            turn_energy_uj: 0,
+            tokens_generated: 0,
+            warranted_answers: 0,
+            unwarranted_answers: 0,
+            low_efficiency_streak: 0,
+        }
+    }
+
+    /// Computes exact fixed-point Q16 VoC score per Joule (`voc_score_q16 * 1_000_000 / energy_uj`)
+    /// clamped to `u32::MAX` (`O(1)` time & aux space).
+    #[must_use]
+    pub const fn voc_per_joule_q16(voc_score_q16: u16, step_energy_uj: u64) -> u32 {
+        if step_energy_uj == 0 {
+            return if voc_score_q16 == 0 { 0 } else { u32::MAX };
+        }
+        let ratio = ((voc_score_q16 as u128) * 1_000_000) / (step_energy_uj as u128);
+        if ratio > (u32::MAX as u128) {
+            u32::MAX
+        } else {
+            ratio as u32
+        }
+    }
+
+    /// Combines a [`VocHaltDecision`] with measured step energy in microjoules (`O(1)`, `0` allocs).
+    pub fn observe_step(
+        &mut self,
+        voc_decision: VocHaltDecision,
+        step_energy_uj: u64,
+    ) -> ThermodynamicDecision {
+        self.total_energy_uj = self.total_energy_uj.saturating_add(step_energy_uj);
+        self.turn_energy_uj = self.turn_energy_uj.saturating_add(step_energy_uj);
+        self.tokens_generated = self.tokens_generated.saturating_add(1);
+        let vpj = Self::voc_per_joule_q16(voc_decision.voc_score_q16, step_energy_uj);
+
+        let voc_action = match voc_decision.action {
+            VocAction::HaltRepetitiveCycle => Some(ThermodynamicAction::HaltRepetitiveCycle),
+            VocAction::HaltConverged => Some(ThermodynamicAction::HaltConverged),
+            VocAction::HaltBudgetExhausted => Some(ThermodynamicAction::HaltBudgetExhausted),
+            VocAction::ContinueThink => None,
+        };
+        if let Some(action) = voc_action {
+            return ThermodynamicDecision {
+                action,
+                voc_score_q16: voc_decision.voc_score_q16,
+                voc_per_joule_q16: vpj,
+                turn_energy_uj: self.turn_energy_uj,
+                prior_floor_active: false,
+            };
+        }
+
+        let turn_exceeded = self.config.max_turn_energy_uj > 0
+            && self.turn_energy_uj >= self.config.max_turn_energy_uj;
+        let session_exceeded = self.config.max_session_energy_uj > 0
+            && self.total_energy_uj >= self.config.max_session_energy_uj;
+        if turn_exceeded || session_exceeded {
+            return ThermodynamicDecision {
+                action: ThermodynamicAction::HaltEnergyCapExceeded,
+                voc_score_q16: voc_decision.voc_score_q16,
+                voc_per_joule_q16: vpj,
+                turn_energy_uj: self.turn_energy_uj,
+                prior_floor_active: false,
+            };
+        }
+
+        if !voc_decision.prior_floor_active
+            && step_energy_uj > 0
+            && vpj < self.config.min_voc_per_joule_q16
+        {
+            self.low_efficiency_streak = self.low_efficiency_streak.saturating_add(1);
+        } else {
+            self.low_efficiency_streak = 0;
+        }
+
+        if !voc_decision.prior_floor_active
+            && self.config.low_efficiency_halt_streak > 0
+            && self.low_efficiency_streak >= self.config.low_efficiency_halt_streak
+        {
+            return ThermodynamicDecision {
+                action: ThermodynamicAction::HaltDiminishingVocPerJoule,
+                voc_score_q16: voc_decision.voc_score_q16,
+                voc_per_joule_q16: vpj,
+                turn_energy_uj: self.turn_energy_uj,
+                prior_floor_active: false,
+            };
+        }
+
+        ThermodynamicDecision {
+            action: ThermodynamicAction::ContinueThink,
+            voc_score_q16: voc_decision.voc_score_q16,
+            voc_per_joule_q16: vpj,
+            turn_energy_uj: self.turn_energy_uj,
+            prior_floor_active: voc_decision.prior_floor_active,
+        }
+    }
+
+    /// Records the verifier outcome of a completed turn and resets per-turn counters (`O(1)`).
+    pub fn record_answer_verdict(&mut self, warranted: bool) {
+        if warranted {
+            self.warranted_answers = self.warranted_answers.saturating_add(1);
+        } else {
+            self.unwarranted_answers = self.unwarranted_answers.saturating_add(1);
+        }
+        self.turn_energy_uj = 0;
+        self.low_efficiency_streak = 0;
+    }
+
+    /// Returns cumulative microjoules per verifier-warranted answer, or `None` if zero warranted (`O(1)`).
+    #[must_use]
+    pub const fn joules_per_warranted_answer_uj(&self) -> Option<u64> {
+        self.total_energy_uj.checked_div(self.warranted_answers)
+    }
+
+    /// Returns cumulative microjoules per generated token, or `None` if zero tokens (`O(1)`).
+    #[must_use]
+    pub const fn joules_per_token_uj(&self) -> Option<u64> {
+        self.total_energy_uj.checked_div(self.tokens_generated)
+    }
+
+    /// Returns cumulative energy consumed across all turns in microjoules (`O(1)`).
+    #[must_use]
+    pub const fn total_energy_uj(&self) -> u64 {
+        self.total_energy_uj
+    }
+
+    /// Returns energy consumed in the current turn in microjoules (`O(1)`).
+    #[must_use]
+    pub const fn turn_energy_uj(&self) -> u64 {
+        self.turn_energy_uj
+    }
+
+    /// Returns verifier-warranted answer count (`O(1)`).
+    #[must_use]
+    pub const fn warranted_answers(&self) -> u64 {
+        self.warranted_answers
+    }
+
+    /// Returns unwarranted/failed answer count (`O(1)`).
+    #[must_use]
+    pub const fn unwarranted_answers(&self) -> u64 {
+        self.unwarranted_answers
+    }
+
+    /// Returns total tokens observed across all steps (`O(1)`).
+    #[must_use]
+    pub const fn tokens_generated(&self) -> u64 {
+        self.tokens_generated
+    }
+}
+
+/// Combined zero-allocation VoC + `EpistemicThermodynamic` step monitor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VocThermodynamicMonitor {
+    voc: VocThinkMonitor,
+    budgeter: EpistemicThermodynamicBudgeter,
+}
+
+impl VocThermodynamicMonitor {
+    /// Creates a new combined monitor (`O(1)` time & aux space).
+    #[must_use]
+    pub const fn new(
+        voc_config: VocHaltConfig,
+        thermo_config: ThermodynamicBudgetConfig,
+    ) -> Self {
+        Self {
+            voc: VocThinkMonitor::new(voc_config),
+            budgeter: EpistemicThermodynamicBudgeter::new(thermo_config),
+        }
+    }
+
+    /// Evaluates one epistemic step frame paired with its silicon energy sample (`O(1)`, `0` allocs).
+    pub fn step_with_energy(
+        &mut self,
+        frame: &EpistemicStepFrame,
+        sample: StepEnergySample,
+    ) -> ThermodynamicDecision {
+        let voc_dec = self.voc.step(frame);
+        self.budgeter.observe_step(voc_dec, sample.energy_uj())
+    }
+
+    /// Records the turn's verifier warrant verdict and resets per-turn state (`O(1)`).
+    pub fn finish_turn(&mut self, warranted: bool) {
+        self.voc.reset();
+        self.budgeter.record_answer_verdict(warranted);
+    }
+
+    /// Borrows the underlying [`EpistemicThermodynamicBudgeter`] (`O(1)`).
+    #[must_use]
+    pub const fn budgeter(&self) -> &EpistemicThermodynamicBudgeter {
+        &self.budgeter
+    }
+
+    /// Borrows the underlying [`VocThinkMonitor`] (`O(1)`).
+    #[must_use]
+    pub const fn voc(&self) -> &VocThinkMonitor {
+        &self.voc
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,6 +630,18 @@ mod tests {
     }
 
     #[test]
+    fn calibrated_vsa_threshold_catches_noisy_loops_and_tightens_for_small_dim() {
+        let d8192 = VocHaltConfig::calibrated_vsa(8_192, 16 * 256);
+        assert_eq!(
+            d8192.cycle_hamming_halt_q16,
+            CALIBRATED_VSA_CYCLE_HAMMING_HALT_Q16
+        );
+        let d256 = VocHaltConfig::calibrated_vsa(256, 12 * 256);
+        assert!(d256.cycle_hamming_halt_q16 < d8192.cycle_hamming_halt_q16);
+        assert!(d256.cycle_hamming_halt_q16 >= 1_024);
+    }
+
+    #[test]
     fn prior_floor_and_convergence_halt() {
         let mut monitor = VocThinkMonitor::new(VocHaltConfig::default());
         let low = sample_frame(100_000, 10_000, 32_768);
@@ -241,5 +654,56 @@ mod tests {
         let d5 = monitor.step(&low);
         assert_eq!(d5.action, VocAction::HaltConverged);
         assert!(!d5.prior_floor_active);
+    }
+
+    #[test]
+    fn epistemic_thermodynamic_budgeter_tracks_joules_per_warrant_and_halts_on_cap_or_low_voc() {
+        let mut mon = VocThermodynamicMonitor::new(
+            VocHaltConfig {
+                prior_floor_min_steps: 2,
+                ..VocHaltConfig::default()
+            },
+            ThermodynamicBudgetConfig {
+                max_turn_energy_uj: 50_000_000, // 50 J
+                max_session_energy_uj: 0,
+                min_voc_per_joule_q16: 8_192,
+                low_efficiency_halt_streak: 2,
+            },
+        );
+        // 50W (50_000 mW) * 100_000 us (0.1 s) = 5_000_000 uJ (5 J) per step.
+        let sample = StepEnergySample {
+            gpu_power_mw: 35_000,
+            cpu_power_mw: 15_000,
+            step_duration_us: 100_000,
+        };
+        assert_eq!(sample.energy_uj(), 5_000_000);
+        // Medium entropy (~10_000 raw VoC) -> 10_000 / 5 J = 2_000 VoC/J < 8_192!
+        let mid_frame = sample_frame(500_000, 100_000, 32_768);
+        // Steps 1..=2 inside prior floor continue.
+        assert_eq!(
+            mon.step_with_energy(&mid_frame, sample).action,
+            ThermodynamicAction::ContinueThink
+        );
+        assert_eq!(
+            mon.step_with_energy(&mid_frame, sample).action,
+            ThermodynamicAction::ContinueThink
+        );
+        // Step 3: first low-efficiency step after prior floor.
+        assert_eq!(
+            mon.step_with_energy(&mid_frame, sample).action,
+            ThermodynamicAction::ContinueThink
+        );
+        // Step 4: second consecutive low-efficiency step -> HaltDiminishingVocPerJoule!
+        let d4 = mon.step_with_energy(&mid_frame, sample);
+        assert_eq!(d4.action, ThermodynamicAction::HaltDiminishingVocPerJoule);
+        assert_eq!(d4.turn_energy_uj, 20_000_000);
+        assert_eq!(mon.budgeter().joules_per_warranted_answer_uj(), None);
+
+        mon.finish_turn(true);
+        assert_eq!(
+            mon.budgeter().joules_per_warranted_answer_uj(),
+            Some(20_000_000)
+        );
+        assert_eq!(mon.budgeter().joules_per_token_uj(), Some(5_000_000));
     }
 }

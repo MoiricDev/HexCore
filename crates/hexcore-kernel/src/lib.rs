@@ -17,6 +17,7 @@ pub mod epistemic;
 pub mod json;
 pub mod lease;
 pub mod ledger;
+pub mod prefix_slot;
 pub mod step;
 pub mod telemetry;
 pub mod voc;
