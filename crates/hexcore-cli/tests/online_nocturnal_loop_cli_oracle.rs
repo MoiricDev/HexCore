@@ -678,3 +678,226 @@ fn carbon_high_hardening_rejects_null_neg_zero_underflow_flags_smuggling_and_ver
             && c.field("cli_command").and_then(Json::as_str) == Some("hexcore cows online-loop")
     }));
 }
+
+#[test]
+fn carbon_high_audit_regression_oracles_for_parse_tools_resolve_cows_dialects_and_cli_flags() {
+    let (_, sha_hex) = sample_capsule_hex();
+
+    // Defect 1a: `dialect parse-tools` rejects unknown root keys & `strip_unwarranted_optional` smuggling -> exit 2
+    for (label, payload) in [
+        (
+            "standalone unknown root key",
+            r#"{"name":"read_file","arguments":{"path":"a"},"smuggled":1}"#,
+        ),
+        (
+            "invalid strip_unwarranted_optional without raw",
+            r#"{"name":"read_file","arguments":{"path":"a"},"strip_unwarranted_optional":"evil"}"#,
+        ),
+    ] {
+        let out = run_cli(
+            &["dialect", "parse-tools", "--input", "-"],
+            Some(payload.as_bytes()),
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "dialect parse-tools must exit 2 on `{label}`, got {:?}",
+            out.status.code()
+        );
+    }
+
+    // Defect 1b: `cows gate` rejects embedded `tool_call_raw` with unknown root keys, duplicate keys, or -0.0 -> exit 3 (0 B stderr)
+    for (label, payload) in [
+        (
+            "cows gate tool_call_raw unknown root key",
+            r#"{"grounded_facts":["a"],"nodes":[{"node_id":1,"candidate_text":"ok","tool_call_raw":"{\"name\":\"read_file\",\"arguments\":{\"path\":\"a\"},\"smuggled\":1}"}]}"#,
+        ),
+        (
+            "cows gate tool_call_raw duplicate key",
+            r#"{"grounded_facts":["b"],"nodes":[{"node_id":1,"candidate_text":"ok","tool_call_raw":"{\"name\":\"read_file\",\"arguments\":{\"path\":\"a\",\"path\":\"b\"}}"}]}"#,
+        ),
+        (
+            "cows gate tool_call_raw -0.0 float",
+            r#"{"grounded_facts":["-0"],"nodes":[{"node_id":1,"candidate_text":"ok","tool_call_raw":"{\"name\":\"read_file\",\"arguments\":{\"x\":-0.0}}"}]}"#,
+        ),
+        (
+            "cows gate tool_call_raw -1e-60 underflow",
+            r#"{"grounded_facts":["-0"],"nodes":[{"node_id":1,"candidate_text":"ok","tool_call_raw":"{\"name\":\"read_file\",\"arguments\":{\"x\":-1e-60}}"}]}"#,
+        ),
+    ] {
+        let out = run_cli(&["cows", "gate", "--input", "-"], Some(payload.as_bytes()));
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "cows gate must reject `{label}` with exit 3, got {:?}, stdout={}, stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "exit-3 rejection `{label}` must emit 0 B stderr"
+        );
+    }
+
+    // Defect 2: `dialect resolve` rejects stdin JSON combined with CLI `--provider` -> exit 2
+    let resolve_smuggle = run_cli(
+        &["dialect", "resolve", "--provider", "openai"],
+        Some(br#"{"model":"gpt-4o","provider":"fireworks"}"#),
+    );
+    assert_eq!(
+        resolve_smuggle.status.code(),
+        Some(2),
+        "dialect resolve must reject stdin JSON + CLI --provider override smuggling"
+    );
+
+    // Defect 3a: `cows harvest` validates top-level, branch, and evaluation `"dialect"` -> exit 2
+    for (label, payload) in [
+        (
+            "invalid top-level dialect in cows harvest",
+            r#"{"dialect":"not_a_real_dialect","rejected_zero_copy":[{"node_id":1,"failure_reasons":["ungrounded"]}]}"#,
+        ),
+        (
+            "invalid branch dialect in cows harvest",
+            r#"{"rejected_zero_copy":[{"node_id":1,"dialect":"not_a_real_dialect","failure_reasons":["ungrounded"]}]}"#,
+        ),
+        (
+            "invalid evaluation dialect in cows harvest",
+            r#"{"evaluations":[{"node_id":0,"depth":1,"dialect":"not_a_real_dialect","status":"committed"}],"rejected_zero_copy":[]}"#,
+        ),
+    ] {
+        let out = run_cli(
+            &["cows", "harvest", "--input", "-"],
+            Some(payload.as_bytes()),
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "cows harvest must exit 2 on `{label}`, got {:?}",
+            out.status.code()
+        );
+    }
+
+    // Defect 3b: explicit CLI `--dialect` cannot be overridden by conflicting nested dialect in `cows gate` or `cows online-loop` -> exit 2
+    let gate_nested_override = r#"{"grounded_facts":["src/lib.rs"],"nodes":[{"node_id":0,"dialect":"lfm","candidate_text":"src/lib.rs"}]}"#;
+    let out_gate_nested = run_cli(
+        &["cows", "gate", "--dialect", "json", "--input", "-"],
+        Some(gate_nested_override.as_bytes()),
+    );
+    assert_eq!(
+        out_gate_nested.status.code(),
+        Some(2),
+        "cows gate must reject nested node.dialect overriding CLI --dialect"
+    );
+
+    let loop_turn1_override = format!(
+        r#"{{"turn1":{{"dialect":"lfm","grounded_facts":["src/lib.rs"],"nodes":[{{"node_id":0,"candidate_text":"src/lib.rs"}}]}},"capsule_transition":{{"prev_epoch":1,"new_epoch":2,"capsule_sha256":"{sha_hex}","code_bytes":1024,"uop_count":512}},"turn2":{{"grounded_facts":["src/lib.rs"],"nodes":[{{"node_id":0,"candidate_text":"src/lib.rs"}}]}}}}"#
+    );
+    let out_loop_t1 = run_cli(
+        &["cows", "online-loop", "--dialect", "json", "--input", "-"],
+        Some(loop_turn1_override.as_bytes()),
+    );
+    assert_eq!(
+        out_loop_t1.status.code(),
+        Some(2),
+        "cows online-loop must reject turn1.dialect overriding CLI --dialect"
+    );
+
+    let loop_node_override = format!(
+        r#"{{"turn1":{{"grounded_facts":["src/lib.rs"],"nodes":[{{"node_id":0,"dialect":"qwen4","candidate_text":"src/lib.rs"}}]}},"capsule_transition":{{"prev_epoch":1,"new_epoch":2,"capsule_sha256":"{sha_hex}","code_bytes":1024,"uop_count":512}},"turn2":{{"grounded_facts":["src/lib.rs"],"nodes":[{{"node_id":0,"candidate_text":"src/lib.rs"}}]}}}}"#
+    );
+    let out_loop_node = run_cli(
+        &["cows", "online-loop", "--dialect", "json", "--input", "-"],
+        Some(loop_node_override.as_bytes()),
+    );
+    assert_eq!(
+        out_loop_node.status.code(),
+        Some(2),
+        "cows online-loop must reject nested nodes[].dialect overriding CLI --dialect"
+    );
+
+    // Defect 4: Non-composable `cli.rs` parsers reject duplicate flags, `--flag` value swallowing,
+    //           and non-canonical integers (`+5`, `005`) -> exit 2
+    for bad_args in [
+        vec![
+            "context",
+            "status",
+            "--dir",
+            "/data/tmp",
+            "--dir",
+            "/data/tmp",
+        ],
+        vec!["context", "status", "--dir", "--"],
+        vec!["context", "init", "--initiative", "a", "--initiative", "b"],
+        vec![
+            "run",
+            "--llm-fake",
+            "--no-fabric",
+            "--no-hierarchy",
+            "--max-turns",
+            "1",
+            "--max-turns",
+            "2",
+            "hello",
+        ],
+        vec![
+            "run",
+            "--llm-fake",
+            "--no-fabric",
+            "--no-hierarchy",
+            "--max-turns",
+            "1",
+            "--system",
+            "--no-reasoning",
+            "hello",
+        ],
+        vec!["run", "--llm-fake", "--max-turns", "+5", "hello"],
+        vec!["run", "--llm-fake", "--max-turns", "005", "hello"],
+        vec!["run", "--llm-fake", "--max-retries", "+1", "hello"],
+        vec!["run", "--llm-fake", "--max-tokens", "008", "hello"],
+        vec!["run", "--llm-fake", "--llm-fake", "hello"],
+        vec![
+            "run",
+            "--llm-fake",
+            "--show-reasoning",
+            "--no-reasoning",
+            "hello",
+        ],
+        vec!["run", "--llm-fake", "--budget-usd", "+1.0", "hello"],
+        vec!["run", "--llm-fake", "--budget-usd", "01.0", "hello"],
+        vec!["config", "set", "--max-tokens", "+10"],
+        vec!["config", "set", "--max-tokens", "010"],
+        vec!["config", "set", "--model", "a", "--model", "b"],
+        vec!["config", "set", "--model", "--base-url"],
+        vec!["models", "--filter", "a", "--filter", "b"],
+        vec!["models", "--provider", "--filter"],
+        vec!["attach", "--socket", "a", "--socket", "b"],
+        vec!["attach", "--socket", "--"],
+        vec!["pair", "--url", "http://a", "--url", "http://b"],
+        vec!["desktop", "--install", "--install"],
+        vec!["desktop", "--url", "--install"],
+        vec!["daemon", "--bind", "127.0.0.1:1", "--bind", "127.0.0.1:2"],
+        vec!["daemon", "--socket", "--bind"],
+        vec!["wave8-eval", "--exp", "s1", "--max-cases", "+5"],
+        vec!["wave8-eval", "--exp", "s1", "--max-cases", "005"],
+        vec!["wave8-eval", "--exp", "s1", "--exp", "s2"],
+        vec!["ci", "--llm-fake", "--llm-fake", "task.json"],
+        vec!["--internal-sandbox-reexec", "--pipe-fd", "+5"],
+        vec!["--internal-sandbox-reexec", "--pipe-fd", "05"],
+        vec![
+            "--internal-sandbox-reexec",
+            "--pipe-fd",
+            "5",
+            "--pipe-fd",
+            "6",
+        ],
+    ] {
+        let out = run_cli(&bad_args, None);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for non-composable CLI args {bad_args:?}, got {:?}",
+            out.status.code()
+        );
+    }
+}

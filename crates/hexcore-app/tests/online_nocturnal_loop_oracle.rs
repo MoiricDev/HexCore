@@ -439,3 +439,31 @@ fn capabilities_registry_advertises_all_15_including_online_nocturnal_self_sharp
             && c.cli_command == "hexcore cows online-loop"
     }));
 }
+
+#[test]
+fn structured_json_tool_call_parser_rejects_unknown_root_keys_duplicates_null_and_neg_zero() {
+    use hexcore_app::ToolCallParser as _;
+
+    let parser = JsonObjectToolCallParser;
+    for hostile in [
+        r#"{"name":"read_file","arguments":{"path":"a"},"smuggled":1}"#,
+        r#"{"name":"read_file","arguments":{"path":"a"},"strip_unwarranted_optional":"evil"}"#,
+        r#"{"name":"read_file","arguments":{"path":"a","path":"b"}}"#,
+        r#"{"name":"read_file","arguments":{"path":"a","\u0070ath":"b"}}"#,
+        r#"{"name":"read_file","arguments":{"x":null}}"#,
+        r#"{"name":"read_file","arguments":{"x":-0}}"#,
+        r#"{"name":"read_file","arguments":{"x":-0.0}}"#,
+        r#"{"name":"read_file","arguments":{"x":-1e-60}}"#,
+    ] {
+        assert!(
+            parser.parse_tool_calls(hostile).is_err(),
+            "JsonObjectToolCallParser must reject hostile payload: {hostile}"
+        );
+    }
+
+    let ok = parser
+        .parse_tool_calls(r#"{"name":"read_file","arguments":{"path":"src/lib.rs"}}"#)
+        .expect("valid structured tool call");
+    assert_eq!(ok.len(), 1);
+    assert_eq!(ok[0].tool_name, "read_file");
+}
