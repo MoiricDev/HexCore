@@ -460,28 +460,35 @@ fn run_dialect_parse_tools(args: &[String], dialects: &DialectRegistry) -> Resul
     let mut grounded_facts: Option<BTreeSet<String>> = None;
     let mut strip_opt = true;
 
-    // Support optional JSON envelope `{"raw":"...","dialect":"...","grammar":{...},"grounded_facts":[...]}`.
-    if input_text.trim_start().starts_with('{')
-        && let Ok(doc) = hexcore_app::parse_json_document(&input_text)
-        && let Some(obj) = doc.as_object()
-        && let Some(raw_val) = obj.get("raw")
-    {
-        raw_source = raw_val
-            .as_str()
-            .ok_or_else(|| PipeError::Usage(String::from("field `raw` must be a string")))?
-            .to_owned();
-        if dialect_name.is_none() {
-            dialect_name = opt_str(obj, "dialect")?.map(str::to_owned);
+    // Any input starting with `{` is parsed strictly as RFC 8259 JSON so malformed,
+    // truncated, or trailing-garbage envelopes always exit 2 instead of failing open
+    // past `grammar` and `grounded_facts` checks.
+    if input_text.trim_start().starts_with('{') {
+        let obj = parse_json_object(&input_text)?;
+        let is_json_dialect = matches!(
+            dialect_name.as_deref().map(str::trim),
+            None | Some("json" | "generic")
+        );
+        let requires_envelope_raw = obj.contains_key("raw")
+            || obj.contains_key("grammar")
+            || obj.contains_key("grounded_facts")
+            || obj.contains_key("dialect")
+            || !is_json_dialect;
+        if requires_envelope_raw {
+            raw_source = req_str(&obj, "raw")?.to_owned();
+            if dialect_name.is_none() {
+                dialect_name = opt_str(&obj, "dialect")?.map(str::to_owned);
+            }
+            if let Some(g_val) = obj.get("grammar")
+                && !matches!(g_val, Json::Null)
+            {
+                grammar = Some(parse_tool_grammar_json(g_val)?);
+            }
+            if obj.contains_key("grounded_facts") {
+                grounded_facts = Some(opt_str_list(&obj, "grounded_facts")?.into_iter().collect());
+            }
+            strip_opt = opt_bool(&obj, "strip_unwarranted_optional")?.unwrap_or(true);
         }
-        if let Some(g_val) = obj.get("grammar")
-            && !matches!(g_val, Json::Null)
-        {
-            grammar = Some(parse_tool_grammar_json(g_val)?);
-        }
-        if obj.contains_key("grounded_facts") {
-            grounded_facts = Some(opt_str_list(obj, "grounded_facts")?.into_iter().collect());
-        }
-        strip_opt = opt_bool(obj, "strip_unwarranted_optional")?.unwrap_or(true);
     }
 
     let (resolved_dialect, parser) = resolve_parser(dialect_name.as_deref(), dialects)?;
