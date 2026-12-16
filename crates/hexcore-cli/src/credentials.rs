@@ -194,12 +194,12 @@ mod tty_echo {
 
     pub(super) fn disable_echo() -> Result<EchoGuard, String> {
         let fd = io::stdin().as_raw_fd();
-        let mut orig = MaybeUninit::<Termios>::uninit();
-        // SAFETY: `fd` is stdin's raw descriptor and `orig` is valid writable storage.
+        let mut orig = MaybeUninit::<Termios>::zeroed();
+        // SAFETY: `fd` is stdin's raw descriptor and `orig` is zero-initialized writable storage.
         if unsafe { tcgetattr(fd, orig.as_mut_ptr()) } != 0 {
             return Err(format!("tcgetattr failed: {}", io::Error::last_os_error()));
         }
-        // SAFETY: `tcgetattr` succeeded, initializing `orig`.
+        // SAFETY: `orig` was zero-initialized and populated by `tcgetattr`.
         let orig = unsafe { orig.assume_init() };
         let mut no_echo = orig;
         no_echo.c_lflag &= !ECHO;

@@ -139,6 +139,8 @@ pub fn run_exp_s3(cfg: &Wave8EvalConfig) -> Result<String, String> {
         let j_per_warrant_uj = thermo_budgeter
             .joules_per_warranted_answer_uj()
             .unwrap_or(0);
+        let j_per_tok = (j_per_tok_uj as f64) / 1_000_000.0;
+        let j_per_warrant = (j_per_warrant_uj as f64) / 1_000_000.0;
 
         if let Some(sink) = &spindle {
             let warrant_status = if case.is_abstention {
@@ -164,7 +166,7 @@ pub fn run_exp_s3(cfg: &Wave8EvalConfig) -> Result<String, String> {
                     spindle_emitted += 1;
                 }
             } else {
-                let r = sink.record_sovereign_json_log(
+                let r = sink.record_sovereign_json_log_with_f64(
                     &[
                         ("level", "info"),
                         ("message", "hexcore.wave8.exp_s3"),
@@ -181,6 +183,10 @@ pub fn run_exp_s3(cfg: &Wave8EvalConfig) -> Result<String, String> {
                         ("execution.duration_ms", turn_elapsed_ms),
                         ("energy.joules_per_token_uj", j_per_tok_uj),
                         ("energy.joules_per_warrant_uj", j_per_warrant_uj),
+                    ],
+                    &[
+                        ("energy.joules_per_token", j_per_tok),
+                        ("energy.joules_per_warrant", j_per_warrant),
                     ],
                 );
                 if r.accepted {
@@ -201,11 +207,13 @@ pub fn run_exp_s3(cfg: &Wave8EvalConfig) -> Result<String, String> {
     let joules_per_warrant_uj = thermo_budgeter
         .joules_per_warranted_answer_uj()
         .unwrap_or(0);
-    let mut json = String::with_capacity(768);
+    let joules_per_token = (joules_per_token_uj as f64) / 1_000_000.0;
+    let joules_per_warrant = (joules_per_warrant_uj as f64) / 1_000_000.0;
+    let mut json = String::with_capacity(896);
     json.push_str(r#"{"experiment":"exp_s3","model_id":"#);
     push_json_escaped(&mut json, &cfg.model_id);
     json.push_str(&format!(
-        r#","total_cases":{total_cases},"cap128_think_closed":{cap_think_closed},"cap128_nonempty_visible":{cap_nonempty_visible},"voc_think_closed":{voc_think_closed},"voc_nonempty_visible":{voc_nonempty_visible},"voc_monitor_triggers":{voc_monitor_triggers},"cycle_halts":{cycle_halts},"converged_halts":{converged_halts},"cap128_total_frames":{cap_steps_total},"voc_total_frames":{voc_steps_total},"energy_total_uj":{total_energy_uj},"energy_joules_per_token_uj":{joules_per_token_uj},"energy_joules_per_warrant_uj":{joules_per_warrant_uj},"spindle_emitted":{spindle_emitted},"spindle_flushed":{spindle_flushed}}}"#
+        r#","total_cases":{total_cases},"cap128_think_closed":{cap_think_closed},"cap128_nonempty_visible":{cap_nonempty_visible},"voc_think_closed":{voc_think_closed},"voc_nonempty_visible":{voc_nonempty_visible},"voc_monitor_triggers":{voc_monitor_triggers},"cycle_halts":{cycle_halts},"converged_halts":{converged_halts},"cap128_total_frames":{cap_steps_total},"voc_total_frames":{voc_steps_total},"energy_total_uj":{total_energy_uj},"energy_joules_per_token":{joules_per_token:.6},"energy_joules_per_warrant":{joules_per_warrant:.6},"energy_joules_per_token_uj":{joules_per_token_uj},"energy_joules_per_warrant_uj":{joules_per_warrant_uj},"spindle_emitted":{spindle_emitted},"spindle_flushed":{spindle_flushed}}}"#
     ));
 
     let receipt_path = cfg.out_dir.join("exp-s3-receipt.json");
@@ -228,7 +236,9 @@ fn emit_sovereign_frame(
     joules_per_warrant_uj: u64,
 ) -> hexcore_ports::telemetry::CustodyReceipt {
     let d8_hex = format!("{:016x}", frame.d8_step_hash);
-    sink.record_sovereign_json_log(
+    let joules_per_token = (joules_per_token_uj as f64) / 1_000_000.0;
+    let joules_per_warrant = (joules_per_warrant_uj as f64) / 1_000_000.0;
+    sink.record_sovereign_json_log_with_f64(
         &[
             ("level", "info"),
             ("message", "hexcore.wave8.exp_s3"),
@@ -258,6 +268,10 @@ fn emit_sovereign_frame(
             ("execution.duration_ms", duration_ms),
             ("energy.joules_per_token_uj", joules_per_token_uj),
             ("energy.joules_per_warrant_uj", joules_per_warrant_uj),
+        ],
+        &[
+            ("energy.joules_per_token", joules_per_token),
+            ("energy.joules_per_warrant", joules_per_warrant),
         ],
     )
 }
