@@ -80,6 +80,7 @@ fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let result = match args.next().as_deref() {
         Some("arch") => run_arch_cmd(),
+        Some("capabilities") => run_capabilities_cmd(&mut args),
         Some("ci") => run_ci(),
         Some("verify") => run_verify(),
         Some("preflight-tag") => run_preflight_tag_cmd(&mut args),
@@ -91,7 +92,7 @@ fn main() -> ExitCode {
         Some("build-web") => run_build_web(),
         other => {
             eprintln!(
-                "xtask: unknown command {other:?}. Available commands: arch, ci, verify, build-web, prove, profile, bench, eval, preflight-tag, package"
+                "xtask: unknown command {other:?}. Available commands: arch, capabilities, ci, verify, build-web, prove, profile, bench, eval, preflight-tag, package"
             );
             return ExitCode::FAILURE;
         }
@@ -115,6 +116,31 @@ fn run_arch_cmd() -> Result<(), String> {
         scope,
     }];
     report_results("HexCore Architecture Fitness Receipt", &results)
+}
+
+fn run_capabilities_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    match args.next().as_deref() {
+        Some("check") => {
+            if let Some(extra) = args.next() {
+                return Err(format!(
+                    "unexpected argument `{extra}` for `xtask capabilities check`"
+                ));
+            }
+            let root = repo_root()?;
+            let count = arch::verify_capabilities_1to1(&root)?;
+            let results = vec![CheckResult {
+                name: "capabilities",
+                status: Status::Passed,
+                scope: format!(
+                    "{count}/{count} active capabilities verified 1:1 against `hexcore capabilities --format json`"
+                ),
+            }];
+            report_results("HexCore Capabilities 1:1 Receipt", &results)
+        }
+        other => Err(format!(
+            "usage: cargo xtask capabilities check (got {other:?})"
+        )),
+    }
 }
 
 fn run_preflight_tag_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
