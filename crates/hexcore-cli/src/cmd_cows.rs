@@ -709,11 +709,56 @@ fn run_cows_harvest(args: &[String]) -> Result<(), PipeError> {
             .as_array()
             .ok_or_else(|| PipeError::Usage(String::from("`evaluations` must be an array")))?;
         for item in items {
-            if item.as_object().is_none() {
-                return Err(PipeError::Usage(String::from(
+            let e_obj = item.as_object().ok_or_else(|| {
+                PipeError::Usage(String::from(
                     "every element of `evaluations` must be an object",
+                ))
+            })?;
+            check_allowed_keys(
+                e_obj,
+                &[
+                    "node_id",
+                    "parent_id",
+                    "depth",
+                    "dialect",
+                    "status",
+                    "tool_name",
+                    "sanitized_args_json",
+                    "stripped_optional_slots",
+                    "ungrounded_slots",
+                    "failure_reasons",
+                ],
+                "cows harvest evaluation",
+            )?;
+            let _ = strict_req_u32(e_obj, "node_id")?;
+            let _ = strict_opt_u32(e_obj, "parent_id")?;
+            let depth = strict_req_u32(e_obj, "depth")?;
+            if !(1..=8).contains(&depth) {
+                return Err(PipeError::Usage(format!(
+                    "evaluation `depth` must be in 1..=8, got {depth}"
                 )));
             }
+            let _ = strict_req_str(e_obj, "dialect")?;
+            let eval_status = strict_req_str(e_obj, "status")?;
+            if !matches!(
+                eval_status,
+                "committed" | "pruned_zero_copy" | "rejected_zero_copy"
+            ) {
+                return Err(PipeError::Usage(format!(
+                    "invalid evaluation `status` `{eval_status}`"
+                )));
+            }
+            let _ = strict_opt_str(e_obj, "tool_name")?;
+            if let Some(args_val) = e_obj.get("sanitized_args_json")
+                && args_val.as_object().is_none()
+            {
+                return Err(PipeError::Usage(String::from(
+                    "evaluation `sanitized_args_json` must be a JSON object",
+                )));
+            }
+            let _ = strict_opt_str_list(e_obj, "stripped_optional_slots")?;
+            let _ = strict_opt_str_list(e_obj, "ungrounded_slots")?;
+            let _ = strict_opt_str_list(e_obj, "failure_reasons")?;
         }
     }
 

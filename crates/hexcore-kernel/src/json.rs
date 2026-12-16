@@ -34,16 +34,19 @@ impl Json {
         Self::parse_with_mode(input, false)
     }
 
-    /// Parses a complete UTF-8 JSON document while rejecting duplicate object keys at any depth (`O(B)`).
+    /// Parses a complete UTF-8 JSON document under strict RFC 8259 lexical rules:
+    /// rejects duplicate object keys at any depth, leading numeric zeros, missing
+    /// fractional/exponent digits, non-finite floats, raw `< 0x20` string control bytes,
+    /// and unpaired UTF-16 surrogates, while keeping `-0` distinct from non-negative `u64` (`O(B)`).
     pub fn parse_strict(input: &str) -> Result<Self, String> {
         Self::parse_with_mode(input, true)
     }
 
-    fn parse_with_mode(input: &str, reject_duplicate_keys: bool) -> Result<Self, String> {
+    fn parse_with_mode(input: &str, strict: bool) -> Result<Self, String> {
         let mut parser = Parser {
             bytes: input.as_bytes(),
             pos: 0,
-            reject_duplicate_keys,
+            strict,
         };
         let value = parser.parse_value(0)?;
         parser.skip_ws();
@@ -159,7 +162,7 @@ pub fn json_quote(raw: &str) -> String {
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
-    reject_duplicate_keys: bool,
+    strict: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -232,7 +235,7 @@ impl<'a> Parser<'a> {
                 return Err(format!("expected ':' at offset {}", self.pos));
             }
             let val = self.parse_value(depth)?;
-            if self.reject_duplicate_keys && map.contains_key(&key) {
+            if self.strict && map.contains_key(&key) {
                 return Err(format!("duplicate JSON object key `{key}`"));
             }
             map.insert(key, val);
@@ -296,6 +299,22 @@ impl<'a> Parser<'a> {
                                         out.push(ch);
                                         continue;
                                     }
+                                    if self.strict {
+                                        return Err(format!(
+                                            "unpaired UTF-16 high surrogate \\u{code:04X} followed by \\u{low:04X}"
+                                        ));
+                                    }
+                                } else if self.strict {
+                                    return Err(format!(
+                                        "unpaired UTF-16 high surrogate \\u{code:04X}"
+                                    ));
+                                }
+                                out.push(char::REPLACEMENT_CHARACTER);
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                if self.strict {
+                                    return Err(format!(
+                                        "unpaired UTF-16 low surrogate \\u{code:04X}"
+                                    ));
                                 }
                                 out.push(char::REPLACEMENT_CHARACTER);
                             } else {
@@ -307,6 +326,15 @@ impl<'a> Parser<'a> {
                         }
                         other => return Err(format!("unknown escape \\{}", other as char)),
                     }
+                }
+                byte if byte < 0x20 => {
+                    if self.strict {
+                        return Err(format!(
+                            "unescaped control byte 0x{byte:02x} in JSON string at offset {}",
+                            self.pos - 1
+                        ));
+                    }
+                    out.push(byte as char);
                 }
                 byte if byte < 0x80 => out.push(byte as char),
                 _ => {
@@ -346,11 +374,20 @@ impl<'a> Parser<'a> {
         if self.pos == digit_start {
             return Err(format!("invalid JSON number at offset {start}"));
         }
+        if self.strict && (self.pos - digit_start) > 1 && self.bytes[digit_start] == b'0' {
+            return Err(format!("leading zero in JSON number at offset {start}"));
+        }
         if self.peek() == Some(b'.') {
             is_float = true;
             self.bump();
+            let frac_start = self.pos;
             while let Some(b'0'..=b'9') = self.peek() {
                 self.bump();
+            }
+            if self.strict && self.pos == frac_start {
+                return Err(format!(
+                    "missing fractional digits in JSON number at offset {start}"
+                ));
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
@@ -359,25 +396,46 @@ impl<'a> Parser<'a> {
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.bump();
             }
+            let exp_start = self.pos;
             while let Some(b'0'..=b'9') = self.peek() {
                 self.bump();
+            }
+            if self.strict && self.pos == exp_start {
+                return Err(format!(
+                    "missing exponent digits in JSON number at offset {start}"
+                ));
             }
         }
         let s = core::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| "invalid UTF-8 in JSON number")?;
         if is_float {
-            s.parse::<f64>()
-                .map(Json::Float)
-                .map_err(|_| format!("invalid float `{s}`"))
+            let f = s
+                .parse::<f64>()
+                .map_err(|_| format!("invalid float `{s}`"))?;
+            if self.strict && !f.is_finite() {
+                return Err(format!("non-finite JSON float `{s}`"));
+            }
+            Ok(Json::Float(f))
         } else if negative {
+            if self.strict && s == "-0" {
+                return Ok(Json::Float(-0.0));
+            }
             s.parse::<i64>()
                 .map(Json::Int)
                 .map_err(|_| format!("invalid integer `{s}`"))
         } else {
-            s.parse::<u64>()
-                .map(Json::Uint)
-                .or_else(|_| s.parse::<f64>().map(Json::Float))
-                .map_err(|_| format!("invalid unsigned integer `{s}`"))
+            match s.parse::<u64>() {
+                Ok(u) => Ok(Json::Uint(u)),
+                Err(_) => {
+                    let f = s
+                        .parse::<f64>()
+                        .map_err(|_| format!("invalid unsigned integer `{s}`"))?;
+                    if self.strict && !f.is_finite() {
+                        return Err(format!("non-finite JSON number `{s}`"));
+                    }
+                    Ok(Json::Float(f))
+                }
+            }
         }
     }
 }
