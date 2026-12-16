@@ -1,7 +1,9 @@
 # Inner hexagon purity policy for HexCore (Sovereign Hexagonal Standardization Blueprint).
 #
-# Both `hexcore-kernel` and `hexcore-ports` compile strictly `#![no_std]` + `alloc`
-# with `#![forbid(unsafe_code)]`, zero build scripts, and zero external dependencies.
+# `hexcore-kernel`, `hexcore-ports`, and `hexcore-app` compile strictly `#![no_std]` + `alloc`
+# with `#![forbid(unsafe_code)]`, zero build scripts, and zero third-party external crates.
+# `hexcore-kernel` explicitly allowlists the zero-ext-dep sovereign foundation crate
+# `signet-kernel` for canonical FIPS 180-4 SHA-256, `EnergyJoules`, and `SGNTCOUN` codecs.
 
 [policy]
 no_std = true
@@ -11,10 +13,14 @@ model_agnostic = true
 
 [crates.hexcore-kernel]
 allowed_workspace_deps = []
-allowed_external_deps = []
+allowed_external_deps = ["signet-kernel"]
 
 [crates.hexcore-ports]
 allowed_workspace_deps = ["hexcore-kernel"]
+allowed_external_deps = []
+
+[crates.hexcore-app]
+allowed_workspace_deps = ["hexcore-kernel", "hexcore-ports"]
 allowed_external_deps = []
 
 [deny]

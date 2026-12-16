@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/hexcore-kernel",
     "crates/hexcore-ports",
+    "crates/hexcore-app",
     "crates/hexcore-ui",
     "adapters/verification",
     "crates/hexcore-runtime",
@@ -26,6 +27,7 @@ members = [
 default-members = [
     "crates/hexcore-kernel",
     "crates/hexcore-ports",
+    "crates/hexcore-app",
     "adapters/verification",
     "crates/hexcore-runtime",
     "crates/hexcore-cli",
@@ -53,8 +55,10 @@ unsafe_code = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.dependencies]
+signet-kernel = { git = "ssh://git@github.com/kmosoti/Signet.git", rev = "d908d33793bb2e91313e0d17b973524165ea9dbe" }
 hexcore-kernel = { path = "crates/hexcore-kernel" }
 hexcore-ports = { path = "crates/hexcore-ports" }
+hexcore-app = { path = "crates/hexcore-app" }
 hexcore-ui = { path = "crates/hexcore-ui" }
 hexcore-runtime = { path = "crates/hexcore-runtime" }
 llm-fake = { path = "adapters/llm-fake" }
