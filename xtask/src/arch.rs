@@ -351,6 +351,12 @@ fn validate_edge_rules(graph: &BTreeMap<String, MemberNode>) -> Result<(), Strin
                         ));
                     }
                 }
+                if node.name == "hexcore-surface-tui" && !node.external_normal_deps.is_empty() {
+                    return Err(format!(
+                        "sovereign zero-dep violation: hexcore-surface-tui has external normal deps {:?}",
+                        node.external_normal_deps
+                    ));
+                }
             }
             Ring::Runtime => {
                 // Rule 4 & 6: hexcore-runtime may depend inward on kernel, ports, and non-UI adapters,
@@ -370,6 +376,12 @@ fn validate_edge_rules(graph: &BTreeMap<String, MemberNode>) -> Result<(), Strin
                         ));
                     }
                 }
+                if !node.external_normal_deps.is_empty() {
+                    return Err(format!(
+                        "sovereign zero-dep violation: default hexcore-runtime has external normal deps {:?}",
+                        node.external_normal_deps
+                    ));
+                }
             }
             Ring::Cli => {
                 // Rule 4: hexcore-cli orchestrates through hexcore-runtime, ports, ui, and adapters,
@@ -383,6 +395,12 @@ fn validate_edge_rules(graph: &BTreeMap<String, MemberNode>) -> Result<(), Strin
                             dep
                         ));
                     }
+                }
+                if !node.external_normal_deps.is_empty() {
+                    return Err(format!(
+                        "sovereign zero-dep violation: default hexcore-cli has external normal deps {:?}",
+                        node.external_normal_deps
+                    ));
                 }
             }
             Ring::Xtask => {}
@@ -473,6 +491,7 @@ fn verify_unsafe_allowlist(root: &Path) -> Result<(), String> {
     const ALLOWED_PREFIXES: &[&str] = &[
         "adapters/arena/",
         "adapters/sandbox/",
+        "adapters/surface-tui/src/tty.rs",
         "crates/hexcore-cli/",
     ];
     for top in ["crates", "adapters"] {

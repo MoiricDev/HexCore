@@ -555,10 +555,7 @@ pub struct VocThermodynamicMonitor {
 impl VocThermodynamicMonitor {
     /// Creates a new combined monitor (`O(1)` time & aux space).
     #[must_use]
-    pub const fn new(
-        voc_config: VocHaltConfig,
-        thermo_config: ThermodynamicBudgetConfig,
-    ) -> Self {
+    pub const fn new(voc_config: VocHaltConfig, thermo_config: ThermodynamicBudgetConfig) -> Self {
         Self {
             voc: VocThinkMonitor::new(voc_config),
             budgeter: EpistemicThermodynamicBudgeter::new(thermo_config),
