@@ -15,6 +15,7 @@ pub mod containment;
 pub mod intervention;
 pub mod ledger_store;
 pub mod model;
+pub mod provider;
 pub mod seam;
 pub mod surface;
 pub mod telemetry;
