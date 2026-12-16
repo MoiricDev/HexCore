@@ -1046,6 +1046,7 @@ pub const fn usage_text() -> &'static str {
         "  hexcore prefix plan --input <path|-> [--output <path|->] [--format json|ndjson|text]\n",
         "  hexcore cows gate [--dialect qwen4|lfm|json] --input <path|-> [--output <path|->] [--format json|ndjson|text]\n",
         "  hexcore cows harvest --input <path|-> [--seed <u64>] [--output <path|->] [--format json|ndjson|text]\n",
+        "  hexcore cows online-loop [--dialect qwen4|lfm|json] [--seed <u64>] --input <path|-> [--output <path|->] [--format json|ndjson|text]\n",
         "  hexcore <rpc | mcp>"
     )
 }

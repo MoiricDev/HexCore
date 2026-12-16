@@ -13,9 +13,9 @@ use hexcore_app::{
 };
 
 use crate::pipe_io::{
-    OutputFormat, PipeError, decode_sha256_hex, next_arg, opt_bool, opt_str, opt_str_list, opt_u16,
-    opt_u32, opt_u64, parse_json_object, push_str_array_json, read_input_utf8, req_array, req_str,
-    req_u64, write_output_line,
+    OutputFormat, PipeError, check_allowed_keys, decode_sha256_hex, next_arg, opt_bool, opt_str,
+    opt_str_list, opt_u16, opt_u32, opt_u64, parse_json_object, push_str_array_json,
+    read_input_utf8, req_array, req_str, req_u64, set_once, write_output_line,
 };
 
 fn parse_io_flags(
@@ -29,8 +29,14 @@ fn parse_io_flags(
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--input" => input_path = Some(next_arg(args, &mut i, "--input")?.to_owned()),
-            "--output" => output_path = Some(next_arg(args, &mut i, "--output")?.to_owned()),
+            "--input" => {
+                let val = next_arg(args, &mut i, "--input")?.to_owned();
+                set_once(&mut input_path, val, "--input")?;
+            }
+            "--output" => {
+                let val = next_arg(args, &mut i, "--output")?.to_owned();
+                set_once(&mut output_path, val, "--output")?;
+            }
             "--format" => {
                 let parsed = OutputFormat::parse(next_arg(args, &mut i, "--format")?)?;
                 if parsed == OutputFormat::Binary {
@@ -38,7 +44,7 @@ fn parse_io_flags(
                         "`{cmd_name}` does not support --format binary"
                     )));
                 }
-                format = Some(parsed);
+                set_once(&mut format, parsed, "--format")?;
             }
             other => {
                 return Err(PipeError::Usage(format!(
@@ -68,6 +74,7 @@ pub(crate) fn run_warrant(args: &[String]) -> Result<(), PipeError> {
     let (input_path, output_path, fmt) = parse_io_flags(&args[1..], "warrant assess")?;
     let raw = read_input_utf8(input_path.as_deref())?;
     let obj = parse_json_object(&raw)?;
+    check_allowed_keys(&obj, &["specs", "args", "grounded_facts"], "warrant assess")?;
 
     let specs_arr = req_array(&obj, "specs")?;
     let mut specs = Vec::with_capacity(specs_arr.len());
@@ -75,9 +82,17 @@ pub(crate) fn run_warrant(args: &[String]) -> Result<(), PipeError> {
         let s_obj = item
             .as_object()
             .ok_or_else(|| PipeError::Usage(String::from("each spec must be a JSON object")))?;
+        check_allowed_keys(s_obj, &["name", "requirement", "required"], "warrant spec")?;
         let name = req_str(s_obj, "name")?.to_owned();
-        let requirement = if let Some(req_str_val) = opt_str(s_obj, "requirement")? {
-            match req_str_val.trim().to_ascii_lowercase().as_str() {
+        let req_str_opt = opt_str(s_obj, "requirement")?;
+        let req_bool_opt = opt_bool(s_obj, "required")?;
+        let requirement = match (req_str_opt, req_bool_opt) {
+            (Some(_), Some(_)) => {
+                return Err(PipeError::Usage(String::from(
+                    "spec `requirement` and `required` are mutually exclusive",
+                )));
+            }
+            (Some(req_str_val), None) => match req_str_val.trim().to_ascii_lowercase().as_str() {
                 "required" => SlotRequirement::Required,
                 "optional" => SlotRequirement::Optional,
                 other => {
@@ -85,17 +100,19 @@ pub(crate) fn run_warrant(args: &[String]) -> Result<(), PipeError> {
                         "invalid slot requirement `{other}`; expected `required` or `optional`"
                     )));
                 }
+            },
+            (None, Some(req_bool)) => {
+                if req_bool {
+                    SlotRequirement::Required
+                } else {
+                    SlotRequirement::Optional
+                }
             }
-        } else if let Some(req_bool) = opt_bool(s_obj, "required")? {
-            if req_bool {
-                SlotRequirement::Required
-            } else {
-                SlotRequirement::Optional
+            (None, None) => {
+                return Err(PipeError::Usage(String::from(
+                    "each spec must declare `requirement` (`required`|`optional`) or boolean `required`",
+                )));
             }
-        } else {
-            return Err(PipeError::Usage(String::from(
-                "each spec must declare `requirement` (`required`|`optional`) or boolean `required`",
-            )));
         };
         specs.push(OwnedToolSlotSpec { name, requirement });
     }
@@ -106,6 +123,7 @@ pub(crate) fn run_warrant(args: &[String]) -> Result<(), PipeError> {
         let a_obj = item
             .as_object()
             .ok_or_else(|| PipeError::Usage(String::from("each arg must be a JSON object")))?;
+        check_allowed_keys(a_obj, &["name", "value"], "warrant arg")?;
         bindings.push(OwnedToolArgBinding {
             name: req_str(a_obj, "name")?.to_owned(),
             value: req_str(a_obj, "value")?.to_owned(),
@@ -202,14 +220,27 @@ pub(crate) fn run_reasoning(args: &[String]) -> Result<(), PipeError> {
     let (input_path, output_path, fmt) = parse_io_flags(&args[1..], "reasoning step")?;
     let raw = read_input_utf8(input_path.as_deref())?;
     let obj = parse_json_object(&raw)?;
+    check_allowed_keys(&obj, &["config", "signals"], "reasoning step")?;
 
     let mut cfg = ReasoningBudgetConfig::default();
-    if let Some(cfg_val) = obj.get("config")
-        && !matches!(cfg_val, Json::Null)
-    {
+    if let Some(cfg_val) = obj.get("config") {
         let c_obj = cfg_val
             .as_object()
             .ok_or_else(|| PipeError::Usage(String::from("`config` must be a JSON object")))?;
+        check_allowed_keys(
+            c_obj,
+            &[
+                "initial_effort",
+                "min_effort",
+                "max_effort",
+                "verified_streak_to_step_down",
+                "rejections_to_step_up",
+                "low_think_budget",
+                "medium_think_budget",
+                "high_think_budget",
+            ],
+            "reasoning config",
+        )?;
         cfg.initial_effort = parse_effort_field(c_obj, "initial_effort", cfg.initial_effort)?;
         cfg.min_effort = parse_effort_field(c_obj, "min_effort", cfg.min_effort)?;
         cfg.max_effort = parse_effort_field(c_obj, "max_effort", cfg.max_effort)?;
@@ -237,13 +268,22 @@ pub(crate) fn run_reasoning(args: &[String]) -> Result<(), PipeError> {
             .as_object()
             .ok_or_else(|| PipeError::Usage(String::from("each signal must be a JSON object")))?;
         let sig = match req_str(s_obj, "kind")? {
-            "verifier_passed" => ReasoningTurnSignal::VerifierPassed {
-                routine: opt_bool(s_obj, "routine")?.unwrap_or(true),
-            },
-            "verifier_rejected" => ReasoningTurnSignal::VerifierRejected {
-                severe: opt_bool(s_obj, "severe")?.unwrap_or(false),
-            },
-            "abstained_missing_evidence" => ReasoningTurnSignal::AbstainedMissingEvidence,
+            "verifier_passed" => {
+                check_allowed_keys(s_obj, &["kind", "routine"], "reasoning signal")?;
+                ReasoningTurnSignal::VerifierPassed {
+                    routine: opt_bool(s_obj, "routine")?.unwrap_or(true),
+                }
+            }
+            "verifier_rejected" => {
+                check_allowed_keys(s_obj, &["kind", "severe"], "reasoning signal")?;
+                ReasoningTurnSignal::VerifierRejected {
+                    severe: opt_bool(s_obj, "severe")?.unwrap_or(false),
+                }
+            }
+            "abstained_missing_evidence" => {
+                check_allowed_keys(s_obj, &["kind"], "reasoning signal")?;
+                ReasoningTurnSignal::AbstainedMissingEvidence
+            }
             other => {
                 return Err(PipeError::Usage(format!(
                     "unknown signal kind `{other}`; expected `verifier_passed`, `verifier_rejected`, or `abstained_missing_evidence`"
@@ -307,14 +347,31 @@ pub(crate) fn run_voc(args: &[String]) -> Result<(), PipeError> {
     let (input_path, output_path, fmt) = parse_io_flags(&args[1..], "voc evaluate")?;
     let raw = read_input_utf8(input_path.as_deref())?;
     let obj = parse_json_object(&raw)?;
+    check_allowed_keys(
+        &obj,
+        &["voc_config", "thermo_config", "steps", "warranted"],
+        "voc evaluate",
+    )?;
 
     let mut voc_cfg = VocHaltConfig::default();
-    if let Some(v_val) = obj.get("voc_config")
-        && !matches!(v_val, Json::Null)
-    {
+    if let Some(v_val) = obj.get("voc_config") {
         let vc = v_val
             .as_object()
             .ok_or_else(|| PipeError::Usage(String::from("`voc_config` must be a JSON object")))?;
+        check_allowed_keys(
+            vc,
+            &[
+                "max_think_steps",
+                "cycle_hamming_halt_q16",
+                "min_cycle_streak",
+                "high_entropy_micronats",
+                "high_dispersion_ppm",
+                "prior_continue_floor_q16",
+                "prior_floor_min_steps",
+                "low_gain_halt_streak",
+            ],
+            "voc_config",
+        )?;
         if let Some(v) = opt_u32(vc, "max_think_steps")? {
             voc_cfg.max_think_steps = v;
         }
@@ -342,12 +399,20 @@ pub(crate) fn run_voc(args: &[String]) -> Result<(), PipeError> {
     }
 
     let mut thermo_cfg = ThermodynamicBudgetConfig::default();
-    if let Some(t_val) = obj.get("thermo_config")
-        && !matches!(t_val, Json::Null)
-    {
+    if let Some(t_val) = obj.get("thermo_config") {
         let tc = t_val.as_object().ok_or_else(|| {
             PipeError::Usage(String::from("`thermo_config` must be a JSON object"))
         })?;
+        check_allowed_keys(
+            tc,
+            &[
+                "max_turn_energy_uj",
+                "max_session_energy_uj",
+                "min_voc_per_joule_q16",
+                "low_efficiency_halt_streak",
+            ],
+            "thermo_config",
+        )?;
         if let Some(v) = opt_u64(tc, "max_turn_energy_uj")? {
             thermo_cfg.max_turn_energy_uj = v;
         }
@@ -368,6 +433,21 @@ pub(crate) fn run_voc(args: &[String]) -> Result<(), PipeError> {
         let st = item
             .as_object()
             .ok_or_else(|| PipeError::Usage(String::from("each step must be a JSON object")))?;
+        check_allowed_keys(
+            st,
+            &[
+                "top32_entropy_micronats",
+                "moe_router_dispersion_ppm",
+                "think_cycle_hamming_q16",
+                "active_lora_epoch",
+                "d8_step_hash",
+                "flags",
+                "gpu_power_mw",
+                "cpu_power_mw",
+                "step_duration_us",
+            ],
+            "voc step",
+        )?;
         let frame = EpistemicStepFrame {
             top32_entropy_micronats: opt_u32(st, "top32_entropy_micronats")?.unwrap_or(0),
             moe_router_dispersion_ppm: opt_u32(st, "moe_router_dispersion_ppm")?.unwrap_or(0),
@@ -435,23 +515,33 @@ pub(crate) fn run_voc(args: &[String]) -> Result<(), PipeError> {
 }
 
 fn parse_prefix_key(obj: &BTreeMap<String, Json>) -> Result<PrefixSlotKey, PipeError> {
-    let z1 = if let Some(h) = opt_str(obj, "zone1_sha256")? {
-        decode_sha256_hex(h)?
-    } else if let Some(s) = opt_str(obj, "zone1")? {
-        sha256_digest(s.as_bytes())
-    } else {
-        return Err(PipeError::Usage(String::from(
-            "prefix operation requires `zone1_sha256` or `zone1`",
-        )));
+    let z1 = match (opt_str(obj, "zone1_sha256")?, opt_str(obj, "zone1")?) {
+        (Some(_), Some(_)) => {
+            return Err(PipeError::Usage(String::from(
+                "`zone1_sha256` and `zone1` are mutually exclusive",
+            )));
+        }
+        (Some(h), None) => decode_sha256_hex(h)?,
+        (None, Some(s)) => sha256_digest(s.as_bytes()),
+        (None, None) => {
+            return Err(PipeError::Usage(String::from(
+                "prefix operation requires `zone1_sha256` or `zone1`",
+            )));
+        }
     };
-    let z2 = if let Some(h) = opt_str(obj, "zone2_sha256")? {
-        decode_sha256_hex(h)?
-    } else if let Some(s) = opt_str(obj, "zone2")? {
-        sha256_digest(s.as_bytes())
-    } else {
-        return Err(PipeError::Usage(String::from(
-            "prefix operation requires `zone2_sha256` or `zone2`",
-        )));
+    let z2 = match (opt_str(obj, "zone2_sha256")?, opt_str(obj, "zone2")?) {
+        (Some(_), Some(_)) => {
+            return Err(PipeError::Usage(String::from(
+                "`zone2_sha256` and `zone2` are mutually exclusive",
+            )));
+        }
+        (Some(h), None) => decode_sha256_hex(h)?,
+        (None, Some(s)) => sha256_digest(s.as_bytes()),
+        (None, None) => {
+            return Err(PipeError::Usage(String::from(
+                "prefix operation requires `zone2_sha256` or `zone2`",
+            )));
+        }
     };
     Ok(PrefixSlotKey::new(z1, z2))
 }
@@ -471,6 +561,7 @@ pub(crate) fn run_prefix(args: &[String]) -> Result<(), PipeError> {
     let (input_path, output_path, fmt) = parse_io_flags(&args[1..], "prefix plan")?;
     let raw = read_input_utf8(input_path.as_deref())?;
     let obj = parse_json_object(&raw)?;
+    check_allowed_keys(&obj, &["operations"], "prefix plan")?;
 
     let ops_arr = req_array(&obj, "operations")?;
     let mut ops = Vec::with_capacity(ops_arr.len());
@@ -480,6 +571,20 @@ pub(crate) fn run_prefix(args: &[String]) -> Result<(), PipeError> {
         })?;
         let op = match req_str(o, "op")? {
             "commit" => {
+                check_allowed_keys(
+                    o,
+                    &[
+                        "op",
+                        "zone1",
+                        "zone1_sha256",
+                        "zone2",
+                        "zone2_sha256",
+                        "slot_id",
+                        "kv_epoch",
+                        "cached_prefix_tokens",
+                    ],
+                    "prefix commit op",
+                )?;
                 let slot_id = u32::try_from(req_u64(o, "slot_id")?)
                     .map_err(|_| PipeError::Usage(String::from("`slot_id` exceeds u32::MAX")))?;
                 PrefixSlotOperation::Commit {
@@ -489,17 +594,32 @@ pub(crate) fn run_prefix(args: &[String]) -> Result<(), PipeError> {
                     cached_prefix_tokens: opt_u64(o, "cached_prefix_tokens")?.unwrap_or(0),
                 }
             }
-            "plan_restore" => PrefixSlotOperation::PlanRestore {
-                key: parse_prefix_key(o)?,
-            },
+            "plan_restore" => {
+                check_allowed_keys(
+                    o,
+                    &["op", "zone1", "zone1_sha256", "zone2", "zone2_sha256"],
+                    "prefix plan_restore op",
+                )?;
+                PrefixSlotOperation::PlanRestore {
+                    key: parse_prefix_key(o)?,
+                }
+            }
             "invalidate_slot" => {
+                check_allowed_keys(o, &["op", "slot_id"], "prefix invalidate_slot op")?;
                 let slot_id = u32::try_from(req_u64(o, "slot_id")?)
                     .map_err(|_| PipeError::Usage(String::from("`slot_id` exceeds u32::MAX")))?;
                 PrefixSlotOperation::InvalidateSlot { slot_id }
             }
-            "invalidate_key" => PrefixSlotOperation::InvalidateKey {
-                key: parse_prefix_key(o)?,
-            },
+            "invalidate_key" => {
+                check_allowed_keys(
+                    o,
+                    &["op", "zone1", "zone1_sha256", "zone2", "zone2_sha256"],
+                    "prefix invalidate_key op",
+                )?;
+                PrefixSlotOperation::InvalidateKey {
+                    key: parse_prefix_key(o)?,
+                }
+            }
             other => {
                 return Err(PipeError::Usage(format!(
                     "unknown prefix op `{other}`; expected `commit`, `plan_restore`, `invalidate_slot`, or `invalidate_key`"

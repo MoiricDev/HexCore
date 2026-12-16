@@ -16,9 +16,10 @@ use hexcore_app::{
 use crate::cmd_cows;
 use crate::cmd_workflows;
 use crate::pipe_io::{
-    OutputFormat, PipeError, decode_sha256_hex, emit_rejection, hex_encode, next_arg, opt_bool,
-    opt_str, opt_str_list, opt_u16, parse_json_object, push_str_array_json, read_input_utf8,
-    req_array, req_str, req_u64, write_output_bytes, write_output_line,
+    OutputFormat, PipeError, check_allowed_keys, decode_sha256_hex, emit_rejection, hex_encode,
+    next_arg, opt_bool, opt_str, opt_str_list, opt_u16, parse_json_object, push_str_array_json,
+    read_input_utf8, req_array, req_str, req_u64, set_bool_once, set_once, write_output_bytes,
+    write_output_line,
 };
 
 /// Executes a composable CLI subcommand and maps results strictly to exit codes `0|1|2|3`.
@@ -110,10 +111,11 @@ fn run_capabilities(args: &[String]) -> Result<(), PipeError> {
                         "`capabilities` does not support --format binary",
                     )));
                 }
-                format = Some(parsed);
+                set_once(&mut format, parsed, "--format")?;
             }
             "--output" => {
-                output_path = Some(next_arg(args, &mut i, "--output")?.to_owned());
+                let val = next_arg(args, &mut i, "--output")?.to_owned();
+                set_once(&mut output_path, val, "--output")?;
             }
             other => {
                 return Err(PipeError::Usage(format!(
@@ -195,9 +197,12 @@ fn run_dialect_list(args: &[String], dialects: &DialectRegistry) -> Result<(), P
                         "`dialect list` does not support --format binary",
                     )));
                 }
-                format = Some(parsed);
+                set_once(&mut format, parsed, "--format")?;
             }
-            "--output" => output_path = Some(next_arg(args, &mut i, "--output")?.to_owned()),
+            "--output" => {
+                let val = next_arg(args, &mut i, "--output")?.to_owned();
+                set_once(&mut output_path, val, "--output")?;
+            }
             other => {
                 return Err(PipeError::Usage(format!(
                     "unknown argument `{other}` for `hexcore dialect list`"
@@ -274,10 +279,22 @@ fn run_dialect_resolve(args: &[String], dialects: &DialectRegistry) -> Result<()
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--provider" => provider = Some(next_arg(args, &mut i, "--provider")?.to_owned()),
-            "--model" => model = Some(next_arg(args, &mut i, "--model")?.to_owned()),
-            "--input" => input_path = Some(next_arg(args, &mut i, "--input")?.to_owned()),
-            "--output" => output_path = Some(next_arg(args, &mut i, "--output")?.to_owned()),
+            "--provider" => {
+                let val = next_arg(args, &mut i, "--provider")?.to_owned();
+                set_once(&mut provider, val, "--provider")?;
+            }
+            "--model" => {
+                let val = next_arg(args, &mut i, "--model")?.to_owned();
+                set_once(&mut model, val, "--model")?;
+            }
+            "--input" => {
+                let val = next_arg(args, &mut i, "--input")?.to_owned();
+                set_once(&mut input_path, val, "--input")?;
+            }
+            "--output" => {
+                let val = next_arg(args, &mut i, "--output")?.to_owned();
+                set_once(&mut output_path, val, "--output")?;
+            }
             "--format" => {
                 let parsed = OutputFormat::parse(next_arg(args, &mut i, "--format")?)?;
                 if parsed == OutputFormat::Binary {
@@ -285,7 +302,7 @@ fn run_dialect_resolve(args: &[String], dialects: &DialectRegistry) -> Result<()
                         "`dialect resolve` does not support --format binary",
                     )));
                 }
-                format = Some(parsed);
+                set_once(&mut format, parsed, "--format")?;
             }
             other => {
                 return Err(PipeError::Usage(format!(
@@ -296,14 +313,20 @@ fn run_dialect_resolve(args: &[String], dialects: &DialectRegistry) -> Result<()
         i += 1;
     }
 
+    if input_path.is_some() && (model.is_some() || provider.is_some()) {
+        return Err(PipeError::Usage(String::from(
+            "`dialect resolve` forbids combining --input with --model or --provider",
+        )));
+    }
     if input_path.is_some() || model.is_none() {
         let raw = read_input_utf8(input_path.as_deref())?;
         let obj = parse_json_object(&raw)?;
-        if model.is_none() {
-            model = Some(req_str(&obj, "model")?.to_owned());
-        }
+        check_allowed_keys(&obj, &["model", "provider"], "dialect resolve request")?;
+        let json_model = req_str(&obj, "model")?.to_owned();
+        let json_provider = opt_str(&obj, "provider")?.map(str::to_owned);
+        model = Some(json_model);
         if provider.is_none() {
-            provider = opt_str(&obj, "provider")?.map(str::to_owned);
+            provider = json_provider;
         }
     }
 
@@ -378,42 +401,50 @@ fn parse_tool_grammar_json(val: &Json) -> Result<ToolGrammar, PipeError> {
     let obj = val
         .as_object()
         .ok_or_else(|| PipeError::Usage(String::from("tool grammar must be a JSON object")))?;
+    check_allowed_keys(obj, &["tools"], "tool grammar")?;
     let tools_arr = req_array(obj, "tools")?;
     let mut tools = Vec::with_capacity(tools_arr.len());
     for item in tools_arr {
         let t_obj = item
             .as_object()
             .ok_or_else(|| PipeError::Usage(String::from("tool schema must be an object")))?;
+        check_allowed_keys(
+            t_obj,
+            &["name", "params", "additional_properties"],
+            "grammar.tools[]",
+        )?;
         let name = req_str(t_obj, "name")?.to_owned();
         let additional_properties = opt_bool(t_obj, "additional_properties")?.unwrap_or(false);
-        let params_arr = t_obj
-            .get("params")
-            .and_then(Json::as_array)
-            .map(<[_]>::to_vec)
-            .unwrap_or_default();
-        let mut params = Vec::with_capacity(params_arr.len());
-        for p in &params_arr {
-            let p_obj = p
-                .as_object()
-                .ok_or_else(|| PipeError::Usage(String::from("tool param must be an object")))?;
-            let p_name = req_str(p_obj, "name")?.to_owned();
-            let p_type = match req_str(p_obj, "type")? {
-                "string" => ToolParamType::String,
-                "integer" => ToolParamType::Integer,
-                "number" => ToolParamType::Number,
-                "boolean" => ToolParamType::Boolean,
-                other => {
-                    return Err(PipeError::Usage(format!(
-                        "invalid tool param type `{other}`; expected string|integer|number|boolean"
-                    )));
-                }
-            };
-            let required = opt_bool(p_obj, "required")?.unwrap_or(false);
-            params.push(ToolParamSpec {
-                name: p_name,
-                param_type: p_type,
-                required,
-            });
+        let mut params = Vec::new();
+        if let Some(p_val) = t_obj.get("params") {
+            let p_arr = p_val
+                .as_array()
+                .ok_or_else(|| PipeError::Usage(String::from("`params` must be an array")))?;
+            params.reserve(p_arr.len());
+            for p in p_arr {
+                let p_obj = p.as_object().ok_or_else(|| {
+                    PipeError::Usage(String::from("tool param must be an object"))
+                })?;
+                check_allowed_keys(p_obj, &["name", "type", "required"], "grammar.params[]")?;
+                let p_name = req_str(p_obj, "name")?.to_owned();
+                let p_type = match req_str(p_obj, "type")? {
+                    "string" => ToolParamType::String,
+                    "integer" => ToolParamType::Integer,
+                    "number" => ToolParamType::Number,
+                    "boolean" => ToolParamType::Boolean,
+                    other => {
+                        return Err(PipeError::Usage(format!(
+                            "invalid tool param type `{other}`; expected string|integer|number|boolean"
+                        )));
+                    }
+                };
+                let required = opt_bool(p_obj, "required")?.unwrap_or(false);
+                params.push(ToolParamSpec {
+                    name: p_name,
+                    param_type: p_type,
+                    required,
+                });
+            }
         }
         tools.push(ToolSchema {
             name,
@@ -433,9 +464,18 @@ fn run_dialect_parse_tools(args: &[String], dialects: &DialectRegistry) -> Resul
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--dialect" => dialect_name = Some(next_arg(args, &mut i, "--dialect")?.to_owned()),
-            "--input" => input_path = Some(next_arg(args, &mut i, "--input")?.to_owned()),
-            "--output" => output_path = Some(next_arg(args, &mut i, "--output")?.to_owned()),
+            "--dialect" => {
+                let val = next_arg(args, &mut i, "--dialect")?.to_owned();
+                set_once(&mut dialect_name, val, "--dialect")?;
+            }
+            "--input" => {
+                let val = next_arg(args, &mut i, "--input")?.to_owned();
+                set_once(&mut input_path, val, "--input")?;
+            }
+            "--output" => {
+                let val = next_arg(args, &mut i, "--output")?.to_owned();
+                set_once(&mut output_path, val, "--output")?;
+            }
             "--format" => {
                 let parsed = OutputFormat::parse(next_arg(args, &mut i, "--format")?)?;
                 if parsed == OutputFormat::Binary {
@@ -443,7 +483,7 @@ fn run_dialect_parse_tools(args: &[String], dialects: &DialectRegistry) -> Resul
                         "`dialect parse-tools` does not support --format binary",
                     )));
                 }
-                format = Some(parsed);
+                set_once(&mut format, parsed, "--format")?;
             }
             other => {
                 return Err(PipeError::Usage(format!(
@@ -477,13 +517,30 @@ fn run_dialect_parse_tools(args: &[String], dialects: &DialectRegistry) -> Resul
             || obj.contains_key("dialect")
             || !is_json_dialect;
         if requires_envelope_raw {
+            check_allowed_keys(
+                &obj,
+                &[
+                    "raw",
+                    "dialect",
+                    "grammar",
+                    "grounded_facts",
+                    "strip_unwarranted_optional",
+                ],
+                "dialect parse-tools request",
+            )?;
             raw_source = req_str(&obj, "raw")?.to_owned();
-            if dialect_name.is_none() {
-                dialect_name = opt_str(&obj, "dialect")?.map(str::to_owned);
-            }
-            if let Some(g_val) = obj.get("grammar")
-                && !matches!(g_val, Json::Null)
+            let json_dialect = opt_str(&obj, "dialect")?.map(str::trim);
+            if let (Some(cli_d), Some(json_d)) = (dialect_name.as_deref(), json_dialect)
+                && cli_d.trim() != json_d
             {
+                return Err(PipeError::Usage(format!(
+                    "conflicting dialect: CLI --dialect `{cli_d}` disagrees with JSON dialect `{json_d}`"
+                )));
+            }
+            if dialect_name.is_none() {
+                dialect_name = json_dialect.map(str::to_owned);
+            }
+            if let Some(g_val) = obj.get("grammar") {
                 grammar = Some(parse_tool_grammar_json(g_val)?);
             }
             if obj.contains_key("grounded_facts") {
@@ -620,15 +677,16 @@ fn resolve_sha_field(
     sha_key: &str,
     plain_key: &str,
 ) -> Result<[u8; 32], PipeError> {
-    if let Some(hex_str) = opt_str(obj, sha_key)? {
-        return decode_sha256_hex(hex_str);
+    match (opt_str(obj, sha_key)?, opt_str(obj, plain_key)?) {
+        (Some(_), Some(_)) => Err(PipeError::Usage(format!(
+            "`{sha_key}` and `{plain_key}` are mutually exclusive"
+        ))),
+        (Some(hex_str), None) => decode_sha256_hex(hex_str),
+        (None, Some(plain)) => Ok(sha256_digest(plain.as_bytes())),
+        (None, None) => Err(PipeError::Usage(format!(
+            "missing required `{sha_key}` or `{plain_key}` string field"
+        ))),
     }
-    if let Some(plain) = opt_str(obj, plain_key)? {
-        return Ok(sha256_digest(plain.as_bytes()));
-    }
-    Err(PipeError::Usage(format!(
-        "missing required `{sha_key}` or `{plain_key}` string field"
-    )))
 }
 
 fn verdict_label(v: CouncilVerdict) -> &'static str {
@@ -649,12 +707,22 @@ fn run_council_grade(args: &[String], dialects: &DialectRegistry) -> Result<(), 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--input" => input_path = Some(next_arg(args, &mut i, "--input")?.to_owned()),
-            "--output" => output_path = Some(next_arg(args, &mut i, "--output")?.to_owned()),
-            "--dialect" => dialect_name = Some(next_arg(args, &mut i, "--dialect")?.to_owned()),
-            "--binary-sgnt" => binary_sgnt = true,
+            "--input" => {
+                let val = next_arg(args, &mut i, "--input")?.to_owned();
+                set_once(&mut input_path, val, "--input")?;
+            }
+            "--output" => {
+                let val = next_arg(args, &mut i, "--output")?.to_owned();
+                set_once(&mut output_path, val, "--output")?;
+            }
+            "--dialect" => {
+                let val = next_arg(args, &mut i, "--dialect")?.to_owned();
+                set_once(&mut dialect_name, val, "--dialect")?;
+            }
+            "--binary-sgnt" => set_bool_once(&mut binary_sgnt, "--binary-sgnt")?,
             "--format" => {
-                format = Some(OutputFormat::parse(next_arg(args, &mut i, "--format")?)?);
+                let parsed = OutputFormat::parse(next_arg(args, &mut i, "--format")?)?;
+                set_once(&mut format, parsed, "--format")?;
             }
             other => {
                 return Err(PipeError::Usage(format!(
@@ -678,6 +746,19 @@ fn run_council_grade(args: &[String], dialects: &DialectRegistry) -> Result<(), 
 
     let raw = read_input_utf8(input_path.as_deref())?;
     let obj = parse_json_object(&raw)?;
+    check_allowed_keys(
+        &obj,
+        &[
+            "prompt_corpus_sha256",
+            "prompt_corpus",
+            "candidate_artifact_sha256",
+            "candidate_artifact",
+            "timestamp_ns",
+            "rules",
+            "traces",
+        ],
+        "council grade request",
+    )?;
 
     let prompt_sha = resolve_sha_field(&obj, "prompt_corpus_sha256", "prompt_corpus")?;
     let candidate_sha = resolve_sha_field(&obj, "candidate_artifact_sha256", "candidate_artifact")?;
@@ -687,8 +768,22 @@ fn run_council_grade(args: &[String], dialects: &DialectRegistry) -> Result<(), 
         .get("rules")
         .and_then(Json::as_object)
         .ok_or_else(|| PipeError::Usage(String::from("missing required `rules` object")))?;
+    check_allowed_keys(
+        rules_obj,
+        &[
+            "required_tool_grammar",
+            "grounded_facts",
+            "required_substrings",
+            "forbidden_substrings",
+            "expect_abstention",
+            "min_approval_score_bps",
+            "min_quorum",
+            "approval_threshold_bps",
+        ],
+        "council grade rules",
+    )?;
     let required_tool_grammar = match rules_obj.get("required_tool_grammar") {
-        None | Some(Json::Null) => None,
+        None => None,
         Some(v) => Some(parse_tool_grammar_json(v)?),
     };
     let rules = DeterministicVerifierRules {
@@ -710,6 +805,19 @@ fn run_council_grade(args: &[String], dialects: &DialectRegistry) -> Result<(), 
         let t_obj = item
             .as_object()
             .ok_or_else(|| PipeError::Usage(String::from("each trace must be a JSON object")))?;
+        check_allowed_keys(
+            t_obj,
+            &[
+                "teacher_id",
+                "model_revision",
+                "reasoning_trace",
+                "output_text",
+                "tool_calls_raw",
+                "claimed_facts",
+                "abstained",
+            ],
+            "council grade trace",
+        )?;
         traces.push(TeacherTrace {
             teacher_id: req_str(t_obj, "teacher_id")?.to_owned(),
             model_revision: req_str(t_obj, "model_revision")?.to_owned(),

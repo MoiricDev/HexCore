@@ -1,203 +1,99 @@
-//! Composable Unix-pipeable CLI subcommands for Wave 12 `COWS` Commit-On-Warrant
-//! Speculation (`hexcore cows gate`) and Nocturnal `SGNTCAPS` / `HWW` Trace Harvesting
-//! (`hexcore cows harvest`).
+//! Composable Unix-pipeable CLI subcommands for `COWS` Commit-On-Warrant Speculation
+//! (`hexcore cows gate`), Nocturnal `SGNTCAPS` / `HWW` Trace Harvesting (`hexcore cows harvest`),
+//! and Online Nocturnal Self-Sharpening (`hexcore cows online-loop`).
 //!
 //! Enforces strict sequential flag parsing (no unknown, dangling, duplicate, or conflicting
-//! flags), fail-closed lexical JSON parsing (rejecting duplicate keys, `null` values, wrong
-//! types, unknown keys, and trailing garbage with exit `2`), `0 B` `stderr` on clean pipes,
-//! and deterministic exit `3` JSON with `rollback_bytes_copied == 0` when all branches fail.
+//! flags), fail-closed lexical JSON parsing (rejecting duplicate keys, `null` values,
+//! `-0`/`-0.0`/`-1e-60` float underflow, wrong types, unknown keys, and trailing garbage with
+//! exit `2`), `0 B` `stderr` on clean pipes, and deterministic exit `3` JSON with
+//! `rollback_bytes_copied == 0` on formal domain, budget, conservation, or OOM rejections.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use hexcore_app::{
-    COWS_DEFAULT_SIMHASH_SEED, CowsArgBinding, CowsDraftNode, CowsError, CowsGateReport,
-    CowsNodeEvaluation, CowsRejectedBranch, CowsSlotSpec, CowsSpeculationRequest, DialectRegistry,
-    Json, NOCTURNAL_CAPSULE_BUDGET_BYTES, NOCTURNAL_TARGET_CAPSULE_FORMAT,
+    ASSOC_SIG_TOTAL_LEN, CAPSULE_TOTAL_LEN, COWS_DEFAULT_SIMHASH_SEED, COWS_MAX_BRANCH_WIDTH,
+    CowsArgBinding, CowsDraftNode, CowsError, CowsGateReport, CowsNodeEvaluation,
+    CowsRejectedBranch, CowsSlotSpec, CowsSpeculationRequest, DialectRegistry,
+    HWW_CAPSULE_REQUIRED_UOPS_PER_OP, HwwCapsuleTransition, HwwCapsuleTransitionReceipt, Json,
+    NOCTURNAL_CAPSULE_BUDGET_BYTES, NOCTURNAL_MAX_HARVEST_BATCH, NOCTURNAL_TARGET_CAPSULE_FORMAT,
     NOCTURNAL_TARGET_DISTILL_MODE, NocturnalDisagreementRecord, NocturnalHarvestReport,
-    NocturnalHarvestRequest, SlotRequirement, ToolGrammar, ToolParamSpec, ToolParamType,
-    ToolSchema, gate_speculative_tree_with_registry, harvest_rejection_trace,
-    parse_json_document_strict, push_json_escaped, sha256_digest,
+    NocturnalHarvestRequest, OnlineNocturnalLoopReport, OnlineNocturnalLoopRequest,
+    SlotRequirement, ToolGrammar, ToolParamSpec, ToolParamType, ToolSchema,
+    gate_speculative_tree_with_registry, harvest_rejection_trace, push_json_escaped,
+    run_online_nocturnal_loop_with_registry, sha256_digest,
 };
 
 use crate::cmd_composable::resolve_parser;
 use crate::pipe_io::{
-    OutputFormat, PipeError, decode_sha256_hex, hex_encode, next_arg, push_str_array_json,
-    read_input_utf8, write_output_line,
+    OutputFormat, PipeError, check_allowed_keys, decode_sha256_hex, hex_encode, next_arg, opt_bool,
+    opt_str, opt_str_list, opt_u64, parse_canonical_u64, parse_json_object, push_str_array_json,
+    read_input_utf8, req_array, req_str, req_u64, set_once, write_output_line,
 };
 
-/// Dispatches `hexcore cows <gate|harvest> [options]`.
+/// Dispatches `hexcore cows <gate|harvest|online-loop> [options]`.
 pub(crate) fn run_cows(args: &[String], dialects: &DialectRegistry) -> Result<(), PipeError> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(PipeError::Usage(String::from(
-            "usage: hexcore cows <gate|harvest> [options]",
+            "usage: hexcore cows <gate|harvest|online-loop> [options]",
         )));
     };
     match sub {
         "gate" => run_cows_gate(&args[1..], dialects),
         "harvest" => run_cows_harvest(&args[1..]),
+        "online-loop" => run_cows_online_loop(&args[1..], dialects),
         other => Err(PipeError::Usage(format!(
-            "unknown `cows` subcommand `{other}`; expected `gate` or `harvest`"
+            "unknown `cows` subcommand `{other}`; expected `gate`, `harvest`, or `online-loop`"
         ))),
-    }
-}
-
-fn set_once<T>(slot: &mut Option<T>, val: T, flag: &str) -> Result<(), PipeError> {
-    if slot.is_some() {
-        return Err(PipeError::Usage(format!("duplicate flag `{flag}`")));
-    }
-    *slot = Some(val);
-    Ok(())
-}
-
-fn ensure_no_null(val: &Json, path: &str) -> Result<(), PipeError> {
-    match val {
-        Json::Null => Err(PipeError::Usage(format!(
-            "strict JSON forbids `null` at `{path}`"
-        ))),
-        Json::Array(items) => {
-            for (idx, item) in items.iter().enumerate() {
-                ensure_no_null(item, &format!("{path}[{idx}]"))?;
-            }
-            Ok(())
-        }
-        Json::Object(map) => {
-            for (k, v) in map {
-                ensure_no_null(v, &format!("{path}.{k}"))?;
-            }
-            Ok(())
-        }
-        Json::Bool(_) | Json::Uint(_) | Json::Int(_) | Json::Float(_) | Json::Str(_) => Ok(()),
     }
 }
 
 fn parse_strict_json_object(raw: &str) -> Result<BTreeMap<String, Json>, PipeError> {
-    if raw.trim().is_empty() {
-        return Err(PipeError::Usage(String::from("empty JSON input")));
-    }
-    let doc = parse_json_document_strict(raw)
-        .map_err(|e| PipeError::Usage(format!("invalid strict JSON input: {e}")))?;
-    ensure_no_null(&doc, "$")?;
-    match doc {
-        Json::Object(map) => Ok(map),
-        _ => Err(PipeError::Usage(String::from(
-            "expected a JSON object at document root",
-        ))),
-    }
-}
-
-fn check_allowed_keys(
-    map: &BTreeMap<String, Json>,
-    allowed: &[&str],
-    context: &str,
-) -> Result<(), PipeError> {
-    for key in map.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(PipeError::Usage(format!(
-                "unknown JSON field `{key}` in {context}"
-            )));
-        }
-    }
-    Ok(())
+    parse_json_object(raw)
 }
 
 fn strict_req_str<'a>(map: &'a BTreeMap<String, Json>, key: &str) -> Result<&'a str, PipeError> {
-    match map.get(key) {
-        Some(Json::Str(s)) => Ok(s.as_str()),
-        Some(_) => Err(PipeError::Usage(format!("field `{key}` must be a string"))),
-        None => Err(PipeError::Usage(format!(
-            "missing required string field `{key}`"
-        ))),
-    }
+    req_str(map, key)
 }
 
 fn strict_opt_str<'a>(
     map: &'a BTreeMap<String, Json>,
     key: &str,
 ) -> Result<Option<&'a str>, PipeError> {
-    match map.get(key) {
-        None => Ok(None),
-        Some(Json::Str(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err(PipeError::Usage(format!("field `{key}` must be a string"))),
-    }
+    opt_str(map, key)
 }
 
 fn strict_req_u32(map: &BTreeMap<String, Json>, key: &str) -> Result<u32, PipeError> {
-    match map.get(key) {
-        Some(v) => {
-            let n = v.as_u64().ok_or_else(|| {
-                PipeError::Usage(format!("field `{key}` must be a non-negative integer"))
-            })?;
-            u32::try_from(n)
-                .map_err(|_| PipeError::Usage(format!("field `{key}` exceeds u32::MAX")))
-        }
-        None => Err(PipeError::Usage(format!(
-            "missing required integer field `{key}`"
-        ))),
-    }
+    let n = req_u64(map, key)?;
+    u32::try_from(n).map_err(|_| PipeError::Usage(format!("field `{key}` exceeds u32::MAX")))
 }
 
 fn strict_opt_u32(map: &BTreeMap<String, Json>, key: &str) -> Result<Option<u32>, PipeError> {
-    match map.get(key) {
-        None => Ok(None),
-        Some(v) => {
-            let n = v.as_u64().ok_or_else(|| {
-                PipeError::Usage(format!("field `{key}` must be a non-negative integer"))
-            })?;
+    opt_u64(map, key)?
+        .map(|n| {
             u32::try_from(n)
-                .map(Some)
                 .map_err(|_| PipeError::Usage(format!("field `{key}` exceeds u32::MAX")))
-        }
-    }
+        })
+        .transpose()
 }
 
 fn strict_opt_u64(map: &BTreeMap<String, Json>, key: &str) -> Result<Option<u64>, PipeError> {
-    match map.get(key) {
-        None => Ok(None),
-        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
-            PipeError::Usage(format!("field `{key}` must be a non-negative integer"))
-        }),
-    }
+    opt_u64(map, key)
 }
 
 fn strict_opt_bool(map: &BTreeMap<String, Json>, key: &str) -> Result<Option<bool>, PipeError> {
-    match map.get(key) {
-        None => Ok(None),
-        Some(Json::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(PipeError::Usage(format!("field `{key}` must be a boolean"))),
-    }
+    opt_bool(map, key)
 }
 
 fn strict_req_array<'a>(
     map: &'a BTreeMap<String, Json>,
     key: &str,
 ) -> Result<&'a [Json], PipeError> {
-    match map.get(key) {
-        Some(Json::Array(items)) => Ok(items.as_slice()),
-        Some(_) => Err(PipeError::Usage(format!("field `{key}` must be an array"))),
-        None => Err(PipeError::Usage(format!(
-            "missing required array field `{key}`"
-        ))),
-    }
+    req_array(map, key)
 }
 
 fn strict_opt_str_list(map: &BTreeMap<String, Json>, key: &str) -> Result<Vec<String>, PipeError> {
-    match map.get(key) {
-        None => Ok(Vec::new()),
-        Some(Json::Array(items)) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                let Some(s) = item.as_str() else {
-                    return Err(PipeError::Usage(format!(
-                        "every element of `{key}` must be a string"
-                    )));
-                };
-                out.push(s.to_owned());
-            }
-            Ok(out)
-        }
-        Some(_) => Err(PipeError::Usage(format!("field `{key}` must be an array"))),
-    }
+    opt_str_list(map, key)
 }
 
 fn parse_strict_tool_grammar(val: &Json) -> Result<ToolGrammar, PipeError> {
@@ -360,98 +256,7 @@ fn run_cows_gate(args: &[String], dialects: &DialectRegistry) -> Result<(), Pipe
     let context_sha256 = parse_optional_context_sha(&obj)?;
 
     let nodes_arr = strict_req_array(&obj, "nodes")?;
-    let mut nodes = Vec::with_capacity(nodes_arr.len());
-    for item in nodes_arr {
-        let n_obj = item.as_object().ok_or_else(|| {
-            PipeError::Usage(String::from("each item in `nodes` must be a JSON object"))
-        })?;
-        check_allowed_keys(
-            n_obj,
-            &[
-                "node_id",
-                "parent_id",
-                "candidate_text",
-                "tool_call_raw",
-                "claimed_facts",
-                "grounded_facts",
-                "dialect",
-                "slot_specs",
-                "slot_args",
-            ],
-            "cows gate node",
-        )?;
-        let node_id = strict_req_u32(n_obj, "node_id")?;
-        let parent_id = strict_opt_u32(n_obj, "parent_id")?;
-        let candidate_text = strict_req_str(n_obj, "candidate_text")?.to_owned();
-        let tool_call_raw = strict_opt_str(n_obj, "tool_call_raw")?.map(str::to_owned);
-        let claimed_facts = strict_opt_str_list(n_obj, "claimed_facts")?;
-        let grounded_facts: BTreeSet<String> = strict_opt_str_list(n_obj, "grounded_facts")?
-            .into_iter()
-            .collect();
-        let node_dialect = match strict_opt_str(n_obj, "dialect")? {
-            Some(d) => {
-                let (canon, _) = resolve_parser(Some(d), dialects)?;
-                canon.to_owned()
-            }
-            None => resolved_dialect.to_owned(),
-        };
-
-        let mut slot_specs = Vec::new();
-        if let Some(specs_val) = n_obj.get("slot_specs") {
-            let arr = specs_val
-                .as_array()
-                .ok_or_else(|| PipeError::Usage(String::from("`slot_specs` must be an array")))?;
-            for spec in arr {
-                let s_obj = spec.as_object().ok_or_else(|| {
-                    PipeError::Usage(String::from("slot spec must be a JSON object"))
-                })?;
-                check_allowed_keys(s_obj, &["name", "requirement"], "node.slot_specs[]")?;
-                let s_name = strict_req_str(s_obj, "name")?.to_owned();
-                let requirement = match strict_req_str(s_obj, "requirement")? {
-                    "required" => SlotRequirement::Required,
-                    "optional" => SlotRequirement::Optional,
-                    other => {
-                        return Err(PipeError::Usage(format!(
-                            "invalid slot requirement `{other}`; expected `required` or `optional`"
-                        )));
-                    }
-                };
-                slot_specs.push(CowsSlotSpec {
-                    name: s_name,
-                    requirement,
-                });
-            }
-        }
-
-        let mut slot_args = Vec::new();
-        if let Some(args_val) = n_obj.get("slot_args") {
-            let arr = args_val
-                .as_array()
-                .ok_or_else(|| PipeError::Usage(String::from("`slot_args` must be an array")))?;
-            for arg in arr {
-                let a_obj = arg.as_object().ok_or_else(|| {
-                    PipeError::Usage(String::from("slot arg must be a JSON object"))
-                })?;
-                check_allowed_keys(a_obj, &["name", "value"], "node.slot_args[]")?;
-                slot_args.push(CowsArgBinding {
-                    name: strict_req_str(a_obj, "name")?.to_owned(),
-                    value: strict_req_str(a_obj, "value")?.to_owned(),
-                });
-            }
-        }
-
-        nodes.push(CowsDraftNode {
-            node_id,
-            parent_id,
-            candidate_text,
-            tool_call_raw,
-            claimed_facts,
-            grounded_facts,
-            dialect: node_dialect,
-            slot_specs,
-            slot_args,
-        });
-    }
+    let nodes = parse_cows_nodes(nodes_arr, resolved_dialect, dialects)?;
 
     let req = CowsSpeculationRequest {
         nodes,
@@ -613,9 +418,7 @@ fn run_cows_harvest(args: &[String]) -> Result<(), PipeError> {
             }
             "--seed" => {
                 let raw = next_arg(args, &mut i, "--seed")?;
-                let parsed = raw
-                    .parse::<u64>()
-                    .map_err(|_| PipeError::Usage(format!("invalid --seed u64 `{raw}`")))?;
+                let parsed = parse_canonical_u64(raw, "--seed")?;
                 set_once(&mut seed_flag, parsed, "--seed")?;
             }
             "--format" => {
@@ -778,6 +581,32 @@ fn run_cows_harvest(args: &[String]) -> Result<(), PipeError> {
         parse_optional_context_sha(&obj)?.unwrap_or_else(|| sha256_digest(b"HEXCORE:COWS:HARVEST"));
 
     let rej_arr = strict_req_array(&obj, "rejected_zero_copy")?;
+    if rej_arr.len() > NOCTURNAL_MAX_HARVEST_BATCH {
+        return Err(PipeError::Rejected {
+            code: "allocation_budget_exceeded",
+            reason: format!(
+                "rejected_zero_copy count {} exceeds max harvest batch {}",
+                rej_arr.len(),
+                NOCTURNAL_MAX_HARVEST_BATCH
+            ),
+            extra_fields_json: None,
+            format: fmt,
+            output_path,
+        });
+    }
+    let projected_wire = rej_arr
+        .len()
+        .checked_mul(ASSOC_SIG_TOTAL_LEN)
+        .filter(|&bytes| bytes < NOCTURNAL_CAPSULE_BUDGET_BYTES);
+    if projected_wire.is_none() {
+        return Err(PipeError::Rejected {
+            code: "allocation_budget_exceeded",
+            reason: String::from("projected harvest wire size exceeds capsule budget"),
+            extra_fields_json: None,
+            format: fmt,
+            output_path,
+        });
+    }
     let mut rejected_branches = Vec::with_capacity(rej_arr.len());
     for item in rej_arr {
         let b_obj = item.as_object().ok_or_else(|| {
@@ -937,4 +766,486 @@ fn render_harvest_output(fmt: OutputFormat, report: &NocturnalHarvestReport) -> 
         }
         OutputFormat::Binary => unreachable!(),
     }
+}
+
+fn parse_cows_nodes(
+    nodes_arr: &[Json],
+    resolved_dialect: &str,
+    dialects: &DialectRegistry,
+) -> Result<Vec<CowsDraftNode>, PipeError> {
+    if nodes_arr.len() > COWS_MAX_BRANCH_WIDTH {
+        return Err(PipeError::Usage(format!(
+            "COWS branch width {} exceeds maximum {}",
+            nodes_arr.len(),
+            COWS_MAX_BRANCH_WIDTH
+        )));
+    }
+    let mut nodes = Vec::with_capacity(nodes_arr.len());
+    for item in nodes_arr {
+        let n_obj = item.as_object().ok_or_else(|| {
+            PipeError::Usage(String::from("each item in `nodes` must be a JSON object"))
+        })?;
+        check_allowed_keys(
+            n_obj,
+            &[
+                "node_id",
+                "parent_id",
+                "candidate_text",
+                "tool_call_raw",
+                "claimed_facts",
+                "grounded_facts",
+                "dialect",
+                "slot_specs",
+                "slot_args",
+            ],
+            "cows gate node",
+        )?;
+        let node_id = strict_req_u32(n_obj, "node_id")?;
+        let parent_id = strict_opt_u32(n_obj, "parent_id")?;
+        let candidate_text = strict_req_str(n_obj, "candidate_text")?.to_owned();
+        let tool_call_raw = strict_opt_str(n_obj, "tool_call_raw")?.map(str::to_owned);
+        let claimed_facts = strict_opt_str_list(n_obj, "claimed_facts")?;
+        let grounded_facts: BTreeSet<String> = strict_opt_str_list(n_obj, "grounded_facts")?
+            .into_iter()
+            .collect();
+        let node_dialect = match strict_opt_str(n_obj, "dialect")? {
+            Some(d) => {
+                let (canon, _) = resolve_parser(Some(d), dialects)?;
+                canon.to_owned()
+            }
+            None => resolved_dialect.to_owned(),
+        };
+
+        let mut slot_specs = Vec::new();
+        if let Some(specs_val) = n_obj.get("slot_specs") {
+            let arr = specs_val
+                .as_array()
+                .ok_or_else(|| PipeError::Usage(String::from("`slot_specs` must be an array")))?;
+            for spec in arr {
+                let s_obj = spec.as_object().ok_or_else(|| {
+                    PipeError::Usage(String::from("slot spec must be a JSON object"))
+                })?;
+                check_allowed_keys(s_obj, &["name", "requirement"], "node.slot_specs[]")?;
+                let s_name = strict_req_str(s_obj, "name")?.to_owned();
+                let requirement = match strict_req_str(s_obj, "requirement")? {
+                    "required" => SlotRequirement::Required,
+                    "optional" => SlotRequirement::Optional,
+                    other => {
+                        return Err(PipeError::Usage(format!(
+                            "invalid slot requirement `{other}`; expected `required` or `optional`"
+                        )));
+                    }
+                };
+                slot_specs.push(CowsSlotSpec {
+                    name: s_name,
+                    requirement,
+                });
+            }
+        }
+
+        let mut slot_args = Vec::new();
+        if let Some(args_val) = n_obj.get("slot_args") {
+            let arr = args_val
+                .as_array()
+                .ok_or_else(|| PipeError::Usage(String::from("`slot_args` must be an array")))?;
+            for arg in arr {
+                let a_obj = arg.as_object().ok_or_else(|| {
+                    PipeError::Usage(String::from("slot arg must be a JSON object"))
+                })?;
+                check_allowed_keys(a_obj, &["name", "value"], "node.slot_args[]")?;
+                slot_args.push(CowsArgBinding {
+                    name: strict_req_str(a_obj, "name")?.to_owned(),
+                    value: strict_req_str(a_obj, "value")?.to_owned(),
+                });
+            }
+        }
+
+        nodes.push(CowsDraftNode {
+            node_id,
+            parent_id,
+            candidate_text,
+            tool_call_raw,
+            claimed_facts,
+            grounded_facts,
+            dialect: node_dialect,
+            slot_specs,
+            slot_args,
+        });
+    }
+    Ok(nodes)
+}
+
+fn parse_turn_speculation_request(
+    t_obj: &BTreeMap<String, Json>,
+    default_dialect: &str,
+    dialects: &DialectRegistry,
+    context_sha256: [u8; 32],
+    label: &str,
+) -> Result<CowsSpeculationRequest, PipeError> {
+    check_allowed_keys(
+        t_obj,
+        &[
+            "nodes",
+            "grounded_facts",
+            "dialect",
+            "grammar",
+            "strip_unwarranted_optional",
+        ],
+        label,
+    )?;
+    let turn_dialect = match strict_opt_str(t_obj, "dialect")? {
+        Some(d) => {
+            let (canon, _) = resolve_parser(Some(d), dialects)?;
+            canon
+        }
+        None => default_dialect,
+    };
+    let tree_facts: BTreeSet<String> = strict_opt_str_list(t_obj, "grounded_facts")?
+        .into_iter()
+        .collect();
+    let tool_grammar = t_obj
+        .get("grammar")
+        .map(parse_strict_tool_grammar)
+        .transpose()?;
+    let strip_unwarranted_optional =
+        strict_opt_bool(t_obj, "strip_unwarranted_optional")?.unwrap_or(true);
+    let nodes_arr = strict_req_array(t_obj, "nodes")?;
+    let nodes = parse_cows_nodes(nodes_arr, turn_dialect, dialects)?;
+    Ok(CowsSpeculationRequest {
+        nodes,
+        grounded_facts: tree_facts,
+        tool_grammar,
+        strip_unwarranted_optional,
+        context_sha256: Some(context_sha256),
+    })
+}
+
+fn decode_capsule_wire_hex(
+    raw: &str,
+    fmt: OutputFormat,
+    output_path: Option<String>,
+) -> Result<Vec<u8>, PipeError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.len().is_multiple_of(2)
+        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(PipeError::Usage(String::from(
+            "`capsule_wire_hex` must be non-empty even-length ASCII hex",
+        )));
+    }
+    let byte_len = trimmed.len() / 2;
+    if byte_len != CAPSULE_TOTAL_LEN {
+        return Err(PipeError::Rejected {
+            code: "hww_capsule_wire_invalid",
+            reason: format!(
+                "SGNTCAPS wire length {byte_len} bytes does not match required {CAPSULE_TOTAL_LEN} bytes"
+            ),
+            extra_fields_json: None,
+            format: fmt,
+            output_path,
+        });
+    }
+    let mut out = Vec::with_capacity(byte_len);
+    let (chunks, _) = trimmed.as_bytes().as_chunks::<2>();
+    for chunk in chunks {
+        let pair = std::str::from_utf8(chunk)
+            .map_err(|_| PipeError::Usage(String::from("non-UTF8 hex in `capsule_wire_hex`")))?;
+        let byte = u8::from_str_radix(pair, 16)
+            .map_err(|_| PipeError::Usage(format!("invalid hex byte `{pair}`")))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+fn map_online_loop_error(
+    err: CowsError,
+    fmt: OutputFormat,
+    output_path: Option<String>,
+) -> PipeError {
+    let domain_code = match &err {
+        CowsError::BushyDepthExceeded { .. } => Some("cows_bushy_depth_exceeded"),
+        CowsError::NonMonotonicCapsuleEpoch { .. } => Some("hww_capsule_epoch_not_monotonic"),
+        CowsError::InvalidHwwUopsPerOp { .. } => Some("hww_capsule_invalid_uops_per_op"),
+        CowsError::CapsuleCodeBudgetExceeded { .. } => Some("hww_capsule_code_budget_exceeded"),
+        CowsError::CapsuleUopBudgetExceeded { .. } => Some("hww_capsule_uop_budget_exceeded"),
+        CowsError::InvalidCapsuleSha256 => Some("hww_capsule_sha256_invalid"),
+        CowsError::StaleCapsuleDigest => Some("hww_capsule_stale_digest"),
+        CowsError::InvalidSkillCapsuleWire => Some("hww_capsule_wire_invalid"),
+        CowsError::CapsuleSha256Mismatch => Some("hww_capsule_sha256_mismatch"),
+        CowsError::GroundedFactsNotConserved { .. } => Some("grounded_facts_not_conserved"),
+        CowsError::AllocationBudgetExceeded { .. } | CowsError::HarvestBatchTooLarge { .. } => {
+            Some("allocation_budget_exceeded")
+        }
+        CowsError::InvalidBranchWidth { .. }
+        | CowsError::DuplicateNodeId(_)
+        | CowsError::MissingParent { .. }
+        | CowsError::NoRootNode
+        | CowsError::MultipleRootNodes(_)
+        | CowsError::CycleDetected(_)
+        | CowsError::UnknownDialect(_)
+        | CowsError::SignatureError => None,
+    };
+    if let Some(code) = domain_code {
+        PipeError::Rejected {
+            code,
+            reason: format!("{err:?}"),
+            extra_fields_json: None,
+            format: fmt,
+            output_path,
+        }
+    } else {
+        map_cows_error(err)
+    }
+}
+
+fn run_cows_online_loop(args: &[String], dialects: &DialectRegistry) -> Result<(), PipeError> {
+    let mut dialect_flag: Option<String> = None;
+    let mut seed_flag: Option<u64> = None;
+    let mut input_path: Option<String> = None;
+    let mut output_path: Option<String> = None;
+    let mut format: Option<OutputFormat> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dialect" => {
+                let val = next_arg(args, &mut i, "--dialect")?;
+                set_once(&mut dialect_flag, val.to_owned(), "--dialect")?;
+            }
+            "--seed" => {
+                let raw = next_arg(args, &mut i, "--seed")?;
+                let parsed = parse_canonical_u64(raw, "--seed")?;
+                set_once(&mut seed_flag, parsed, "--seed")?;
+            }
+            "--input" => {
+                let val = next_arg(args, &mut i, "--input")?;
+                set_once(&mut input_path, val.to_owned(), "--input")?;
+            }
+            "--output" => {
+                let val = next_arg(args, &mut i, "--output")?;
+                set_once(&mut output_path, val.to_owned(), "--output")?;
+            }
+            "--format" => {
+                let parsed = OutputFormat::parse(next_arg(args, &mut i, "--format")?)?;
+                if parsed == OutputFormat::Binary {
+                    return Err(PipeError::Usage(String::from(
+                        "`cows online-loop` does not support --format binary",
+                    )));
+                }
+                set_once(&mut format, parsed, "--format")?;
+            }
+            other => {
+                return Err(PipeError::Usage(format!(
+                    "unknown argument `{other}` for `hexcore cows online-loop`"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(d) = dialect_flag.as_deref() {
+        let _ = resolve_parser(Some(d), dialects)?;
+    }
+
+    let fmt = format.unwrap_or_else(|| OutputFormat::auto_for(output_path.as_deref()));
+    let raw = read_input_utf8(input_path.as_deref())?;
+    let obj = parse_strict_json_object(&raw)?;
+    check_allowed_keys(
+        &obj,
+        &[
+            "turn1",
+            "capsule_transition",
+            "turn2",
+            "dialect",
+            "seed",
+            "context_sha256",
+            "prompt_corpus",
+        ],
+        "cows online-loop request",
+    )?;
+
+    let json_dialect = strict_opt_str(&obj, "dialect")?.map(str::trim);
+    if let (Some(cli_d), Some(json_d)) = (dialect_flag.as_deref(), json_dialect)
+        && cli_d.trim() != json_d
+    {
+        return Err(PipeError::Usage(format!(
+            "conflicting dialect: CLI --dialect `{cli_d}` disagrees with JSON dialect `{json_d}`"
+        )));
+    }
+    let effective_dialect = dialect_flag.as_deref().or(json_dialect);
+    let (resolved_dialect, default_parser) = resolve_parser(effective_dialect, dialects)?;
+
+    let json_seed = strict_opt_u64(&obj, "seed")?;
+    if let (Some(cli_s), Some(json_s)) = (seed_flag, json_seed)
+        && cli_s != json_s
+    {
+        return Err(PipeError::Usage(format!(
+            "conflicting seed: CLI --seed {cli_s} disagrees with JSON seed {json_s}"
+        )));
+    }
+    let seed = seed_flag.or(json_seed).unwrap_or(COWS_DEFAULT_SIMHASH_SEED);
+    let context_sha256 = parse_optional_context_sha(&obj)?
+        .unwrap_or_else(|| sha256_digest(b"HEXCORE:COWS:ONLINE_LOOP"));
+
+    let t1_obj = obj
+        .get("turn1")
+        .and_then(Json::as_object)
+        .ok_or_else(|| PipeError::Usage(String::from("missing required object field `turn1`")))?;
+    let turn1 = parse_turn_speculation_request(
+        t1_obj,
+        resolved_dialect,
+        dialects,
+        context_sha256,
+        "cows online-loop turn1",
+    )?;
+
+    let c_obj = obj
+        .get("capsule_transition")
+        .and_then(Json::as_object)
+        .ok_or_else(|| {
+            PipeError::Usage(String::from(
+                "missing required object field `capsule_transition`",
+            ))
+        })?;
+    check_allowed_keys(
+        c_obj,
+        &[
+            "prev_epoch",
+            "new_epoch",
+            "capsule_sha256",
+            "prev_capsule_sha256",
+            "code_bytes",
+            "uop_count",
+            "uops_per_op",
+            "capsule_wire_hex",
+        ],
+        "cows online-loop capsule_transition",
+    )?;
+    let prev_epoch = req_u64(c_obj, "prev_epoch")?;
+    let new_epoch = req_u64(c_obj, "new_epoch")?;
+    let capsule_sha256 = decode_sha256_hex(strict_req_str(c_obj, "capsule_sha256")?)?;
+    let prev_capsule_sha256 = strict_opt_str(c_obj, "prev_capsule_sha256")?
+        .map(decode_sha256_hex)
+        .transpose()?;
+    let code_bytes = req_u64(c_obj, "code_bytes")?;
+    let uop_count = req_u64(c_obj, "uop_count")?;
+    let uops_per_op = match strict_opt_u64(c_obj, "uops_per_op")? {
+        None => HWW_CAPSULE_REQUIRED_UOPS_PER_OP,
+        Some(v) => u8::try_from(v)
+            .map_err(|_| PipeError::Usage(String::from("field `uops_per_op` exceeds u8::MAX")))?,
+    };
+    let capsule_wire_bytes = match strict_opt_str(c_obj, "capsule_wire_hex")? {
+        None => None,
+        Some(raw_hex) => Some(decode_capsule_wire_hex(raw_hex, fmt, output_path.clone())?),
+    };
+
+    let t2_obj = obj
+        .get("turn2")
+        .and_then(Json::as_object)
+        .ok_or_else(|| PipeError::Usage(String::from("missing required object field `turn2`")))?;
+    let turn2 = parse_turn_speculation_request(
+        t2_obj,
+        resolved_dialect,
+        dialects,
+        context_sha256,
+        "cows online-loop turn2",
+    )?;
+
+    let req = OnlineNocturnalLoopRequest {
+        context_sha256,
+        seed,
+        turn1,
+        capsule_transition: HwwCapsuleTransition {
+            prev_epoch,
+            new_epoch,
+            capsule_sha256,
+            prev_capsule_sha256,
+            code_bytes,
+            uop_count,
+            uops_per_op,
+            capsule_wire_bytes,
+        },
+        turn2,
+    };
+
+    let report = run_online_nocturnal_loop_with_registry(&req, default_parser, dialects)
+        .map_err(|e| map_online_loop_error(e, fmt, output_path.clone()))?;
+
+    let body_fields = render_online_loop_fields_json(resolved_dialect, &report);
+
+    if !report.turn2_first_try_passed {
+        return Err(PipeError::Rejected {
+            code: "turn2_first_try_warrant_failed",
+            reason: String::from(
+                "Turn-2 speculative draft tree did not pass first-try warrant verification with zero ungrounded branches",
+            ),
+            extra_fields_json: Some(body_fields),
+            format: fmt,
+            output_path,
+        });
+    }
+
+    let rendered = match fmt {
+        OutputFormat::Text => format!(
+            "status=sharpened dialect={resolved_dialect} turn1_depth={} turn2_depth={} harvested={} epoch={}->{} grounded_facts_conserved={} turn2_first_try_passed={} rollback_bytes_copied={}",
+            report.turn1_max_depth,
+            report.turn2_max_depth,
+            report.harvest.harvested_count,
+            report.capsule_transition.prev_epoch,
+            report.capsule_transition.new_epoch,
+            report.grounded_facts_conserved,
+            report.turn2_first_try_passed,
+            report.rollback_bytes_copied
+        ),
+        OutputFormat::Json | OutputFormat::Ndjson => {
+            format!("{{\"ok\":true,\"status\":\"sharpened\",{body_fields}}}")
+        }
+        OutputFormat::Binary => unreachable!(),
+    };
+    write_output_line(output_path.as_deref(), &rendered)
+}
+
+fn push_capsule_transition_json(out: &mut String, rec: &HwwCapsuleTransitionReceipt) {
+    let _ = write!(
+        out,
+        "{{\"prev_epoch\":{},\"new_epoch\":{},\"capsule_sha256\":\"{}\",\"code_bytes\":{},\"uop_count\":{},\"uops_per_op\":{},\"wire_verified\":{},\"within_hww_budget\":{}}}",
+        rec.prev_epoch,
+        rec.new_epoch,
+        hex_encode(&rec.capsule_sha256),
+        rec.code_bytes,
+        rec.uop_count,
+        rec.uops_per_op,
+        rec.wire_verified,
+        rec.within_hww_budget
+    );
+}
+
+fn render_online_loop_fields_json(dialect: &str, report: &OnlineNocturnalLoopReport) -> String {
+    let mut out = String::from("\"dialect\":");
+    push_json_escaped(&mut out, dialect);
+    out.push_str(",\"context_sha256\":");
+    push_json_escaped(&mut out, &hex_encode(&report.context_sha256));
+    let _ = write!(
+        &mut out,
+        ",\"seed\":{},\"rollback_bytes_copied\":{},\"turn1_max_depth\":{},\"turn2_max_depth\":{},\"grounded_facts_conserved\":{},\"conserved_fact_count\":{},\"grounded_facts_sha256\":\"{}\",\"turn2_first_try_passed\":{}",
+        report.seed,
+        report.rollback_bytes_copied,
+        report.turn1_max_depth,
+        report.turn2_max_depth,
+        report.grounded_facts_conserved,
+        report.conserved_fact_count,
+        hex_encode(&report.grounded_facts_sha256),
+        report.turn2_first_try_passed
+    );
+    out.push_str(",\"turn1\":{");
+    out.push_str(&render_gate_fields_json(dialect, &report.turn1));
+    out.push_str("},\"harvest\":");
+    out.push_str(&render_harvest_output(OutputFormat::Json, &report.harvest));
+    out.push_str(",\"capsule_transition\":");
+    push_capsule_transition_json(&mut out, &report.capsule_transition);
+    out.push_str(",\"turn2\":{");
+    out.push_str(&render_gate_fields_json(dialect, &report.turn2));
+    out.push('}');
+    out
 }
