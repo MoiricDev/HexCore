@@ -31,9 +31,19 @@ pub enum Json {
 impl Json {
     /// Parses a complete UTF-8 JSON document (`O(B)`).
     pub fn parse(input: &str) -> Result<Self, String> {
+        Self::parse_with_mode(input, false)
+    }
+
+    /// Parses a complete UTF-8 JSON document while rejecting duplicate object keys at any depth (`O(B)`).
+    pub fn parse_strict(input: &str) -> Result<Self, String> {
+        Self::parse_with_mode(input, true)
+    }
+
+    fn parse_with_mode(input: &str, reject_duplicate_keys: bool) -> Result<Self, String> {
         let mut parser = Parser {
             bytes: input.as_bytes(),
             pos: 0,
+            reject_duplicate_keys,
         };
         let value = parser.parse_value(0)?;
         parser.skip_ws();
@@ -149,6 +159,7 @@ pub fn json_quote(raw: &str) -> String {
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    reject_duplicate_keys: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -221,6 +232,9 @@ impl<'a> Parser<'a> {
                 return Err(format!("expected ':' at offset {}", self.pos));
             }
             let val = self.parse_value(depth)?;
+            if self.reject_duplicate_keys && map.contains_key(&key) {
+                return Err(format!("duplicate JSON object key `{key}`"));
+            }
             map.insert(key, val);
             self.skip_ws();
             match self.bump() {

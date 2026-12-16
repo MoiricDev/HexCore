@@ -3,6 +3,7 @@
 mod bootstrap;
 mod cli;
 mod cmd_composable;
+mod cmd_cows;
 mod cmd_workflows;
 mod config;
 mod credentials;

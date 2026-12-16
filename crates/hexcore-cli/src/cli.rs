@@ -254,12 +254,11 @@ where
         "models" => parse_models(iter),
         "run" => parse_run(iter, None),
         "eval" | "wave8-eval" => parse_wave8_eval(iter),
-        "capabilities" | "dialect" | "council" | "warrant" | "reasoning" | "voc" | "prefix" => {
-            Ok(CliAction::Execute(CliMode::Composable {
-                subcommand: first,
-                args: iter.collect(),
-            }))
-        }
+        "capabilities" | "dialect" | "council" | "warrant" | "reasoning" | "voc" | "prefix"
+        | "cows" => Ok(CliAction::Execute(CliMode::Composable {
+            subcommand: first,
+            args: iter.collect(),
+        })),
         "ci" => parse_ci(iter),
         "--internal-sandbox-reexec" => parse_reexec(iter),
         flag if flag.starts_with('-') => Err(format!("unknown flag `{flag}` (use --help)")),
@@ -1045,6 +1044,8 @@ pub const fn usage_text() -> &'static str {
         "  hexcore reasoning step --input <path|-> [--output <path|->] [--format json|ndjson|text]\n",
         "  hexcore voc evaluate --input <path|-> [--output <path|->] [--format json|ndjson|text]\n",
         "  hexcore prefix plan --input <path|-> [--output <path|->] [--format json|ndjson|text]\n",
+        "  hexcore cows gate [--dialect qwen4|lfm|json] --input <path|-> [--output <path|->] [--format json|ndjson|text]\n",
+        "  hexcore cows harvest --input <path|-> [--seed <u64>] [--output <path|->] [--format json|ndjson|text]\n",
         "  hexcore <rpc | mcp>"
     )
 }
