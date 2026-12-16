@@ -175,6 +175,17 @@ pub const CAPABILITY_DESCRIPTORS: &[CapabilityDescriptor] = &[
         output_schema: "JSON NocturnalHarvestReport with SkillEngram SGNTSIG frames (< 64 KiB SGNTCAPS/HWW)",
         complexity: "O(R log R + sum_j L_j) time, O(R + sum_j L_j) space (R <= 256)",
     },
+    CapabilityDescriptor {
+        id: "online-nocturnal-self-sharpening",
+        owner: "hexcore-kernel::cows::run_online_nocturnal_loop",
+        layer: "kernel",
+        status: "active",
+        api_surface: "hexcore_app::run_online_nocturnal_loop",
+        cli_command: "hexcore cows online-loop",
+        input_schema: "Strict JSON {turn1, capsule_transition, turn2, dialect?, seed?, context_sha256|prompt_corpus?}",
+        output_schema: "JSON OnlineNocturnalLoopReport with SGNTSIG harvest, 1-uop HWW capsule receipt, and Turn-2 warrant pass (exit 3 on rejection)",
+        complexity: "O(B^2 + R log R + sum_i (L_i + P_i * (log P_i + log |F_i|))) time, O(B + R + sum_i (L_i + P_i)) space",
+    },
 ];
 
 /// Parses a complete UTF-8 RFC 8259 JSON document via `hexcore-kernel::json::Json` (`O(B)`).

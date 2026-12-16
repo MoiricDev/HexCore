@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, IsTerminal as _, Read as _, Write as _};
 
-use hexcore_app::{Json, parse_json_document, push_json_escaped};
+use hexcore_app::{Json, parse_json_document_strict, push_json_escaped};
 
 /// Output encoding for composable `hexcore` subcommands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,8 +70,46 @@ pub(crate) fn next_arg<'a>(
     let Some(val) = args.get(next) else {
         return Err(PipeError::Usage(format!("{flag} requires a value")));
     };
+    if val == "--" || val.starts_with("--") {
+        return Err(PipeError::Usage(format!(
+            "{flag} requires a value before `{val}`"
+        )));
+    }
     *idx = next;
     Ok(val.as_str())
+}
+
+pub(crate) fn set_once<T>(slot: &mut Option<T>, val: T, flag: &str) -> Result<(), PipeError> {
+    if slot.is_some() {
+        return Err(PipeError::Usage(format!("duplicate flag `{flag}`")));
+    }
+    *slot = Some(val);
+    Ok(())
+}
+
+pub(crate) fn set_bool_once(slot: &mut bool, flag: &str) -> Result<(), PipeError> {
+    if *slot {
+        return Err(PipeError::Usage(format!("duplicate flag `{flag}`")));
+    }
+    *slot = true;
+    Ok(())
+}
+
+/// Parses a canonical unsigned decimal integer for CLI flags: rejects empty strings,
+/// `+`/`-` signs, non-ASCII digits, and leading zeros (`00`, `07`).
+pub(crate) fn parse_canonical_u64(raw: &str, flag: &str) -> Result<u64, PipeError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PipeError::Usage(format!(
+            "invalid canonical u64 for `{flag}`: `{raw}`"
+        )));
+    }
+    if raw.len() > 1 && raw.starts_with('0') {
+        return Err(PipeError::Usage(format!(
+            "leading zero forbidden for `{flag}`: `{raw}`"
+        )));
+    }
+    raw.parse::<u64>()
+        .map_err(|_| PipeError::Usage(format!("u64 overflow for `{flag}`: `{raw}`")))
 }
 
 pub(crate) fn read_input_bytes(path: Option<&str>) -> Result<Vec<u8>, PipeError> {
@@ -143,9 +181,47 @@ pub(crate) fn emit_rejection(
     write_output_line(output_path, &rendered)
 }
 
+/// Recursively rejects `null`, non-finite floats, `-0`/`-0.0`, and negative floats that
+/// underflow IEEE-754 `f32`/`f64` to `-0.0` (such as `-1e-60` and `-1e-400`).
+pub(crate) fn validate_strict_json_ast(val: &Json, path: &str) -> Result<(), PipeError> {
+    match val {
+        Json::Null => Err(PipeError::Usage(format!(
+            "strict JSON forbids `null` at `{path}`"
+        ))),
+        Json::Float(f) => {
+            if !f.is_finite()
+                || (*f == 0.0 && f.is_sign_negative())
+                || (*f < 0.0 && (*f as f32) == 0.0)
+            {
+                return Err(PipeError::Usage(format!(
+                    "strict JSON forbids non-finite or negative-zero/underflow float at `{path}`"
+                )));
+            }
+            Ok(())
+        }
+        Json::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                validate_strict_json_ast(item, &format!("{path}[{idx}]"))?;
+            }
+            Ok(())
+        }
+        Json::Object(map) => {
+            for (k, v) in map {
+                validate_strict_json_ast(v, &format!("{path}.{k}"))?;
+            }
+            Ok(())
+        }
+        Json::Bool(_) | Json::Uint(_) | Json::Int(_) | Json::Str(_) => Ok(()),
+    }
+}
+
 pub(crate) fn parse_json_object(raw: &str) -> Result<BTreeMap<String, Json>, PipeError> {
-    let doc = parse_json_document(raw)
-        .map_err(|e| PipeError::Usage(format!("invalid JSON input: {e}")))?;
+    if raw.trim().is_empty() {
+        return Err(PipeError::Usage(String::from("empty JSON input")));
+    }
+    let doc = parse_json_document_strict(raw)
+        .map_err(|e| PipeError::Usage(format!("invalid strict JSON input: {e}")))?;
+    validate_strict_json_ast(&doc, "$")?;
     match doc {
         Json::Object(map) => Ok(map),
         _ => Err(PipeError::Usage(String::from(
@@ -154,13 +230,32 @@ pub(crate) fn parse_json_object(raw: &str) -> Result<BTreeMap<String, Json>, Pip
     }
 }
 
+pub(crate) fn check_allowed_keys(
+    map: &BTreeMap<String, Json>,
+    allowed: &[&str],
+    context: &str,
+) -> Result<(), PipeError> {
+    for key in map.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(PipeError::Usage(format!(
+                "unknown JSON field `{key}` in {context}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn req_str<'a>(
     map: &'a BTreeMap<String, Json>,
     key: &str,
 ) -> Result<&'a str, PipeError> {
-    map.get(key)
-        .and_then(Json::as_str)
-        .ok_or_else(|| PipeError::Usage(format!("missing required string field `{key}`")))
+    match map.get(key) {
+        Some(Json::Str(s)) => Ok(s.as_str()),
+        Some(_) => Err(PipeError::Usage(format!("field `{key}` must be a string"))),
+        None => Err(PipeError::Usage(format!(
+            "missing required string field `{key}`"
+        ))),
+    }
 }
 
 pub(crate) fn opt_str<'a>(
@@ -168,7 +263,7 @@ pub(crate) fn opt_str<'a>(
     key: &str,
 ) -> Result<Option<&'a str>, PipeError> {
     match map.get(key) {
-        None | Some(Json::Null) => Ok(None),
+        None => Ok(None),
         Some(Json::Str(s)) => Ok(Some(s.as_str())),
         Some(_) => Err(PipeError::Usage(format!("field `{key}` must be a string"))),
     }
@@ -176,7 +271,7 @@ pub(crate) fn opt_str<'a>(
 
 pub(crate) fn opt_u64(map: &BTreeMap<String, Json>, key: &str) -> Result<Option<u64>, PipeError> {
     match map.get(key) {
-        None | Some(Json::Null) => Ok(None),
+        None => Ok(None),
         Some(v) => v.as_u64().map(Some).ok_or_else(|| {
             PipeError::Usage(format!("field `{key}` must be a non-negative integer"))
         }),
@@ -208,7 +303,7 @@ pub(crate) fn opt_u16(map: &BTreeMap<String, Json>, key: &str) -> Result<Option<
 
 pub(crate) fn opt_bool(map: &BTreeMap<String, Json>, key: &str) -> Result<Option<bool>, PipeError> {
     match map.get(key) {
-        None | Some(Json::Null) => Ok(None),
+        None => Ok(None),
         Some(Json::Bool(b)) => Ok(Some(*b)),
         Some(_) => Err(PipeError::Usage(format!("field `{key}` must be a boolean"))),
     }
@@ -219,7 +314,7 @@ pub(crate) fn opt_str_list(
     key: &str,
 ) -> Result<Vec<String>, PipeError> {
     match map.get(key) {
-        None | Some(Json::Null) => Ok(Vec::new()),
+        None => Ok(Vec::new()),
         Some(Json::Array(items)) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
@@ -238,9 +333,13 @@ pub(crate) fn req_array<'a>(
     map: &'a BTreeMap<String, Json>,
     key: &str,
 ) -> Result<&'a [Json], PipeError> {
-    map.get(key)
-        .and_then(Json::as_array)
-        .ok_or_else(|| PipeError::Usage(format!("missing required array field `{key}`")))
+    match map.get(key) {
+        Some(Json::Array(items)) => Ok(items.as_slice()),
+        Some(_) => Err(PipeError::Usage(format!("field `{key}` must be an array"))),
+        None => Err(PipeError::Usage(format!(
+            "missing required array field `{key}`"
+        ))),
+    }
 }
 
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {

@@ -13,9 +13,12 @@ use hexcore_kernel::council::{
 };
 use hexcore_kernel::cows::{
     CowsError, CowsGateReport, CowsSpeculationRequest, NocturnalHarvestReport,
-    NocturnalHarvestRequest, gate_speculative_tree as kernel_gate_speculative_tree,
+    NocturnalHarvestRequest, OnlineNocturnalLoopReport, OnlineNocturnalLoopRequest,
+    gate_speculative_tree as kernel_gate_speculative_tree,
     gate_speculative_tree_with_resolver as kernel_gate_speculative_tree_with_resolver,
     harvest_rejection_trace as kernel_harvest_rejection_trace,
+    run_online_nocturnal_loop as kernel_run_online_nocturnal_loop,
+    run_online_nocturnal_loop_with_resolver as kernel_run_online_nocturnal_loop_with_resolver,
 };
 use hexcore_kernel::prefix_slot::{
     PREFIX_SLOT_CAPACITY, PrefixRestorePlan, PrefixSlotEntry, PrefixSlotKey, PrefixSlotTable,
@@ -363,4 +366,42 @@ pub fn harvest_rejection_trace(
     request: &NocturnalHarvestRequest,
 ) -> Result<NocturnalHarvestReport, CowsError> {
     kernel_harvest_rejection_trace(request)
+}
+
+/// Orchestrates the pure deterministic two-turn online nocturnal self-sharpening loop:
+/// Turn-1 `Bushy` (`d <= 4`) `COWS` gating (`0 B` rollback), canonical `SGNTSIG` disagreement
+/// harvesting, `1-uop` `HWW` `SkillCapsule` epoch transition validation (`<= 8,192 B` /
+/// `<= 4,096` uops), strict grounded-fact conservation, and Turn-2 first-try warrant pass.
+///
+/// Complexity: `O(B^2 + R log R + sum_i (L_i + P_i * (log P_i + log |F_i|)))` time,
+/// `O(B + R + sum_i (L_i + P_i))` auxiliary space.
+pub fn run_online_nocturnal_loop(
+    request: &OnlineNocturnalLoopRequest,
+    parser: &dyn ToolCallParser,
+) -> Result<OnlineNocturnalLoopReport, CowsError> {
+    kernel_run_online_nocturnal_loop(request, parser)
+}
+
+/// Orchestrates the pure deterministic two-turn online nocturnal self-sharpening loop
+/// resolving per-node dialect parsers via [`DialectRegistry`].
+///
+/// Complexity: `O(B^2 + R log R + sum_i (L_i + P_i * (log P_i + log |F_i|)))` time,
+/// `O(B + R + sum_i (L_i + P_i))` auxiliary space.
+pub fn run_online_nocturnal_loop_with_registry(
+    request: &OnlineNocturnalLoopRequest,
+    default_parser: &dyn ToolCallParser,
+    registry: &DialectRegistry,
+) -> Result<OnlineNocturnalLoopReport, CowsError> {
+    kernel_run_online_nocturnal_loop_with_resolver(request, |dialect| {
+        let trimmed = dialect.trim();
+        if trimmed.is_empty() {
+            return Some(default_parser);
+        }
+        if matches!(trimmed, "json" | "generic") {
+            return Some(&JsonObjectToolCallParser);
+        }
+        registry
+            .find_by_family(trimmed)
+            .map(|adapter| adapter.tool_call_parser())
+    })
 }

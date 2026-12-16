@@ -10,6 +10,9 @@
 //!   over `B in 1..=8` draft nodes, text/tool byte length `L_i`, parameter/fact count `P_i`,
 //!   and grounded-fact cardinality `|F_i|`.
 //! - [`harvest_rejection_trace`]: `O(R log R + sum_j L_j)` over `R <= 256` rejected branches.
+//! - [`validate_hww_capsule_transition`]: `O(1)` time and `O(1)` auxiliary space (`1,216 B` fixed frame).
+//! - [`run_online_nocturnal_loop`]: `O(B^2 + R log R + sum_i (L_i + P_i * (log P_i + log |F_i|)))`
+//!   time and `O(B + R + sum_i (L_i + P_i))` auxiliary space.
 //!
 //! Space complexity: `O(B + sum_i (L_i + P_i))` and `O(R + sum_j L_j)` respectively.
 
@@ -21,9 +24,10 @@ use alloc::vec::Vec;
 use signet_kernel::sha256::{Sha256Hasher, sha256};
 pub use signet_kernel::wire::{
     ASSOC_SIG_BITS, ASSOC_SIG_MAGIC, ASSOC_SIG_TOTAL_LEN, ASSOC_SIG_VERSION, ASSOC_SIG_WORDS,
-    AssociativeDomain, AssociativeSignature256, compute_associative_signature,
-    compute_associative_signature_tokens, decode_associative_signature,
-    encode_associative_signature, hamming_distance_words,
+    AssociativeDomain, AssociativeSignature256, CAPSULE_MAGIC, CAPSULE_TOTAL_LEN, SkillCapsule,
+    VSA_WORDS, compute_associative_signature, compute_associative_signature_tokens,
+    decode_associative_signature, decode_skill_capsule, encode_associative_signature,
+    encode_skill_capsule, hamming_distance_words,
 };
 
 use crate::json::{Json, push_json_escaped};
@@ -50,6 +54,16 @@ pub const NOCTURNAL_MAX_HARVEST_BATCH: usize = 256;
 pub const NOCTURNAL_TARGET_CAPSULE_FORMAT: &str = "SGNTCAPS";
 /// Target ternary distillation mode consumed by downstream `imprint` HWW pipelines.
 pub const NOCTURNAL_TARGET_DISTILL_MODE: &str = "ternary_hww";
+/// Maximum root-to-leaf depth `d <= 4` for `Bushy` `COWS` / `TreeWY` speculative draft trees.
+pub const COWS_BUSHY_MAX_DEPTH: usize = 4;
+/// Maximum woven `1-uop` `HWW` `SkillCapsule` micro-kernel code footprint (`8 KiB`).
+pub const HWW_CAPSULE_MAX_CODE_BYTES: u64 = 8_192;
+/// Maximum Op-Cache uop budget for a hot-swapped `1-uop` `HWW` `SkillCapsule`.
+pub const HWW_CAPSULE_MAX_UOPS: u64 = 4_096;
+/// Required micro-op cost per ternary weight op for register-resident `1-uop` `HWW` capsules.
+pub const HWW_CAPSULE_REQUIRED_UOPS_PER_OP: u8 = 1;
+/// Hard ceiling on pre-allocated wire bytes inside a single online nocturnal loop pass.
+pub const ONLINE_LOOP_MAX_ALLOC_BYTES: usize = 262_144;
 
 /// Owned slot specification attached to a speculative [`CowsDraftNode`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,6 +206,60 @@ pub struct NocturnalHarvestReport {
     pub records: Vec<NocturnalDisagreementRecord>,
 }
 
+/// Hot-swapped `1-uop` `HWW` `SkillCapsule` epoch transition validated between Turn 1 and Turn 2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HwwCapsuleTransition {
+    pub prev_epoch: u64,
+    pub new_epoch: u64,
+    pub capsule_sha256: [u8; 32],
+    pub prev_capsule_sha256: Option<[u8; 32]>,
+    pub code_bytes: u64,
+    pub uop_count: u64,
+    pub uops_per_op: u8,
+    pub capsule_wire_bytes: Option<Vec<u8>>,
+}
+
+/// Verified receipt emitted when a `1-uop` `HWW` `SkillCapsule` transition satisfies all invariants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HwwCapsuleTransitionReceipt {
+    pub prev_epoch: u64,
+    pub new_epoch: u64,
+    pub capsule_sha256: [u8; 32],
+    pub code_bytes: u64,
+    pub uop_count: u64,
+    pub uops_per_op: u8,
+    pub wire_verified: bool,
+    pub within_hww_budget: bool,
+}
+
+/// Complete two-turn input request consumed by [`run_online_nocturnal_loop`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnlineNocturnalLoopRequest {
+    pub context_sha256: [u8; 32],
+    pub seed: u64,
+    pub turn1: CowsSpeculationRequest,
+    pub capsule_transition: HwwCapsuleTransition,
+    pub turn2: CowsSpeculationRequest,
+}
+
+/// Deterministic end-to-end report emitted by [`run_online_nocturnal_loop`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnlineNocturnalLoopReport {
+    pub context_sha256: [u8; 32],
+    pub seed: u64,
+    pub turn1_max_depth: usize,
+    pub turn2_max_depth: usize,
+    pub turn1: CowsGateReport,
+    pub harvest: NocturnalHarvestReport,
+    pub capsule_transition: HwwCapsuleTransitionReceipt,
+    pub turn2: CowsGateReport,
+    pub grounded_facts_conserved: bool,
+    pub conserved_fact_count: usize,
+    pub grounded_facts_sha256: [u8; 32],
+    pub turn2_first_try_passed: bool,
+    pub rollback_bytes_copied: u64,
+}
+
 /// Fail-closed structural and cryptographic errors for `COWS` gating and harvesting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CowsError {
@@ -214,6 +282,40 @@ pub enum CowsError {
         max: usize,
     },
     SignatureError,
+    BushyDepthExceeded {
+        turn: u8,
+        node_id: u32,
+        depth: usize,
+        max_depth: usize,
+    },
+    NonMonotonicCapsuleEpoch {
+        prev_epoch: u64,
+        new_epoch: u64,
+    },
+    InvalidHwwUopsPerOp {
+        uops_per_op: u8,
+        expected: u8,
+    },
+    CapsuleCodeBudgetExceeded {
+        code_bytes: u64,
+        max_bytes: u64,
+    },
+    CapsuleUopBudgetExceeded {
+        uop_count: u64,
+        max_uops: u64,
+    },
+    InvalidCapsuleSha256,
+    StaleCapsuleDigest,
+    InvalidSkillCapsuleWire,
+    CapsuleSha256Mismatch,
+    GroundedFactsNotConserved {
+        missing_count: usize,
+        fabricated_count: usize,
+    },
+    AllocationBudgetExceeded {
+        requested_bytes: usize,
+        max_bytes: usize,
+    },
 }
 
 struct LocalNodeAssessment {
@@ -721,6 +823,20 @@ pub fn harvest_rejection_trace(
             max: NOCTURNAL_MAX_HARVEST_BATCH,
         });
     }
+    let projected_wire_bytes = request
+        .rejected_branches
+        .len()
+        .checked_mul(ASSOC_SIG_TOTAL_LEN)
+        .ok_or(CowsError::AllocationBudgetExceeded {
+            requested_bytes: usize::MAX,
+            max_bytes: NOCTURNAL_CAPSULE_BUDGET_BYTES,
+        })?;
+    if projected_wire_bytes >= NOCTURNAL_CAPSULE_BUDGET_BYTES {
+        return Err(CowsError::AllocationBudgetExceeded {
+            requested_bytes: projected_wire_bytes,
+            max_bytes: NOCTURNAL_CAPSULE_BUDGET_BYTES,
+        });
+    }
 
     let mut seen_ids = BTreeSet::new();
     for branch in &request.rejected_branches {
@@ -853,4 +969,234 @@ fn extract_nocturnal_tokens(branch: &CowsRejectedBranch, canonical_payload: &str
         }
     }
     tokens
+}
+
+/// Validates a hot-swapped `1-uop` `HWW` `SkillCapsule` epoch transition against
+/// strict epoch monotonicity, `1-uop` register-resident addressing, `<= 8,192 B` /
+/// `<= 4,096` uop ceilings, and SHA-256 / optional signed `SGNTCAPS` wire integrity.
+///
+/// Complexity: `O(1)` time and `O(1)` auxiliary space.
+pub fn validate_hww_capsule_transition(
+    transition: &HwwCapsuleTransition,
+) -> Result<HwwCapsuleTransitionReceipt, CowsError> {
+    if transition.new_epoch <= transition.prev_epoch {
+        return Err(CowsError::NonMonotonicCapsuleEpoch {
+            prev_epoch: transition.prev_epoch,
+            new_epoch: transition.new_epoch,
+        });
+    }
+    if transition.uops_per_op != HWW_CAPSULE_REQUIRED_UOPS_PER_OP {
+        return Err(CowsError::InvalidHwwUopsPerOp {
+            uops_per_op: transition.uops_per_op,
+            expected: HWW_CAPSULE_REQUIRED_UOPS_PER_OP,
+        });
+    }
+    let effective_uops = transition
+        .uop_count
+        .checked_mul(u64::from(transition.uops_per_op))
+        .ok_or(CowsError::CapsuleUopBudgetExceeded {
+            uop_count: transition.uop_count,
+            max_uops: HWW_CAPSULE_MAX_UOPS,
+        })?;
+    if transition.uop_count == 0 || effective_uops > HWW_CAPSULE_MAX_UOPS {
+        return Err(CowsError::CapsuleUopBudgetExceeded {
+            uop_count: transition.uop_count,
+            max_uops: HWW_CAPSULE_MAX_UOPS,
+        });
+    }
+    if transition.code_bytes == 0 || transition.code_bytes > HWW_CAPSULE_MAX_CODE_BYTES {
+        return Err(CowsError::CapsuleCodeBudgetExceeded {
+            code_bytes: transition.code_bytes,
+            max_bytes: HWW_CAPSULE_MAX_CODE_BYTES,
+        });
+    }
+    if transition.capsule_sha256 == [0u8; 32] {
+        return Err(CowsError::InvalidCapsuleSha256);
+    }
+    if transition.prev_capsule_sha256 == Some(transition.capsule_sha256) {
+        return Err(CowsError::StaleCapsuleDigest);
+    }
+
+    let wire_verified = if let Some(ref wire) = transition.capsule_wire_bytes {
+        if wire.len() != CAPSULE_TOTAL_LEN {
+            return Err(CowsError::InvalidSkillCapsuleWire);
+        }
+        decode_skill_capsule(wire).map_err(|_| CowsError::InvalidSkillCapsuleWire)?;
+        if sha256(wire) != transition.capsule_sha256 {
+            return Err(CowsError::CapsuleSha256Mismatch);
+        }
+        true
+    } else {
+        false
+    };
+
+    Ok(HwwCapsuleTransitionReceipt {
+        prev_epoch: transition.prev_epoch,
+        new_epoch: transition.new_epoch,
+        capsule_sha256: transition.capsule_sha256,
+        code_bytes: transition.code_bytes,
+        uop_count: transition.uop_count,
+        uops_per_op: transition.uops_per_op,
+        wire_verified,
+        within_hww_budget: true,
+    })
+}
+
+/// Orchestrates the pure deterministic two-turn online nocturnal self-sharpening loop
+/// using a single [`ToolCallParser`]:
+/// 1. Validates Turn-1 `Bushy` (`d <= 4`) `COWS` speculative draft tree (`0 B` rollback).
+/// 2. Harvests rejected ungrounded branches into canonical `SGNTSIG\0` (`SkillEngram`) frames.
+/// 3. Validates the hot-swapped `1-uop` `HWW` `SkillCapsule` epoch transition, enforces
+///    strict grounded-fact conservation across Turn 1 -> Turn 2, and verifies Turn-2
+///    first-try warrant pass.
+///
+/// Complexity: `O(B^2 + R log R + sum_i (L_i + P_i * (log P_i + log |F_i|)))` time,
+/// `O(B + R + sum_i (L_i + P_i))` auxiliary space.
+pub fn run_online_nocturnal_loop(
+    request: &OnlineNocturnalLoopRequest,
+    parser: &dyn ToolCallParser,
+) -> Result<OnlineNocturnalLoopReport, CowsError> {
+    run_online_nocturnal_loop_with_resolver(request, |_| Some(parser))
+}
+
+/// Orchestrates the pure deterministic two-turn online nocturnal self-sharpening loop
+/// resolving each node's dialect parser via `resolve_parser`.
+///
+/// Complexity: `O(B^2 + R log R + sum_i (L_i + P_i * (log P_i + log |F_i|)))` time,
+/// `O(B + R + sum_i (L_i + P_i))` auxiliary space.
+pub fn run_online_nocturnal_loop_with_resolver<'a, F>(
+    request: &OnlineNocturnalLoopRequest,
+    resolve_parser: F,
+) -> Result<OnlineNocturnalLoopReport, CowsError>
+where
+    F: Fn(&str) -> Option<&'a dyn ToolCallParser>,
+{
+    // 1. Validate Turn-1 Bushy (d <= 4) COWS speculative draft tree (0 B rollback).
+    let turn1 = gate_speculative_tree_with_resolver(&request.turn1, &resolve_parser)?;
+    let turn1_max_depth = enforce_bushy_depth(1, &turn1)?;
+
+    // 2. Harvest rejected ungrounded branches into canonical SGNTSIG disagreement descriptors.
+    let harvest_wire_bytes = turn1
+        .rejected_zero_copy
+        .len()
+        .checked_mul(ASSOC_SIG_TOTAL_LEN)
+        .ok_or(CowsError::AllocationBudgetExceeded {
+            requested_bytes: usize::MAX,
+            max_bytes: ONLINE_LOOP_MAX_ALLOC_BYTES,
+        })?;
+    if harvest_wire_bytes > ONLINE_LOOP_MAX_ALLOC_BYTES {
+        return Err(CowsError::AllocationBudgetExceeded {
+            requested_bytes: harvest_wire_bytes,
+            max_bytes: ONLINE_LOOP_MAX_ALLOC_BYTES,
+        });
+    }
+    let harvest_req = NocturnalHarvestRequest {
+        context_sha256: request.context_sha256,
+        seed: request.seed,
+        chosen_reference: turn1.chosen_reference.clone(),
+        rejected_branches: turn1.rejected_zero_copy.clone(),
+    };
+    let harvest = harvest_rejection_trace(&harvest_req)?;
+
+    // 3a. Validate hot-swapped 1-uop HWW SkillCapsule epoch transition.
+    let capsule_transition = validate_hww_capsule_transition(&request.capsule_transition)?;
+
+    // 3b. Enforce strict conservation of grounded facts across Turn 1 -> Turn 2.
+    let (conserved_fact_count, grounded_facts_sha256) =
+        verify_grounded_fact_conservation(&request.turn1, &request.turn2)?;
+
+    // 3c. Validate Turn-2 Bushy (d <= 4) COWS draft tree and first-try warrant pass.
+    let turn2 = gate_speculative_tree_with_resolver(&request.turn2, &resolve_parser)?;
+    let turn2_max_depth = enforce_bushy_depth(2, &turn2)?;
+    let turn2_first_try_passed = !turn2.all_rejected
+        && !turn2.commit_node_ids.is_empty()
+        && turn2.rejected_zero_copy.is_empty()
+        && turn2.rollback_bytes_copied == 0;
+
+    Ok(OnlineNocturnalLoopReport {
+        context_sha256: request.context_sha256,
+        seed: request.seed,
+        turn1_max_depth,
+        turn2_max_depth,
+        turn1,
+        harvest,
+        capsule_transition,
+        turn2,
+        grounded_facts_conserved: true,
+        conserved_fact_count,
+        grounded_facts_sha256,
+        turn2_first_try_passed,
+        rollback_bytes_copied: 0,
+    })
+}
+
+fn enforce_bushy_depth(turn: u8, report: &CowsGateReport) -> Result<usize, CowsError> {
+    let mut max_depth = 0usize;
+    for eval in &report.evaluations {
+        if eval.depth > COWS_BUSHY_MAX_DEPTH {
+            return Err(CowsError::BushyDepthExceeded {
+                turn,
+                node_id: eval.node_id,
+                depth: eval.depth,
+                max_depth: COWS_BUSHY_MAX_DEPTH,
+            });
+        }
+        if eval.depth > max_depth {
+            max_depth = eval.depth;
+        }
+    }
+    Ok(max_depth)
+}
+
+fn collect_fact_universe(req: &CowsSpeculationRequest) -> BTreeSet<&str> {
+    let mut all = BTreeSet::new();
+    for fact in &req.grounded_facts {
+        all.insert(fact.as_str());
+    }
+    for node in &req.nodes {
+        for fact in &node.grounded_facts {
+            all.insert(fact.as_str());
+        }
+    }
+    all
+}
+
+fn verify_grounded_fact_conservation(
+    turn1: &CowsSpeculationRequest,
+    turn2: &CowsSpeculationRequest,
+) -> Result<(usize, [u8; 32]), CowsError> {
+    let t1_universe = collect_fact_universe(turn1);
+    let t2_universe = collect_fact_universe(turn2);
+
+    let mut missing: BTreeSet<&str> = BTreeSet::new();
+    for fact in turn1.grounded_facts.difference(&turn2.grounded_facts) {
+        missing.insert(fact.as_str());
+    }
+    for &fact in t1_universe.difference(&t2_universe) {
+        missing.insert(fact);
+    }
+
+    let mut fabricated: BTreeSet<&str> = BTreeSet::new();
+    for fact in turn2.grounded_facts.difference(&turn1.grounded_facts) {
+        fabricated.insert(fact.as_str());
+    }
+    for &fact in t2_universe.difference(&t1_universe) {
+        fabricated.insert(fact);
+    }
+
+    if !missing.is_empty() || !fabricated.is_empty() {
+        return Err(CowsError::GroundedFactsNotConserved {
+            missing_count: missing.len(),
+            fabricated_count: fabricated.len(),
+        });
+    }
+
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(b"HEXCORE:COWS:GROUNDED_FACTS:V1");
+    hasher.update(&(t1_universe.len() as u64).to_le_bytes());
+    for fact in &t1_universe {
+        hasher.update(&(fact.len() as u64).to_le_bytes());
+        hasher.update(fact.as_bytes());
+    }
+    Ok((t1_universe.len(), hasher.finalize()))
 }

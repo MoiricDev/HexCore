@@ -35,13 +35,18 @@ pub use hexcore_kernel::council::{
 };
 pub use hexcore_kernel::cows::{
     ASSOC_SIG_BITS, ASSOC_SIG_MAGIC, ASSOC_SIG_TOTAL_LEN, ASSOC_SIG_VERSION, ASSOC_SIG_WORDS,
-    AssociativeDomain, AssociativeSignature256, COWS_DEFAULT_SIMHASH_SEED, COWS_MAX_BRANCH_WIDTH,
-    COWS_MIN_BRANCH_WIDTH, CowsArgBinding, CowsBranchStatus, CowsDraftNode, CowsError,
-    CowsGateReport, CowsNodeEvaluation, CowsRejectedBranch, CowsSlotSpec, CowsSpeculationRequest,
-    NOCTURNAL_CAPSULE_BUDGET_BYTES, NOCTURNAL_MAX_HARVEST_BATCH, NOCTURNAL_TARGET_CAPSULE_FORMAT,
-    NOCTURNAL_TARGET_DISTILL_MODE, NocturnalDisagreementRecord, NocturnalHarvestReport,
-    NocturnalHarvestRequest, compute_associative_signature, compute_associative_signature_tokens,
-    decode_associative_signature, encode_associative_signature, hamming_distance_words,
+    AssociativeDomain, AssociativeSignature256, CAPSULE_MAGIC, CAPSULE_TOTAL_LEN,
+    COWS_BUSHY_MAX_DEPTH, COWS_DEFAULT_SIMHASH_SEED, COWS_MAX_BRANCH_WIDTH, COWS_MIN_BRANCH_WIDTH,
+    CowsArgBinding, CowsBranchStatus, CowsDraftNode, CowsError, CowsGateReport, CowsNodeEvaluation,
+    CowsRejectedBranch, CowsSlotSpec, CowsSpeculationRequest, HWW_CAPSULE_MAX_CODE_BYTES,
+    HWW_CAPSULE_MAX_UOPS, HWW_CAPSULE_REQUIRED_UOPS_PER_OP, HwwCapsuleTransition,
+    HwwCapsuleTransitionReceipt, NOCTURNAL_CAPSULE_BUDGET_BYTES, NOCTURNAL_MAX_HARVEST_BATCH,
+    NOCTURNAL_TARGET_CAPSULE_FORMAT, NOCTURNAL_TARGET_DISTILL_MODE, NocturnalDisagreementRecord,
+    NocturnalHarvestReport, NocturnalHarvestRequest, ONLINE_LOOP_MAX_ALLOC_BYTES,
+    OnlineNocturnalLoopReport, OnlineNocturnalLoopRequest, SkillCapsule, VSA_WORDS,
+    compute_associative_signature, compute_associative_signature_tokens,
+    decode_associative_signature, decode_skill_capsule, encode_associative_signature,
+    encode_skill_capsule, hamming_distance_words, validate_hww_capsule_transition,
 };
 pub use hexcore_kernel::json::{Json, json_quote, push_json_escaped};
 pub use hexcore_kernel::ledger::{RequestId, TurnId, WorkItemId};
@@ -77,5 +82,6 @@ pub use workflows::{
     ReasoningBudgetReport, ToolEnvelopeReport, VocEvaluationReport, assess_warrants,
     assess_warrants_owned, evaluate_voc, gate_speculative_tree,
     gate_speculative_tree_with_registry, grade_council_disagreement, harvest_rejection_trace,
-    parse_tool_envelope, plan_prefix_slots, step_kernel_session, step_reasoning_budget,
+    parse_tool_envelope, plan_prefix_slots, run_online_nocturnal_loop,
+    run_online_nocturnal_loop_with_registry, step_kernel_session, step_reasoning_budget,
 };
