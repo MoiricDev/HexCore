@@ -55,6 +55,40 @@ fn build_default_dialect_registry() -> DialectRegistry {
     registry
 }
 
+/// Constructs a [`SessionConfig`] and applies registered outer dialect adapters
+/// (`dialect` + `usable_input_tokens`) for all live (non-`llm_fake`) sessions (`O(A)`).
+#[allow(clippy::too_many_arguments)]
+fn build_session_config(
+    work_item_label: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    provider_label: &str,
+    model_label: &str,
+    max_turns: usize,
+    max_output_tokens: u32,
+    repos: BTreeMap<String, std::path::PathBuf>,
+    allow_write: bool,
+    llm_fake: bool,
+    dialects: &DialectRegistry,
+) -> SessionConfig {
+    let mut session_cfg = SessionConfig::new(
+        work_item_label,
+        system_prompt,
+        user_prompt,
+        provider_label,
+        model_label,
+        max_turns,
+        max_output_tokens,
+        repos,
+        allow_write,
+        llm_fake,
+    );
+    if !llm_fake {
+        session_cfg.apply_dialect_registry(dialects);
+    }
+    session_cfg
+}
+
 const WORKSPACE_SYSTEM_PROMPT: &str = "\
 You are HexCore, a principal systems engineer operating inside confined workspace tools. \
 Inspect files with `read_slice`, `read_batch`, `read_outline`, `search_literals`, `search_regex`, and `search_files`. \
@@ -65,7 +99,7 @@ fn main() -> ExitCode {
     if let Err(err) = bootstrap.harden_pre_main() {
         bootstrap.fail_closed(err);
     }
-    let _dialects = build_default_dialect_registry();
+    let dialects = build_default_dialect_registry();
 
     let action = match cli::parse_args(env::args().skip(1)) {
         Ok(action) => action,
@@ -115,21 +149,23 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        CliAction::Execute(CliMode::Run(opts)) => match dispatch_run(*opts) {
+        CliAction::Execute(CliMode::Run(opts)) => match dispatch_run(*opts, &dialects) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("hexcore run error: {err}");
                 ExitCode::FAILURE
             }
         },
-        CliAction::Execute(CliMode::Wave8Eval(opts)) => match dispatch_wave8_eval(*opts) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("hexcore wave8-eval error: {err}");
-                ExitCode::FAILURE
+        CliAction::Execute(CliMode::Wave8Eval(opts)) => {
+            match dispatch_wave8_eval(*opts, &dialects) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("hexcore wave8-eval error: {err}");
+                    ExitCode::FAILURE
+                }
             }
-        },
-        CliAction::Execute(CliMode::Tui(opts)) => match dispatch_tui(*opts) {
+        }
+        CliAction::Execute(CliMode::Tui(opts)) => match dispatch_tui(*opts, &dialects) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("hexcore tui error: {err}");
@@ -149,7 +185,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        CliAction::Execute(CliMode::Daemon(opts)) => match dispatch_daemon(*opts) {
+        CliAction::Execute(CliMode::Daemon(opts)) => match dispatch_daemon(*opts, &dialects) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("hexcore daemon error: {err}");
@@ -178,7 +214,10 @@ fn main() -> ExitCode {
     }
 }
 
-fn dispatch_wave8_eval(opts: Wave8EvalCliOptions) -> Result<(), String> {
+fn dispatch_wave8_eval(
+    opts: Wave8EvalCliOptions,
+    dialects: &DialectRegistry,
+) -> Result<(), String> {
     let exp = EvalExperiment::parse(&opts.exp)?;
     let cfg = EvalHarnessConfig {
         exp,
@@ -195,7 +234,6 @@ fn dispatch_wave8_eval(opts: Wave8EvalCliOptions) -> Result<(), String> {
         allow_ephemeral_dev: opts.allow_ephemeral_dev,
         max_cases: opts.max_cases,
     };
-    let dialects = build_default_dialect_registry();
     let parser = dialects
         .find_for_model(&cfg.model_id)
         .map(|adapter| adapter.tool_call_parser());
@@ -466,7 +504,7 @@ fn dispatch_models(_opts: ModelsOptions) -> Result<(), String> {
     Err(String::from(CLOUD_OPENAI_DISABLED_MSG))
 }
 
-fn dispatch_run(opts: RunOptions) -> Result<(), String> {
+fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), String> {
     let saved = config::default_config_path()
         .and_then(|p| config::load_config(&p))
         .unwrap_or_default();
@@ -519,7 +557,7 @@ fn dispatch_run(opts: RunOptions) -> Result<(), String> {
 
     if opts.llm_fake {
         let mut fake = build_fake_run_adapter(&opts, &repos);
-        let mut cfg = SessionConfig::new(
+        let mut cfg = build_session_config(
             "cli-run",
             system,
             &opts.prompt,
@@ -530,6 +568,7 @@ fn dispatch_run(opts: RunOptions) -> Result<(), String> {
             repos,
             opts.allow_write,
             true,
+            dialects,
         );
         cfg.limit_nusd = limit_nusd;
         cfg.hierarchy = hierarchy;
@@ -553,7 +592,7 @@ fn dispatch_run(opts: RunOptions) -> Result<(), String> {
             read_timeout_ms: 30_000,
         })
         .map_err(|err| format!("acumen UDS client init failed: {err:?}"))?;
-        let mut session_cfg = SessionConfig::new(
+        let mut session_cfg = build_session_config(
             "cli-run",
             system,
             &opts.prompt,
@@ -564,6 +603,7 @@ fn dispatch_run(opts: RunOptions) -> Result<(), String> {
             repos,
             opts.allow_write,
             false,
+            dialects,
         );
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
@@ -609,7 +649,7 @@ fn dispatch_run(opts: RunOptions) -> Result<(), String> {
 
         let mut adapter =
             OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
-        let mut session_cfg = SessionConfig::new(
+        let mut session_cfg = build_session_config(
             "cli-run",
             system,
             &opts.prompt,
@@ -620,6 +660,7 @@ fn dispatch_run(opts: RunOptions) -> Result<(), String> {
             repos,
             opts.allow_write,
             false,
+            dialects,
         );
         session_cfg.service_tier_label = tier_label;
         session_cfg.limit_nusd = limit_nusd;
@@ -773,20 +814,25 @@ fn drive_and_render(
     Ok(())
 }
 
-fn dispatch_tui(opts: TuiOptions) -> Result<(), String> {
-    dispatch_interactive_surface(opts, None)
+fn dispatch_tui(opts: TuiOptions, dialects: &DialectRegistry) -> Result<(), String> {
+    dispatch_interactive_surface(opts, None, dialects)
 }
 
-fn dispatch_daemon(dopts: DaemonOptions) -> Result<(), String> {
+fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(), String> {
     let bind = dopts.bind_addr;
     let sock = dopts.socket_path;
     let req_auth = dopts.require_loopback_auth;
-    dispatch_interactive_surface(dopts.tui, Some((bind.as_str(), sock.as_deref(), req_auth)))
+    dispatch_interactive_surface(
+        dopts.tui,
+        Some((bind.as_str(), sock.as_deref(), req_auth)),
+        dialects,
+    )
 }
 
 fn dispatch_interactive_surface(
     opts: TuiOptions,
     daemon_bind: Option<(&str, Option<&str>, bool)>,
+    dialects: &DialectRegistry,
 ) -> Result<(), String> {
     let saved = config::default_config_path()
         .and_then(|p| config::load_config(&p))
@@ -852,7 +898,7 @@ fn dispatch_interactive_surface(
                 "[hexcore interactive llm-fake] response #{idx}"
             )));
         }
-        let mut session_cfg = SessionConfig::new(
+        let mut session_cfg = build_session_config(
             spindle_app,
             system,
             "",
@@ -863,6 +909,7 @@ fn dispatch_interactive_surface(
             repos,
             opts.allow_write,
             true,
+            dialects,
         );
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
@@ -915,7 +962,7 @@ fn dispatch_interactive_surface(
             read_timeout_ms: 30_000,
         })
         .map_err(|err| format!("acumen UDS client init failed: {err:?}"))?;
-        let mut session_cfg = SessionConfig::new(
+        let mut session_cfg = build_session_config(
             "cli-tui",
             system,
             "",
@@ -926,6 +973,7 @@ fn dispatch_interactive_surface(
             repos,
             opts.allow_write,
             false,
+            dialects,
         );
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
@@ -984,7 +1032,7 @@ fn dispatch_interactive_surface(
 
         let mut adapter =
             OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
-        let mut session_cfg = SessionConfig::new(
+        let mut session_cfg = build_session_config(
             spindle_app,
             system,
             "",
@@ -995,6 +1043,7 @@ fn dispatch_interactive_surface(
             repos,
             opts.allow_write,
             false,
+            dialects,
         );
         session_cfg.service_tier_label = tier_label;
         session_cfg.limit_nusd = limit_nusd;
@@ -1103,62 +1152,69 @@ mod tests {
             ExitCode::from(2)
         );
 
-        dispatch_run(RunOptions {
-            prompt: String::from("test single-brain cli"),
-            llm_fake: true,
-            provider: None,
-            base_url: None,
-            model: None,
-            service_tier: None,
-            spot_fallback: None,
-            max_retries: None,
-            system: None,
-            max_tokens: Some(64),
-            ask_key: false,
-            save_key: false,
-            show_reasoning: Some(false),
-            repos: Vec::new(),
-            max_turns: 4,
-            allow_write: false,
-            budget_usd: 1.00,
-            fabric_socket: None,
-            acumen_socket: None,
-            allow_ephemeral_dev: false,
-            no_fabric: true,
-            context_dir: None,
-            no_hierarchy: true,
-        })
+        let dialects = build_default_dialect_registry();
+        dispatch_run(
+            RunOptions {
+                prompt: String::from("test single-brain cli"),
+                llm_fake: true,
+                provider: None,
+                base_url: None,
+                model: None,
+                service_tier: None,
+                spot_fallback: None,
+                max_retries: None,
+                system: None,
+                max_tokens: Some(64),
+                ask_key: false,
+                save_key: false,
+                show_reasoning: Some(false),
+                repos: Vec::new(),
+                max_turns: 4,
+                allow_write: false,
+                budget_usd: 1.00,
+                fabric_socket: None,
+                acumen_socket: None,
+                allow_ephemeral_dev: false,
+                no_fabric: true,
+                context_dir: None,
+                no_hierarchy: true,
+            },
+            &dialects,
+        )
         .expect("llm-fake run succeeds via hexcore-runtime");
 
         let tmp = std::env::temp_dir().join(format!("hexcore-cli-repo-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).expect("mkdir");
         fs::write(tmp.join("README.md"), "# Sample\n").expect("write");
-        dispatch_run(RunOptions {
-            prompt: String::from("inspect sample repo"),
-            llm_fake: true,
-            provider: None,
-            base_url: None,
-            model: None,
-            service_tier: None,
-            spot_fallback: None,
-            max_retries: None,
-            system: None,
-            max_tokens: Some(64),
-            ask_key: false,
-            save_key: false,
-            show_reasoning: Some(false),
-            repos: vec![(String::from("sample"), tmp.to_string_lossy().into_owned())],
-            max_turns: 4,
-            allow_write: false,
-            budget_usd: 1.00,
-            fabric_socket: None,
-            acumen_socket: None,
-            allow_ephemeral_dev: false,
-            no_fabric: true,
-            context_dir: None,
-            no_hierarchy: true,
-        })
+        dispatch_run(
+            RunOptions {
+                prompt: String::from("inspect sample repo"),
+                llm_fake: true,
+                provider: None,
+                base_url: None,
+                model: None,
+                service_tier: None,
+                spot_fallback: None,
+                max_retries: None,
+                system: None,
+                max_tokens: Some(64),
+                ask_key: false,
+                save_key: false,
+                show_reasoning: Some(false),
+                repos: vec![(String::from("sample"), tmp.to_string_lossy().into_owned())],
+                max_turns: 4,
+                allow_write: false,
+                budget_usd: 1.00,
+                fabric_socket: None,
+                acumen_socket: None,
+                allow_ephemeral_dev: false,
+                no_fabric: true,
+                context_dir: None,
+                no_hierarchy: true,
+            },
+            &dialects,
+        )
         .expect("llm-fake grounded run succeeds via hexcore-runtime");
 
         dispatch_context(ContextCommand::Init {
@@ -1170,31 +1226,34 @@ mod tests {
             dir: Some(tmp.to_string_lossy().into_owned()),
         })
         .expect("context status");
-        dispatch_run(RunOptions {
-            prompt: String::from("run with hierarchy"),
-            llm_fake: true,
-            provider: None,
-            base_url: None,
-            model: None,
-            service_tier: None,
-            spot_fallback: None,
-            max_retries: None,
-            system: None,
-            max_tokens: Some(64),
-            ask_key: false,
-            save_key: false,
-            show_reasoning: Some(false),
-            repos: Vec::new(),
-            max_turns: 2,
-            allow_write: false,
-            budget_usd: 1.00,
-            fabric_socket: None,
-            acumen_socket: None,
-            allow_ephemeral_dev: false,
-            no_fabric: true,
-            context_dir: Some(tmp.to_string_lossy().into_owned()),
-            no_hierarchy: false,
-        })
+        dispatch_run(
+            RunOptions {
+                prompt: String::from("run with hierarchy"),
+                llm_fake: true,
+                provider: None,
+                base_url: None,
+                model: None,
+                service_tier: None,
+                spot_fallback: None,
+                max_retries: None,
+                system: None,
+                max_tokens: Some(64),
+                ask_key: false,
+                save_key: false,
+                show_reasoning: Some(false),
+                repos: Vec::new(),
+                max_turns: 2,
+                allow_write: false,
+                budget_usd: 1.00,
+                fabric_socket: None,
+                acumen_socket: None,
+                allow_ephemeral_dev: false,
+                no_fabric: true,
+                context_dir: Some(tmp.to_string_lossy().into_owned()),
+                no_hierarchy: false,
+            },
+            &dialects,
+        )
         .expect("llm-fake hierarchy run succeeds");
         assert!(tmp.join(".hexcore/state/session_handoff.md").is_file());
         let _ = fs::remove_dir_all(&tmp);
@@ -1225,5 +1284,68 @@ mod tests {
             )
             .expect("extract via outer LFM dialect adapter");
         assert!(lfm_extracted.contains("/var/lib/nomos/offload.sqlite3"));
+    }
+
+    #[test]
+    fn cli_session_config_applies_registered_qwen4_and_lfm_dialects() {
+        use hexcore_ports::model::{ReasoningWireMode, ToolCallPrior};
+
+        let dialects = build_default_dialect_registry();
+
+        let qwen4_cfg = build_session_config(
+            "cli-run",
+            DEFAULT_SYSTEM_PROMPT,
+            "verify dialect",
+            "acumen-uds",
+            "Qwen/Qwen4-35B-A3B",
+            4,
+            1024,
+            BTreeMap::new(),
+            false,
+            false,
+            &dialects,
+        );
+        assert_eq!(qwen4_cfg.dialect.family_id, "qwen4");
+        assert_eq!(
+            qwen4_cfg.dialect.reasoning_wire_mode,
+            ReasoningWireMode::SeparateField("reasoning_content")
+        );
+        assert_eq!(qwen4_cfg.usable_input_tokens, 983_040);
+
+        let lfm_cfg = build_session_config(
+            "hexcore-daemon",
+            DEFAULT_SYSTEM_PROMPT,
+            "",
+            "acumen-uds",
+            "lfm2.5-8b-a1b",
+            4,
+            512,
+            BTreeMap::new(),
+            false,
+            false,
+            &dialects,
+        );
+        assert_eq!(lfm_cfg.dialect.family_id, "lfm");
+        assert_eq!(
+            lfm_cfg.dialect.reasoning_wire_mode,
+            ReasoningWireMode::SeparateField("reasoning_content")
+        );
+        assert_eq!(lfm_cfg.dialect.tool_call_prior, ToolCallPrior::SerialPrior);
+        assert_eq!(lfm_cfg.usable_input_tokens, 28_672);
+
+        let fake_cfg = build_session_config(
+            "cli-run",
+            DEFAULT_SYSTEM_PROMPT,
+            "fake",
+            "fake",
+            "Qwen/Qwen4-35B-A3B",
+            4,
+            64,
+            BTreeMap::new(),
+            false,
+            true,
+            &dialects,
+        );
+        assert_eq!(fake_cfg.dialect.family_id, "generic");
     }
 }

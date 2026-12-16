@@ -24,6 +24,7 @@ pub(crate) fn resolve_custody_and_fidelity(
     let lower = model_id.to_ascii_lowercase();
 
     let is_local_engine = prov.contains("local")
+        || prov.contains("acumen")
         || prov.contains("127.0.0.1")
         || prov.contains("localhost")
         || prov.contains("vllm")
