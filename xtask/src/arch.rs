@@ -71,9 +71,10 @@ pub fn run_arch(root: &Path) -> Result<String, String> {
     verify_unsafe_allowlist(root)?;
     verify_single_brain_invariants(root)?;
     verify_model_agnostic_inner_crates(root)?;
+    verify_governance_metadata(root)?;
     verify_negative_ambient_fixture(root)?;
     Ok(format!(
-        "6/6 edge & UI-disjointness rules verified across {members_count} workspace crates; inner dev-deps, unsafe allowlist, single-brain boundaries, model-agnostic inner crates, and negative ambient-effect fixture verified"
+        "6/6 edge & UI-disjointness rules verified across {members_count} workspace crates; inner no_std/dev-deps, unsafe allowlist, single-brain boundaries, model-agnostic inner crates, governance metadata, and negative ambient-effect fixture verified"
     ))
 }
 
@@ -442,10 +443,16 @@ fn verify_crate_invariants(root: &Path) -> Result<(), String> {
 
     let ports_lib = fs::read_to_string(root.join("crates/hexcore-ports/src/lib.rs"))
         .map_err(|e| format!("failed to read crates/hexcore-ports/src/lib.rs: {e}"))?;
-    if !ports_lib.contains("#![forbid(unsafe_code)]") {
-        return Err(
-            "crates/hexcore-ports/src/lib.rs must declare `#![forbid(unsafe_code)]`".into(),
-        );
+    for required in [
+        "#![no_std]",
+        "#![forbid(unsafe_code)]",
+        "extern crate alloc;",
+    ] {
+        if !ports_lib.contains(required) {
+            return Err(format!(
+                "crates/hexcore-ports/src/lib.rs must declare `{required}`"
+            ));
+        }
     }
 
     let ui_lib_path = root.join("crates/hexcore-ui/src/lib.rs");
@@ -579,13 +586,14 @@ fn collect_source_and_manifest_files(dir: &Path, out: &mut Vec<PathBuf>) -> Resu
 }
 
 /// Ensures inner hexagon crates (`hexcore-kernel`, `hexcore-ports`, `hexcore-runtime`)
-/// remain strictly model-agnostic and never reference `qwen4` / `qwen_4` identifiers.
+/// remain strictly model-agnostic and never reference `qwen4`/`qwen_4`/`lfm2`/`lfm_2` identifiers.
 fn verify_model_agnostic_inner_crates(root: &Path) -> Result<(), String> {
     const INNER_CRATES: &[&str] = &[
         "crates/hexcore-kernel",
         "crates/hexcore-ports",
         "crates/hexcore-runtime",
     ];
+    const FORBIDDEN_VENDORS: &[&str] = &["qwen4", "qwen_4", "lfm2", "lfm_2"];
     for rel_dir in INNER_CRATES {
         let dir = root.join(rel_dir);
         if !dir.is_dir() {
@@ -597,16 +605,38 @@ fn verify_model_agnostic_inner_crates(root: &Path) -> Result<(), String> {
             let body = fs::read_to_string(&path)
                 .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
             let lower = body.to_ascii_lowercase();
-            if lower.contains("qwen4") || lower.contains("qwen_4") {
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                return Err(format!(
-                    "model-agnostic inner-crate violation: `{rel}` references forbidden `qwen4`/`qwen_4` symbol (move model specifics to `adapters/dialect-qwen4`)"
-                ));
+            for forbidden in FORBIDDEN_VENDORS {
+                if lower.contains(forbidden) {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    return Err(format!(
+                        "model-agnostic inner-crate violation: `{rel}` references forbidden `{forbidden}` symbol (move model specifics to `adapters/dialect-*`)"
+                    ));
+                }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Ensures Sovereign Hexagonal Standardization governance manifests exist and declare required sections.
+fn verify_governance_metadata(root: &Path) -> Result<(), String> {
+    let required_files = [
+        ("docs/architecture/capabilities.toml", "[capabilities."),
+        ("crates/hexcore-kernel/PURITY.toml", "no_std = true"),
+        ("verification/trust-boundary.toml", "[protected.verifier]"),
+    ];
+    for (rel, marker) in required_files {
+        let path = root.join(rel);
+        let body = fs::read_to_string(&path)
+            .map_err(|e| format!("missing governance manifest `{rel}`: {e}"))?;
+        if !body.contains(marker) {
+            return Err(format!(
+                "governance manifest `{rel}` missing required marker `{marker}`"
+            ));
         }
     }
     Ok(())
@@ -856,12 +886,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_qwen4_leak_in_inner_crates() {
+    fn rejects_qwen4_and_lfm2_leak_in_inner_crates() {
         let guard = TempDirGuard::create("hexcore-model-agnostic-guard").unwrap();
         let rt_src = guard.path.join("crates/hexcore-runtime/src");
         fs::create_dir_all(&rt_src).unwrap();
         fs::write(rt_src.join("leak.rs"), "pub const BAD: &str = \"Qwen4\";\n").unwrap();
         let err = verify_model_agnostic_inner_crates(&guard.path).unwrap_err();
         assert!(err.contains("model-agnostic inner-crate violation"));
+
+        fs::write(rt_src.join("leak.rs"), "pub const BAD: &str = \"lfm2\";\n").unwrap();
+        let err2 = verify_model_agnostic_inner_crates(&guard.path).unwrap_err();
+        assert!(err2.contains("model-agnostic inner-crate violation"));
     }
 }

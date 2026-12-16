@@ -8,7 +8,6 @@ no_std = true
 forbid_unsafe = true
 build_scripts = false
 model_agnostic = true
-forbidden_vendor_patterns = ["qwen4", "qwen_4", "lfm2", "lfm_2"]
 
 [crates.hexcore-kernel]
 allowed_workspace_deps = []
