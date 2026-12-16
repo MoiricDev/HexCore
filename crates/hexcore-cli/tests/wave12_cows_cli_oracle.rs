@@ -22,7 +22,8 @@ fn hexcore_bin() -> &'static str {
     env!("CARGO_BIN_EXE_hexcore")
 }
 
-/// EPIPE-safe CLI harness tolerating `ErrorKind::BrokenPipe` on early exit-2 failures.
+/// EPIPE-safe CLI harness using a dedicated writer thread so large `> 64 KiB` stdin + stdout
+/// pipes can never deadlock and early exit-2 `BrokenPipe` errors are handled deterministically.
 fn run_cli(args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
     let mut cmd = Command::new(hexcore_bin());
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -32,16 +33,25 @@ fn run_cli(args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
         cmd.stdin(Stdio::null());
     }
     let mut child = cmd.spawn().expect("spawn hexcore");
-    if let Some(bytes) = stdin_bytes {
+    let writer = stdin_bytes.map(|bytes| {
+        let owned = bytes.to_vec();
         let mut handle = child.stdin.take().expect("stdin pipe");
-        if let Err(err) = handle.write_all(bytes)
-            && err.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            panic!("write stdin: {err}");
-        }
-        drop(handle);
+        std::thread::spawn(move || {
+            if let Err(err) = handle.write_all(&owned) {
+                assert_eq!(
+                    err.kind(),
+                    std::io::ErrorKind::BrokenPipe,
+                    "unexpected stdin write error: {err}"
+                );
+            }
+            drop(handle);
+        })
+    });
+    let output = child.wait_with_output().expect("wait hexcore");
+    if let Some(handle) = writer {
+        handle.join().expect("join stdin writer thread");
     }
-    child.wait_with_output().expect("wait hexcore")
+    output
 }
 
 fn decode_hex_bytes(raw: &str) -> Vec<u8> {
@@ -402,6 +412,52 @@ fn cows_enforces_strict_flags_fail_closed_lexical_json_epipe_and_14_capabilities
             "conflicting dialect flag vs JSON",
             r#"{"dialect":"lfm","nodes":[{"node_id":0,"candidate_text":"src/lib.rs"}]}"#,
         ),
+        // BLOCKER-1 RFC 8259 lexical regressions
+        (
+            "leading zero 00",
+            r#"{"grounded_facts":["src/lib.rs"],"nodes":[{"node_id":00,"candidate_text":"src/lib.rs"}]}"#,
+        ),
+        (
+            "leading zero 01",
+            r#"{"grounded_facts":["src/lib.rs"],"nodes":[{"node_id":01,"candidate_text":"src/lib.rs"}]}"#,
+        ),
+        (
+            "negative zero node_id",
+            r#"{"grounded_facts":["src/lib.rs"],"nodes":[{"node_id":-0,"candidate_text":"src/lib.rs"}]}"#,
+        ),
+        (
+            "trailing decimal dot",
+            r#"{"grounded_facts":["src/lib.rs"],"nodes":[{"node_id":1.,"candidate_text":"src/lib.rs"}]}"#,
+        ),
+        (
+            "missing exponent digits",
+            r#"{"grounded_facts":["src/lib.rs"],"nodes":[{"node_id":1e+,"candidate_text":"src/lib.rs"}]}"#,
+        ),
+        (
+            "float overflow 1e999",
+            r#"{"grounded_facts":["src/lib.rs"],"nodes":[{"node_id":1e999,"candidate_text":"src/lib.rs"}]}"#,
+        ),
+        (
+            "raw tab control byte in string",
+            "{\"grounded_facts\":[\"src/lib.rs\"],\"nodes\":[{\"node_id\":0,\"candidate_text\":\"src/lib.rs\tbad\"}]}",
+        ),
+        (
+            "raw newline control byte in string",
+            "{\"grounded_facts\":[\"src/lib.rs\"],\"nodes\":[{\"node_id\":0,\"candidate_text\":\"src/lib.rs\nbad\"}]}",
+        ),
+        (
+            "unpaired high surrogate",
+            r#"{"grounded_facts":["src/lib.rs"],"nodes":[{"node_id":0,"candidate_text":"src/lib.rs \uD800"}]}"#,
+        ),
+        (
+            "unpaired low surrogate",
+            r#"{"grounded_facts":["src/lib.rs"],"nodes":[{"node_id":0,"candidate_text":"src/lib.rs \uDC00"}]}"#,
+        ),
+        // BLOCKER-2 multi-root disconnected forest
+        (
+            "disconnected multi-root forest",
+            r#"{"grounded_facts":["src/lib.rs"],"nodes":[{"node_id":0,"candidate_text":"hallucinated"},{"node_id":1,"candidate_text":"src/lib.rs"}]}"#,
+        ),
     ];
     for (label, payload) in gate_invalid_payloads {
         let out = run_cli(
@@ -453,6 +509,23 @@ fn cows_enforces_strict_flags_fail_closed_lexical_json_epipe_and_14_capabilities
         (
             "conflicting seed CLI vs JSON",
             r#"{"seed":99,"rejected_zero_copy":[]}"#,
+        ),
+        // BLOCKER-3 strict evaluations[] validation
+        (
+            "unknown key in evaluations[]",
+            r#"{"evaluations":[{"unknown_evil_key":123,"node_id":0,"depth":1,"dialect":"json","status":"committed"}],"rejected_zero_copy":[]}"#,
+        ),
+        (
+            "wrong type in evaluations[]",
+            r#"{"evaluations":[{"node_id":"WRONG_TYPE","depth":1,"dialect":"json","status":"committed"}],"rejected_zero_copy":[]}"#,
+        ),
+        (
+            "invalid status in evaluations[]",
+            r#"{"evaluations":[{"node_id":0,"depth":1,"dialect":"json","status":"bogus"}],"rejected_zero_copy":[]}"#,
+        ),
+        (
+            "negative zero seed",
+            r#"{"seed":-0,"rejected_zero_copy":[]}"#,
         ),
     ];
     for (label, payload) in harvest_invalid_payloads {
