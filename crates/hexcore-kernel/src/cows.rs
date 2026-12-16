@@ -206,6 +206,7 @@ pub enum CowsError {
         parent_id: u32,
     },
     NoRootNode,
+    MultipleRootNodes(usize),
     CycleDetected(u32),
     UnknownDialect(String),
     HarvestBatchTooLarge {
@@ -286,6 +287,9 @@ where
     }
     if root_count == 0 {
         return Err(CowsError::NoRootNode);
+    }
+    if root_count > 1 {
+        return Err(CowsError::MultipleRootNodes(root_count));
     }
 
     // Validate acyclicity and compute root-to-node paths (`O(B^2)`).
