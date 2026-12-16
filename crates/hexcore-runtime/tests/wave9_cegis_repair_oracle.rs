@@ -94,7 +94,7 @@ fn new_client(sock_path: PathBuf) -> AcumenClient {
     AcumenClient::new(AcumenConfig {
         transport: AcumenTransportMode::UnixSocket {
             path: sock_path,
-            allow_ephemeral_dev: false,
+            allow_ephemeral_dev: true,
         },
         model_id: String::from("acumen-cegis-oracle"),
         read_timeout_ms: 2_000,
@@ -104,8 +104,8 @@ fn new_client(sock_path: PathBuf) -> AcumenClient {
 
 #[test]
 fn cegis_tool_slot_repair_preserves_zones_and_hits_prefix_slot_once() {
-    let sock_path = PathBuf::from(format!(
-        "/data/tmp/hexcore-w9-verif-cegis-tool-{}.sock",
+    let sock_path = std::env::temp_dir().join(format!(
+        "hexcore-w9-verif-cegis-tool-{}.sock",
         std::process::id()
     ));
     let _ = std::fs::remove_file(&sock_path);
@@ -218,8 +218,8 @@ fn cegis_tool_slot_repair_preserves_zones_and_hits_prefix_slot_once() {
 #[test]
 fn cegis_tool_slot_abstains_with_zero_calls_on_ungrounded_required_and_caps_stubborn_optional() {
     // 1. Ungrounded required -> AbstainClarify with 0 model calls.
-    let sock_abstain = PathBuf::from(format!(
-        "/data/tmp/hexcore-w9-verif-cegis-abstain-{}.sock",
+    let sock_abstain = std::env::temp_dir().join(format!(
+        "hexcore-w9-verif-cegis-abstain-{}.sock",
         std::process::id()
     ));
     let _ = std::fs::remove_file(&sock_abstain);
@@ -261,8 +261,8 @@ fn cegis_tool_slot_abstains_with_zero_calls_on_ungrounded_required_and_caps_stub
     }
 
     // 2. Stubborn optional fabrication after 1 repair -> caps at repairs_used == 1 & strips optional.
-    let sock_stubborn = PathBuf::from(format!(
-        "/data/tmp/hexcore-w9-verif-cegis-stubborn-{}.sock",
+    let sock_stubborn = std::env::temp_dir().join(format!(
+        "hexcore-w9-verif-cegis-stubborn-{}.sock",
         std::process::id()
     ));
     let _ = std::fs::remove_file(&sock_stubborn);
@@ -328,8 +328,8 @@ fn cegis_tool_slot_abstains_with_zero_calls_on_ungrounded_required_and_caps_stub
 #[test]
 fn cegis_grounded_report_repairs_fabricated_symbol_and_caps_stubborn_fabrication() {
     // 1. Repaired on 1st [COUNTEREXAMPLE] pass with Zone 2 preserved and PrefixSlot hit.
-    let sock_ok = PathBuf::from(format!(
-        "/data/tmp/hexcore-w9-verif-cegis-rep-ok-{}.sock",
+    let sock_ok = std::env::temp_dir().join(format!(
+        "hexcore-w9-verif-cegis-rep-ok-{}.sock",
         std::process::id()
     ));
     let _ = std::fs::remove_file(&sock_ok);
@@ -390,8 +390,8 @@ fn cegis_grounded_report_repairs_fabricated_symbol_and_caps_stubborn_fabrication
     assert!(outcome1.repair_prefix_receipt.expect("repair receipt").hit);
 
     // 2. Stubborn report fabrication stops at repairs_used == 1 with non-empty remaining_violations.
-    let sock_bad = PathBuf::from(format!(
-        "/data/tmp/hexcore-w9-verif-cegis-rep-bad-{}.sock",
+    let sock_bad = std::env::temp_dir().join(format!(
+        "hexcore-w9-verif-cegis-rep-bad-{}.sock",
         std::process::id()
     ));
     let _ = std::fs::remove_file(&sock_bad);

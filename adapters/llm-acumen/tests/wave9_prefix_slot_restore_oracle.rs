@@ -58,8 +58,8 @@ fn write_terminal(stream: &mut UnixStream, term_json: &str) {
 
 #[test]
 fn acumen_client_restores_prefix_slot_across_turns_and_halts_on_step_callback() {
-    let sock_path = PathBuf::from(format!(
-        "/data/tmp/hexcore-w9-verif-prefix-{}.sock",
+    let sock_path = std::env::temp_dir().join(format!(
+        "hexcore-w9-verif-prefix-{}.sock",
         std::process::id()
     ));
     let _ = std::fs::remove_file(&sock_path);
@@ -120,7 +120,7 @@ fn acumen_client_restores_prefix_slot_across_turns_and_halts_on_step_callback() 
     let cfg = AcumenConfig {
         transport: AcumenTransportMode::UnixSocket {
             path: sock_path,
-            allow_ephemeral_dev: false,
+            allow_ephemeral_dev: true,
         },
         model_id: String::from("acumen-w9-oracle"),
         read_timeout_ms: 2_000,
