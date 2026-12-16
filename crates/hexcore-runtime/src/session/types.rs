@@ -220,6 +220,14 @@ impl SessionConfig {
             seed_paths: Vec::new(),
         }
     }
+
+    /// Applies registered outer adapters from [`crate::DialectRegistry`] to resolve
+    /// [`ModelDialect`] and `usable_input_tokens` for `provider_label` + `model_label` (`O(A)`).
+    pub fn apply_dialect_registry(&mut self, registry: &crate::DialectRegistry) -> &mut Self {
+        self.dialect = registry.resolve_dialect(&self.provider_label, &self.model_label);
+        self.usable_input_tokens = registry.usable_input_tokens(&self.model_label);
+        self
+    }
 }
 
 /// Trace of a single executed tool invocation inside a turn.
