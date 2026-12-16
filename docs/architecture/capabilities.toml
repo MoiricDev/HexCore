@@ -113,3 +113,21 @@ api_surface = "hexcore_runtime::eval_harness::run_eval_harness"
 cli_command = "hexcore eval"
 consumers = ["hexcore-cli"]
 forbid_redefinition = ["pub fn run_eval_harness"]
+
+[capabilities.cows-warrant-speculation]
+owner = "hexcore-kernel::cows::gate_speculative_tree"
+layer = "kernel"
+status = "active"
+api_surface = "hexcore_app::gate_speculative_tree"
+cli_command = "hexcore cows gate"
+consumers = ["hexcore-app", "hexcore-runtime", "hexcore-cli"]
+forbid_redefinition = ["pub struct CowsDraftNode", "pub struct CowsGateReport"]
+
+[capabilities.nocturnal-trace-harvest]
+owner = "hexcore-kernel::cows::harvest_rejection_trace"
+layer = "kernel"
+status = "active"
+api_surface = "hexcore_app::harvest_rejection_trace"
+cli_command = "hexcore cows harvest"
+consumers = ["hexcore-app", "hexcore-runtime", "hexcore-cli"]
+forbid_redefinition = ["pub struct NocturnalDisagreementRecord", "pub struct NocturnalHarvestReport"]
