@@ -1,6 +1,6 @@
 //! CLI argument parsing and environment allowlist filtering for `hexcore`.
 
-use llm_openai_compat::{ProviderPreset, ServiceTier, SpotFallback};
+use hexcore_ports::provider::{ProviderPreset, ServiceTier, SpotFallback};
 
 /// Parsed CLI command action.
 #[derive(Debug, Clone, PartialEq)]
@@ -1034,7 +1034,7 @@ pub const fn usage_text() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use llm_openai_compat::{ProviderPreset, ServiceTier, SpotFallback};
+    use hexcore_ports::provider::{ProviderPreset, ServiceTier, SpotFallback};
 
     use super::{
         AuthCommand, CliAction, CliMode, ConfigCommand, ContextCommand, ModelsOptions, RunOptions,

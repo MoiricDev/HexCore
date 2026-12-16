@@ -40,10 +40,15 @@ pub use session::{
 };
 pub use surface_driver::{InteractiveSurfaceDriver, SurfaceChannel};
 pub use transducer::{
-    ClaimEpistemicStatus, GroundedClaim, GroundedReport, QueryPlan, TransducerIntent,
-    detect_output_integrity_fault, resolve_observed_symbol_matches,
+    CegisReportOutcome, ClaimEpistemicStatus, GroundedClaim, GroundedReport,
+    MAX_CEGIS_REPORT_REPAIR_STEPS, QueryPlan, TransducerIntent, detect_output_integrity_fault,
+    resolve_observed_symbol_matches, synthesize_grounded_report_with_cegis_repair,
 };
-pub use warrant_gate::{ToolSlotEnforcement, enforce_tool_slot_warrants};
+pub use warrant_gate::{
+    CegisSlotRepairOutcome, MAX_CEGIS_SLOT_REPAIR_STEPS, ToolSlotEnforcement,
+    build_tool_slot_repair_schema, enforce_and_repair_tool_slot_warrants,
+    enforce_tool_slot_warrants,
+};
 pub use workspace_tools::{
     ArenaSpillBridge, build_workspace_policy_gate, canonicalize_repos, is_safe_rel_path,
     resolve_confined_path, verify_citations, verify_grounded_citations, workspace_tool_specs,

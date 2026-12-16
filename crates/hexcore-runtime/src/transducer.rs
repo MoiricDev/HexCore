@@ -21,11 +21,30 @@ use hexcore_kernel::context::ModelDialect;
 use hexcore_kernel::json::Json;
 use hexcore_kernel::telemetry::TokenBreakdown;
 use hexcore_ports::model::{
-    CanonicalJsonSchema, DynDecisionPort, ModelPortError, SamplingPolicy, StopReason,
-    StratifiedPrompt,
+    CanonicalJsonSchema, DynDecisionPort, DynPrefixSlotDecisionPort, ModelPortError,
+    PrefixSlotReceipt, SamplingPolicy, StopReason, StratifiedPrompt,
 };
 
-pub use crate::warrant_gate::{ToolSlotEnforcement, enforce_tool_slot_warrants};
+pub use crate::warrant_gate::{
+    CegisSlotRepairOutcome, MAX_CEGIS_SLOT_REPAIR_STEPS, ToolSlotEnforcement,
+    build_tool_slot_repair_schema, enforce_and_repair_tool_slot_warrants,
+    enforce_tool_slot_warrants,
+};
+
+/// Hard upper bound on `[COUNTEREXAMPLE]` CEGIS repair iterations for Pass 3 reports (`1` step).
+pub const MAX_CEGIS_REPORT_REPAIR_STEPS: u8 = 1;
+
+/// Audited outcome of [`synthesize_grounded_report_with_cegis_repair`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CegisReportOutcome {
+    pub report: GroundedReport,
+    pub raw_json: String,
+    pub usage: TokenBreakdown,
+    pub repairs_used: u8,
+    pub remaining_violations: Vec<String>,
+    pub initial_prefix_receipt: PrefixSlotReceipt,
+    pub repair_prefix_receipt: Option<PrefixSlotReceipt>,
+}
 
 /// Constant Zone 1 prefix shared across all [`DynDecisionPort::decide_dyn`] calls so
 /// adapter prefix-immutability checks hold across sequential Pass 1 and Pass 3 invocations
@@ -295,6 +314,101 @@ pub fn synthesize_grounded_report(
     let raw = receipt.output.raw_json.into_string();
     let report = parse_grounded_report(&raw).map_err(ModelPortError::InvalidSchema)?;
     Ok((report, receipt.usage, raw))
+}
+
+/// Executes Pass 3 (`GroundedReport`) over a typed [`DynPrefixSlotDecisionPort`], placing
+/// `grounded_evidence_prompt` in immutable `Zone 2` and issuing at most `1` `[COUNTEREXAMPLE]`
+/// CEGIS repair pass in `Zone 3` so physical GPU `PrefixSlotTable` KV-slot restoration hits in
+/// `O(T_z3)` prefill work.
+///
+/// Complexity: `O(B_ev + C * (F + S) * log |I| + T_z3)` time, `O(B_ev + B_json + C)` aux space.
+#[allow(clippy::too_many_arguments)]
+pub fn synthesize_grounded_report_with_cegis_repair(
+    decider: &mut dyn DynPrefixSlotDecisionPort,
+    grounded_evidence_prompt: &str,
+    verified_read_paths: &BTreeSet<String>,
+    observed_identifiers: &BTreeSet<String>,
+    default_alias: &str,
+    dialect: ModelDialect,
+    max_output_tokens: u32,
+    attempt_id: u64,
+) -> Result<CegisReportOutcome, ModelPortError> {
+    let schema = grounded_report_schema();
+    let base_tail = "[Task: Synthesize GroundedReport JSON]\n\
+        Emit concise claims backed ONLY by the verified files and symbols in Zone 2. \
+        For any requested symbol absent from the excerpts, emit a claim with \
+        epistemic_status=\"unknown\" and empty cited_symbols for that missing symbol.";
+
+    let mut prompt = StratifiedPrompt::flat(
+        DECIDER_ZONE1_PREFIX.to_vec(),
+        grounded_evidence_prompt.as_bytes().to_vec(),
+        1,
+        base_tail.as_bytes().to_vec(),
+        max_output_tokens.max(512),
+        attempt_id,
+    );
+    prompt.dialect = dialect;
+
+    let first_receipt = decider.decide_dyn(&prompt, &schema, SamplingPolicy::deterministic())?;
+    let initial_prefix_receipt = decider.last_prefix_slot_receipt();
+    let mut total_usage = first_receipt.usage;
+    let first_raw = first_receipt.output.raw_json.into_string();
+    let first_report = parse_grounded_report(&first_raw).map_err(ModelPortError::InvalidSchema)?;
+    let first_violations = verify_grounded_report(
+        &first_report,
+        verified_read_paths,
+        observed_identifiers,
+        default_alias,
+    );
+    if first_violations.is_empty() {
+        return Ok(CegisReportOutcome {
+            report: first_report,
+            raw_json: first_raw,
+            usage: total_usage,
+            repairs_used: 0,
+            remaining_violations: Vec::new(),
+            initial_prefix_receipt,
+            repair_prefix_receipt: None,
+        });
+    }
+
+    // Bounded 1-step [COUNTEREXAMPLE] repair reusing the exact Zone 1 + Zone 2 prefix KV slot.
+    if let Some(slot_id) = initial_prefix_receipt.slot_id {
+        decider.set_restore_slot_hint(Some((slot_id, initial_prefix_receipt.kv_epoch)));
+    }
+    let mut repair_tail = String::with_capacity(base_tail.len() + 256);
+    repair_tail.push_str(base_tail);
+    repair_tail.push_str("\n\n[COUNTEREXAMPLE — FIX THESE VIOLATIONS]\n");
+    for violation in &first_violations {
+        repair_tail.push_str("- ");
+        repair_tail.push_str(violation);
+        repair_tail.push('\n');
+    }
+    prompt.zone3_volatile_tail = repair_tail.into_bytes();
+    prompt.attempt_id = attempt_id.saturating_add(1);
+
+    let repair_decision = decider.decide_dyn(&prompt, &schema, SamplingPolicy::deterministic())?;
+    let repair_prefix_receipt = decider.last_prefix_slot_receipt();
+    total_usage.accum_assign(&repair_decision.usage);
+    let repair_raw = repair_decision.output.raw_json.into_string();
+    let repair_report =
+        parse_grounded_report(&repair_raw).map_err(ModelPortError::InvalidSchema)?;
+    let remaining_violations = verify_grounded_report(
+        &repair_report,
+        verified_read_paths,
+        observed_identifiers,
+        default_alias,
+    );
+
+    Ok(CegisReportOutcome {
+        report: repair_report,
+        raw_json: repair_raw,
+        usage: total_usage,
+        repairs_used: MAX_CEGIS_REPORT_REPAIR_STEPS,
+        remaining_violations,
+        initial_prefix_receipt,
+        repair_prefix_receipt: Some(repair_prefix_receipt),
+    })
 }
 
 /// Resolves `requested` against `observed` identifiers using exact match first, then

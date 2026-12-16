@@ -9,7 +9,10 @@ use std::fs;
 use std::time::Instant;
 
 use hexcore_kernel::json::push_json_escaped;
-use hexcore_kernel::voc::{EpistemicStepFrame, VocAction, VocHaltConfig, VocThinkMonitor};
+use hexcore_kernel::voc::{
+    EpistemicStepFrame, EpistemicThermodynamicBudgeter, StepEnergySample,
+    ThermodynamicBudgetConfig, VocAction, VocHaltConfig, VocThinkMonitor,
+};
 use hexcore_ports::telemetry::TelemetryPort;
 use telemetry_fabrico11y::DirectSpindleSink;
 
@@ -41,6 +44,8 @@ pub fn run_exp_s3(cfg: &Wave8EvalConfig) -> Result<String, String> {
     let mut voc_steps_total = 0usize;
     let mut cap_steps_total = 0usize;
     let mut spindle_emitted = 0u64;
+    let mut thermo_budgeter =
+        EpistemicThermodynamicBudgeter::new(ThermodynamicBudgetConfig::default());
 
     for (idx, case) in cases.iter().enumerate() {
         let corr_id = format!("wave8-s3-{}", case.id);
@@ -84,9 +89,11 @@ pub fn run_exp_s3(cfg: &Wave8EvalConfig) -> Result<String, String> {
         let mut trigger_action = VocAction::ContinueThink;
         let mut voc_triggered = false;
         let turn_start = Instant::now();
+        let mut step_decisions = Vec::new();
         let (voc_deltas, _) = voc_client
             .stream_turn_with_voc(&voc_prompt, |frame| {
                 let decision = monitor.step(frame);
+                step_decisions.push(decision);
                 if !voc_triggered && decision.action != VocAction::ContinueThink {
                     voc_triggered = true;
                     trigger_action = decision.action;
@@ -94,9 +101,21 @@ pub fn run_exp_s3(cfg: &Wave8EvalConfig) -> Result<String, String> {
                 true
             })
             .map_err(|e| format!("s3 voc {}: {e:?}", case.id))?;
-        let turn_elapsed_ms = (turn_start.elapsed().as_millis() as u64).max(1);
+        let turn_elapsed_us = (turn_start.elapsed().as_micros() as u64).max(1);
+        let turn_elapsed_ms = (turn_elapsed_us / 1_000).max(1);
         let voc_frames = voc_client.last_step_frames();
         let turn_tokens_total = voc_frames.len() as u64;
+        let per_step_us = turn_elapsed_us / turn_tokens_total.max(1);
+        // Nominal sovereign laptop TDP reference (35W GPU + 15W CPU) when live SMU sensor is absent.
+        let step_energy_uj = StepEnergySample {
+            gpu_power_mw: 35_000,
+            cpu_power_mw: 15_000,
+            step_duration_us: per_step_us.max(1),
+        }
+        .energy_uj();
+        for dec in &step_decisions {
+            let _ = thermo_budgeter.observe_step(*dec, step_energy_uj);
+        }
         voc_steps_total += voc_frames.len();
         if voc_triggered {
             voc_monitor_triggers += 1;
@@ -107,12 +126,19 @@ pub fn run_exp_s3(cfg: &Wave8EvalConfig) -> Result<String, String> {
             }
         }
         let (voc_vis, voc_reas) = collect_output_text(&voc_deltas);
-        if is_think_closed(&voc_vis, &voc_reas) {
+        let turn_think_closed = is_think_closed(&voc_vis, &voc_reas);
+        let turn_visible_ok = !voc_vis.trim().is_empty();
+        if turn_think_closed {
             voc_think_closed += 1;
         }
-        if !voc_vis.trim().is_empty() {
+        if turn_visible_ok {
             voc_nonempty_visible += 1;
         }
+        thermo_budgeter.record_answer_verdict(turn_think_closed && turn_visible_ok);
+        let j_per_tok_uj = thermo_budgeter.joules_per_token_uj().unwrap_or(0);
+        let j_per_warrant_uj = thermo_budgeter
+            .joules_per_warranted_answer_uj()
+            .unwrap_or(0);
 
         if let Some(sink) = &spindle {
             let warrant_status = if case.is_abstention {
@@ -131,6 +157,8 @@ pub fn run_exp_s3(cfg: &Wave8EvalConfig) -> Result<String, String> {
                     voc_label,
                     turn_tokens_total,
                     turn_elapsed_ms,
+                    j_per_tok_uj,
+                    j_per_warrant_uj,
                 );
                 if r.accepted {
                     spindle_emitted += 1;
@@ -151,6 +179,8 @@ pub fn run_exp_s3(cfg: &Wave8EvalConfig) -> Result<String, String> {
                         ("acumen.t2_hits", 0),
                         ("tokens.total", turn_tokens_total),
                         ("execution.duration_ms", turn_elapsed_ms),
+                        ("energy.joules_per_token_uj", j_per_tok_uj),
+                        ("energy.joules_per_warrant_uj", j_per_warrant_uj),
                     ],
                 );
                 if r.accepted {
@@ -166,11 +196,16 @@ pub fn run_exp_s3(cfg: &Wave8EvalConfig) -> Result<String, String> {
     };
 
     let total_cases = cases.len();
-    let mut json = String::with_capacity(640);
+    let total_energy_uj = thermo_budgeter.total_energy_uj();
+    let joules_per_token_uj = thermo_budgeter.joules_per_token_uj().unwrap_or(0);
+    let joules_per_warrant_uj = thermo_budgeter
+        .joules_per_warranted_answer_uj()
+        .unwrap_or(0);
+    let mut json = String::with_capacity(768);
     json.push_str(r#"{"experiment":"exp_s3","model_id":"#);
     push_json_escaped(&mut json, &cfg.model_id);
     json.push_str(&format!(
-        r#","total_cases":{total_cases},"cap128_think_closed":{cap_think_closed},"cap128_nonempty_visible":{cap_nonempty_visible},"voc_think_closed":{voc_think_closed},"voc_nonempty_visible":{voc_nonempty_visible},"voc_monitor_triggers":{voc_monitor_triggers},"cycle_halts":{cycle_halts},"converged_halts":{converged_halts},"cap128_total_frames":{cap_steps_total},"voc_total_frames":{voc_steps_total},"spindle_emitted":{spindle_emitted},"spindle_flushed":{spindle_flushed}}}"#
+        r#","total_cases":{total_cases},"cap128_think_closed":{cap_think_closed},"cap128_nonempty_visible":{cap_nonempty_visible},"voc_think_closed":{voc_think_closed},"voc_nonempty_visible":{voc_nonempty_visible},"voc_monitor_triggers":{voc_monitor_triggers},"cycle_halts":{cycle_halts},"converged_halts":{converged_halts},"cap128_total_frames":{cap_steps_total},"voc_total_frames":{voc_steps_total},"energy_total_uj":{total_energy_uj},"energy_joules_per_token_uj":{joules_per_token_uj},"energy_joules_per_warrant_uj":{joules_per_warrant_uj},"spindle_emitted":{spindle_emitted},"spindle_flushed":{spindle_flushed}}}"#
     ));
 
     let receipt_path = cfg.out_dir.join("exp-s3-receipt.json");
@@ -189,6 +224,8 @@ fn emit_sovereign_frame(
     voc_action: &str,
     tokens_total: u64,
     duration_ms: u64,
+    joules_per_token_uj: u64,
+    joules_per_warrant_uj: u64,
 ) -> hexcore_ports::telemetry::CustodyReceipt {
     let d8_hex = format!("{:016x}", frame.d8_step_hash);
     sink.record_sovereign_json_log(
@@ -219,6 +256,8 @@ fn emit_sovereign_frame(
             ),
             ("tokens.total", tokens_total),
             ("execution.duration_ms", duration_ms),
+            ("energy.joules_per_token_uj", joules_per_token_uj),
+            ("energy.joules_per_warrant_uj", joules_per_warrant_uj),
         ],
     )
 }
