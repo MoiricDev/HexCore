@@ -178,14 +178,53 @@ pub fn is_valid_tool_identifier(name: &str) -> bool {
     bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-/// Parses a single RFC 8259 JSON tool-call object `{"name":"...","arguments":{...}}` (`O(B)`).
+fn validate_strict_tool_arg_json(val: &Json) -> Result<(), ToolCallParseError> {
+    match val {
+        Json::Null => Err(ToolCallParseError::MalformedJson(String::from(
+            "strict JSON tool arguments forbid `null`",
+        ))),
+        Json::Float(f) => {
+            if !f.is_finite()
+                || (*f == 0.0 && f.is_sign_negative())
+                || (*f < 0.0 && (*f as f32) == 0.0)
+            {
+                return Err(ToolCallParseError::MalformedJson(String::from(
+                    "strict JSON tool arguments forbid non-finite or negative-zero/underflow floats",
+                )));
+            }
+            Ok(())
+        }
+        Json::Array(items) => {
+            for item in items {
+                validate_strict_tool_arg_json(item)?;
+            }
+            Ok(())
+        }
+        Json::Object(map) => {
+            for v in map.values() {
+                validate_strict_tool_arg_json(v)?;
+            }
+            Ok(())
+        }
+        Json::Bool(_) | Json::Uint(_) | Json::Int(_) | Json::Str(_) => Ok(()),
+    }
+}
+
+/// Parses a single strict RFC 8259 JSON tool-call object `{"name":"...","arguments":{...}}` (`O(B)`).
 pub fn parse_structured_json_tool_call(body: &str) -> Result<ToolCallEnvelope, ToolCallParseError> {
-    let doc = Json::parse(body).map_err(ToolCallParseError::MalformedJson)?;
+    let doc = Json::parse_strict(body).map_err(ToolCallParseError::MalformedJson)?;
     let Some(obj) = doc.as_object() else {
         return Err(ToolCallParseError::MalformedJson(String::from(
             "tool call JSON root must be an object",
         )));
     };
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "name" | "arguments") {
+            return Err(ToolCallParseError::MalformedJson(format!(
+                "unknown root key `{key}` in structured JSON tool call"
+            )));
+        }
+    }
     let Some(name) = obj.get("name").and_then(Json::as_str) else {
         return Err(ToolCallParseError::InvalidToolName(String::from(
             "missing string field `name`",
@@ -207,6 +246,7 @@ pub fn parse_structured_json_tool_call(body: &str) -> Result<ToolCallEnvelope, T
                 "invalid parameter name `{k}`"
             )));
         }
+        validate_strict_tool_arg_json(v)?;
         raw_args.insert(k.clone(), RawToolArgValue::JsonValue(v.clone()));
     }
     Ok(ToolCallEnvelope {
