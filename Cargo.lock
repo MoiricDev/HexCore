@@ -400,7 +400,6 @@ dependencies = [
  "hexcore-surface-tui",
  "hexcore-surface-web",
  "hexcore-ui",
- "libc",
  "llm-fake",
  "llm-openai-compat",
  "telemetry-fabrico11y",

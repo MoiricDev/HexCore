@@ -10,9 +10,168 @@
 use std::collections::BTreeSet;
 
 use hexcore_kernel::json::{Json, push_json_escaped};
+use hexcore_kernel::telemetry::TokenBreakdown;
 use hexcore_kernel::warrant::{
-    SlotWarrantClass, ToolArgBinding, ToolSlotSpec, assess_slot_warrants,
+    SlotRequirement, SlotWarrantClass, ToolArgBinding, ToolSlotSpec, assess_slot_warrants,
 };
+use hexcore_ports::model::{
+    CanonicalJsonSchema, DynPrefixSlotDecisionPort, ModelPortError, PrefixSlotReceipt,
+    SamplingPolicy, StratifiedPrompt,
+};
+
+/// Hard upper bound on `[COUNTEREXAMPLE]` CEGIS repair iterations per tool call (`1` step).
+pub const MAX_CEGIS_SLOT_REPAIR_STEPS: u8 = 1;
+
+/// Outcome of [`enforce_and_repair_tool_slot_warrants`] over a physical-prefix-slot model port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CegisSlotRepairOutcome {
+    /// Arguments passed initially (`repairs_used == 0`) or after the bounded `1`-step repair.
+    Proceed {
+        sanitized_args_json: String,
+        stripped_slots: Vec<String>,
+        repairs_used: u8,
+        prefix_slot_receipt: PrefixSlotReceipt,
+        repair_usage: TokenBreakdown,
+    },
+    /// Required premise slot is missing or ungrounded; abstain and request clarification.
+    AbstainClarify {
+        message: String,
+        indeterminate_slots: Vec<String>,
+        repairs_used: u8,
+        prefix_slot_receipt: PrefixSlotReceipt,
+        repair_usage: TokenBreakdown,
+    },
+}
+
+/// Builds a strict RFC 8259 JSON Schema covering `specs` for bounded CEGIS repair (`O(P)`).
+pub fn build_tool_slot_repair_schema(
+    specs: &[ToolSlotSpec<'_>],
+) -> Result<CanonicalJsonSchema, ModelPortError> {
+    let mut json = String::with_capacity(128 + specs.len() * 48);
+    json.push_str(r#"{"type":"object","additionalProperties":false,"required":["#);
+    let mut first_req = true;
+    for spec in specs {
+        if spec.requirement == SlotRequirement::Required {
+            if !first_req {
+                json.push(',');
+            }
+            first_req = false;
+            push_json_escaped(&mut json, spec.name);
+        }
+    }
+    json.push_str(r#"],"properties":{"#);
+    for (idx, spec) in specs.iter().enumerate() {
+        if idx > 0 {
+            json.push(',');
+        }
+        push_json_escaped(&mut json, spec.name);
+        json.push_str(r#":{"type":"string"}"#);
+    }
+    json.push_str("}}");
+    CanonicalJsonSchema::new("hexcore_tool_slot_repair", json, true)
+}
+
+/// Evaluates `raw_args_json` against `specs` and `grounded_facts`, executing at most `1`
+/// `[COUNTEREXAMPLE]` CEGIS repair pass over `port` while preserving Zones 1 and 2 byte-for-byte
+/// for physical GPU `PrefixSlotTable` KV-slot restoration (`O(T_z3)` prefill).
+///
+/// Complexity: `O(B_json + P * (log P + log |F|) + T_z3)` time, `O(B_json + P + |Z3|)` space.
+pub fn enforce_and_repair_tool_slot_warrants(
+    port: &mut dyn DynPrefixSlotDecisionPort,
+    base_prompt: &StratifiedPrompt,
+    specs: &[ToolSlotSpec<'_>],
+    raw_args_json: &str,
+    grounded_facts: &BTreeSet<String>,
+) -> Result<CegisSlotRepairOutcome, ModelPortError> {
+    let initial = enforce_tool_slot_warrants(specs, raw_args_json, grounded_facts, false)
+        .map_err(ModelPortError::InvalidSchema)?;
+    let prior_receipt = port.last_prefix_slot_receipt();
+    match initial {
+        ToolSlotEnforcement::Proceed {
+            sanitized_args_json,
+            stripped_slots,
+        } => Ok(CegisSlotRepairOutcome::Proceed {
+            sanitized_args_json,
+            stripped_slots,
+            repairs_used: 0,
+            prefix_slot_receipt: prior_receipt,
+            repair_usage: TokenBreakdown::default(),
+        }),
+        ToolSlotEnforcement::AbstainClarify {
+            message,
+            indeterminate_slots,
+        } => Ok(CegisSlotRepairOutcome::AbstainClarify {
+            message,
+            indeterminate_slots,
+            repairs_used: 0,
+            prefix_slot_receipt: prior_receipt,
+            repair_usage: TokenBreakdown::default(),
+        }),
+        ToolSlotEnforcement::Counterexample { message, .. } => {
+            if let Some(slot_id) = prior_receipt.slot_id {
+                port.set_restore_slot_hint(Some((slot_id, prior_receipt.kv_epoch)));
+            }
+            let mut repair_tail = Vec::with_capacity(
+                base_prompt.zone3_volatile_tail.len() + message.len() + 96,
+            );
+            repair_tail.extend_from_slice(&base_prompt.zone3_volatile_tail);
+            repair_tail.extend_from_slice(b"\n\n");
+            repair_tail.extend_from_slice(message.as_bytes());
+            repair_tail.extend_from_slice(
+                b"\nReturn ONLY a valid JSON object matching the grounded tool slots.",
+            );
+
+            let mut repair_prompt = base_prompt.clone();
+            repair_prompt.zone3_volatile_tail = repair_tail;
+            repair_prompt.attempt_id = base_prompt.attempt_id.saturating_add(1);
+
+            let schema = build_tool_slot_repair_schema(specs)?;
+            let decision =
+                port.decide_dyn(&repair_prompt, &schema, SamplingPolicy::deterministic())?;
+            let post_receipt = port.last_prefix_slot_receipt();
+
+            let verified = enforce_tool_slot_warrants(
+                specs,
+                &decision.output.raw_json,
+                grounded_facts,
+                true,
+            )
+            .map_err(ModelPortError::InvalidSchema)?;
+            match verified {
+                ToolSlotEnforcement::Proceed {
+                    sanitized_args_json,
+                    stripped_slots,
+                } => Ok(CegisSlotRepairOutcome::Proceed {
+                    sanitized_args_json,
+                    stripped_slots,
+                    repairs_used: MAX_CEGIS_SLOT_REPAIR_STEPS,
+                    prefix_slot_receipt: post_receipt,
+                    repair_usage: decision.usage,
+                }),
+                ToolSlotEnforcement::AbstainClarify {
+                    message,
+                    indeterminate_slots,
+                } => Ok(CegisSlotRepairOutcome::AbstainClarify {
+                    message,
+                    indeterminate_slots,
+                    repairs_used: MAX_CEGIS_SLOT_REPAIR_STEPS,
+                    prefix_slot_receipt: post_receipt,
+                    repair_usage: decision.usage,
+                }),
+                ToolSlotEnforcement::Counterexample {
+                    message,
+                    unwarranted_slots,
+                } => Ok(CegisSlotRepairOutcome::AbstainClarify {
+                    message,
+                    indeterminate_slots: unwarranted_slots,
+                    repairs_used: MAX_CEGIS_SLOT_REPAIR_STEPS,
+                    prefix_slot_receipt: post_receipt,
+                    repair_usage: decision.usage,
+                }),
+            }
+        }
+    }
+}
 
 /// Action emitted by [`enforce_tool_slot_warrants`].
 #[derive(Debug, Clone, PartialEq, Eq)]

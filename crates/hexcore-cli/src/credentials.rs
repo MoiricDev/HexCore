@@ -12,17 +12,21 @@
 
 use std::io::{self, BufRead, IsTerminal, Write};
 
+#[cfg(feature = "cloud-openai")]
 use hexcore_ports::containment::SecretLeaseMaterial;
+#[cfg(feature = "cloud-openai")]
+use hexcore_ports::provider::{ProviderPreset, bearer_secret};
+#[cfg(feature = "cloud-openai")]
+use hexcore_runtime::credentials::resolve_api_key_noninteractive;
 pub use hexcore_runtime::credentials::{
-    ZeroizingString, clear_provider_key, default_store_path, load_store,
-    resolve_api_key_noninteractive, store_provider_key,
+    ZeroizingString, clear_provider_key, default_store_path, load_store, store_provider_key,
 };
-use llm_openai_compat::{OpenAiCompatConfig, ProviderPreset};
 
 /// Resolves an API key for `preset` in precedence order:
 /// 1. Explicit interactive prompt (`ask_key == true`)
 /// 2. Non-interactive env var / `0600` store (`resolve_api_key_noninteractive`)
 /// 3. Interactive TTY prompt when `preset.requires_api_key()` is true
+#[cfg(feature = "cloud-openai")]
 pub fn resolve_api_key(
     preset: ProviderPreset,
     ask_key: bool,
@@ -46,7 +50,7 @@ pub fn resolve_api_key(
                 store_path.display()
             );
         }
-        return Ok(Some(OpenAiCompatConfig::bearer_secret(&raw)));
+        return Ok(Some(bearer_secret(&raw)));
     }
 
     match resolve_api_key_noninteractive(preset) {
@@ -76,7 +80,7 @@ pub fn resolve_api_key(
             store_path.display()
         );
     }
-    Ok(Some(OpenAiCompatConfig::bearer_secret(&raw)))
+    Ok(Some(bearer_secret(&raw)))
 }
 
 /// Prompts on `stderr` and reads a secret from `stdin` with TTY echo disabled,
@@ -118,6 +122,7 @@ pub fn prompt_secret(prompt: &str) -> Result<ZeroizingString, String> {
 }
 
 /// Prompts a yes/no confirmation on `stderr` and reads a single line from `stdin`.
+#[cfg(feature = "cloud-openai")]
 pub fn prompt_yes_no(prompt: &str) -> Result<bool, String> {
     let mut stderr = io::stderr().lock();
     write!(stderr, "{prompt}").map_err(|e| format!("failed to write prompt: {e}"))?;
@@ -144,24 +149,62 @@ mod tty_echo {
     use std::mem::MaybeUninit;
     use std::os::fd::AsRawFd;
 
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Termios {
+        c_iflag: u32,
+        c_oflag: u32,
+        c_cflag: u32,
+        c_lflag: u32,
+        c_line: u8,
+        c_cc: [u8; 32],
+        c_ispeed: u32,
+        c_ospeed: u32,
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Termios {
+        c_iflag: usize,
+        c_oflag: usize,
+        c_cflag: usize,
+        c_lflag: usize,
+        c_cc: [u8; 20],
+        c_ispeed: usize,
+        c_ospeed: usize,
+    }
+
+    #[cfg(target_os = "linux")]
+    const ECHO: u32 = 0o000_010;
+    #[cfg(not(target_os = "linux"))]
+    const ECHO: usize = 0x0000_0008;
+    const TCSANOW: i32 = 0;
+
+    unsafe extern "C" {
+        fn tcgetattr(fd: i32, termios_p: *mut Termios) -> i32;
+        fn tcsetattr(fd: i32, optional_actions: i32, termios_p: *const Termios) -> i32;
+    }
+
     pub(super) struct EchoGuard {
         fd: i32,
-        orig: libc::termios,
+        orig: Termios,
     }
 
     pub(super) fn disable_echo() -> Result<EchoGuard, String> {
         let fd = io::stdin().as_raw_fd();
-        let mut orig = MaybeUninit::<libc::termios>::uninit();
+        let mut orig = MaybeUninit::<Termios>::uninit();
         // SAFETY: `fd` is stdin's raw descriptor and `orig` is valid writable storage.
-        if unsafe { libc::tcgetattr(fd, orig.as_mut_ptr()) } != 0 {
+        if unsafe { tcgetattr(fd, orig.as_mut_ptr()) } != 0 {
             return Err(format!("tcgetattr failed: {}", io::Error::last_os_error()));
         }
         // SAFETY: `tcgetattr` succeeded, initializing `orig`.
         let orig = unsafe { orig.assume_init() };
         let mut no_echo = orig;
-        no_echo.c_lflag &= !libc::ECHO;
-        // SAFETY: `no_echo` is a valid `termios` struct derived from `orig`.
-        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw const no_echo) } != 0 {
+        no_echo.c_lflag &= !ECHO;
+        // SAFETY: `no_echo` is a valid `Termios` struct derived from `orig`.
+        if unsafe { tcsetattr(fd, TCSANOW, &raw const no_echo) } != 0 {
             return Err(format!(
                 "tcsetattr(-ECHO) failed: {}",
                 io::Error::last_os_error()
@@ -172,8 +215,8 @@ mod tty_echo {
 
     impl Drop for EchoGuard {
         fn drop(&mut self) {
-            // SAFETY: Restores the original `termios` captured before disabling echo.
-            let _ = unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &raw const self.orig) };
+            // SAFETY: Restores the original `Termios` captured before disabling echo.
+            let _ = unsafe { tcsetattr(self.fd, TCSANOW, &raw const self.orig) };
         }
     }
 }

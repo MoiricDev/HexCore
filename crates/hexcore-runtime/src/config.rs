@@ -11,7 +11,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use llm_openai_compat::{ProviderPreset, ServiceTier, SpotFallback};
+use hexcore_ports::provider::{ProviderPreset, ServiceTier, SpotFallback};
 
 /// Saved non-secret defaults for `hexcore`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

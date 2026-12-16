@@ -25,7 +25,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use hexcore_ports::containment::SecretLeaseMaterial;
-use llm_openai_compat::{OpenAiCompatConfig, ProviderPreset};
+use hexcore_ports::provider::{ProviderPreset, bearer_secret};
 
 /// RAII secret string wrapper that zeroizes its backing buffer on [`Drop`]
 /// using volatile/black-box writes and a compiler fence.
@@ -280,9 +280,7 @@ pub fn load_provider_secret(
     provider: &str,
 ) -> Result<Option<SecretLeaseMaterial>, String> {
     let mut entries = load_store(path)?;
-    Ok(entries
-        .remove(provider)
-        .map(|raw| OpenAiCompatConfig::bearer_secret(&raw)))
+    Ok(entries.remove(provider).map(|raw| bearer_secret(&raw)))
 }
 
 /// Resolves an API key non-interactively from environment or owner-only `0600` credential store.
@@ -292,7 +290,7 @@ pub fn resolve_api_key_noninteractive(
     if let Ok(env_raw) = env::var(preset.env_var_name()) {
         let env_val = ZeroizingString::new(env_raw);
         if !env_val.trim().is_empty() {
-            return Ok(Some(OpenAiCompatConfig::bearer_secret(&env_val)));
+            return Ok(Some(bearer_secret(&env_val)));
         }
     }
 

@@ -9,6 +9,12 @@ use std::process::{Command, Stdio};
 
 #[allow(unsafe_code)]
 fn run_reexec_request(sandbox_root: &std::path::Path, request_line: &str) -> (i32, String, String) {
+    const F_SETFD: i32 = 2;
+    unsafe extern "C" {
+        fn dup2(oldfd: i32, newfd: i32) -> i32;
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+
     let (mut parent_sock, child_sock) = UnixStream::pair().expect("UnixStream::pair succeeds");
     let raw_child = child_sock.as_raw_fd();
 
@@ -22,10 +28,10 @@ fn run_reexec_request(sandbox_root: &std::path::Path, request_line: &str) -> (i3
     // SAFETY: `pre_exec` runs strictly between `fork` and `exec` using async-signal-safe `dup2`/`fcntl`.
     unsafe {
         cmd.pre_exec(move || {
-            if raw_child != 5 && libc::dup2(raw_child, 5) < 0 {
+            if raw_child != 5 && dup2(raw_child, 5) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            if libc::fcntl(5, libc::F_SETFD, 0) < 0 {
+            if fcntl(5, F_SETFD, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())

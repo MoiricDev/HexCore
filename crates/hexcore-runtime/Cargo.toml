@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = []
+cloud-openai = ["dep:llm-openai-compat"]
+
 [dependencies]
 hexcore-arena.workspace = true
 hexcore-kernel.workspace = true
@@ -16,7 +20,7 @@ hexcore-topology.workspace = true
 hexcore-verification.workspace = true
 hexcore-workspace.workspace = true
 llm-acumen.workspace = true
-llm-openai-compat.workspace = true
+llm-openai-compat = { workspace = true, optional = true }
 telemetry-fabrico11y.workspace = true
 
 [dev-dependencies]

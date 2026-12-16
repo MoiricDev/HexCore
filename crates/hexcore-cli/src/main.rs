@@ -18,6 +18,7 @@ use std::thread;
 
 use hexcore_ports::containment::SandboxBootstrapPort;
 use hexcore_ports::model::{ModelStreamDelta, StopReason};
+use hexcore_ports::provider::{ProviderPreset, ServiceTier, SpotFallback};
 use hexcore_ports::surface::WorkItemId;
 use hexcore_ports::telemetry::{NoopTelemetryPort, TelemetryPort};
 use hexcore_runtime::wave8_eval::{Wave8EvalConfig, Wave8Exp, run_wave8_eval};
@@ -28,10 +29,8 @@ use hexcore_runtime::{
 };
 use hexcore_surface_tui::{TuiConfig, run_tui};
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
-use llm_openai_compat::{
-    OpenAiCompatAdapter, OpenAiCompatConfig, ProviderPreset, RetryPolicy, ServiceTier,
-    SpotFallback, suggest_models,
-};
+#[cfg(feature = "cloud-openai")]
+use llm_openai_compat::{OpenAiCompatAdapter, OpenAiCompatConfig, RetryPolicy, suggest_models};
 use telemetry_fabrico11y::{FabricSpindlePipeline, resolve_spindle_socket};
 
 use crate::bootstrap::CliSandboxBootstrap;
@@ -398,6 +397,10 @@ fn dispatch_context(cmd: ContextCommand) -> Result<(), String> {
     }
 }
 
+#[cfg(not(feature = "cloud-openai"))]
+const CLOUD_OPENAI_DISABLED_MSG: &str = "cloud OpenAI-compatible HTTP transport is disabled in the zero-dependency sovereign build; pass `--acumen-socket <path>` or `--llm-fake`, or rebuild with `--features cloud-openai`";
+
+#[cfg(feature = "cloud-openai")]
 fn dispatch_models(opts: ModelsOptions) -> Result<(), String> {
     let saved = config::default_config_path()
         .and_then(|p| config::load_config(&p))
@@ -438,6 +441,11 @@ fn dispatch_models(opts: ModelsOptions) -> Result<(), String> {
         preset.as_str()
     );
     Ok(())
+}
+
+#[cfg(not(feature = "cloud-openai"))]
+fn dispatch_models(_opts: ModelsOptions) -> Result<(), String> {
+    Err(String::from(CLOUD_OPENAI_DISABLED_MSG))
 }
 
 fn dispatch_run(opts: RunOptions) -> Result<(), String> {
@@ -547,74 +555,82 @@ fn dispatch_run(opts: RunOptions) -> Result<(), String> {
         return res;
     }
 
-    let preset = opts
-        .provider
-        .or(saved.provider)
-        .unwrap_or(ProviderPreset::Fireworks);
-    let api_key = credentials::resolve_api_key(preset, opts.ask_key, opts.save_key)?;
-    let mut cfg = OpenAiCompatConfig::from_preset(preset, api_key);
-    if let Some(url) = opts.base_url.or(saved.base_url) {
-        cfg.base_url = url;
-    }
-    if let Some(model) = opts.model.or(saved.model) {
-        cfg.model = model;
-    }
-    cfg.service_tier = opts
-        .service_tier
-        .or(saved.service_tier)
-        .unwrap_or(ServiceTier::Standard);
-    cfg.retry_policy = RetryPolicy {
-        max_capacity_retries: opts.max_retries.or(saved.max_retries).unwrap_or(3),
-        spot_fallback: opts
-            .spot_fallback
-            .or(saved.spot_fallback)
-            .unwrap_or(SpotFallback::None),
-        ..RetryPolicy::default()
-    };
-    let requested_model = cfg.model.clone();
-    let provider_url = cfg.base_url.clone();
-    let tier_label = cfg
-        .service_tier
-        .wire_value()
-        .unwrap_or("standard")
-        .to_owned();
-
-    let mut adapter =
-        OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
-    let mut session_cfg = SessionConfig::new(
-        "cli-run",
-        system,
-        &opts.prompt,
-        &provider_url,
-        &requested_model,
-        opts.max_turns,
-        max_tokens,
-        repos,
-        opts.allow_write,
-        false,
-    );
-    session_cfg.service_tier_label = tier_label;
-    session_cfg.limit_nusd = limit_nusd;
-    session_cfg.hierarchy = hierarchy;
-
-    let mut router = ModelRouter::new(&mut adapter);
-    let res = drive_and_render(&mut router, &session_cfg, &*telemetry, show_reasoning);
-    let _ = telemetry.flush();
-
-    if let Err(ref err_msg) = res
-        && (err_msg.contains("status: 404") || err_msg.contains("status:404"))
-        && let Ok(available) = adapter.list_models()
+    #[cfg(feature = "cloud-openai")]
     {
-        let suggestions = suggest_models(&requested_model, &available, 5);
-        if !suggestions.is_empty() {
-            eprintln!("Model `{requested_model}` not found. Closest available models:");
-            for s in suggestions {
-                eprintln!("  {s}");
-            }
-            eprintln!("Tip: run `hexcore config set --model <id>` to save your default.");
+        let preset = opts
+            .provider
+            .or(saved.provider)
+            .unwrap_or(ProviderPreset::Fireworks);
+        let api_key = credentials::resolve_api_key(preset, opts.ask_key, opts.save_key)?;
+        let mut cfg = OpenAiCompatConfig::from_preset(preset, api_key);
+        if let Some(url) = opts.base_url.or(saved.base_url) {
+            cfg.base_url = url;
         }
+        if let Some(model) = opts.model.or(saved.model) {
+            cfg.model = model;
+        }
+        cfg.service_tier = opts
+            .service_tier
+            .or(saved.service_tier)
+            .unwrap_or(ServiceTier::Standard);
+        cfg.retry_policy = RetryPolicy {
+            max_capacity_retries: opts.max_retries.or(saved.max_retries).unwrap_or(3),
+            spot_fallback: opts
+                .spot_fallback
+                .or(saved.spot_fallback)
+                .unwrap_or(SpotFallback::None),
+            ..RetryPolicy::default()
+        };
+        let requested_model = cfg.model.clone();
+        let provider_url = cfg.base_url.clone();
+        let tier_label = cfg
+            .service_tier
+            .wire_value()
+            .unwrap_or("standard")
+            .to_owned();
+
+        let mut adapter =
+            OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
+        let mut session_cfg = SessionConfig::new(
+            "cli-run",
+            system,
+            &opts.prompt,
+            &provider_url,
+            &requested_model,
+            opts.max_turns,
+            max_tokens,
+            repos,
+            opts.allow_write,
+            false,
+        );
+        session_cfg.service_tier_label = tier_label;
+        session_cfg.limit_nusd = limit_nusd;
+        session_cfg.hierarchy = hierarchy;
+
+        let mut router = ModelRouter::new(&mut adapter);
+        let res = drive_and_render(&mut router, &session_cfg, &*telemetry, show_reasoning);
+        let _ = telemetry.flush();
+
+        if let Err(ref err_msg) = res
+            && (err_msg.contains("status: 404") || err_msg.contains("status:404"))
+            && let Ok(available) = adapter.list_models()
+        {
+            let suggestions = suggest_models(&requested_model, &available, 5);
+            if !suggestions.is_empty() {
+                eprintln!("Model `{requested_model}` not found. Closest available models:");
+                for s in suggestions {
+                    eprintln!("  {s}");
+                }
+                eprintln!("Tip: run `hexcore config set --model <id>` to save your default.");
+            }
+        }
+        res
     }
-    res
+    #[cfg(not(feature = "cloud-openai"))]
+    {
+        let _ = telemetry.flush();
+        Err(String::from(CLOUD_OPENAI_DISABLED_MSG))
+    }
 }
 
 fn build_fake_run_adapter(
@@ -914,88 +930,98 @@ fn dispatch_interactive_surface(
         return res;
     }
 
-    let preset = opts
-        .provider
-        .or(saved.provider)
-        .unwrap_or(ProviderPreset::Fireworks);
-    let api_key = credentials::resolve_api_key(preset, opts.ask_key, opts.save_key)?;
-    let mut cfg = OpenAiCompatConfig::from_preset(preset, api_key);
-    if let Some(url) = opts.base_url.or(saved.base_url) {
-        cfg.base_url = url;
-    }
-    if let Some(model) = opts.model.or(saved.model) {
-        cfg.model = model;
-    }
-    cfg.service_tier = opts
-        .service_tier
-        .or(saved.service_tier)
-        .unwrap_or(ServiceTier::Standard);
-    cfg.retry_policy = RetryPolicy {
-        max_capacity_retries: opts.max_retries.or(saved.max_retries).unwrap_or(3),
-        spot_fallback: opts
-            .spot_fallback
-            .or(saved.spot_fallback)
-            .unwrap_or(SpotFallback::None),
-        ..RetryPolicy::default()
-    };
-    let requested_model = cfg.model.clone();
-    let provider_url = cfg.base_url.clone();
-    let tier_label = cfg
-        .service_tier
-        .wire_value()
-        .unwrap_or("standard")
-        .to_owned();
-
-    let mut adapter =
-        OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
-    let mut session_cfg = SessionConfig::new(
-        spindle_app,
-        system,
-        "",
-        &provider_url,
-        &requested_model,
-        opts.max_turns,
-        max_tokens,
-        repos,
-        opts.allow_write,
-        false,
-    );
-    session_cfg.service_tier_label = tier_label;
-    session_cfg.limit_nusd = limit_nusd;
-    session_cfg.hierarchy = hierarchy;
-
-    let res = if let Some((bind_addr, sock_path, req_auth)) = daemon_bind {
-        surfaces::run_resident_daemon(
-            bind_addr,
-            sock_path,
-            req_auth,
-            &requested_model,
-            preset.as_str(),
-            &posture_label,
-            &session_cfg,
-            &spent_nusd,
-            &*telemetry,
-            &mut adapter,
-        )
-    } else {
-        let tui_cfg = TuiConfig {
-            work_item_id: work_item_id.0,
-            provider_label: preset.as_str().to_owned(),
-            model_label: requested_model,
-            posture_label,
-            show_reasoning,
+    #[cfg(feature = "cloud-openai")]
+    {
+        let preset = opts
+            .provider
+            .or(saved.provider)
+            .unwrap_or(ProviderPreset::Fireworks);
+        let api_key = credentials::resolve_api_key(preset, opts.ask_key, opts.save_key)?;
+        let mut cfg = OpenAiCompatConfig::from_preset(preset, api_key);
+        if let Some(url) = opts.base_url.or(saved.base_url) {
+            cfg.base_url = url;
+        }
+        if let Some(model) = opts.model.or(saved.model) {
+            cfg.model = model;
+        }
+        cfg.service_tier = opts
+            .service_tier
+            .or(saved.service_tier)
+            .unwrap_or(ServiceTier::Standard);
+        cfg.retry_policy = RetryPolicy {
+            max_capacity_retries: opts.max_retries.or(saved.max_retries).unwrap_or(3),
+            spot_fallback: opts
+                .spot_fallback
+                .or(saved.spot_fallback)
+                .unwrap_or(SpotFallback::None),
+            ..RetryPolicy::default()
         };
-        run_tui_with_worker(
-            &channel,
-            tui_cfg,
-            &session_cfg,
-            &spent_nusd,
-            &*telemetry,
-            &mut adapter,
-        )
-    };
-    let _ = telemetry.flush();
-    res
+        let requested_model = cfg.model.clone();
+        let provider_url = cfg.base_url.clone();
+        let tier_label = cfg
+            .service_tier
+            .wire_value()
+            .unwrap_or("standard")
+            .to_owned();
+
+        let mut adapter =
+            OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
+        let mut session_cfg = SessionConfig::new(
+            spindle_app,
+            system,
+            "",
+            &provider_url,
+            &requested_model,
+            opts.max_turns,
+            max_tokens,
+            repos,
+            opts.allow_write,
+            false,
+        );
+        session_cfg.service_tier_label = tier_label;
+        session_cfg.limit_nusd = limit_nusd;
+        session_cfg.hierarchy = hierarchy;
+
+        let res = if let Some((bind_addr, sock_path, req_auth)) = daemon_bind {
+            surfaces::run_resident_daemon(
+                bind_addr,
+                sock_path,
+                req_auth,
+                &requested_model,
+                preset.as_str(),
+                &posture_label,
+                &session_cfg,
+                &spent_nusd,
+                &*telemetry,
+                &mut adapter,
+            )
+        } else {
+            let tui_cfg = TuiConfig {
+                work_item_id: work_item_id.0,
+                provider_label: preset.as_str().to_owned(),
+                model_label: requested_model,
+                posture_label,
+                show_reasoning,
+            };
+            run_tui_with_worker(
+                &channel,
+                tui_cfg,
+                &session_cfg,
+                &spent_nusd,
+                &*telemetry,
+                &mut adapter,
+            )
+        };
+        let _ = telemetry.flush();
+        res
+    }
+    #[cfg(not(feature = "cloud-openai"))]
+    {
+        let _ = daemon_bind;
+        let _ = spindle_app;
+        let _ = telemetry.flush();
+        Err(String::from(CLOUD_OPENAI_DISABLED_MSG))
+    }
 }
 
 fn run_tui_with_worker<M>(

@@ -10,6 +10,10 @@ publish = false
 name = "hexcore"
 path = "src/main.rs"
 
+[features]
+default = []
+cloud-openai = ["hexcore-runtime/cloud-openai", "dep:llm-openai-compat"]
+
 [dependencies]
 hexcore-ports.workspace = true
 hexcore-runtime.workspace = true
@@ -19,11 +23,8 @@ hexcore-surface-tui.workspace = true
 hexcore-surface-web.workspace = true
 hexcore-ui.workspace = true
 llm-fake.workspace = true
-llm-openai-compat.workspace = true
+llm-openai-compat = { workspace = true, optional = true }
 telemetry-fabrico11y.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
 
 [lints]
 workspace = true
