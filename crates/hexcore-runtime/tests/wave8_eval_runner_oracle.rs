@@ -331,6 +331,22 @@ fn wave8_eval_runs_exp_s1_s2_and_s3_end_to_end_offline() {
         fields.field("hexcore.voc_action").and_then(Json::as_str),
         Some("halt_repetitive_cycle")
     );
+    assert!(matches!(
+        fields.field("energy.joules_per_token"),
+        Some(Json::Float(j)) if j.is_finite() && *j >= 0.0
+    ));
+    assert!(matches!(
+        fields.field("energy.joules_per_warrant"),
+        Some(Json::Float(j)) if j.is_finite() && *j >= 0.0
+    ));
+    assert!(matches!(
+        d3.field("energy_joules_per_token"),
+        Some(Json::Float(j)) if j.is_finite() && *j >= 0.0
+    ));
+    assert!(matches!(
+        d3.field("energy_joules_per_warrant"),
+        Some(Json::Float(j)) if j.is_finite() && *j >= 0.0
+    ));
 
     let _ = std::fs::remove_dir_all(&out);
 }
