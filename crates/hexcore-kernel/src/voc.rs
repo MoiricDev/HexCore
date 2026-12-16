@@ -5,6 +5,8 @@
 //! All arithmetic is deterministic `#![no_std]` fixed-point integer math
 //! (`O(1)` time, `O(1)` auxiliary space, `0` heap allocations per step).
 
+use signet_kernel::telemetry::EnergyJoules;
+
 /// Fixed byte length of a serialized [`EpistemicStepFrame`].
 pub const EPISTEMIC_STEP_FRAME_BYTES: usize = 32;
 
@@ -305,6 +307,12 @@ impl StepEnergySample {
             uj as u64
         }
     }
+
+    /// Returns deterministic step energy wrapped in `signet-kernel`'s [`EnergyJoules`] (`O(1)`).
+    #[must_use]
+    pub const fn energy(&self) -> EnergyJoules {
+        EnergyJoules::from_microjoules(self.energy_uj())
+    }
 }
 
 /// Configuration for [`EpistemicThermodynamicBudgeter`].
@@ -520,10 +528,22 @@ impl EpistemicThermodynamicBudgeter {
         self.total_energy_uj
     }
 
+    /// Returns cumulative energy consumed across all turns as `signet-kernel` [`EnergyJoules`] (`O(1)`).
+    #[must_use]
+    pub const fn total_energy(&self) -> EnergyJoules {
+        EnergyJoules::from_microjoules(self.total_energy_uj)
+    }
+
     /// Returns energy consumed in the current turn in microjoules (`O(1)`).
     #[must_use]
     pub const fn turn_energy_uj(&self) -> u64 {
         self.turn_energy_uj
+    }
+
+    /// Returns energy consumed in the current turn as `signet-kernel` [`EnergyJoules`] (`O(1)`).
+    #[must_use]
+    pub const fn turn_energy(&self) -> EnergyJoules {
+        EnergyJoules::from_microjoules(self.turn_energy_uj)
     }
 
     /// Returns verifier-warranted answer count (`O(1)`).

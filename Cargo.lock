@@ -259,6 +259,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
+name = "hexcore-app"
+version = "0.1.0"
+dependencies = [
+ "hexcore-kernel",
+ "hexcore-ports",
+]
+
+[[package]]
 name = "hexcore-arena"
 version = "0.1.0"
 dependencies = [
@@ -270,6 +278,7 @@ dependencies = [
 name = "hexcore-cli"
 version = "0.1.0"
 dependencies = [
+ "hexcore-app",
  "hexcore-dialect-lfm",
  "hexcore-dialect-qwen4",
  "hexcore-ports",
@@ -303,6 +312,9 @@ dependencies = [
 [[package]]
 name = "hexcore-kernel"
 version = "0.1.0"
+dependencies = [
+ "signet-kernel",
+]
 
 [[package]]
 name = "hexcore-memory"
@@ -324,6 +336,7 @@ name = "hexcore-runtime"
 version = "0.1.0"
 dependencies = [
  "dhat",
+ "hexcore-app",
  "hexcore-arena",
  "hexcore-kernel",
  "hexcore-memory",
@@ -955,6 +968,11 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "signet-kernel"
+version = "0.1.0"
+source = "git+ssh://git@github.com/kmosoti/Signet.git?rev=d908d33793bb2e91313e0d17b973524165ea9dbe#d908d33793bb2e91313e0d17b973524165ea9dbe"
 
 [[package]]
 name = "simd_cesu8"

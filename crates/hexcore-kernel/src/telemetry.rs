@@ -7,6 +7,8 @@
 
 use alloc::vec::Vec;
 
+pub use signet_kernel::telemetry::{EnergyJoules, MICROJOULES_PER_JOULE, TelemetryMetric};
+
 /// Default threshold for flagging `LongReasoningNoProgress` when reasoning
 /// tokens exceed productive visible output or tool calls (`tokens`).
 pub const DEFAULT_LONG_REASONING_THRESHOLD: u64 = 1_500;

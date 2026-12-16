@@ -11,6 +11,7 @@ default = []
 cloud-openai = ["dep:llm-openai-compat"]
 
 [dependencies]
+hexcore-app.workspace = true
 hexcore-arena.workspace = true
 hexcore-kernel.workspace = true
 hexcore-memory.workspace = true
