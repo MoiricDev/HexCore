@@ -3,7 +3,7 @@
 //! Room 1 black-box oracle tests for model-agnostic `DialectRegistry` adapter
 //! dispatch and atomic `SGNTCOUN` receipt persistence outside `/tmp`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use hexcore_ports::dialect::{
@@ -15,6 +15,7 @@ use hexcore_ports::model::{
     ToolCallPrior, WeightFidelity,
 };
 use hexcore_ports::verification::sha256_bytes;
+use hexcore_runtime::SessionConfig;
 use hexcore_runtime::dialect_registry::{
     DialectRegistry, read_and_verify_council_receipt, write_council_receipt_atomic,
 };
@@ -163,4 +164,53 @@ fn dialect_registry_dispatches_outer_adapter_and_persists_sgntcoun_outside_tmp()
     let reloaded = read_and_verify_council_receipt(&receipt_path).expect("reload receipt");
     assert_eq!(reloaded, report.receipt);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_config_apply_dialect_registry_overrides_dialect_and_context_budget() {
+    let mut registry = DialectRegistry::new();
+    registry.register(Box::new(SyntheticFamilyAdapter {
+        parser: JsonObjectToolCallParser,
+    }));
+
+    let mut cfg = SessionConfig::new(
+        "oracle-session",
+        "system",
+        "user",
+        "acumen-uds",
+        "org/synthetic-hybrid-32b",
+        4,
+        512,
+        BTreeMap::new(),
+        false,
+        false,
+    );
+    // Before applying registered outer adapter, runtime defaults to generic.
+    assert_eq!(cfg.dialect.family_id, "generic");
+    assert_eq!(cfg.usable_input_tokens, 229_376);
+
+    cfg.apply_dialect_registry(&registry);
+    assert_eq!(cfg.dialect.family_id, "synthetic-hybrid");
+    assert_eq!(
+        cfg.dialect.reasoning_wire_mode,
+        ReasoningWireMode::SeparateField("reasoning_content")
+    );
+    assert_eq!(cfg.usable_input_tokens, 524_288);
+
+    // Unregistered models remain on generic catalog defaults.
+    let mut unregistered = SessionConfig::new(
+        "oracle-fallback",
+        "system",
+        "user",
+        "acumen-uds",
+        "unregistered-model",
+        4,
+        512,
+        BTreeMap::new(),
+        false,
+        false,
+    );
+    unregistered.apply_dialect_registry(&registry);
+    assert_eq!(unregistered.dialect.family_id, "generic");
+    assert_eq!(unregistered.usable_input_tokens, 229_376);
 }
