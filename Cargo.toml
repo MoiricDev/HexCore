@@ -55,7 +55,7 @@ unsafe_code = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.dependencies]
-signet-kernel = { git = "ssh://git@github.com/kmosoti/Signet.git", rev = "f5cbac23031d21378033e612e17d95c80e12a3f2" }
+signet-kernel = { git = "ssh://git@github.com/kmosoti/Signet.git", rev = "fed0d5be33bec56a8a84d189b5c95e21f4df119d" }
 hexcore-kernel = { path = "crates/hexcore-kernel" }
 hexcore-ports = { path = "crates/hexcore-ports" }
 hexcore-app = { path = "crates/hexcore-app" }
