@@ -32,12 +32,13 @@ fn run_cli(args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
     }
     let mut child = cmd.spawn().expect("spawn hexcore");
     if let Some(bytes) = stdin_bytes {
-        child
-            .stdin
-            .as_mut()
-            .expect("stdin pipe")
-            .write_all(bytes)
-            .expect("write stdin");
+        let mut handle = child.stdin.take().expect("stdin pipe");
+        if let Err(err) = handle.write_all(bytes)
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            panic!("write stdin: {err}");
+        }
+        drop(handle);
     }
     child.wait_with_output().expect("wait hexcore")
 }
@@ -377,6 +378,15 @@ fn warrant_reasoning_voc_and_prefix_commands_and_strict_parse_gates() {
         vec!["voc", "evaluate", "--input", "-"],
         vec!["prefix", "plan", "--input", "-"],
         vec!["council", "grade", "--input", "-"],
+        vec!["dialect", "resolve", "--input", "-"],
+        vec![
+            "dialect",
+            "parse-tools",
+            "--dialect",
+            "qwen4",
+            "--input",
+            "-",
+        ],
     ] {
         let bad_json = run_cli(&sub, Some(br#"{"valid":true} trailing_garbage"#));
         assert_eq!(
@@ -407,4 +417,115 @@ fn warrant_reasoning_voc_and_prefix_commands_and_strict_parse_gates() {
             "dangling flag must exit 2 for {dangling_args:?}"
         );
     }
+}
+
+#[test]
+fn large_stdin_to_early_exit_flag_error_tolerates_epipe_and_exits_2() {
+    let payload = vec![b'x'; 256 * 1024];
+    let out = run_cli(&["council", "grade", "--bogus-flag"], Some(&payload));
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn dialect_parse_tools_never_fails_open_on_malformed_or_missing_raw_json_envelopes() {
+    // 1. Valid JSON envelope with grammar + grounded_facts rejects ungrounded path with exit 3.
+    let valid_ungrounded = r#"{"raw":"<|tool_call_start|>[read_file(path=\"hallucinated.rs\")]<|tool_call_end|>","grammar":{"tools":[{"name":"read_file","params":[{"name":"path","type":"string","required":true}],"additional_properties":false}]},"grounded_facts":["src/lib.rs"]}"#;
+    let rej = run_cli(
+        &[
+            "dialect",
+            "parse-tools",
+            "--dialect",
+            "lfm",
+            "--input",
+            "-",
+            "--format",
+            "json",
+        ],
+        Some(valid_ungrounded.as_bytes()),
+    );
+    assert_eq!(rej.status.code(), Some(3));
+    assert!(rej.stderr.is_empty());
+    let rej_doc = Json::parse(std::str::from_utf8(&rej.stdout).unwrap().trim()).unwrap();
+    assert_eq!(
+        rej_doc.field("code").and_then(Json::as_str),
+        Some("tool_call_ungrounded")
+    );
+
+    // 2. Trailing garbage after JSON envelope MUST exit 2 (never drop grammar/grounded_facts and exit 0).
+    let trailing_bypass = format!("{valid_ungrounded} trailing");
+    let trailing_out = run_cli(
+        &[
+            "dialect",
+            "parse-tools",
+            "--dialect",
+            "lfm",
+            "--input",
+            "-",
+            "--format",
+            "json",
+        ],
+        Some(trailing_bypass.as_bytes()),
+    );
+    assert_eq!(trailing_out.status.code(), Some(2));
+
+    // 3. Truncated JSON MUST exit 2 across qwen4, lfm, and json dialects.
+    for dialect in ["qwen4", "lfm", "json"] {
+        let trunc = run_cli(
+            &[
+                "dialect",
+                "parse-tools",
+                "--dialect",
+                dialect,
+                "--input",
+                "-",
+            ],
+            Some(br#"{"truncated":"#),
+        );
+        assert_eq!(
+            trunc.status.code(),
+            Some(2),
+            "truncated JSON must exit 2 for --dialect {dialect}"
+        );
+    }
+
+    // 4. JSON object missing `raw` on non-json dialects MUST exit 2 (never scan unrelated string fields).
+    let lfm_note = br#"{"note":"<|tool_call_start|>[read_file(path=\"a\")]<|tool_call_end|>"}"#;
+    let lfm_missing = run_cli(
+        &["dialect", "parse-tools", "--dialect", "lfm", "--input", "-"],
+        Some(lfm_note),
+    );
+    assert_eq!(lfm_missing.status.code(), Some(2));
+
+    let qwen_note =
+        br#"{"note":"<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a\"}}</tool_call>"}"#;
+    let qwen_missing = run_cli(
+        &[
+            "dialect",
+            "parse-tools",
+            "--dialect",
+            "qwen4",
+            "--input",
+            "-",
+        ],
+        Some(qwen_note),
+    );
+    assert_eq!(qwen_missing.status.code(), Some(2));
+
+    // 5. Standalone JSON tool call still succeeds for `--dialect json`.
+    let standalone_json = br#"{"name":"read_file","arguments":{"path":"src/lib.rs"}}"#;
+    let json_ok = run_cli(
+        &[
+            "dialect",
+            "parse-tools",
+            "--dialect",
+            "json",
+            "--input",
+            "-",
+            "--format",
+            "json",
+        ],
+        Some(standalone_json),
+    );
+    assert_eq!(json_ok.status.code(), Some(0));
+    assert!(json_ok.stderr.is_empty());
 }
