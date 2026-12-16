@@ -131,3 +131,12 @@ api_surface = "hexcore_app::harvest_rejection_trace"
 cli_command = "hexcore cows harvest"
 consumers = ["hexcore-app", "hexcore-runtime", "hexcore-cli"]
 forbid_redefinition = ["pub struct NocturnalDisagreementRecord", "pub struct NocturnalHarvestReport"]
+
+[capabilities.online-nocturnal-self-sharpening]
+owner = "hexcore-kernel::cows::run_online_nocturnal_loop"
+layer = "kernel"
+status = "active"
+api_surface = "hexcore_app::run_online_nocturnal_loop"
+cli_command = "hexcore cows online-loop"
+consumers = ["hexcore-app", "hexcore-runtime", "hexcore-cli"]
+forbid_redefinition = ["pub struct OnlineNocturnalLoopRequest", "pub struct OnlineNocturnalLoopReport", "pub struct HwwCapsuleTransition"]
