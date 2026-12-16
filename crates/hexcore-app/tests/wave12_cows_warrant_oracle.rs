@@ -317,6 +317,22 @@ fn cows_gate_enforces_branch_width_bounds_and_acyclic_tree_topology() {
         gate_speculative_tree(&cycle_req, &JsonObjectToolCallParser),
         Err(CowsError::NoRootNode | CowsError::CycleDetected(_))
     ));
+
+    // Disconnected multi-root forest (root_count > 1) rejected (BLOCKER-2)
+    let multi_root_req = CowsSpeculationRequest {
+        nodes: vec![
+            make_node(0, None, "hallucinated", None, &[]),
+            make_node(1, None, "src/lib.rs", None, &["src/lib.rs"]),
+        ],
+        grounded_facts: BTreeSet::from([String::from("src/lib.rs")]),
+        tool_grammar: None,
+        strip_unwarranted_optional: true,
+        context_sha256: None,
+    };
+    assert_eq!(
+        gate_speculative_tree(&multi_root_req, &JsonObjectToolCallParser),
+        Err(CowsError::MultipleRootNodes(2))
+    );
 }
 
 #[test]
@@ -401,6 +417,36 @@ fn strict_json_rejects_duplicate_keys_and_capabilities_list_all_14() {
     assert!(parse_json_document_strict(r#"{"a":1,"a":2}"#).is_err());
     assert!(parse_json_document_strict(r#"{"outer":[{"k":1,"k":2}]}"#).is_err());
     assert!(parse_json_document_strict(r#"{"a":1,"b":{"c":2}}"#).is_ok());
+
+    // RFC 8259 strict lexical regressions (BLOCKER-1): leading zeros, -0 in as_u64,
+    // trailing dot, missing exponent digits, float overflow, raw control bytes, unpaired surrogates.
+    for invalid in [
+        r#"{"n":00}"#,
+        r#"{"n":01}"#,
+        r#"{"n":-01}"#,
+        r#"{"n":1.}"#,
+        r#"{"n":1e}"#,
+        r#"{"n":1e+}"#,
+        r#"{"n":1e-}"#,
+        r#"{"n":1e999}"#,
+        "{\"s\":\"raw\ttab\"}",
+        "{\"s\":\"raw\nnewline\"}",
+        "{\"s\":\"raw\x00nul\"}",
+        r#"{"s":"\uD800"}"#,
+        r#"{"s":"\uDC00"}"#,
+        r#"{"s":"\uD800\u0041"}"#,
+    ] {
+        assert!(
+            parse_json_document_strict(invalid).is_err(),
+            "parse_json_document_strict must reject invalid RFC 8259 JSON: {invalid:?}"
+        );
+    }
+    let neg_zero = parse_json_document_strict(r#"{"n":-0}"#).expect("neg zero parses distinctly");
+    assert_eq!(
+        neg_zero.field("n").and_then(hexcore_app::Json::as_u64),
+        None,
+        "-0 must never map to Some(0) in as_u64"
+    );
 
     assert_eq!(CAPABILITY_DESCRIPTORS.len(), 14);
     assert!(
