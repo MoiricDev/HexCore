@@ -9,6 +9,7 @@ use hexcore_kernel::voc::EpistemicStepFrame;
 use hexcore_ports::model::{
     CanonicalJsonSchema, CapabilityMask, DecisionOutcome, DeliberativeStreamPort, DispatchTiming,
     ModelDescriptor, ModelDialect, ModelPortError, ModelStreamDelta, ModelStreamPort,
+    PrefixRestorePlan, PrefixSlotKey, PrefixSlotModelPort, PrefixSlotReceipt, PrefixSlotTable,
     SamplingPolicy, ServingCustody, StochasticModelPort, StochasticReceipt, StratifiedPrompt,
     StructuredDecisionPort, TokenBreakdown, ToolGrammarMode, WeightFidelity,
 };
@@ -130,9 +131,12 @@ pub fn compute_prefix_slot_keys(prompt: &StratifiedPrompt) -> ([u8; 32], [u8; 32
 pub struct AcumenClient {
     config: AcumenConfig,
     descriptor: ModelDescriptor,
+    prefix_slots: PrefixSlotTable,
     last_prefix_keys: Option<([u8; 32], [u8; 32])>,
     last_step_frames: Vec<EpistemicStepFrame>,
     last_prefix_slot_hit: bool,
+    last_prefix_receipt: PrefixSlotReceipt,
+    restore_slot_hint: Option<(u32, u64)>,
     voc_force_close_think: bool,
 }
 
@@ -162,11 +166,26 @@ impl AcumenClient {
         Ok(Self {
             config,
             descriptor,
+            prefix_slots: PrefixSlotTable::new(),
             last_prefix_keys: None,
             last_step_frames: Vec::new(),
             last_prefix_slot_hit: false,
+            last_prefix_receipt: PrefixSlotReceipt::default(),
+            restore_slot_hint: None,
             voc_force_close_think: false,
         })
+    }
+
+    /// Borrows the client-side physical GPU [`PrefixSlotTable`] (`O(1)`).
+    #[must_use]
+    pub const fn prefix_slot_table(&self) -> &PrefixSlotTable {
+        &self.prefix_slots
+    }
+
+    /// Returns the most recent physical GPU [`PrefixSlotReceipt`] (`O(1)`).
+    #[must_use]
+    pub const fn last_prefix_slot_receipt(&self) -> PrefixSlotReceipt {
+        self.last_prefix_receipt
     }
 
     /// Enables or disables `voc_force_close_think` on UDS inference requests (`O(1)`).
@@ -224,12 +243,22 @@ impl AcumenClient {
         F: FnMut(&EpistemicStepFrame) -> bool,
     {
         let keys = compute_prefix_slot_keys(prompt);
+        let slot_key = PrefixSlotKey::new(keys.0, keys.1);
+        let planned_restore = self.restore_slot_hint.take().or_else(|| {
+            match self.prefix_slots.plan_restore(slot_key) {
+                PrefixRestorePlan::RestoreSlot {
+                    slot_id, kv_epoch, ..
+                } => Some((slot_id, kv_epoch)),
+                PrefixRestorePlan::FullPrefill => None,
+            }
+        });
         self.last_prefix_keys = Some(keys);
         self.last_step_frames.clear();
         self.last_prefix_slot_hit = false;
+        self.last_prefix_receipt = PrefixSlotReceipt::default();
         match &self.config.transport {
             AcumenTransportMode::UnixSocket { path, .. } => {
-                let (deltas, frames, halted, hit) = wire::exchange_uds_with_voc(
+                let (deltas, frames, halted, slot_receipt) = wire::exchange_uds_with_slot(
                     path,
                     self.config.read_timeout_ms,
                     &self.config.model_id,
@@ -237,10 +266,27 @@ impl AcumenClient {
                     keys,
                     schema,
                     self.voc_force_close_think,
+                    planned_restore,
                     on_step,
                 )?;
                 self.last_step_frames = frames;
-                self.last_prefix_slot_hit = hit;
+                self.last_prefix_slot_hit = slot_receipt.hit;
+                self.last_prefix_receipt = slot_receipt;
+                if let Some(slot_id) = slot_receipt.slot_id {
+                    self.prefix_slots.record_commit(
+                        slot_key,
+                        slot_id,
+                        slot_receipt.kv_epoch,
+                        slot_receipt.cached_prefix_tokens,
+                    );
+                } else if slot_receipt.hit {
+                    self.prefix_slots.record_commit(
+                        slot_key,
+                        0,
+                        slot_receipt.kv_epoch,
+                        slot_receipt.cached_prefix_tokens,
+                    );
+                }
                 Ok((deltas, halted))
             }
             AcumenTransportMode::LoopbackDevHttp { addr } => Ok((
@@ -336,5 +382,29 @@ impl StructuredDecisionPort for AcumenClient {
             cache_hit_bytes,
             model_fingerprint: Box::from(self.config.model_id.as_str()),
         })
+    }
+}
+
+impl PrefixSlotModelPort for AcumenClient {
+    /// Returns the most recent physical GPU KV-slot restore receipt (`O(1)`).
+    fn last_prefix_slot_receipt(&self) -> PrefixSlotReceipt {
+        self.last_prefix_receipt
+    }
+
+    /// Advises the next request to restore physical KV `(slot_id, kv_epoch)` (`O(1)`).
+    fn set_restore_slot_hint(&mut self, hint: Option<(u32, u64)>) {
+        self.restore_slot_hint = hint;
+    }
+
+    /// Streams a turn forwarding every `32 B` `EpistemicStepFrame` to `on_step` (`O(B_req + B_resp)`).
+    fn stream_turn_observing_steps(
+        &mut self,
+        prompt: &StratifiedPrompt,
+        _tool_grammar: ToolGrammarMode<'_>,
+        _sampling: SamplingPolicy,
+        on_step: &mut dyn FnMut(&EpistemicStepFrame) -> bool,
+    ) -> Result<(Vec<ModelStreamDelta>, PrefixSlotReceipt, bool), ModelPortError> {
+        let (deltas, halted) = self.execute_inner(prompt, None, on_step)?;
+        Ok((deltas, self.last_prefix_receipt, halted))
     }
 }

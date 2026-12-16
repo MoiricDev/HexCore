@@ -8,8 +8,8 @@ use std::time::Duration;
 use hexcore_kernel::json::{Json, push_json_escaped};
 use hexcore_kernel::voc::{EPISTEMIC_STEP_FRAME_BYTES, EpistemicStepFrame};
 use hexcore_ports::model::{
-    CanonicalJsonSchema, DispatchTiming, ModelPortError, ModelStreamDelta, StochasticReceipt,
-    StopReason, StratifiedPrompt, TokenBreakdown,
+    CanonicalJsonSchema, DispatchTiming, ModelPortError, ModelStreamDelta, PrefixSlotReceipt,
+    StochasticReceipt, StopReason, StratifiedPrompt, TokenBreakdown,
 };
 
 pub const UDS_FRAME_TAG_DELTA: u8 = 0x01;
@@ -47,11 +47,29 @@ pub fn encode_uds_request_with_options(
     schema: Option<&CanonicalJsonSchema>,
     voc_force_close_think: bool,
 ) -> Result<Vec<u8>, ModelPortError> {
-    let mut json = String::with_capacity(prompt.total_bytes() + 288);
+    encode_uds_request_with_slot(prompt, model_id, keys, schema, voc_force_close_think, None)
+}
+
+/// Encodes a `StratifiedPrompt` into a 4-byte BE length-prefixed JSON request with optional
+/// `voc_force_close_think` and physical GPU `PrefixSlotTable` restore hint (`O(B)` time & space).
+pub fn encode_uds_request_with_slot(
+    prompt: &StratifiedPrompt,
+    model_id: &str,
+    keys: ([u8; 32], [u8; 32]),
+    schema: Option<&CanonicalJsonSchema>,
+    voc_force_close_think: bool,
+    restore_slot: Option<(u32, u64)>,
+) -> Result<Vec<u8>, ModelPortError> {
+    let mut json = String::with_capacity(prompt.total_bytes() + 336);
     json.push_str("{\"zone1_sha256\":");
     push_json_escaped(&mut json, &hex32(&keys.0));
     json.push_str(",\"zone2_sha256\":");
     push_json_escaped(&mut json, &hex32(&keys.1));
+    if let Some((slot_id, kv_epoch)) = restore_slot {
+        json.push_str(&format!(
+            ",\"restore_prefix_slot\":{slot_id},\"restore_kv_epoch\":{kv_epoch}"
+        ));
+    }
     json.push_str(",\"zone1\":");
     push_json_escaped(
         &mut json,
@@ -125,13 +143,58 @@ pub fn exchange_uds_with_voc<F>(
     keys: ([u8; 32], [u8; 32]),
     schema: Option<&CanonicalJsonSchema>,
     voc_force_close_think: bool,
-    mut on_step: F,
+    on_step: F,
 ) -> Result<(Vec<ModelStreamDelta>, Vec<EpistemicStepFrame>, bool, bool), ModelPortError>
 where
     F: FnMut(&EpistemicStepFrame) -> bool,
 {
-    let req_bytes =
-        encode_uds_request_with_options(prompt, model_id, keys, schema, voc_force_close_think)?;
+    let (deltas, frames, halted, receipt) = exchange_uds_with_slot(
+        socket_path,
+        timeout_ms,
+        model_id,
+        prompt,
+        keys,
+        schema,
+        voc_force_close_think,
+        None,
+        on_step,
+    )?;
+    Ok((deltas, frames, halted, receipt.hit))
+}
+
+/// Streams a request over UnixStream with optional physical GPU `PrefixSlotTable` restore hint,
+/// returning `(deltas, step_frames, halted_by_voc, prefix_slot_receipt)` (`O(B_req + B_resp)`).
+#[allow(clippy::too_many_arguments)]
+pub fn exchange_uds_with_slot<F>(
+    socket_path: &Path,
+    timeout_ms: u64,
+    model_id: &str,
+    prompt: &StratifiedPrompt,
+    keys: ([u8; 32], [u8; 32]),
+    schema: Option<&CanonicalJsonSchema>,
+    voc_force_close_think: bool,
+    restore_slot: Option<(u32, u64)>,
+    mut on_step: F,
+) -> Result<
+    (
+        Vec<ModelStreamDelta>,
+        Vec<EpistemicStepFrame>,
+        bool,
+        PrefixSlotReceipt,
+    ),
+    ModelPortError,
+>
+where
+    F: FnMut(&EpistemicStepFrame) -> bool,
+{
+    let req_bytes = encode_uds_request_with_slot(
+        prompt,
+        model_id,
+        keys,
+        schema,
+        voc_force_close_think,
+        restore_slot,
+    )?;
     let mut stream =
         UnixStream::connect(socket_path).map_err(|e| ModelPortError::ProviderFault {
             status: 0,
@@ -151,7 +214,7 @@ where
     let mut frames = Vec::new();
     let mut visible_bytes = 0usize;
     let mut halted_by_voc = false;
-    let mut prefix_slot_hit = false;
+    let mut prefix_receipt = PrefixSlotReceipt::default();
     loop {
         let mut tag_buf = [0u8; 1];
         if let Err(e) = stream.read_exact(&mut tag_buf) {
@@ -199,8 +262,8 @@ where
                 }
             }
             UDS_FRAME_TAG_TERMINAL => {
-                let (usage, receipt, hit) = parse_uds_terminal(&payload, model_id)?;
-                prefix_slot_hit = hit;
+                let (usage, receipt, slot_receipt) = parse_uds_terminal(&payload, model_id)?;
+                prefix_receipt = slot_receipt;
                 deltas.push(usage);
                 deltas.push(receipt);
                 break;
@@ -219,7 +282,7 @@ where
             }
         }
     }
-    Ok((deltas, frames, halted_by_voc, prefix_slot_hit))
+    Ok((deltas, frames, halted_by_voc, prefix_receipt))
 }
 
 trait FaultExt {
@@ -276,7 +339,7 @@ fn parse_uds_delta(
 fn parse_uds_terminal(
     payload: &[u8],
     model_id: &str,
-) -> Result<(ModelStreamDelta, ModelStreamDelta, bool), ModelPortError> {
+) -> Result<(ModelStreamDelta, ModelStreamDelta, PrefixSlotReceipt), ModelPortError> {
     let text = std::str::from_utf8(payload)
         .map_err(|e| ModelPortError::MalformedProtocolFrame(format!("utf8 terminal: {e}")))?;
     let json = Json::parse(text).map_err(ModelPortError::MalformedProtocolFrame)?;
@@ -311,6 +374,23 @@ fn parse_uds_terminal(
         .field("prefix_slot_hit")
         .and_then(Json::as_bool)
         .unwrap_or(false);
+    let slot_id = json
+        .field("prefix_slot")
+        .and_then(Json::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let kv_epoch = json.field("kv_epoch").and_then(Json::as_u64).unwrap_or(0);
+    let active_lora_epoch = json
+        .field("active_lora_epoch")
+        .and_then(Json::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let slot_receipt = PrefixSlotReceipt {
+        hit: prefix_hit,
+        slot_id,
+        kv_epoch,
+        active_lora_epoch,
+        cached_prefix_tokens: cached_input_tokens,
+    };
     let usage_delta = ModelStreamDelta::UsageTelemetry {
         input_tokens,
         cached_input_tokens,
@@ -327,8 +407,12 @@ fn parse_uds_terminal(
             reasoning_tokens,
         ),
         timing: DispatchTiming::default(),
-        cache_hit_bytes: if prefix_hit { 1 } else { 0 },
+        cache_hit_bytes: if prefix_hit {
+            cached_input_tokens.max(1) as usize
+        } else {
+            0
+        },
         model_fingerprint: Box::from(model_id),
     });
-    Ok((usage_delta, receipt, prefix_hit))
+    Ok((usage_delta, receipt, slot_receipt))
 }
