@@ -10,8 +10,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::qwen4::{
-    Qwen4ToolDecision, Qwen4ToolGrammar, parse_qwen4_tool_calls, validate_qwen4_tool_call,
+use crate::tool_call::{
+    JsonObjectToolCallParser, ToolCallDecision, ToolCallParser, ToolGrammar,
+    validate_tool_call_envelope,
 };
 
 /// 8-byte magic header matching Signet's signed teacher council receipts.
@@ -464,7 +465,7 @@ pub struct TeacherTrace {
 /// Objective deterministic verifier rules governing council scoring and quorum consensus.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeterministicVerifierRules {
-    pub required_tool_grammar: Option<Qwen4ToolGrammar>,
+    pub required_tool_grammar: Option<ToolGrammar>,
     pub grounded_facts: BTreeSet<String>,
     pub required_substrings: Vec<String>,
     pub forbidden_substrings: Vec<String>,
@@ -529,6 +530,27 @@ impl CouncilDisagreementGrader {
         rules: &DeterministicVerifierRules,
         traces: &[TeacherTrace],
     ) -> Result<CouncilGradeReport, CouncilError> {
+        Self::grade_with_parser(
+            prompt_corpus_sha256,
+            candidate_artifact_sha256,
+            timestamp_ns,
+            rules,
+            traces,
+            &JsonObjectToolCallParser,
+        )
+    }
+
+    /// Scores all teacher traces via deterministic verifier rules using a dialect-supplied
+    /// [`ToolCallParser`], seals a Signet-compatible `SGNTCOUN` receipt, and extracts
+    /// disagreement contrast pairs.
+    pub fn grade_with_parser(
+        prompt_corpus_sha256: [u8; 32],
+        candidate_artifact_sha256: [u8; 32],
+        timestamp_ns: u64,
+        rules: &DeterministicVerifierRules,
+        traces: &[TeacherTrace],
+        tool_parser: &dyn ToolCallParser,
+    ) -> Result<CouncilGradeReport, CouncilError> {
         if traces.is_empty() {
             return Err(CouncilError::EmptyCouncil);
         }
@@ -546,7 +568,8 @@ impl CouncilDisagreementGrader {
                 return Err(CouncilError::DuplicateTeacher(trace.teacher_id.clone()));
             }
 
-            let (score_bps, verdict, failure_reasons) = score_single_trace(trace, rules);
+            let (score_bps, verdict, failure_reasons) =
+                score_single_trace(trace, rules, tool_parser);
             let teacher_id_sha256 = sha256_digest(trace.teacher_id.as_bytes());
             let model_revision_sha256 = sha256_digest(trace.model_revision.as_bytes());
             let output_sha256 = hash_teacher_output(trace);
@@ -658,6 +681,7 @@ fn hash_teacher_output(trace: &TeacherTrace) -> [u8; 32] {
 fn score_single_trace(
     trace: &TeacherTrace,
     rules: &DeterministicVerifierRules,
+    tool_parser: &dyn ToolCallParser,
 ) -> (u16, CouncilVerdict, Vec<String>) {
     let mut reasons = Vec::new();
     let combined_tool_text = trace.tool_calls_raw.as_deref().unwrap_or("");
@@ -694,7 +718,7 @@ fn score_single_trace(
             .tool_calls_raw
             .as_deref()
             .unwrap_or(trace.output_text.as_str());
-        match parse_qwen4_tool_calls(raw_source) {
+        match tool_parser.parse_tool_calls(raw_source) {
             Err(err) => {
                 hard_fail = true;
                 score_bps = 0;
@@ -707,9 +731,9 @@ fn score_single_trace(
             }
             Ok(calls) => {
                 for call in &calls {
-                    match validate_qwen4_tool_call(call, grammar, &rules.grounded_facts, true) {
-                        Ok(Qwen4ToolDecision::Execute { .. }) => {}
-                        Ok(Qwen4ToolDecision::AbstainMissingEvidence {
+                    match validate_tool_call_envelope(call, grammar, &rules.grounded_facts, true) {
+                        Ok(ToolCallDecision::Execute { .. }) => {}
+                        Ok(ToolCallDecision::AbstainMissingEvidence {
                             missing_or_ungrounded_slots,
                             ..
                         }) => {

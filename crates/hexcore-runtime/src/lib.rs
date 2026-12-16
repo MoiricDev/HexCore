@@ -9,10 +9,10 @@ pub mod catalog;
 pub mod composite;
 pub mod config;
 pub mod credentials;
+pub mod dialect_registry;
 pub mod hierarchy;
 pub mod pricing;
 pub mod probes;
-pub mod qwen4;
 pub mod session;
 pub mod surface_driver;
 pub mod transducer;
@@ -25,6 +25,9 @@ pub use config::{UserConfig, default_config_path, load_config, save_config};
 pub use credentials::{
     ZeroizingString, clear_provider_key, default_store_path, load_provider_secret, load_store,
     resolve_api_key_noninteractive, store_provider_key, zeroize_string,
+};
+pub use dialect_registry::{
+    DialectRegistry, read_and_verify_council_receipt, write_council_receipt_atomic,
 };
 pub use hexcore_kernel::context::{ConvergencePolicy, ModelDialect};
 pub use hierarchy::{

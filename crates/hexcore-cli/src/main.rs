@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::thread;
 
+use hexcore_dialect_qwen4::Qwen4DialectAdapter;
 use hexcore_ports::containment::SandboxBootstrapPort;
 use hexcore_ports::model::{ModelStreamDelta, StopReason};
 use hexcore_ports::provider::{ProviderPreset, ServiceTier, SpotFallback};
@@ -23,9 +24,9 @@ use hexcore_ports::surface::WorkItemId;
 use hexcore_ports::telemetry::{NoopTelemetryPort, TelemetryPort};
 use hexcore_runtime::wave8_eval::{Wave8EvalConfig, Wave8Exp, run_wave8_eval};
 use hexcore_runtime::{
-    AcumenClient, AcumenConfig, AcumenTransportMode, ContextHierarchy, InteractiveSurfaceDriver,
-    ModelRouter, SessionConfig, SessionDriver, SurfaceChannel, canonicalize_repos,
-    scaffold_context_dir,
+    AcumenClient, AcumenConfig, AcumenTransportMode, ContextHierarchy, DialectRegistry,
+    InteractiveSurfaceDriver, ModelRouter, SessionConfig, SessionDriver, SurfaceChannel,
+    canonicalize_repos, scaffold_context_dir,
 };
 use hexcore_surface_tui::{TuiConfig, run_tui};
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
@@ -42,6 +43,14 @@ use crate::cli::{
 const DEFAULT_SYSTEM_PROMPT: &str =
     "You are HexCore, a concise, accurate Sans-I/O engineering assistant.";
 
+/// Builds the composition-root [`DialectRegistry`] registering outer model-dialect
+/// adapters (`hexcore-dialect-qwen4`) strictly at `hexcore-cli` (`O(1)`).
+fn build_default_dialect_registry() -> DialectRegistry {
+    let mut registry = DialectRegistry::new();
+    registry.register(Box::new(Qwen4DialectAdapter::new()));
+    registry
+}
+
 const WORKSPACE_SYSTEM_PROMPT: &str = "\
 You are HexCore, a principal systems engineer operating inside confined workspace tools. \
 Inspect files with `read_slice`, `read_batch`, `read_outline`, `search_literals`, `search_regex`, and `search_files`. \
@@ -52,6 +61,7 @@ fn main() -> ExitCode {
     if let Err(err) = bootstrap.harden_pre_main() {
         bootstrap.fail_closed(err);
     }
+    let _dialects = build_default_dialect_registry();
 
     let action = match cli::parse_args(env::args().skip(1)) {
         Ok(action) => action,
@@ -1180,5 +1190,21 @@ mod tests {
         .expect("llm-fake hierarchy run succeeds");
         assert!(tmp.join(".hexcore/state/session_handoff.md").is_file());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_composition_root_registers_outer_qwen4_dialect_adapter() {
+        let registry = build_default_dialect_registry();
+        let dialect = registry.resolve_dialect("local-acumen", "Qwen/Qwen4-35B-A3B");
+        assert_eq!(dialect.family_id, "qwen4");
+        assert_eq!(registry.usable_input_tokens("Qwen/Qwen4-35B-A3B"), 983_040);
+        let extracted = registry
+            .extract_tool_args(
+                "Qwen/Qwen4-35B-A3B",
+                "<tool_call><function=nomos_ctl_budget><parameter=db_path>/var/lib/nomos/offload.sqlite3</parameter></function></tool_call>",
+                "db_path",
+            )
+            .expect("extract via outer dialect adapter");
+        assert!(extracted.contains("/var/lib/nomos/offload.sqlite3"));
     }
 }
