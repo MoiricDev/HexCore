@@ -14,8 +14,16 @@ pub use hexcore_kernel::context::{
     ServingCustody, SignatureDomain, WeightFidelity,
 };
 use hexcore_kernel::json::Json;
+pub use hexcore_kernel::prefix_slot::{
+    PREFIX_SLOT_CAPACITY, PrefixRestorePlan, PrefixSlotEntry, PrefixSlotKey, PrefixSlotTable,
+};
 pub use hexcore_kernel::telemetry::TokenBreakdown;
-pub use hexcore_kernel::voc::{EPISTEMIC_STEP_FRAME_BYTES, EpistemicStepFrame};
+pub use hexcore_kernel::voc::{
+    CALIBRATED_VSA_CYCLE_HAMMING_HALT_Q16, EPISTEMIC_STEP_FRAME_BYTES, EpistemicStepFrame,
+    EpistemicThermodynamicBudgeter, StepEnergySample, ThermodynamicAction,
+    ThermodynamicBudgetConfig, ThermodynamicDecision, VocAction, VocHaltConfig, VocHaltDecision,
+    VocThermodynamicMonitor, VocThinkMonitor,
+};
 
 pub use crate::compaction::{CompactionRequest, DynCompressionPort, SpanCompressionPort};
 
@@ -468,6 +476,61 @@ where
         out_slab: &mut [f32],
     ) -> Result<StochasticReceipt<usize>, ModelPortError> {
         self.embed(inputs, out_slab).map_err(Into::into)
+    }
+}
+
+/// Audited physical GPU KV-slot restore receipt emitted by sovereign prefix-caching engines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PrefixSlotReceipt {
+    pub hit: bool,
+    pub slot_id: Option<u32>,
+    pub kv_epoch: u64,
+    pub active_lora_epoch: u32,
+    pub cached_prefix_tokens: u64,
+}
+
+/// Driven capability port for physical GPU `PrefixSlotTable` KV-slot restore and
+/// live `EpistemicStepFrame` streaming (implemented by sovereign engines such as `llm-acumen`).
+pub trait PrefixSlotModelPort: DeliberativeStreamPort + StructuredDecisionPort {
+    /// Returns the most recent physical KV-slot restore receipt (`O(1)`).
+    fn last_prefix_slot_receipt(&self) -> PrefixSlotReceipt;
+
+    /// Advises the backend to restore physical KV `(slot_id, kv_epoch)` on the next
+    /// request whose `(zone1_sha256, zone2_sha256)` prefix matches (`O(1)`).
+    fn set_restore_slot_hint(&mut self, hint: Option<(u32, u64)>);
+
+    /// Streams a turn while forwarding each `32 B` `EpistemicStepFrame` to `on_step`.
+    /// Returning `false` from `on_step` halts thinking early.
+    fn stream_turn_observing_steps(
+        &mut self,
+        prompt: &StratifiedPrompt,
+        tool_grammar: ToolGrammarMode<'_>,
+        sampling: SamplingPolicy,
+        on_step: &mut dyn FnMut(&EpistemicStepFrame) -> bool,
+    ) -> Result<(Vec<ModelStreamDelta>, PrefixSlotReceipt, bool), ModelPortError>;
+}
+
+/// Object-safe view over [`StructuredDecisionPort`] + physical GPU `PrefixSlotTable`
+/// KV-slot restore, enabling zero-coupling CEGIS repair loops in `hexcore-runtime`.
+pub trait DynPrefixSlotDecisionPort: DynDecisionPort {
+    /// Returns the most recent physical KV-slot restore receipt (`O(1)`).
+    fn last_prefix_slot_receipt(&self) -> PrefixSlotReceipt;
+
+    /// Advises the backend to restore physical KV `(slot_id, kv_epoch)` on the next call (`O(1)`).
+    fn set_restore_slot_hint(&mut self, hint: Option<(u32, u64)>);
+}
+
+impl<T> DynPrefixSlotDecisionPort for T
+where
+    T: PrefixSlotModelPort,
+    <T as StructuredDecisionPort>::Err: Into<ModelPortError>,
+{
+    fn last_prefix_slot_receipt(&self) -> PrefixSlotReceipt {
+        PrefixSlotModelPort::last_prefix_slot_receipt(self)
+    }
+
+    fn set_restore_slot_hint(&mut self, hint: Option<(u32, u64)>) {
+        PrefixSlotModelPort::set_restore_slot_hint(self, hint);
     }
 }
 
