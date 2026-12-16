@@ -9,6 +9,7 @@ members = [
     "crates/hexcore-cli",
     "adapters/llm-fake",
     "adapters/llm-acumen",
+    "adapters/dialect-qwen4",
     "adapters/llm-openai-compat",
     "adapters/telemetry-fabrico11y",
     "adapters/arena",
@@ -29,6 +30,7 @@ default-members = [
     "crates/hexcore-cli",
     "adapters/llm-fake",
     "adapters/llm-acumen",
+    "adapters/dialect-qwen4",
     "adapters/telemetry-fabrico11y",
     "adapters/arena",
     "adapters/memory",
@@ -55,6 +57,7 @@ hexcore-ui = { path = "crates/hexcore-ui" }
 hexcore-runtime = { path = "crates/hexcore-runtime" }
 llm-fake = { path = "adapters/llm-fake" }
 llm-acumen = { path = "adapters/llm-acumen" }
+hexcore-dialect-qwen4 = { path = "adapters/dialect-qwen4" }
 llm-openai-compat = { path = "adapters/llm-openai-compat" }
 telemetry-fabrico11y = { path = "adapters/telemetry-fabrico11y" }
 hexcore-arena = { path = "adapters/arena" }

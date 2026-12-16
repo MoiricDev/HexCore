@@ -11,7 +11,7 @@ use core::fmt;
 
 pub use hexcore_kernel::context::{
     CapabilityMask, ConvergencePolicy, ModelDescriptor, ModelDialect, ReasoningWireMode,
-    ServingCustody, SignatureDomain, WeightFidelity,
+    ServingCustody, SignatureDomain, ToolCallPrior, WeightFidelity,
 };
 use hexcore_kernel::json::Json;
 pub use hexcore_kernel::prefix_slot::{

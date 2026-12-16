@@ -14,9 +14,12 @@ use hexcore_kernel::context::{
 
 use crate::pricing::PricingSchedule;
 
-/// Resolves a [`ModelDialect`] from provider endpoint context and model identifier.
+/// Resolves serving custody and weight fidelity from provider and model strings (`O(B)`).
 #[must_use]
-pub fn resolve_model_dialect(provider: &str, model_id: &str) -> ModelDialect {
+pub(crate) fn resolve_custody_and_fidelity(
+    provider: &str,
+    model_id: &str,
+) -> (ServingCustody, WeightFidelity) {
     let prov = provider.to_ascii_lowercase();
     let lower = model_id.to_ascii_lowercase();
 
@@ -84,6 +87,23 @@ pub fn resolve_model_dialect(provider: &str, model_id: &str) -> ModelDialect {
         WeightFidelity::UndisclosedVendorStack
     };
 
+    (custody, fidelity)
+}
+
+/// Resolves a [`ModelDialect`] from provider endpoint context and model identifier.
+#[must_use]
+pub fn resolve_model_dialect(provider: &str, model_id: &str) -> ModelDialect {
+    let prov = provider.to_ascii_lowercase();
+    let lower = model_id.to_ascii_lowercase();
+    let is_fireworks = prov.contains("fireworks") || lower.contains("fireworks");
+    let is_third_party_cloud = is_fireworks
+        || prov.contains("together")
+        || prov.contains("openrouter")
+        || prov.contains("baseten")
+        || prov.contains("deepinfra")
+        || prov.contains("groq");
+    let (custody, fidelity) = resolve_custody_and_fidelity(provider, model_id);
+
     let is_pinned = matches!(custody, ServingCustody::PinnedEngine { .. });
 
     if lower.contains("nemotron") {
@@ -134,28 +154,6 @@ pub fn resolve_model_dialect(provider: &str, model_id: &str) -> ModelDialect {
             tool_call_prior: ToolCallPrior::NativeParallel,
             require_sticky_session_affinity: true,
             omit_temperature_when_thinking: true,
-            system_role_name: "system",
-            honors_tool_choice_none: is_pinned || !is_third_party_cloud,
-            tool_choice_mutates_prefix: true,
-            supports_toolless_synthesis_turn: true,
-        }
-    } else if lower.contains("qwen4") {
-        let is_non_thinking = lower.contains("instruct");
-        ModelDialect {
-            family_id: "qwen4",
-            signature_domain: SignatureDomain::None,
-            custody,
-            fidelity,
-            reasoning_wire_mode: if is_non_thinking {
-                ReasoningWireMode::None
-            } else {
-                ReasoningWireMode::SeparateField("reasoning_content")
-            },
-            user_msg_folds_prior_reasoning: !is_non_thinking,
-            convergence_policy: ConvergencePolicy::TwoStageEscalation,
-            tool_call_prior: ToolCallPrior::NativeParallel,
-            require_sticky_session_affinity: true,
-            omit_temperature_when_thinking: false,
             system_role_name: "system",
             honors_tool_choice_none: is_pinned || !is_third_party_cloud,
             tool_choice_mutates_prefix: true,
@@ -323,7 +321,6 @@ pub fn resolve_model_descriptor(provider: &str, model_id: &str) -> ModelDescript
 pub fn default_usable_input_tokens(model_id: &str) -> u64 {
     let lower = model_id.to_ascii_lowercase();
     if lower.contains("deepseek-v4")
-        || lower.contains("qwen4")
         || lower.contains("glm-5")
         || lower.contains("kimi-k3")
         || lower.contains("minimax-m3p1")

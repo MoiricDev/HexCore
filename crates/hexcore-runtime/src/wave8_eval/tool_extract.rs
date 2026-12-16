@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 
 use hexcore_kernel::json::{Json, push_json_escaped};
+use hexcore_kernel::tool_call::ToolCallParser;
 use hexcore_ports::model::ModelStreamDelta;
 
 /// Extracts model-emitted tool-call arguments as canonical JSON from structured
@@ -17,6 +18,17 @@ pub fn extract_model_tool_args(
     deltas: &[ModelStreamDelta],
     visible: &str,
     req_slot: &str,
+) -> Option<String> {
+    extract_model_tool_args_with_parser(deltas, visible, req_slot, None)
+}
+
+/// Extracts model-emitted tool-call arguments using an optional dialect-specific
+/// [`ToolCallParser`] before falling back to generic JSON/Pythonic extraction (`O(B_resp)`).
+pub fn extract_model_tool_args_with_parser(
+    deltas: &[ModelStreamDelta],
+    visible: &str,
+    req_slot: &str,
+    dialect_parser: Option<&dyn ToolCallParser>,
 ) -> Option<String> {
     let mut streamed_args = String::new();
     for d in deltas {
@@ -31,11 +43,11 @@ pub fn extract_model_tool_args(
         return Some(streamed_args.trim().to_owned());
     }
 
-    if visible.contains("<tool_call>")
-        && let Ok(qwen4_calls) = hexcore_kernel::qwen4::parse_qwen4_tool_calls(visible)
+    if let Some(parser) = dialect_parser
+        && let Ok(parsed_calls) = parser.parse_tool_calls(visible)
     {
         let mut first_valid: Option<String> = None;
-        for call in &qwen4_calls {
+        for call in &parsed_calls {
             let encoded = call.canonical_args_json();
             if call.raw_args.contains_key(req_slot) {
                 return Some(encoded);

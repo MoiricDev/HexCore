@@ -70,9 +70,10 @@ pub fn run_arch(root: &Path) -> Result<String, String> {
     verify_crate_invariants(root)?;
     verify_unsafe_allowlist(root)?;
     verify_single_brain_invariants(root)?;
+    verify_model_agnostic_inner_crates(root)?;
     verify_negative_ambient_fixture(root)?;
     Ok(format!(
-        "6/6 edge & UI-disjointness rules verified across {members_count} workspace crates; inner dev-deps, unsafe allowlist, single-brain boundaries, and negative ambient-effect fixture verified"
+        "6/6 edge & UI-disjointness rules verified across {members_count} workspace crates; inner dev-deps, unsafe allowlist, single-brain boundaries, model-agnostic inner crates, and negative ambient-effect fixture verified"
     ))
 }
 
@@ -560,6 +561,57 @@ fn verify_single_brain_invariants(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn collect_source_and_manifest_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let rd = fs::read_dir(dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    for entry in rd {
+        let entry = map_io(entry, dir)?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_source_and_manifest_files(&path, out)?;
+        } else if matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("rs" | "toml")
+        ) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Ensures inner hexagon crates (`hexcore-kernel`, `hexcore-ports`, `hexcore-runtime`)
+/// remain strictly model-agnostic and never reference `qwen4` / `qwen_4` identifiers.
+fn verify_model_agnostic_inner_crates(root: &Path) -> Result<(), String> {
+    const INNER_CRATES: &[&str] = &[
+        "crates/hexcore-kernel",
+        "crates/hexcore-ports",
+        "crates/hexcore-runtime",
+    ];
+    for rel_dir in INNER_CRATES {
+        let dir = root.join(rel_dir);
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_source_and_manifest_files(&dir, &mut files)?;
+        for path in files {
+            let body = fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            let lower = body.to_ascii_lowercase();
+            if lower.contains("qwen4") || lower.contains("qwen_4") {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                return Err(format!(
+                    "model-agnostic inner-crate violation: `{rel}` references forbidden `qwen4`/`qwen_4` symbol (move model specifics to `adapters/dialect-qwen4`)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Proves `crates/hexcore-kernel/clippy.toml` actually rejects ambient I/O paths.
 fn verify_negative_ambient_fixture(root: &Path) -> Result<(), String> {
     let guard = TempDirGuard::create("hexcore-arch-negative-probe")?;
@@ -801,5 +853,15 @@ mod tests {
         fs::write(rt_src.join("bad.rs"), "#[allow(unsafe_code)]\nfn f() {}\n").unwrap();
         let err = verify_unsafe_allowlist(&guard.path).unwrap_err();
         assert!(err.contains("unsafe allowlist violation"));
+    }
+
+    #[test]
+    fn rejects_qwen4_leak_in_inner_crates() {
+        let guard = TempDirGuard::create("hexcore-model-agnostic-guard").unwrap();
+        let rt_src = guard.path.join("crates/hexcore-runtime/src");
+        fs::create_dir_all(&rt_src).unwrap();
+        fs::write(rt_src.join("leak.rs"), "pub const BAD: &str = \"Qwen4\";\n").unwrap();
+        let err = verify_model_agnostic_inner_crates(&guard.path).unwrap_err();
+        assert!(err.contains("model-agnostic inner-crate violation"));
     }
 }
