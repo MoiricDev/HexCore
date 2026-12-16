@@ -29,6 +29,11 @@ pub use credentials::{
 pub use dialect_registry::{
     DialectRegistry, read_and_verify_council_receipt, write_council_receipt_atomic,
 };
+pub use hexcore_app::{
+    CAPABILITY_DESCRIPTORS, CapabilityDescriptor, assess_warrants, assess_warrants_owned,
+    evaluate_voc, grade_council_disagreement, parse_json_document, parse_tool_envelope,
+    plan_prefix_slots, step_kernel_session, step_reasoning_budget,
+};
 pub use hexcore_kernel::context::{ConvergencePolicy, ModelDialect};
 pub use hierarchy::{
     ContextHierarchy, MAX_HANDOFF_WORDS, MAX_MISSION_BYTES, MilestoneItem,

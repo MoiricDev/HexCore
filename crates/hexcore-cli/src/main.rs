@@ -2,8 +2,11 @@
 
 mod bootstrap;
 mod cli;
+mod cmd_composable;
+mod cmd_workflows;
 mod config;
 mod credentials;
+mod pipe_io;
 mod surfaces;
 
 use std::collections::BTreeMap;
@@ -209,6 +212,9 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        CliAction::Execute(CliMode::Composable { subcommand, args }) => {
+            cmd_composable::run(&subcommand, &args, &dialects)
         }
         CliAction::Execute(mode) => dispatch_unimplemented_surface(mode),
     }

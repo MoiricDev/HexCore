@@ -1,0 +1,284 @@
+//! Strict Unix-pipeable I/O, auto-TTY format selection, exit-code mapping,
+//! and lexical JSON helpers for composable `hexcore` subcommands.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, IsTerminal as _, Read as _, Write as _};
+
+use hexcore_app::{Json, parse_json_document, push_json_escaped};
+
+/// Output encoding for composable `hexcore` subcommands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputFormat {
+    Json,
+    Ndjson,
+    Text,
+    Binary,
+}
+
+impl OutputFormat {
+    pub(crate) fn parse(raw: &str) -> Result<Self, PipeError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "json" => Ok(Self::Json),
+            "ndjson" => Ok(Self::Ndjson),
+            "text" => Ok(Self::Text),
+            "binary" => Ok(Self::Binary),
+            other => Err(PipeError::Usage(format!(
+                "invalid --format `{other}`; expected `json`, `ndjson`, `text`, or `binary`"
+            ))),
+        }
+    }
+
+    /// Selects `text` on an interactive stdout TTY and `json` when piped or writing to a file.
+    pub(crate) fn auto_for(output_path: Option<&str>) -> Self {
+        match output_path {
+            None | Some("-") => {
+                if io::stdout().is_terminal() {
+                    Self::Text
+                } else {
+                    Self::Json
+                }
+            }
+            Some(_) => Self::Json,
+        }
+    }
+}
+
+/// Deterministic error classes mapping strictly to exit codes `1`, `2`, and `3`.
+#[derive(Debug)]
+pub(crate) enum PipeError {
+    /// Exit `2`: CLI usage, flag, or input JSON/hex parse error (concise message on `stderr`).
+    Usage(String),
+    /// Exit `1`: Host filesystem or stream I/O fault (concise message on `stderr`).
+    Io(String),
+    /// Exit `3`: Formal gate, warrant, syntax, or council rejection (structured JSON on `stdout`, zero `stderr`).
+    Rejected {
+        code: &'static str,
+        reason: String,
+        extra_fields_json: Option<String>,
+        format: OutputFormat,
+        output_path: Option<String>,
+    },
+}
+
+pub(crate) fn next_arg<'a>(
+    args: &'a [String],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<&'a str, PipeError> {
+    let next = *idx + 1;
+    let Some(val) = args.get(next) else {
+        return Err(PipeError::Usage(format!("{flag} requires a value")));
+    };
+    *idx = next;
+    Ok(val.as_str())
+}
+
+pub(crate) fn read_input_bytes(path: Option<&str>) -> Result<Vec<u8>, PipeError> {
+    match path {
+        None | Some("-") => {
+            let mut buf = Vec::new();
+            io::stdin()
+                .read_to_end(&mut buf)
+                .map_err(|e| PipeError::Io(format!("failed to read stdin: {e}")))?;
+            Ok(buf)
+        }
+        Some(p) => fs::read(p).map_err(|e| PipeError::Io(format!("failed to read `{p}`: {e}"))),
+    }
+}
+
+pub(crate) fn read_input_utf8(path: Option<&str>) -> Result<String, PipeError> {
+    let bytes = read_input_bytes(path)?;
+    String::from_utf8(bytes)
+        .map_err(|e| PipeError::Usage(format!("input must be valid UTF-8: {e}")))
+}
+
+pub(crate) fn write_output_bytes(path: Option<&str>, bytes: &[u8]) -> Result<(), PipeError> {
+    match path {
+        None | Some("-") => {
+            let mut out = io::stdout().lock();
+            out.write_all(bytes)
+                .and_then(|()| out.flush())
+                .map_err(|e| PipeError::Io(format!("failed to write stdout: {e}")))
+        }
+        Some(p) => {
+            fs::write(p, bytes).map_err(|e| PipeError::Io(format!("failed to write `{p}`: {e}")))
+        }
+    }
+}
+
+pub(crate) fn write_output_line(path: Option<&str>, text: &str) -> Result<(), PipeError> {
+    let mut bytes = Vec::with_capacity(text.len() + 1);
+    bytes.extend_from_slice(text.as_bytes());
+    if !text.ends_with('\n') {
+        bytes.push(b'\n');
+    }
+    write_output_bytes(path, &bytes)
+}
+
+pub(crate) fn emit_rejection(
+    output_path: Option<&str>,
+    format: OutputFormat,
+    code: &str,
+    reason: &str,
+    extra_fields_json: Option<&str>,
+) -> Result<(), PipeError> {
+    let rendered = match format {
+        OutputFormat::Text => format!("rejected [{code}]: {reason}"),
+        OutputFormat::Json | OutputFormat::Ndjson | OutputFormat::Binary => {
+            let mut out = String::from("{\"ok\":false,\"status\":\"rejected\",\"code\":");
+            push_json_escaped(&mut out, code);
+            out.push_str(",\"reason\":");
+            push_json_escaped(&mut out, reason);
+            if let Some(extra) = extra_fields_json
+                && !extra.is_empty()
+            {
+                out.push(',');
+                out.push_str(extra);
+            }
+            out.push('}');
+            out
+        }
+    };
+    write_output_line(output_path, &rendered)
+}
+
+pub(crate) fn parse_json_object(raw: &str) -> Result<BTreeMap<String, Json>, PipeError> {
+    let doc = parse_json_document(raw)
+        .map_err(|e| PipeError::Usage(format!("invalid JSON input: {e}")))?;
+    match doc {
+        Json::Object(map) => Ok(map),
+        _ => Err(PipeError::Usage(String::from(
+            "expected a JSON object at document root",
+        ))),
+    }
+}
+
+pub(crate) fn req_str<'a>(
+    map: &'a BTreeMap<String, Json>,
+    key: &str,
+) -> Result<&'a str, PipeError> {
+    map.get(key)
+        .and_then(Json::as_str)
+        .ok_or_else(|| PipeError::Usage(format!("missing required string field `{key}`")))
+}
+
+pub(crate) fn opt_str<'a>(
+    map: &'a BTreeMap<String, Json>,
+    key: &str,
+) -> Result<Option<&'a str>, PipeError> {
+    match map.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Str(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(PipeError::Usage(format!("field `{key}` must be a string"))),
+    }
+}
+
+pub(crate) fn opt_u64(map: &BTreeMap<String, Json>, key: &str) -> Result<Option<u64>, PipeError> {
+    match map.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            PipeError::Usage(format!("field `{key}` must be a non-negative integer"))
+        }),
+    }
+}
+
+pub(crate) fn req_u64(map: &BTreeMap<String, Json>, key: &str) -> Result<u64, PipeError> {
+    opt_u64(map, key)?
+        .ok_or_else(|| PipeError::Usage(format!("missing required integer field `{key}`")))
+}
+
+pub(crate) fn opt_u32(map: &BTreeMap<String, Json>, key: &str) -> Result<Option<u32>, PipeError> {
+    opt_u64(map, key)?
+        .map(|n| {
+            u32::try_from(n)
+                .map_err(|_| PipeError::Usage(format!("field `{key}` exceeds u32::MAX")))
+        })
+        .transpose()
+}
+
+pub(crate) fn opt_u16(map: &BTreeMap<String, Json>, key: &str) -> Result<Option<u16>, PipeError> {
+    opt_u64(map, key)?
+        .map(|n| {
+            u16::try_from(n)
+                .map_err(|_| PipeError::Usage(format!("field `{key}` exceeds u16::MAX")))
+        })
+        .transpose()
+}
+
+pub(crate) fn opt_bool(map: &BTreeMap<String, Json>, key: &str) -> Result<Option<bool>, PipeError> {
+    match map.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(PipeError::Usage(format!("field `{key}` must be a boolean"))),
+    }
+}
+
+pub(crate) fn opt_str_list(
+    map: &BTreeMap<String, Json>,
+    key: &str,
+) -> Result<Vec<String>, PipeError> {
+    match map.get(key) {
+        None | Some(Json::Null) => Ok(Vec::new()),
+        Some(Json::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item.as_str().ok_or_else(|| {
+                    PipeError::Usage(format!("every element of `{key}` must be a string"))
+                })?;
+                out.push(s.to_owned());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(PipeError::Usage(format!("field `{key}` must be an array"))),
+    }
+}
+
+pub(crate) fn req_array<'a>(
+    map: &'a BTreeMap<String, Json>,
+    key: &str,
+) -> Result<&'a [Json], PipeError> {
+    map.get(key)
+        .and_then(Json::as_array)
+        .ok_or_else(|| PipeError::Usage(format!("missing required array field `{key}`")))
+}
+
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub(crate) fn decode_sha256_hex(raw: &str) -> Result<[u8; 32], PipeError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 {
+        return Err(PipeError::Usage(format!(
+            "expected 64-char hex SHA-256 digest, got {} bytes",
+            trimmed.len()
+        )));
+    }
+    let mut out = [0u8; 32];
+    let (chunks, _) = trimmed.as_bytes().as_chunks::<2>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let s = std::str::from_utf8(chunk)
+            .map_err(|_| PipeError::Usage(String::from("non-ASCII hex digest")))?;
+        out[idx] = u8::from_str_radix(s, 16)
+            .map_err(|_| PipeError::Usage(format!("invalid hex byte `{s}` in SHA-256 digest")))?;
+    }
+    Ok(out)
+}
+
+pub(crate) fn push_str_array_json(out: &mut String, items: &[String]) {
+    out.push('[');
+    for (i, s) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_escaped(out, s);
+    }
+    out.push(']');
+}

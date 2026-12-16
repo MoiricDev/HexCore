@@ -201,6 +201,10 @@ pub enum CliMode {
     Config(ConfigCommand),
     Context(ContextCommand),
     Models(ModelsOptions),
+    Composable {
+        subcommand: String,
+        args: Vec<String>,
+    },
     Rpc,
     Mcp,
     InternalSandboxReexec {
@@ -249,7 +253,13 @@ where
         "context" => parse_context(iter),
         "models" => parse_models(iter),
         "run" => parse_run(iter, None),
-        "wave8-eval" => parse_wave8_eval(iter),
+        "eval" | "wave8-eval" => parse_wave8_eval(iter),
+        "capabilities" | "dialect" | "council" | "warrant" | "reasoning" | "voc" | "prefix" => {
+            Ok(CliAction::Execute(CliMode::Composable {
+                subcommand: first,
+                args: iter.collect(),
+            }))
+        }
         "ci" => parse_ci(iter),
         "--internal-sandbox-reexec" => parse_reexec(iter),
         flag if flag.starts_with('-') => Err(format!("unknown flag `{flag}` (use --help)")),
@@ -1028,6 +1038,13 @@ pub const fn usage_text() -> &'static str {
         "  hexcore attach [--socket <path>]                    # attach 3-col TUI to resident daemon\n",
         "  hexcore pair [--socket <path>] [--url <lan-url>]    # mint one-time mobile PWA pairing code\n",
         "  hexcore desktop [--install] [--url <url>]           # Linux XDG desktop launcher & window\n",
+        "  hexcore capabilities [--format json|ndjson|text] [--output <path|->]\n",
+        "  hexcore dialect <list|resolve|parse-tools> [--dialect qwen4|lfm|json] [--input <path|->]\n",
+        "  hexcore council grade --input <path|-> [--output <path|->] [--dialect qwen4|lfm|json] [--binary-sgnt|--format json]\n",
+        "  hexcore warrant assess --input <path|-> [--output <path|->] [--format json|ndjson|text]\n",
+        "  hexcore reasoning step --input <path|-> [--output <path|->] [--format json|ndjson|text]\n",
+        "  hexcore voc evaluate --input <path|-> [--output <path|->] [--format json|ndjson|text]\n",
+        "  hexcore prefix plan --input <path|-> [--output <path|->] [--format json|ndjson|text]\n",
         "  hexcore <rpc | mcp>"
     )
 }
