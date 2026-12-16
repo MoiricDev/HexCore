@@ -185,7 +185,7 @@ impl UiViewSeam for KnowledgeNavPlugin {
 }
 
 /// Mounts the default built-in [`UiViewSeam`] facets into an existing [`SeamDirectory`] (`O(log S)`).
-pub fn mount_default_ui_seams(dir: &SeamDirectory) {
+pub fn mount_default_ui_seams(dir: &mut SeamDirectory) {
     if let Ok(h) = dir.mount(MetricsStagePlugin) {
         let _ = h.commit();
     }
@@ -531,8 +531,8 @@ mod tests {
 
     #[test]
     fn projects_14_components_and_mounts_additive_ui_seams_on_seam_directory() {
-        let dir = SeamDirectory::new();
-        mount_default_ui_seams(&dir);
+        let mut dir = SeamDirectory::new();
+        mount_default_ui_seams(&mut dir);
         assert!(dir.get_typed::<MetricsStagePlugin>().is_some());
 
         let mut store = UiWorkspaceStore::new(UiConfig::default());

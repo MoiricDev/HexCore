@@ -988,8 +988,8 @@ mod tests {
 
     #[test]
     fn renders_v02_desktop_and_mobile_pwa_regions_tokens_and_accessibility_states() {
-        let dir = SeamDirectory::new();
-        mount_default_ui_seams(&dir);
+        let mut dir = SeamDirectory::new();
+        mount_default_ui_seams(&mut dir);
 
         let mut store = UiWorkspaceStore::new(UiConfig::default());
         store.set_theme(ThemePref::Light, true);

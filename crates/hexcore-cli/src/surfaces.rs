@@ -141,8 +141,9 @@ where
     let secret = load_or_create_auth_secret()?;
     let auth = Arc::new(PairingAuth::new(secret, require_loopback_auth));
 
-    let seam_dir = Arc::new(SeamDirectory::new());
-    mount_default_ui_seams(&seam_dir);
+    let mut seam_dir = SeamDirectory::new();
+    mount_default_ui_seams(&mut seam_dir);
+    let seam_dir = Arc::new(seam_dir);
 
     let ui_cfg = UiConfig {
         work_item_id: work_item_id.0,

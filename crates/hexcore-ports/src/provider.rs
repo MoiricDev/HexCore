@@ -11,6 +11,9 @@
 //! `O(B_key)` for [`bearer_secret`].
 //! Space complexity: `O(B_key)` for [`bearer_secret`], `O(1)` otherwise.
 
+use alloc::format;
+use alloc::string::String;
+
 use crate::containment::SecretLeaseMaterial;
 
 /// Default Fireworks AI OpenAI-compatible base URL.

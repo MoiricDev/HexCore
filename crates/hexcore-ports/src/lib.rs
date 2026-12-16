@@ -1,11 +1,14 @@
+#![no_std]
 #![forbid(unsafe_code)]
 
 //! Hexagonal driving and driven ports and Tripartite Capability Seams.
 //!
-//! `hexcore-ports` enforces `#![forbid(unsafe_code)]` and depends solely on
-//! `hexcore-kernel`.
+//! `hexcore-ports` compiles strictly `#![no_std]` + `alloc` with
+//! `#![forbid(unsafe_code)]` and depends solely on `hexcore-kernel`.
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 pub use hexcore_kernel::json;
 

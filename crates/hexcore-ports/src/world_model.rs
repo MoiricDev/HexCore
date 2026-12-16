@@ -261,6 +261,7 @@ impl PolicyEvaluator for CuriosityContainmentEvaluator {
 mod tests {
     use super::*;
     use crate::intervention::gate::{GateDecision, PolicyGate};
+    use alloc::boxed::Box;
 
     fn args(tool: &str) -> ResolvedArgs {
         ResolvedArgs {

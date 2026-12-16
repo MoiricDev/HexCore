@@ -30,9 +30,17 @@ mod os_imp {
     use super::sha256;
     use hexcore_kernel::lease::ActiveLeaseProof;
     use hexcore_ports::containment::{
-        ConfinedDirEntry, ConfinedEntryKind, ConfinedFsPort, ConfinedReadFile, PreImageDigest,
-        RuntimeGatedProof, SandboxError, SwapMode,
+        ConfinedByteReader, ConfinedDirEntry, ConfinedEntryKind, ConfinedFsPort, ConfinedReadFile,
+        PreImageDigest, RuntimeGatedProof, SandboxError, SwapMode,
     };
+
+    struct FileByteReader(File);
+
+    impl ConfinedByteReader for FileByteReader {
+        fn read_bytes(&mut self, buf: &mut [u8]) -> Result<usize, SandboxError> {
+            std::io::Read::read(&mut self.0, buf).map_err(|e| SandboxError::IoError(e.to_string()))
+        }
+    }
 
     const O_RDONLY: c_int = 0;
     const O_WRONLY: c_int = 1;
@@ -249,7 +257,7 @@ mod os_imp {
             })?;
             Ok(ConfinedReadFile {
                 size_bytes: meta.len(),
-                reader: Box::new(file),
+                reader: Box::new(FileByteReader(file)),
             })
         }
 
@@ -826,7 +834,6 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 mod tests {
     use std::env;
     use std::fs;
-    use std::io::Read;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
 
@@ -920,8 +927,9 @@ mod tests {
         let mut cfs = LinuxConfinedFs::new(&root).expect("confined fs opens root");
 
         let mut f = cfs.open_beneath_readonly("src/tool_exec").unwrap();
-        let mut text = String::new();
-        f.read_to_string(&mut text).unwrap();
+        let mut raw = Vec::new();
+        f.read_to_end(&mut raw).unwrap();
+        let text = String::from_utf8(raw).unwrap();
         assert_eq!(text, "#!/bin/sh\necho old\n");
 
         assert!(matches!(

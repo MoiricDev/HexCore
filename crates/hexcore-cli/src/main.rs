@@ -16,13 +16,16 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::thread;
 
+use hexcore_dialect_lfm::LfmDialectAdapter;
 use hexcore_dialect_qwen4::Qwen4DialectAdapter;
 use hexcore_ports::containment::SandboxBootstrapPort;
 use hexcore_ports::model::{ModelStreamDelta, StopReason};
 use hexcore_ports::provider::{ProviderPreset, ServiceTier, SpotFallback};
 use hexcore_ports::surface::WorkItemId;
 use hexcore_ports::telemetry::{NoopTelemetryPort, TelemetryPort};
-use hexcore_runtime::wave8_eval::{Wave8EvalConfig, Wave8Exp, run_wave8_eval};
+use hexcore_runtime::eval_harness::{
+    EvalExperiment, EvalHarnessConfig, run_eval_harness_with_parser,
+};
 use hexcore_runtime::{
     AcumenClient, AcumenConfig, AcumenTransportMode, ContextHierarchy, DialectRegistry,
     InteractiveSurfaceDriver, ModelRouter, SessionConfig, SessionDriver, SurfaceChannel,
@@ -44,10 +47,11 @@ const DEFAULT_SYSTEM_PROMPT: &str =
     "You are HexCore, a concise, accurate Sans-I/O engineering assistant.";
 
 /// Builds the composition-root [`DialectRegistry`] registering outer model-dialect
-/// adapters (`hexcore-dialect-qwen4`) strictly at `hexcore-cli` (`O(1)`).
+/// adapters (`hexcore-dialect-qwen4`, `hexcore-dialect-lfm`) strictly at `hexcore-cli` (`O(1)`).
 fn build_default_dialect_registry() -> DialectRegistry {
     let mut registry = DialectRegistry::new();
     registry.register(Box::new(Qwen4DialectAdapter::new()));
+    registry.register(Box::new(LfmDialectAdapter::new()));
     registry
 }
 
@@ -175,8 +179,8 @@ fn main() -> ExitCode {
 }
 
 fn dispatch_wave8_eval(opts: Wave8EvalCliOptions) -> Result<(), String> {
-    let exp = Wave8Exp::parse(&opts.exp)?;
-    let cfg = Wave8EvalConfig {
+    let exp = EvalExperiment::parse(&opts.exp)?;
+    let cfg = EvalHarnessConfig {
         exp,
         acumen_socket: opts.acumen_socket.map(std::path::PathBuf::from),
         dev_url: opts.dev_url,
@@ -191,7 +195,11 @@ fn dispatch_wave8_eval(opts: Wave8EvalCliOptions) -> Result<(), String> {
         allow_ephemeral_dev: opts.allow_ephemeral_dev,
         max_cases: opts.max_cases,
     };
-    let receipt_json = run_wave8_eval(&cfg)?;
+    let dialects = build_default_dialect_registry();
+    let parser = dialects
+        .find_for_model(&cfg.model_id)
+        .map(|adapter| adapter.tool_call_parser());
+    let receipt_json = run_eval_harness_with_parser(&cfg, parser)?;
     println!("{receipt_json}");
     Ok(())
 }
@@ -1206,5 +1214,16 @@ mod tests {
             )
             .expect("extract via outer dialect adapter");
         assert!(extracted.contains("/var/lib/nomos/offload.sqlite3"));
+
+        let lfm_dialect = registry.resolve_dialect("local-acumen", "lfm2.5-8b-a1b");
+        assert_eq!(lfm_dialect.family_id, "lfm");
+        let lfm_extracted = registry
+            .extract_tool_args(
+                "lfm2.5-8b-a1b",
+                r#"<|tool_call_start|>[nomos_ctl_budget(db_path="/var/lib/nomos/offload.sqlite3")]<|tool_call_end|>"#,
+                "db_path",
+            )
+            .expect("extract via outer LFM dialect adapter");
+        assert!(lfm_extracted.contains("/var/lib/nomos/offload.sqlite3"));
     }
 }

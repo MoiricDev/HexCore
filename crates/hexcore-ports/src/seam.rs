@@ -17,11 +17,12 @@
 //! Do not attempt to box heterogeneous `dyn CapabilitySeam` trait objects across distinct
 //! `Ok`/`Err` associated types.
 
-use std::any::{Any, TypeId};
-use std::collections::BTreeMap;
-use std::mem::DropGuard;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::any::{Any, TypeId};
+use core::mem::DropGuard;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Unified seam contract across fallible adapters (`Err = DomainError`)
 /// and infallible projections (`Err = !`).
@@ -135,26 +136,25 @@ impl<F: FnOnce(RegistrationId)> SeamHandle<F> {
     }
 }
 
+#[derive(Clone)]
 struct RegisteredEntry {
-    id: RegistrationId,
+    active: Arc<AtomicBool>,
     service: Arc<dyn ServiceBase>,
-}
-
-#[derive(Default)]
-struct SeamDirectoryInner {
-    by_id: BTreeMap<&'static str, RegisteredEntry>,
-    by_type: BTreeMap<TypeId, &'static str>,
 }
 
 /// Spatial capability directory supporting `TypeId` and `service_id` lookups
 /// with reversible `DropGuard`-backed registration handles.
 ///
+/// Compiles strictly `#![no_std]` + `alloc` with `#![forbid(unsafe_code)]` via
+/// atomic liveness tombstones (`Arc<AtomicBool>`), avoiding `std::sync::RwLock`.
+///
 /// Time complexity: `O(log S)` per lookup/mount/unmount over `S` mounted services.
 /// Space complexity: `O(S)` directory entries plus `O(1)` per `SeamHandle`.
 #[derive(Clone, Default)]
 pub struct SeamDirectory {
-    next_id: Arc<AtomicU64>,
-    inner: Arc<RwLock<SeamDirectoryInner>>,
+    next_id: u64,
+    by_id: BTreeMap<&'static str, RegisteredEntry>,
+    by_type: BTreeMap<TypeId, &'static str>,
 }
 
 impl SeamDirectory {
@@ -164,64 +164,64 @@ impl SeamDirectory {
         Self::default()
     }
 
+    fn prune_inactive(&mut self) {
+        self.by_id
+            .retain(|_, entry| entry.active.load(Ordering::Acquire));
+        self.by_type
+            .retain(|_, service_id| self.by_id.contains_key(service_id));
+    }
+
     /// Mounts a concrete [`ServiceBase`] provider and returns a reversible [`SeamHandle`].
     ///
-    /// Dropping the returned handle automatically removes the entry unless
+    /// Dropping the returned handle automatically deactivates the entry unless
     /// [`SeamHandle::commit`] is called.
     pub fn mount<S: ServiceBase>(
-        &self,
+        &mut self,
         service: S,
     ) -> Result<SeamHandle<impl FnOnce(RegistrationId) + Send + Sync + 'static>, SeamError> {
+        self.prune_inactive();
         let service_id = service.service_id();
         let type_id = TypeId::of::<S>();
-        let reg_id = RegistrationId(self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
+        if self.by_id.contains_key(service_id) || self.by_type.contains_key(&type_id) {
+            return Err(SeamError::DuplicateService(service_id));
+        }
+        self.next_id = self.next_id.saturating_add(1);
+        let reg_id = RegistrationId(self.next_id);
+        let active = Arc::new(AtomicBool::new(true));
         let arc_service: Arc<dyn ServiceBase> = Arc::new(service);
 
-        {
-            let mut guard = self
-                .inner
-                .write()
-                .map_err(|_| SeamError::RegistryPoisoned)?;
-            if guard.by_id.contains_key(service_id) || guard.by_type.contains_key(&type_id) {
-                return Err(SeamError::DuplicateService(service_id));
-            }
-            guard.by_id.insert(
-                service_id,
-                RegisteredEntry {
-                    id: reg_id,
-                    service: arc_service,
-                },
-            );
-            guard.by_type.insert(type_id, service_id);
-        }
+        self.by_id.insert(
+            service_id,
+            RegisteredEntry {
+                active: Arc::clone(&active),
+                service: arc_service,
+            },
+        );
+        self.by_type.insert(type_id, service_id);
 
-        let inner = Arc::clone(&self.inner);
-        Ok(SeamHandle::new(reg_id, move |expected_id| {
-            if let Ok(mut guard) = inner.write()
-                && guard
-                    .by_id
-                    .get(service_id)
-                    .is_some_and(|e| e.id == expected_id)
-            {
-                guard.by_id.remove(service_id);
-                guard.by_type.remove(&type_id);
-            }
+        Ok(SeamHandle::new(reg_id, move |_expected_id| {
+            active.store(false, Ordering::Release);
         }))
     }
 
     /// Looks up a mounted service by its logical `service_id`.
     #[must_use]
     pub fn get_by_id(&self, service_id: &str) -> Option<Arc<dyn ServiceBase>> {
-        let guard = self.inner.read().ok()?;
-        guard.by_id.get(service_id).map(|e| Arc::clone(&e.service))
+        let entry = self.by_id.get(service_id)?;
+        entry
+            .active
+            .load(Ordering::Acquire)
+            .then(|| Arc::clone(&entry.service))
     }
 
     /// Looks up a mounted service by concrete provider type `S` via `&dyn Any` downcast.
     #[must_use]
     pub fn get_typed<S: ServiceBase>(&self) -> Option<Arc<S>> {
-        let guard = self.inner.read().ok()?;
-        let service_id = guard.by_type.get(&TypeId::of::<S>())?;
-        let entry = guard.by_id.get(service_id)?;
+        let service_id = self.by_type.get(&TypeId::of::<S>())?;
+        let entry = self.by_id.get(service_id)?;
+        if !entry.active.load(Ordering::Acquire) {
+            return None;
+        }
         let cloned: Arc<dyn ServiceBase> = Arc::clone(&entry.service);
         let any_arc: Arc<dyn Any + Send + Sync> = cloned;
         any_arc.downcast::<S>().ok()
@@ -230,16 +230,19 @@ impl SeamDirectory {
     /// Lists all mounted logical `service_id` keys in deterministic `BTreeMap` order (`O(S)`).
     #[must_use]
     pub fn service_ids(&self) -> Vec<&'static str> {
-        self.inner
-            .read()
-            .map(|g| g.by_id.keys().copied().collect())
-            .unwrap_or_default()
+        self.by_id
+            .iter()
+            .filter_map(|(&id, entry)| entry.active.load(Ordering::Acquire).then_some(id))
+            .collect()
     }
 
     /// Returns the number of currently mounted services.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner.read().map(|g| g.by_id.len()).unwrap_or(0)
+        self.by_id
+            .values()
+            .filter(|entry| entry.active.load(Ordering::Acquire))
+            .count()
     }
 
     /// Returns `true` when no services are mounted.
@@ -252,6 +255,7 @@ impl SeamDirectory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
     use std::sync::Mutex;
 
     struct InfallibleEcho;
@@ -333,7 +337,7 @@ mod tests {
 
     #[test]
     fn supertrait_upcast_and_directory_lookup_work() {
-        let dir = SeamDirectory::new();
+        let mut dir = SeamDirectory::new();
         let handle = dir.mount(SampleTool { id: "tool.sample" }).unwrap();
         let ui_handle = dir.mount(SampleUiPanel).unwrap();
 
@@ -375,7 +379,7 @@ mod tests {
         }
         assert_eq!(*log.lock().unwrap(), vec![3, 2, 1]);
 
-        let dir = SeamDirectory::new();
+        let mut dir = SeamDirectory::new();
         let committed = dir
             .mount(SampleTool {
                 id: "tool.persistent",

@@ -7,6 +7,9 @@
 //! Zero HTTP client, TLS, async executor, or provider wire structs cross this
 //! module boundary.
 
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt;
 
 pub use hexcore_kernel::context::{
@@ -547,6 +550,7 @@ pub trait ModelStreamPort {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     struct InfallibleRouterStub {
         desc: ModelDescriptor,
