@@ -13,11 +13,13 @@ extern crate alloc;
 
 pub mod agenda;
 pub mod context;
+pub mod council;
 pub mod epistemic;
 pub mod json;
 pub mod lease;
 pub mod ledger;
 pub mod prefix_slot;
+pub mod qwen4;
 pub mod step;
 pub mod telemetry;
 pub mod voc;

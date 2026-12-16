@@ -31,6 +31,24 @@ pub fn extract_model_tool_args(
         return Some(streamed_args.trim().to_owned());
     }
 
+    if visible.contains("<tool_call>")
+        && let Ok(qwen4_calls) = hexcore_kernel::qwen4::parse_qwen4_tool_calls(visible)
+    {
+        let mut first_valid: Option<String> = None;
+        for call in &qwen4_calls {
+            let encoded = call.canonical_args_json();
+            if call.raw_args.contains_key(req_slot) {
+                return Some(encoded);
+            }
+            if first_valid.is_none() {
+                first_valid = Some(encoded);
+            }
+        }
+        if let Some(encoded) = first_valid {
+            return Some(encoded);
+        }
+    }
+
     let search_region = if let (Some(s), Some(e)) = (
         visible.find("<|tool_call_start|>"),
         visible.find("<|tool_call_end|>"),

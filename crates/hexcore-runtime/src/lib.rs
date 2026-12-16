@@ -12,6 +12,7 @@ pub mod credentials;
 pub mod hierarchy;
 pub mod pricing;
 pub mod probes;
+pub mod qwen4;
 pub mod session;
 pub mod surface_driver;
 pub mod transducer;
