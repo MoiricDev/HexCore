@@ -239,6 +239,7 @@ impl TuiApp {
             SurfaceEvent::TurnParked {
                 turn_id,
                 reason_summary,
+                prompt_digest: _,
             } => {
                 self.turn_state = UiTurnState::Parked;
                 self.active_turn_id = Some(turn_id.0);
@@ -258,6 +259,24 @@ impl TuiApp {
                 self.status_notice = Some(format!(
                     "surface backpressure: {dropped_or_lagged} event(s) lagged"
                 ));
+            }
+            SurfaceEvent::WorkflowProgress {
+                label,
+                completed_steps,
+                total_steps,
+                ..
+            } => {
+                self.status_notice = Some(format!("{label} ({completed_steps}/{total_steps})"));
+            }
+            SurfaceEvent::EvidencePublished { title, summary, .. } => {
+                self.push_entry(EntryRole::System, format!("[{title}] {summary}"));
+            }
+            SurfaceEvent::RuntimeTelemetry {
+                tokens_per_sec,
+                kv_total_pct,
+                ..
+            } => {
+                self.status_notice = Some(format!("{tokens_per_sec} tok/s | KV {kv_total_pct}%"));
             }
         }
     }
@@ -398,7 +417,10 @@ impl TuiApp {
                 SubmissionKind::FollowUp { text: text.clone() }
             }
             UiTurnState::Active => SubmissionKind::Steer { text: text.clone() },
-            _ => SubmissionKind::NewTurn { text: text.clone() },
+            _ => SubmissionKind::NewTurn {
+                text: text.clone(),
+                workflow: None,
+            },
         };
         let label = match &kind {
             SubmissionKind::Steer { .. } => "steer queued",
@@ -444,6 +466,7 @@ impl TuiApp {
             kind: SubmissionKind::ResolvePark {
                 turn_id: hexcore_ports::surface::TurnId(turn_id),
                 approved,
+                approved_digest: None,
                 note: None,
             },
         };
@@ -916,7 +939,7 @@ mod tests {
             TuiAction::Continue
         );
         let sub = queue.pop_immediate_or_control().expect("NewTurn queued");
-        assert!(matches!(sub.kind, SubmissionKind::NewTurn { ref text } if text == "hi"));
+        assert!(matches!(sub.kind, SubmissionKind::NewTurn { ref text, .. } if text == "hi"));
 
         queue.push_event(SurfaceEvent::TurnStarted { turn_id: TurnId(1) });
         queue.push_event(SurfaceEvent::ReasoningDelta {
@@ -944,6 +967,7 @@ mod tests {
         queue.push_event(SurfaceEvent::TurnParked {
             turn_id: TurnId(1),
             reason_summary: String::from("allow patch_apply on src/lib.rs?"),
+            prompt_digest: None,
         });
         app.poll_events(&mut queue, 16);
         assert_eq!(app.turn_state, UiTurnState::Parked);
@@ -1006,7 +1030,7 @@ mod tests {
             TuiAction::Continue
         );
         let sub = queue.pop_immediate_or_control().expect("NewTurn via click");
-        assert!(matches!(sub.kind, SubmissionKind::NewTurn { ref text } if text == "ping"));
+        assert!(matches!(sub.kind, SubmissionKind::NewTurn { ref text, .. } if text == "ping"));
 
         queue.push_event(SurfaceEvent::TurnStarted { turn_id: TurnId(1) });
         app.poll_events(&mut queue, 8);

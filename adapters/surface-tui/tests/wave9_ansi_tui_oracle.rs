@@ -118,7 +118,8 @@ fn tui_app_multi_turn_submit_ansi_render_and_policy_gate_confirm_modal() {
     assert_eq!(
         surface.submissions[0].kind,
         SubmissionKind::NewTurn {
-            text: String::from("inspect src/lib.rs")
+            text: String::from("inspect src/lib.rs"),
+            workflow: None,
         }
     );
 
@@ -148,6 +149,7 @@ fn tui_app_multi_turn_submit_ansi_render_and_policy_gate_confirm_modal() {
         SurfaceEvent::TurnParked {
             turn_id: TurnId(1),
             reason_summary: String::from("Confirm write to Cargo.lock"),
+            prompt_digest: None,
         },
     );
     app.poll_events(&mut surface, 16);
@@ -167,6 +169,7 @@ fn tui_app_multi_turn_submit_ansi_render_and_policy_gate_confirm_modal() {
         SubmissionKind::ResolvePark {
             turn_id: TurnId(1),
             approved: true,
+            approved_digest: None,
             note: None,
         }
     );
@@ -187,7 +190,8 @@ fn tui_app_multi_turn_submit_ansi_render_and_policy_gate_confirm_modal() {
     assert_eq!(
         surface.submissions[2].kind,
         SubmissionKind::NewTurn {
-            text: String::from("summarize")
+            text: String::from("summarize"),
+            workflow: None,
         }
     );
 }
