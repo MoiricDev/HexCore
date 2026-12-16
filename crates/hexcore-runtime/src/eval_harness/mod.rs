@@ -1,4 +1,4 @@
-//! Wave 8 sovereign qualification runner (`Exp S1`, `Exp S2`, `Exp S3`) over `AcumenClient` UDS,
+//! Sovereign evaluation harness (`Exp S1`, `Exp S2`, `Exp S3`) over `AcumenClient` UDS,
 //! loopback `dev-serve`, `DirectSpindleSink`, and the 4 Metron cognitive protocols.
 //!
 //! Time complexity: `O(N_cases * (T_gen + P log |F|))` for `Exp S1`/`S3`;
@@ -14,22 +14,23 @@ pub(crate) mod tool_extract;
 use std::fs;
 use std::path::PathBuf;
 
+use hexcore_kernel::tool_call::ToolCallParser;
 use hexcore_ports::model::{ModelStreamDelta, StratifiedPrompt};
 use llm_acumen::{AcumenClient, AcumenConfig, AcumenTransportMode};
 
 pub use cases::EvalCase;
 pub(crate) use cases::load_e20v1_cases;
-pub use tool_extract::extract_model_tool_args;
+pub use tool_extract::{extract_model_tool_args, extract_model_tool_args_with_parser};
 
-/// Experiment selector for `hexcore wave8-eval`.
+/// Experiment selector for `eval_harness`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Wave8Exp {
+pub enum EvalExperiment {
     S1,
     S2,
     S3,
 }
 
-impl Wave8Exp {
+impl EvalExperiment {
     /// Parses `s1`, `s2`, or `s3` (case-insensitive, `O(1)`).
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -53,10 +54,10 @@ impl Wave8Exp {
     }
 }
 
-/// Configuration for [`run_wave8_eval`].
+/// Configuration for [`run_eval_harness`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Wave8EvalConfig {
-    pub exp: Wave8Exp,
+pub struct EvalHarnessConfig {
+    pub exp: EvalExperiment,
     pub acumen_socket: Option<PathBuf>,
     pub dev_url: Option<String>,
     pub spindle_socket: Option<PathBuf>,
@@ -89,20 +90,28 @@ pub fn resolve_sha256_or_default(
     }
 }
 
-/// Executes the requested Wave 8 experiment, writes its JSON receipt under `cfg.out_dir`,
+/// Executes the requested evaluation experiment, writes its JSON receipt under `cfg.out_dir`,
 /// and returns the canonical JSON receipt string (`O(N_cases * B_resp)`).
-pub fn run_wave8_eval(cfg: &Wave8EvalConfig) -> Result<String, String> {
+pub fn run_eval_harness(cfg: &EvalHarnessConfig) -> Result<String, String> {
+    run_eval_harness_with_parser(cfg, None)
+}
+
+/// Executes the requested evaluation experiment using an optional outer dialect [`ToolCallParser`].
+pub fn run_eval_harness_with_parser(
+    cfg: &EvalHarnessConfig,
+    dialect_parser: Option<&dyn ToolCallParser>,
+) -> Result<String, String> {
     fs::create_dir_all(&cfg.out_dir)
         .map_err(|e| format!("create --out dir `{}`: {e}", cfg.out_dir.display()))?;
     match cfg.exp {
-        Wave8Exp::S1 => s1::run_exp_s1(cfg),
-        Wave8Exp::S2 => s2::run_exp_s2(cfg),
-        Wave8Exp::S3 => s3::run_exp_s3(cfg),
+        EvalExperiment::S1 => s1::run_exp_s1_with_parser(cfg, dialect_parser),
+        EvalExperiment::S2 => s2::run_exp_s2(cfg),
+        EvalExperiment::S3 => s3::run_exp_s3(cfg),
     }
 }
 
 pub(crate) fn make_uds_client(
-    cfg: &Wave8EvalConfig,
+    cfg: &EvalHarnessConfig,
     voc_force_close: bool,
 ) -> Result<AcumenClient, String> {
     let sock = cfg
@@ -122,7 +131,7 @@ pub(crate) fn make_uds_client(
     Ok(client)
 }
 
-pub(crate) fn make_dev_client(cfg: &Wave8EvalConfig) -> Result<AcumenClient, String> {
+pub(crate) fn make_dev_client(cfg: &EvalHarnessConfig) -> Result<AcumenClient, String> {
     let raw = cfg
         .dev_url
         .as_deref()

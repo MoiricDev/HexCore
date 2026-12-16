@@ -270,6 +270,7 @@ dependencies = [
 name = "hexcore-cli"
 version = "0.1.0"
 dependencies = [
+ "hexcore-dialect-lfm",
  "hexcore-dialect-qwen4",
  "hexcore-ports",
  "hexcore-runtime",
@@ -281,6 +282,14 @@ dependencies = [
  "llm-fake",
  "llm-openai-compat",
  "telemetry-fabrico11y",
+]
+
+[[package]]
+name = "hexcore-dialect-lfm"
+version = "0.1.0"
+dependencies = [
+ "hexcore-kernel",
+ "hexcore-ports",
 ]
 
 [[package]]

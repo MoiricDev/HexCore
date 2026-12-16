@@ -15,6 +15,7 @@ default = []
 cloud-openai = ["hexcore-runtime/cloud-openai", "dep:llm-openai-compat"]
 
 [dependencies]
+hexcore-dialect-lfm.workspace = true
 hexcore-dialect-qwen4.workspace = true
 hexcore-ports.workspace = true
 hexcore-runtime.workspace = true

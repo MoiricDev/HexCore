@@ -13,7 +13,12 @@
 //! - `validate_egress_policies`: `O(P * (H_host + K_prefix))` for `P` egress policies.
 //!   Space complexity: `0 B` for `RuntimeGatedProof` and `SandboxConfinedProof`; `O(1)` auxiliary.
 
-use std::mem::DropGuard;
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::mem::DropGuard;
+use core::net::IpAddr;
 
 use hexcore_kernel::lease::ActiveLeaseProof;
 
@@ -266,9 +271,9 @@ fn is_reserved_ip_literal(host: &str) -> bool {
     if bare.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+    if let Ok(ip) = bare.parse::<IpAddr>() {
         return match ip {
-            std::net::IpAddr::V4(v4) => {
+            IpAddr::V4(v4) => {
                 let [a, b, _, _] = v4.octets();
                 v4.is_loopback()
                     || v4.is_private()
@@ -278,7 +283,7 @@ fn is_reserved_ip_literal(host: &str) -> bool {
                     || v4.is_broadcast()
                     || (a == 100 && (64..=127).contains(&b))
             }
-            std::net::IpAddr::V6(v6) => {
+            IpAddr::V6(v6) => {
                 let segs = v6.segments();
                 v6.is_loopback()
                     || v6.is_unspecified()
@@ -424,15 +429,55 @@ pub struct ConfinedDirEntry {
     pub kind: ConfinedEntryKind,
 }
 
+/// Pure `#![no_std]` sequential byte-reader trait for confined read-only file handles.
+pub trait ConfinedByteReader: Send {
+    /// Reads up to `buf.len()` bytes into `buf`, returning `0` on EOF.
+    fn read_bytes(&mut self, buf: &mut [u8]) -> Result<usize, SandboxError>;
+}
+
 /// Bounded read-only file handle returned by [`ConfinedFsPort::open_beneath_readonly`].
 pub struct ConfinedReadFile {
     pub size_bytes: u64,
-    pub reader: Box<dyn std::io::Read + Send>,
+    pub reader: Box<dyn ConfinedByteReader>,
 }
 
-impl std::io::Read for ConfinedReadFile {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.reader.read(buf)
+impl ConfinedReadFile {
+    /// Reads up to `buf.len()` bytes from the underlying confined handle (`O(|buf|)`).
+    pub fn read_bytes(&mut self, buf: &mut [u8]) -> Result<usize, SandboxError> {
+        self.reader.read_bytes(buf)
+    }
+
+    /// Reads up to `max_bytes + 1` bytes into `out` so callers can detect size overflows cleanly (`O(max_bytes)`).
+    pub fn read_bounded(&mut self, max_bytes: usize) -> Result<Vec<u8>, SandboxError> {
+        let cap = usize::try_from(self.size_bytes)
+            .unwrap_or(max_bytes)
+            .min(max_bytes);
+        let mut out = Vec::with_capacity(cap);
+        let limit = max_bytes.saturating_add(1);
+        let mut chunk = [0u8; 4_096];
+        while out.len() < limit {
+            let want = (limit - out.len()).min(chunk.len());
+            let n = self.reader.read_bytes(&mut chunk[..want])?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+        Ok(out)
+    }
+
+    /// Reads all remaining bytes until EOF into `out` (`O(B_read)`).
+    pub fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, SandboxError> {
+        let start = out.len();
+        let mut chunk = [0u8; 4_096];
+        loop {
+            let n = self.reader.read_bytes(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+        Ok(out.len().saturating_sub(start))
     }
 }
 
@@ -486,9 +531,15 @@ pub trait ConfinedFsPort {
 
 #[cfg(test)]
 mod tests {
+    use alloc::borrow::ToOwned;
+    use alloc::boxed::Box;
+    use alloc::format;
+    use alloc::rc::Rc;
+    use alloc::string::String;
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::cell::RefCell;
     use core::mem::{DropGuard, size_of};
-    use std::cell::RefCell;
-    use std::rc::Rc;
 
     use hexcore_kernel::lease::{ActiveLeaseProof, LeaseState};
     use hexcore_kernel::ledger::{WorkItemId, WorkerId};

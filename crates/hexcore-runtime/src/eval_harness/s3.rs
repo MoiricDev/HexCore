@@ -17,7 +17,7 @@ use hexcore_ports::telemetry::TelemetryPort;
 use telemetry_fabrico11y::DirectSpindleSink;
 
 use super::{
-    Wave8EvalConfig, collect_output_text, is_think_closed, load_e20v1_cases,
+    EvalHarnessConfig, collect_output_text, is_think_closed, load_e20v1_cases,
     make_uds_chatml_prompt, make_uds_client,
 };
 
@@ -25,7 +25,7 @@ const ZONE1_S3: &str = "You are a concise sovereign Linux assistant. Think brief
 
 /// Executes `Exp S3`, streams sovereign `Data::JsonLog` telemetry to `--spindle-socket` when set,
 /// and writes `<out_dir>/exp-s3-receipt.json`.
-pub fn run_exp_s3(cfg: &Wave8EvalConfig) -> Result<String, String> {
+pub fn run_exp_s3(cfg: &EvalHarnessConfig) -> Result<String, String> {
     let cases = load_e20v1_cases(cfg.e20v1_path.as_deref(), cfg.max_cases)?;
     let mut voc_client = make_uds_client(cfg, true)?;
     let mut cap_client = make_uds_client(cfg, false)?;

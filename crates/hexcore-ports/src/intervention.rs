@@ -3,7 +3,8 @@
 //! Stack-unwound lifecycle hooks and `Deny > Confirm > Guide > Transform > Proceed`
 //! intervention precedence lattice (`#16`).
 
-use std::mem::DropGuard;
+use alloc::string::String;
+use core::mem::DropGuard;
 
 /// Lifecycle hook phase direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +89,9 @@ pub fn run_hook_stack<T>(
 
 /// Concrete runtime-value gating module minting unforgeable [`gate::RuntimeGatedProof`].
 pub mod gate {
+    use alloc::boxed::Box;
+    use alloc::string::String;
+    use alloc::vec::Vec;
     /// Unforgeable zero-sized proof token certifying concrete runtime arguments
     /// cleared the `Deny > Confirm > Guide > Transform > Proceed` lattice.
     ///
@@ -272,11 +276,16 @@ pub mod gate {
 
 #[cfg(test)]
 mod tests {
+    use alloc::boxed::Box;
+    use alloc::format;
+    use alloc::rc::Rc;
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::cell::RefCell;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
     use super::gate::*;
     use super::*;
-    use std::cell::RefCell;
-    use std::rc::Rc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct RecordingHook {
         id: &'static str,

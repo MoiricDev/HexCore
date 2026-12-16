@@ -24,7 +24,7 @@ use hexcore_ports::verification::sha256_bytes;
 use hexcore_ports::world_model::{GroundedCanary, ObservationRef, WorldModelPort};
 
 use super::{
-    Wave8EvalConfig, collect_output_text, make_dev_chat_prompt, make_dev_client,
+    EvalHarnessConfig, collect_output_text, make_dev_chat_prompt, make_dev_client,
     make_uds_chatml_prompt, make_uds_client, resolve_sha256_or_default,
 };
 
@@ -32,7 +32,7 @@ const ZONE1_S2: &str = "You are a bitemporal causal verifier. Answer concisely u
 
 /// Executes `Exp S2`, writes `SleepDistillBatch v1` JSONL + `GroundedCanary` manifest +
 /// `exp-s2-receipt.json` under `cfg.out_dir`.
-pub fn run_exp_s2(cfg: &Wave8EvalConfig) -> Result<String, String> {
+pub fn run_exp_s2(cfg: &EvalHarnessConfig) -> Result<String, String> {
     // 1. HOLARCHY BiTemporalReplayJournal revision + dependent invalidation + offline replay.
     let mut journal = BiTemporalReplayJournal::new();
     let r1 = journal

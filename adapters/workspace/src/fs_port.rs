@@ -1,13 +1,23 @@
 //! Deterministic in-memory [`ConfinedFsPort`] test double for unit tests.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 
 use hexcore_kernel::lease::ActiveLeaseProof;
 use hexcore_ports::containment::{
-    ConfinedDirEntry, ConfinedEntryKind, ConfinedFsPort, ConfinedReadFile, PreImageDigest,
-    RuntimeGatedProof, SandboxError, SwapMode,
+    ConfinedByteReader, ConfinedDirEntry, ConfinedEntryKind, ConfinedFsPort, ConfinedReadFile,
+    PreImageDigest, RuntimeGatedProof, SandboxError, SwapMode,
 };
+
+struct CursorByteReader(Cursor<Vec<u8>>);
+
+impl ConfinedByteReader for CursorByteReader {
+    fn read_bytes(&mut self, buf: &mut [u8]) -> Result<usize, SandboxError> {
+        self.0
+            .read(buf)
+            .map_err(|e| SandboxError::IoError(e.to_string()))
+    }
+}
 
 /// Deterministic in-memory [`ConfinedFsPort`] test double simulating TOCTOU conflicts,
 /// `EXDEV` cross-device escapes, symlinks, and `RENAME_NOREPLACE`.
@@ -88,7 +98,7 @@ impl ConfinedFsPort for FakeConfinedFs {
         let size_bytes = bytes.len() as u64;
         Ok(ConfinedReadFile {
             size_bytes,
-            reader: Box::new(Cursor::new(bytes)),
+            reader: Box::new(CursorByteReader(Cursor::new(bytes))),
         })
     }
 

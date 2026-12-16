@@ -11,7 +11,6 @@
 extern crate alloc;
 
 use core::fmt;
-use std::io::Read;
 
 use hexcore_ports::containment::SandboxError;
 
@@ -32,21 +31,14 @@ pub(crate) fn read_confined_bytes<F: ConfinedFsPort>(
     rel_path: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>, WorkspaceError> {
-    let file = fs.open_beneath_readonly(rel_path)?;
+    let mut file = fs.open_beneath_readonly(rel_path)?;
     if file.size_bytes > max_bytes as u64 {
         return Err(WorkspaceError::InvalidArgument(format!(
             "file `{rel_path}` ({} B) exceeds {max_bytes}-byte read limit",
             file.size_bytes
         )));
     }
-    let cap = usize::try_from(file.size_bytes)
-        .unwrap_or(max_bytes)
-        .min(max_bytes);
-    let mut buf = Vec::with_capacity(cap);
-    let mut limited = file.reader.take((max_bytes as u64).saturating_add(1));
-    limited
-        .read_to_end(&mut buf)
-        .map_err(|e| WorkspaceError::Sandbox(SandboxError::IoError(e.to_string())))?;
+    let buf = file.read_bounded(max_bytes)?;
     if buf.len() > max_bytes {
         return Err(WorkspaceError::InvalidArgument(format!(
             "file `{rel_path}` exceeded {max_bytes}-byte read limit"

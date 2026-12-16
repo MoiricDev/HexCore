@@ -5,6 +5,9 @@
 //! Time complexity: `O(B)` for `to_wire_prompt` conversion, `O(N_e)` per compaction span.
 //! Space complexity: `O(B)` for serialized prompt buffers.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::alloc::Allocator;
 
 pub use hexcore_kernel::context::{CompactionNode, DerivedTurnEntry};
@@ -264,6 +267,7 @@ pub fn anchor_usage_and_check_watermark(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
     use hexcore_kernel::context::{
         CoreToolDescriptor, McpNamespaceDigest, ProjectionConfig, RuleOverflowPolicy,
         SessionPrefix, VolatileTail, project_context,

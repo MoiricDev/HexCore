@@ -10,6 +10,7 @@ pub mod composite;
 pub mod config;
 pub mod credentials;
 pub mod dialect_registry;
+pub mod eval_harness;
 pub mod hierarchy;
 pub mod pricing;
 pub mod probes;
@@ -17,7 +18,6 @@ pub mod session;
 pub mod surface_driver;
 pub mod transducer;
 pub mod warrant_gate;
-pub mod wave8_eval;
 pub mod workspace_tools;
 
 pub use composite::{CompositeOutcome, CompositeRunner, CompositeStatus};

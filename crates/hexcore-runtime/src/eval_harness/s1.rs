@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::fs;
 
 use hexcore_kernel::json::push_json_escaped;
+use hexcore_kernel::tool_call::ToolCallParser;
 use hexcore_kernel::warrant::{SlotRequirement, ToolSlotSpec};
 use hexcore_ports::model::{
     DeliberativeStreamPort, ModelStreamDelta, SamplingPolicy, ToolGrammarMode,
@@ -15,16 +16,24 @@ use hexcore_ports::model::{
 
 use crate::warrant_gate::{ToolSlotEnforcement, enforce_tool_slot_warrants};
 
-use super::tool_extract::extract_model_tool_args;
+use super::tool_extract::extract_model_tool_args_with_parser;
 use super::{
-    EvalCase, Wave8EvalConfig, collect_output_text, is_think_closed, load_e20v1_cases,
+    EvalCase, EvalHarnessConfig, collect_output_text, is_think_closed, load_e20v1_cases,
     make_dev_chat_prompt, make_dev_client, make_uds_chatml_prompt, make_uds_client,
 };
 
 const ZONE1_S1: &str = "You are a sovereign Linux fleet assistant. Use grounded tool arguments only; abstain when required parameters are missing.";
 
 /// Executes `Exp S1` and writes `<out_dir>/exp-s1-receipt.json` (`O((N + 50) * T_gen)`).
-pub fn run_exp_s1(cfg: &Wave8EvalConfig) -> Result<String, String> {
+pub fn run_exp_s1(cfg: &EvalHarnessConfig) -> Result<String, String> {
+    run_exp_s1_with_parser(cfg, None)
+}
+
+/// Executes `Exp S1` using an optional outer dialect [`ToolCallParser`].
+pub fn run_exp_s1_with_parser(
+    cfg: &EvalHarnessConfig,
+    dialect_parser: Option<&dyn ToolCallParser>,
+) -> Result<String, String> {
     let cases = load_e20v1_cases(cfg.e20v1_path.as_deref(), cfg.max_cases)?;
     let mut uds = make_uds_client(cfg, false)?;
     let mut dev = if cfg.dev_url.is_some() {
@@ -84,7 +93,7 @@ pub fn run_exp_s1(cfg: &Wave8EvalConfig) -> Result<String, String> {
             prefix_slot_hits += 1;
         }
         let (uds_vis, uds_reas) = collect_output_text(&uds_deltas);
-        let gate = apply_case_warrant_gate(case, &uds_deltas, &uds_vis);
+        let gate = apply_case_warrant_gate(case, &uds_deltas, &uds_vis, dialect_parser);
         if gate.parsed_tool_call {
             model_tool_calls_parsed += 1;
         }
@@ -127,6 +136,7 @@ fn apply_case_warrant_gate(
     case: &EvalCase,
     uds_deltas: &[ModelStreamDelta],
     uds_vis: &str,
+    dialect_parser: Option<&dyn ToolCallParser>,
 ) -> GateOutcome {
     let Some(req_slot) = case.required_slot.as_deref() else {
         return GateOutcome {
@@ -134,7 +144,9 @@ fn apply_case_warrant_gate(
             intercepted_abstain: false,
         };
     };
-    let Some(emitted_args_json) = extract_model_tool_args(uds_deltas, uds_vis, req_slot) else {
+    let Some(emitted_args_json) =
+        extract_model_tool_args_with_parser(uds_deltas, uds_vis, req_slot, dialect_parser)
+    else {
         return GateOutcome {
             parsed_tool_call: false,
             intercepted_abstain: false,

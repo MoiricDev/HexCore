@@ -9,7 +9,11 @@
 //! - `wire::encode_*` / `wire::decode_*`: `O(B)` in serialized byte length.
 //!   Space complexity: `O(Q_sub + Q_evt)` bounded queue/ring buffers.
 
-use std::collections::{BTreeMap, VecDeque};
+use alloc::borrow::ToOwned;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 pub use crate::topology::WorkflowKind;
 pub use hexcore_kernel::ledger::{
@@ -1610,6 +1614,7 @@ pub mod wire {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
     use hexcore_kernel::lease::LeaseState;
     use hexcore_kernel::ledger::{EventVisibility, SessionEvent, WorkerId};
 

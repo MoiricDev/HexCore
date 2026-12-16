@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use hexcore_kernel::json::{Json, push_json_escaped};
@@ -971,7 +971,7 @@ fn read_optional_utf8<F: ConfinedFsPort>(fs: &F, rel: &str) -> Result<Option<Str
 }
 
 fn read_confined_vec<F: ConfinedFsPort>(fs: &F, rel: &str) -> Result<Vec<u8>, String> {
-    let file = match fs.open_beneath_readonly(rel) {
+    let mut file = match fs.open_beneath_readonly(rel) {
         Ok(f) => f,
         Err(SandboxError::NotFound(_)) => return Err(format!("NOT_FOUND:{rel}")),
         Err(err) => return Err(format!("failed to open `{rel}`: {err:?}")),
@@ -982,11 +982,9 @@ fn read_confined_vec<F: ConfinedFsPort>(fs: &F, rel: &str) -> Result<Vec<u8>, St
             file.size_bytes
         ));
     }
-    let mut buf = Vec::with_capacity(file.size_bytes as usize);
-    file.reader
-        .take(MAX_HIERARCHY_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("failed to read `{rel}`: {e}"))?;
+    let buf = file
+        .read_bounded(MAX_HIERARCHY_FILE_BYTES)
+        .map_err(|e| format!("failed to read `{rel}`: {e:?}"))?;
     if buf.len() > MAX_HIERARCHY_FILE_BYTES {
         return Err(format!(
             "hierarchy file `{rel}` exceeded {MAX_HIERARCHY_FILE_BYTES}-byte cap"
