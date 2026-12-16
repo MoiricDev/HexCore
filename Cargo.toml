@@ -21,6 +21,22 @@ members = [
     "adapters/workspace",
     "xtask",
 ]
+default-members = [
+    "crates/hexcore-kernel",
+    "crates/hexcore-ports",
+    "adapters/verification",
+    "crates/hexcore-runtime",
+    "crates/hexcore-cli",
+    "adapters/llm-fake",
+    "adapters/llm-acumen",
+    "adapters/telemetry-fabrico11y",
+    "adapters/arena",
+    "adapters/memory",
+    "adapters/sandbox",
+    "adapters/surface-tui",
+    "adapters/topology",
+    "adapters/workspace",
+]
 
 [workspace.package]
 edition = "2024"

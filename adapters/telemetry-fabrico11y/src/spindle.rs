@@ -104,7 +104,18 @@ impl DirectSpindleSink {
         str_fields: &[(&str, &str)],
         u64_fields: &[(&str, u64)],
     ) -> CustodyReceipt {
-        let total = str_fields.len() + u64_fields.len();
+        self.record_sovereign_json_log_with_f64(str_fields, u64_fields, &[])
+    }
+
+    /// Enqueues a flat FabricO11y `Data::JsonLog` observation with string, `u64`, and finite `f64`
+    /// fields (e.g. `energy.joules_per_token`, `energy.joules_per_warrant`) (`O(F)` encoding, `O(1)` enqueue).
+    pub fn record_sovereign_json_log_with_f64(
+        &self,
+        str_fields: &[(&str, &str)],
+        u64_fields: &[(&str, u64)],
+        f64_fields: &[(&str, f64)],
+    ) -> CustodyReceipt {
+        let total = str_fields.len() + u64_fields.len() + f64_fields.len();
         if total == 0 || total > crate::encode::MAX_JSON_LOG_FIELDS {
             return err_receipt(format!(
                 "sovereign json_log field count {total} out of 1..={}",
@@ -131,6 +142,18 @@ impl DirectSpindleSink {
             hexcore_ports::json::push_json_escaped(&mut out, k);
             out.push(':');
             out.push_str(&v.to_string());
+        }
+        for &(k, v) in f64_fields {
+            if !v.is_finite() {
+                return err_receipt(format!("non-finite f64 field `{k}` in sovereign json_log"));
+            }
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            hexcore_ports::json::push_json_escaped(&mut out, k);
+            out.push(':');
+            out.push_str(&format!("{v:.6}"));
         }
         out.push_str("}}");
         self.enqueue_data(out)

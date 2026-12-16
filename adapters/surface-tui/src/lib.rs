@@ -28,7 +28,7 @@ use self::render::{
     Color, Constraint, FrameBuffer, Rect, Style, centered_rect, split_horizontal, split_vertical,
     wrap_styled_lines,
 };
-use self::tty::TerminalGuard;
+use self::tty::{PollReadResult, TerminalGuard};
 
 /// Maximum retained transcript blocks in the TUI scrollback (`O(1)` amortized cap).
 pub const MAX_UI_ENTRIES: usize = 512;
@@ -813,32 +813,74 @@ impl TuiApp {
     }
 }
 
-/// Runs the interactive ANSI TUI event loop over `sub` and `stream` until the user quits.
+trait TuiIoBackend {
+    fn terminal_size(&self) -> (u16, u16);
+    fn write_frame(&mut self, ansi: &str) -> io::Result<()>;
+    fn poll_read(&mut self, timeout_ms: i32) -> io::Result<PollReadResult>;
+}
+
+impl TuiIoBackend for TerminalGuard {
+    fn terminal_size(&self) -> (u16, u16) {
+        TerminalGuard::terminal_size(self)
+    }
+
+    fn write_frame(&mut self, ansi: &str) -> io::Result<()> {
+        TerminalGuard::write_frame(self, ansi)
+    }
+
+    fn poll_read(&mut self, timeout_ms: i32) -> io::Result<PollReadResult> {
+        TerminalGuard::poll_read(self, timeout_ms)
+    }
+}
+
+/// Runs the interactive ANSI TUI event loop over `sub` and `stream` until the user quits
+/// or stdin reports EOF / PTY hangup.
 pub fn run_tui<S, E>(cfg: TuiConfig, sub: &mut S, stream: &mut E) -> io::Result<()>
 where
     S: SubmissionPort,
     E: EventStreamPort,
 {
     let mut guard = TerminalGuard::enter()?;
+    run_tui_loop_with(cfg, sub, stream, &mut guard)
+}
+
+fn run_tui_loop_with<S, E, B>(
+    cfg: TuiConfig,
+    sub: &mut S,
+    stream: &mut E,
+    io_backend: &mut B,
+) -> io::Result<()>
+where
+    S: SubmissionPort,
+    E: EventStreamPort,
+    B: TuiIoBackend,
+{
     let mut app = TuiApp::new(cfg);
 
     loop {
         app.tick();
         app.poll_events(stream, 32);
-        let (width, height) = guard.terminal_size();
+        let (width, height) = io_backend.terminal_size();
         let frame = app.render(width, height);
-        guard.write_frame(&frame.render_to_ansi())?;
+        io_backend.write_frame(&frame.render_to_ansi())?;
 
-        let raw = guard.poll_read(33)?;
-        for ev in parse_input_events(&raw) {
-            match ev {
-                TerminalEvent::Key(key) if app.handle_key(key, sub) == TuiAction::Quit => {
-                    return Ok(());
+        match io_backend.poll_read(33)? {
+            PollReadResult::Eof => return Ok(()),
+            PollReadResult::Timeout => {}
+            PollReadResult::Bytes(raw) => {
+                for ev in parse_input_events(&raw) {
+                    match ev {
+                        TerminalEvent::Key(key) if app.handle_key(key, sub) == TuiAction::Quit => {
+                            return Ok(());
+                        }
+                        TerminalEvent::Mouse(mouse)
+                            if app.handle_mouse(mouse, sub) == TuiAction::Quit =>
+                        {
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
                 }
-                TerminalEvent::Mouse(mouse) if app.handle_mouse(mouse, sub) == TuiAction::Quit => {
-                    return Ok(());
-                }
-                _ => {}
             }
         }
     }
@@ -979,5 +1021,49 @@ mod tests {
             app.handle_mouse(click(quit_rect), &mut queue),
             TuiAction::Quit
         );
+    }
+
+    #[test]
+    fn run_tui_loop_exits_cleanly_on_stdin_eof_without_spinning() {
+        struct EofIo {
+            frames_written: usize,
+            polls: usize,
+        }
+
+        impl TuiIoBackend for EofIo {
+            fn terminal_size(&self) -> (u16, u16) {
+                (80, 24)
+            }
+
+            fn write_frame(&mut self, ansi: &str) -> io::Result<()> {
+                assert!(ansi.contains("HEXCORE"));
+                self.frames_written += 1;
+                Ok(())
+            }
+
+            fn poll_read(&mut self, _timeout_ms: i32) -> io::Result<PollReadResult> {
+                self.polls += 1;
+                Ok(PollReadResult::Eof)
+            }
+        }
+
+        let wi = WorkItemId(7);
+        let mut sub_queue = BoundedSurfaceQueue::new(wi, 8, 32);
+        let mut evt_queue = BoundedSurfaceQueue::new(wi, 8, 32);
+        let mut io_backend = EofIo {
+            frames_written: 0,
+            polls: 0,
+        };
+
+        run_tui_loop_with(
+            sample_cfg(),
+            &mut sub_queue,
+            &mut evt_queue,
+            &mut io_backend,
+        )
+        .expect("EOF must terminate loop cleanly");
+
+        assert_eq!(io_backend.frames_written, 1);
+        assert_eq!(io_backend.polls, 1);
     }
 }
