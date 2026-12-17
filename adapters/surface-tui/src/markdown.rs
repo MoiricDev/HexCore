@@ -21,6 +21,7 @@ pub(crate) struct StyledRow {
     pub badge: Option<(&'static str, Color)>,
     pub spans: Vec<StyledSpan>,
     pub tool_group_start: Option<usize>,
+    pub think_card_idx: Option<usize>,
 }
 
 impl StyledRow {
@@ -29,6 +30,7 @@ impl StyledRow {
             badge,
             spans,
             tool_group_start: None,
+            think_card_idx: None,
         }
     }
 
@@ -37,6 +39,7 @@ impl StyledRow {
             badge: None,
             spans: Vec::new(),
             tool_group_start: None,
+            think_card_idx: None,
         }
     }
 }

@@ -151,9 +151,9 @@ pub(crate) fn render_footer(
     x = x.saturating_add(send_lbl.len() as u16 + 2);
 
     let reas_lbl = if store.show_reasoning {
-        "[Ctrl+R] Think:ON"
+        "[Ctrl+R] Hide Think"
     } else {
-        "[Ctrl+R] Think:OFF"
+        "[Ctrl+R] Show Think"
     };
     fb.draw_text(
         x,
@@ -166,9 +166,9 @@ pub(crate) fn render_footer(
     x = x.saturating_add(reas_lbl.len() as u16 + 2);
 
     let tools_lbl = if show_tools {
-        "[Ctrl+O] Tools:ON"
+        "[Ctrl+O] Hide Tools"
     } else {
-        "[Ctrl+O] Tools:OFF"
+        "[Ctrl+O] Show Tools"
     };
     if x + (tools_lbl.len() as u16) < footer_rect.x + footer_rect.width {
         fb.draw_text(

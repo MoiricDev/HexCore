@@ -17,6 +17,8 @@ use crate::render::Style;
 pub(crate) fn append_card_rows(
     store: &UiWorkspaceStore,
     card: &TimelineCard,
+    card_idx: usize,
+    think_expanded: bool,
     body_w: usize,
     theme: HxTheme,
     rows: &mut Vec<StyledRow>,
@@ -49,16 +51,38 @@ pub(crate) fn append_card_rows(
             {
                 let line_cnt = reas.lines().count().max(1);
                 let unit = if line_cnt == 1 { "line" } else { "lines" };
-                if store.show_reasoning {
-                    rows.push(StyledRow::new(
-                        badge_opt.take(),
-                        vec![(
-                            format!("▾ THINK ({line_cnt} {unit})"),
-                            Style::new().fg(info).bg(bg).bold(),
-                        )],
-                    ));
-                    for rline in reas.lines().take(4) {
-                        for w in wrap_text_lines(rline, body_w.saturating_sub(2), 2) {
+                let is_thinking_live = *streaming && body.trim().is_empty();
+                let header_text = if is_thinking_live {
+                    const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+                    let spin = SPIN[(store.tick_count as usize) % SPIN.len()];
+                    let bar_pos = ((store.tick_count / 2) as usize) % 8;
+                    let mut shimmer = String::with_capacity(10);
+                    for p in 0..8 {
+                        shimmer.push(if p == bar_pos { '●' } else { '━' });
+                    }
+                    let hint = if think_expanded {
+                        "click to collapse"
+                    } else {
+                        "click to expand"
+                    };
+                    format!("{spin} THINKING… ({line_cnt} {unit}) · {shimmer} · {hint}")
+                } else if think_expanded {
+                    format!("▾ THINK ({line_cnt} {unit} · click or Ctrl+R)")
+                } else {
+                    format!("▸ THINK ({line_cnt} {unit} hidden · click or Ctrl+R)")
+                };
+                let hdr_style = if is_thinking_live || think_expanded {
+                    Style::new().fg(info).bg(bg).bold()
+                } else {
+                    Style::new().fg(muted).bg(bg)
+                };
+                let mut hdr_row = StyledRow::new(badge_opt.take(), vec![(header_text, hdr_style)]);
+                hdr_row.think_card_idx = Some(card_idx);
+                rows.push(hdr_row);
+                if think_expanded {
+                    let think_w = body_w.saturating_sub(2).max(12);
+                    for rline in reas.lines().take(256) {
+                        for w in wrap_text_lines(rline, think_w, 32) {
                             rows.push(StyledRow::new(
                                 None,
                                 vec![
@@ -68,14 +92,6 @@ pub(crate) fn append_card_rows(
                             ));
                         }
                     }
-                } else {
-                    rows.push(StyledRow::new(
-                        badge_opt.take(),
-                        vec![(
-                            format!("▸ THINK ({line_cnt} {unit} hidden · Ctrl+R)"),
-                            Style::new().fg(muted).bg(bg),
-                        )],
-                    ));
                 }
             }
             append_markdown_rows(body, body_w, theme, badge_opt, *streaming, rows);

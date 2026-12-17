@@ -65,6 +65,7 @@ pub struct TuiApp {
     scroll_from_bottom: usize,
     show_tools: bool,
     expanded_tool_groups: BTreeSet<usize>,
+    toggled_think_cards: BTreeSet<usize>,
 }
 
 impl TuiApp {
@@ -88,6 +89,7 @@ impl TuiApp {
             scroll_from_bottom: 0,
             show_tools: false,
             expanded_tool_groups: BTreeSet::new(),
+            toggled_think_cards: BTreeSet::new(),
         }
     }
 
@@ -209,6 +211,7 @@ impl TuiApp {
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('r')) {
             self.store.toggle_reasoning();
+            self.toggled_think_cards.clear();
             return TuiAction::Continue;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('t')) {
@@ -482,11 +485,21 @@ impl TuiApp {
                         return TuiAction::Continue;
                     }
                 }
+                for &(card_idx, rect) in &self.hit_map.think_card_hits {
+                    if rect.contains(c, r) {
+                        if !self.toggled_think_cards.remove(&card_idx) {
+                            self.toggled_think_cards.insert(card_idx);
+                        }
+                        self.focus = FocusPane::Transcript;
+                        return TuiAction::Continue;
+                    }
+                }
                 if self.hit_map.btn_quit.contains(c, r) {
                     return TuiAction::Quit;
                 }
                 if self.hit_map.btn_reasoning.contains(c, r) {
                     self.store.toggle_reasoning();
+                    self.toggled_think_cards.clear();
                 } else if self.hit_map.btn_tools.contains(c, r) {
                     self.show_tools = !self.show_tools;
                     if !self.show_tools {
@@ -542,6 +555,7 @@ impl TuiApp {
             scroll_from_bottom: self.scroll_from_bottom,
             show_tools: self.show_tools,
             expanded_tool_groups: self.expanded_tool_groups.clone(),
+            toggled_think_cards: self.toggled_think_cards.clone(),
         }
     }
 
