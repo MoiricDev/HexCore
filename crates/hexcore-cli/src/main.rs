@@ -942,6 +942,7 @@ fn dispatch_models(_opts: ModelsOptions) -> Result<(), String> {
 }
 
 fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), String> {
+    hexcore_runtime::knowledge_tools::set_process_allow_net(opts.allow_net);
     let saved = load_user_config_fail_closed(opts.profile.is_some())?;
     let effective = saved.resolve_effective(opts.profile.as_deref())?;
 
@@ -1336,6 +1337,7 @@ fn dispatch_interactive_surface(
     daemon_bind: Option<(&str, Option<&str>, bool)>,
     dialects: &DialectRegistry,
 ) -> Result<(), String> {
+    hexcore_runtime::knowledge_tools::set_process_allow_net(opts.allow_net);
     let saved = load_user_config_fail_closed(opts.profile.is_some())?;
     let effective = saved.resolve_effective(opts.profile.as_deref())?;
 
@@ -1762,6 +1764,7 @@ mod tests {
                 repos: Vec::new(),
                 max_turns: 4,
                 allow_write: false,
+                allow_net: false,
                 budget_usd: 1.00,
                 fabric_socket: None,
                 acumen_socket: None,
@@ -1799,6 +1802,7 @@ mod tests {
                 repos: vec![(String::from("sample"), tmp.to_string_lossy().into_owned())],
                 max_turns: 4,
                 allow_write: false,
+                allow_net: false,
                 budget_usd: 1.00,
                 fabric_socket: None,
                 acumen_socket: None,
@@ -1841,6 +1845,7 @@ mod tests {
                 repos: Vec::new(),
                 max_turns: 2,
                 allow_write: false,
+                allow_net: false,
                 budget_usd: 1.00,
                 fabric_socket: None,
                 acumen_socket: None,

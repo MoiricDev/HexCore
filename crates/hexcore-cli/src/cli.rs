@@ -116,6 +116,7 @@ pub struct RunOptions {
     pub repos: Vec<(String, String)>,
     pub max_turns: usize,
     pub allow_write: bool,
+    pub allow_net: bool,
     pub budget_usd: f64,
     pub fabric_socket: Option<String>,
     pub acumen_socket: Option<String>,
@@ -146,6 +147,7 @@ pub struct TuiOptions {
     pub repos: Vec<(String, String)>,
     pub max_turns: usize,
     pub allow_write: bool,
+    pub allow_net: bool,
     pub budget_usd: f64,
     pub fabric_socket: Option<String>,
     pub acumen_socket: Option<String>,
@@ -176,6 +178,7 @@ impl Default for TuiOptions {
             repos: Vec::new(),
             max_turns: 8,
             allow_write: false,
+            allow_net: false,
             budget_usd: 1.00,
             fabric_socket: None,
             acumen_socket: None,
@@ -347,6 +350,7 @@ fn is_shorthand_run_flag(flag: &str) -> bool {
             | "--service-tier"
             | "--spot-fallback"
             | "--allow-write"
+            | "--allow-net"
             | "--budget-usd"
             | "--mode"
             | "--improve"
@@ -1224,6 +1228,7 @@ where
         repos: run.repos,
         max_turns: run.max_turns,
         allow_write: run.allow_write,
+        allow_net: run.allow_net,
         budget_usd: run.budget_usd,
         fabric_socket: run.fabric_socket,
         acumen_socket: run.acumen_socket,
@@ -1256,6 +1261,7 @@ where
     let mut repos: Vec<(String, String)> = Vec::new();
     let mut max_turns: Option<usize> = None;
     let mut allow_write = false;
+    let mut allow_net = false;
     let mut budget_usd: Option<f64> = None;
     let mut fabric_socket = None;
     let mut acumen_socket = None;
@@ -1275,6 +1281,7 @@ where
             "--show-reasoning" => set_once_opt(&mut show_reasoning, true, "--show-reasoning")?,
             "--no-reasoning" => set_once_opt(&mut show_reasoning, false, "--no-reasoning")?,
             "--allow-write" => set_bool_flag_once(&mut allow_write, "--allow-write")?,
+            "--allow-net" => set_bool_flag_once(&mut allow_net, "--allow-net")?,
             "--no-fabric" => set_bool_flag_once(&mut no_fabric, "--no-fabric")?,
             "--no-hierarchy" => set_bool_flag_once(&mut no_hierarchy, "--no-hierarchy")?,
             "--context-dir" => {
@@ -1464,6 +1471,7 @@ where
         repos,
         max_turns: max_turns.unwrap_or(8),
         allow_write,
+        allow_net,
         budget_usd: budget_usd.unwrap_or(1.00),
         fabric_socket,
         acumen_socket,
@@ -1758,6 +1766,7 @@ mod tests {
                 repos: Vec::new(),
                 max_turns: 8,
                 allow_write: false,
+                allow_net: false,
                 budget_usd: 1.00,
                 fabric_socket: None,
                 acumen_socket: None,
@@ -1807,6 +1816,7 @@ mod tests {
                 repos: vec![(String::from("hexcore"), String::from("."))],
                 max_turns: 12,
                 allow_write: true,
+                allow_net: false,
                 budget_usd: 0.25,
                 fabric_socket: None,
                 acumen_socket: None,

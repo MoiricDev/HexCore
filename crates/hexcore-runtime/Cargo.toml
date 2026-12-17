@@ -19,6 +19,7 @@ hexcore-ports.workspace = true
 hexcore-sandbox.workspace = true
 hexcore-topology.workspace = true
 hexcore-verification.workspace = true
+hexcore-web-knowledge.workspace = true
 hexcore-workspace.workspace = true
 llm-acumen.workspace = true
 llm-openai-compat = { workspace = true, optional = true }

@@ -344,6 +344,7 @@ dependencies = [
  "hexcore-sandbox",
  "hexcore-topology",
  "hexcore-verification",
+ "hexcore-web-knowledge",
  "hexcore-workspace",
  "llm-acumen",
  "llm-fake",
@@ -406,6 +407,15 @@ version = "0.1.0"
 dependencies = [
  "hexcore-kernel",
  "hexcore-ports",
+]
+
+[[package]]
+name = "hexcore-web-knowledge"
+version = "0.1.0"
+dependencies = [
+ "hexcore-kernel",
+ "hexcore-ports",
+ "ureq",
 ]
 
 [[package]]
