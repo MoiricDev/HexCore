@@ -142,6 +142,11 @@ pub struct SessionConfig {
     pub limit_nusd: u64,
     pub repos: BTreeMap<String, PathBuf>,
     pub allow_write: bool,
+    /// When `true`, mutating/exec tools prompt interactively (`InterventionVerdict::Confirm`)
+    /// rather than hard-denying in ReadOnly posture.
+    pub interactive_confirm: bool,
+    /// Optional confined home root override when `repos` is empty (`--repo` omitted).
+    pub agent_home_override: Option<PathBuf>,
     pub sampling: SamplingPolicy,
     pub step_arena_bytes: usize,
     pub spill_quota_bytes: usize,
@@ -175,7 +180,7 @@ impl SessionConfig {
             crate::catalog::resolve_model_dialect(&provider_str, &model_str)
         };
         let posture_label = if repos.is_empty() {
-            String::from("prompt-only")
+            String::from("confined-agent-home")
         } else if allow_write {
             String::from("workspace-rw")
         } else {
@@ -211,6 +216,8 @@ impl SessionConfig {
             limit_nusd: 0,
             repos,
             allow_write,
+            interactive_confirm: false,
+            agent_home_override: None,
             sampling: SamplingPolicy::default(),
             step_arena_bytes: DEFAULT_STEP_ARENA_BYTES,
             spill_quota_bytes: DEFAULT_SPILL_QUOTA_BYTES,

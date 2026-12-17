@@ -5,6 +5,7 @@
 pub enum KeyCode {
     Char(char),
     Enter,
+    Tab,
     Backspace,
     Esc,
     Up,
@@ -178,6 +179,10 @@ pub fn parse_input_events(bytes: &[u8]) -> Vec<TerminalEvent> {
             }
             b'\n' => {
                 events.push(TerminalEvent::Key(KeyEvent::from(KeyCode::Enter)));
+                i += 1;
+            }
+            b'\t' => {
+                events.push(TerminalEvent::Key(KeyEvent::from(KeyCode::Tab)));
                 i += 1;
             }
             0x7f | 0x08 => {

@@ -9,7 +9,7 @@ use hexcore_ui::UiWorkspaceStore;
 use hexcore_ui::tokens::{HxTheme, HxToken};
 
 use crate::layout::{UiHitMap, draw_titled_box, ellipsize, tok_color};
-use crate::render::{FrameBuffer, Rect, Style, centered_rect};
+use crate::render::{FrameBuffer, Rect, Style};
 
 pub(crate) fn render_composer(
     store: &UiWorkspaceStore,
@@ -23,11 +23,14 @@ pub(crate) fn render_composer(
     let fg_primary = tok_color(theme, HxToken::PrimaryText);
 
     fb.fill_rect(composer_rect, Style::new().fg(fg_text).bg(bg_elev));
-    let comp_title = if composer_rect.width < 88 {
-        format!(" Composer ({}) · Enter:Send ", store.composer_lane.label())
+    let comp_title = if composer_rect.width < 92 {
+        format!(
+            " Composer ({}) · Enter:Send · Tab:@file ",
+            store.composer_lane.label()
+        )
     } else {
         format!(
-            " Composer ({}) · Enter:Send · Alt+Enter:Newline · Paste:200~ ",
+            " Composer ({}) · Enter:Send · Alt+Enter:Newline · Tab:@file · Up/Down:History ",
             store.composer_lane.label()
         )
     };
@@ -35,7 +38,7 @@ pub(crate) fn render_composer(
     let comp_inner = composer_rect.inner(1);
     if comp_inner.width > 3 && comp_inner.height > 0 {
         let lines: Vec<&str> = if store.composer_input.is_empty() {
-            vec!["Type prompt or /mode, /session, /realms, /compact ..."]
+            vec!["Ask anything, @file, /mode, /improve <plane>, /realms, /session ..."]
         } else {
             store.composer_input.split('\n').collect()
         };
@@ -160,60 +163,131 @@ pub(crate) fn render_footer(
     }
 }
 
+pub(crate) fn render_autocomplete_popup(
+    store: &UiWorkspaceStore,
+    fb: &mut FrameBuffer,
+    ac_rect: Rect,
+    theme: HxTheme,
+) {
+    if store.active_approval().is_some() {
+        return;
+    }
+    let candidates = store.active_autocomplete_candidates();
+    if candidates.is_empty() || ac_rect.height < 3 || ac_rect.width < 24 {
+        return;
+    }
+    let popup = ac_rect;
+    let bg_elev = tok_color(theme, HxToken::Elev);
+    let bg_soft = tok_color(theme, HxToken::Soft);
+    let fg_text = tok_color(theme, HxToken::Text);
+    let fg_primary = tok_color(theme, HxToken::PrimaryText);
+    fb.fill_rect(popup, Style::new().fg(fg_text).bg(bg_elev));
+    draw_titled_box(fb, popup, " @file (Tab:complete) ", theme, bg_elev);
+    let inner = popup.inner(1);
+    let active_idx = store.daily.autocomplete_index.min(candidates.len() - 1);
+    for (idx, path) in candidates.iter().enumerate() {
+        let row = inner.y + idx as u16;
+        if row >= inner.y + inner.height {
+            break;
+        }
+        let selected = idx == active_idx;
+        let rbg = if selected { bg_soft } else { bg_elev };
+        let rfg = if selected { fg_primary } else { fg_text };
+        fb.fill_rect(
+            Rect::new(inner.x, row, inner.width, 1),
+            Style::new().fg(rfg).bg(rbg),
+        );
+        let prefix = if selected { "▸ " } else { "  " };
+        let clipped = ellipsize(path, usize::from(inner.width.saturating_sub(3)));
+        fb.draw_spans(
+            inner.x,
+            row,
+            inner.width,
+            &[
+                (prefix, Style::new().fg(fg_primary).bg(rbg).bold()),
+                (&clipped, Style::new().fg(rfg).bg(rbg)),
+            ],
+        );
+    }
+}
+
 pub(crate) fn render_approval_modal(
     store: &UiWorkspaceStore,
     fb: &mut FrameBuffer,
-    area: Rect,
+    stage_rect: Rect,
     theme: HxTheme,
     hit_map: &mut UiHitMap,
 ) {
     let Some((turn_id, _digest, reason)) = store.active_approval() else {
         return;
     };
-    let bg_surface = tok_color(theme, HxToken::Surface);
+    let bg_elev = tok_color(theme, HxToken::Elev);
     let fg_text = tok_color(theme, HxToken::Text);
     let fg_ok = tok_color(theme, HxToken::Ok);
+    let fg_info = tok_color(theme, HxToken::Info);
     let fg_warn = tok_color(theme, HxToken::Warn);
     let fg_crit = tok_color(theme, HxToken::Crit);
 
-    let modal = centered_rect(72, 42, area);
-    fb.fill_rect(modal, Style::new().fg(fg_text).bg(bg_surface));
-    draw_titled_box(fb, modal, " PolicyGate Confirm ", theme, bg_surface);
+    let modal_w = stage_rect.width.saturating_sub(4).min(72);
+    let modal_h = stage_rect.height.saturating_sub(2).clamp(5, 7);
+    let mx = stage_rect.x + stage_rect.width.saturating_sub(modal_w) / 2;
+    let my = stage_rect.y + stage_rect.height.saturating_sub(modal_h) / 2;
+    let modal = Rect::new(mx, my, modal_w, modal_h);
+    fb.fill_rect(modal, Style::new().fg(fg_text).bg(bg_elev));
+    draw_titled_box(fb, modal, " PolicyGate Confirm ", theme, bg_elev);
     let inner = modal.inner(1);
-    if inner.height >= 3 && inner.width >= 20 {
-        let hdr = format!("Turn #{turn_id} requires approval:");
+    if inner.height >= 3 && inner.width >= 28 {
+        let hdr = if inner.width >= 48 {
+            format!("Turn #{turn_id} · [y] Approve once / [a] Session / [n] Deny")
+        } else {
+            format!("Turn #{turn_id} [y] Approve:")
+        };
         fb.draw_text(
             inner.x + 1,
             inner.y,
             inner.width.saturating_sub(2),
-            &hdr,
-            Style::new().fg(fg_warn).bg(bg_surface).bold(),
+            &ellipsize(&hdr, usize::from(inner.width.saturating_sub(2))),
+            Style::new().fg(fg_warn).bg(bg_elev).bold(),
         );
         fb.draw_text(
             inner.x + 1,
             inner.y + 1,
             inner.width.saturating_sub(2),
             &ellipsize(reason, usize::from(inner.width.saturating_sub(2))),
-            Style::new().fg(fg_text).bg(bg_surface),
+            Style::new().fg(fg_text).bg(bg_elev),
         );
         let btn_y = inner.y + inner.height.saturating_sub(1);
-        let (app_lbl, den_lbl) = ("[y] Approve", "[n] Deny");
+        let (app_lbl, ses_lbl, den_lbl) = ("[y] allow", "[a] session", "[n] deny");
+        let mut bx = inner.x + 1;
         fb.draw_text(
-            inner.x + 1,
+            bx,
             btn_y,
             inner.width.saturating_sub(2),
             app_lbl,
-            Style::new().fg(fg_ok).bg(bg_surface).bold(),
+            Style::new().fg(fg_ok).bg(bg_elev).bold(),
         );
-        hit_map.modal_approve = Some(Rect::new(inner.x + 1, btn_y, app_lbl.len() as u16, 1));
-        let dx = inner.x + 1 + app_lbl.len() as u16 + 3;
-        fb.draw_text(
-            dx,
-            btn_y,
-            inner.width.saturating_sub(app_lbl.len() as u16 + 4),
-            den_lbl,
-            Style::new().fg(fg_crit).bg(bg_surface).bold(),
-        );
-        hit_map.modal_deny = Some(Rect::new(dx, btn_y, den_lbl.len() as u16, 1));
+        hit_map.modal_approve = Some(Rect::new(bx, btn_y, app_lbl.len() as u16, 1));
+        bx = bx.saturating_add(app_lbl.len() as u16 + 2);
+        if bx + (ses_lbl.len() as u16) < inner.x + inner.width {
+            fb.draw_text(
+                bx,
+                btn_y,
+                (inner.x + inner.width).saturating_sub(bx),
+                ses_lbl,
+                Style::new().fg(fg_info).bg(bg_elev).bold(),
+            );
+            hit_map.modal_session = Some(Rect::new(bx, btn_y, ses_lbl.len() as u16, 1));
+            bx = bx.saturating_add(ses_lbl.len() as u16 + 2);
+        }
+        if bx + (den_lbl.len() as u16) <= inner.x + inner.width {
+            fb.draw_text(
+                bx,
+                btn_y,
+                (inner.x + inner.width).saturating_sub(bx),
+                den_lbl,
+                Style::new().fg(fg_crit).bg(bg_elev).bold(),
+            );
+            hit_map.modal_deny = Some(Rect::new(bx, btn_y, den_lbl.len() as u16, 1));
+        }
     }
 }

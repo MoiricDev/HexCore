@@ -63,13 +63,25 @@ pub struct ConfinementAttestation {
 }
 
 /// Confined command specification dispatched to [`OsSandboxPort::spawn_confined`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfinedCommand {
     pub program: String,
     pub args: Vec<String>,
     pub workspace_root: String,
     pub is_mcp_server: bool,
     pub masked_rel_paths: Vec<String>,
+}
+
+/// Extended persistent-shell specification dispatched to [`OsSandboxPort::spawn_confined_shell`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfinedShellSpec {
+    pub command: ConfinedCommand,
+    pub cwd_rel: String,
+    pub writable_workspace: bool,
+    pub env_overrides: Vec<(String, String)>,
+    pub max_memory_bytes: u64,
+    pub max_cpu_secs: u64,
+    pub extra_ro_binds: Vec<(String, String)>,
 }
 
 /// Bounded child output returned across anonymous OS pipes.
@@ -343,6 +355,18 @@ pub trait OsSandboxPort {
         _gate: RuntimeGatedProof,
         _confined: &SandboxConfinedProof,
     ) -> Result<ConfinedOutput, SandboxError>;
+
+    /// Executes a persistent-shell command with explicit bind-mount posture, `cwd_rel`,
+    /// allowlisted environment overrides, and resource limits (`O(B_out)`).
+    fn spawn_confined_shell(
+        &mut self,
+        spec: ConfinedShellSpec,
+        lease: &ActiveLeaseProof,
+        gate: RuntimeGatedProof,
+        confined: &SandboxConfinedProof,
+    ) -> Result<ConfinedOutput, SandboxError> {
+        self.spawn_confined(spec.command, lease, gate, confined)
+    }
 }
 
 /// Driven port for the zero-syscall WASM script sandbox (`#20`).

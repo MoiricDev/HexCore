@@ -591,5 +591,32 @@ pub(crate) fn update_blackboard_after_tool(
         }
         let _ = bb.derive_fixpoint();
     }
+    if let Ok(res_json) = Json::parse(result_json)
+        && let Some(rec) = res_json.field("execution_receipt")
+    {
+        let trace_id = rec
+            .field("trace_id")
+            .and_then(Json::as_u64_lenient)
+            .unwrap_or(0);
+        let cmd = rec.field("cmd").and_then(Json::as_str).unwrap_or("");
+        let exit_code = rec
+            .field("exit_code")
+            .and_then(Json::as_u64_lenient)
+            .map(|u| u as i64)
+            .unwrap_or(0);
+        let sha = rec
+            .field("stdout_sha256")
+            .and_then(Json::as_str)
+            .unwrap_or("");
+        let subj = format!("ExecutionReceipt:{trace_id}");
+        let obj = format!("cmd={cmd} exit_code={exit_code} stdout_sha256={sha}");
+        let anchor = DigestAnchor {
+            repo_hash: 1,
+            path_hash: sha256_bytes(subj.as_bytes()),
+            pre_image: sha256_bytes(result_json.as_bytes()),
+        };
+        let _ = bb.ingest_observed(subj, RelationKind::Supports, obj, anchor);
+        let _ = bb.derive_fixpoint();
+    }
     None
 }

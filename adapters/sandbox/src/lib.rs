@@ -22,8 +22,8 @@ pub use confined_fs::LinuxConfinedFs;
 
 use hexcore_kernel::lease::ActiveLeaseProof;
 use hexcore_ports::containment::{
-    ConfinedCommand, ConfinedOutput, ConfinementAttestation, OsSandboxPort, RuntimeGatedProof,
-    SandboxConfinedProof, SandboxError, SandboxPlatform,
+    ConfinedCommand, ConfinedOutput, ConfinedShellSpec, ConfinementAttestation, OsSandboxPort,
+    RuntimeGatedProof, SandboxConfinedProof, SandboxError, SandboxPlatform,
 };
 
 /// Default per-stream cap (`256 KiB`) for confined child stdout and stderr pipes.
@@ -49,7 +49,9 @@ mod imp {
 
     use super::*;
 
+    const RLIMIT_CPU: c_int = 0;
     const RLIMIT_CORE: c_int = 4;
+    const RLIMIT_AS: c_int = 9;
     const PR_GET_DUMPABLE: c_int = 3;
     const PR_SET_DUMPABLE: c_int = 4;
     const PR_SET_SECCOMP: c_int = 22;
@@ -551,15 +553,39 @@ mod imp {
         Ok(rx)
     }
 
-    fn attach_bwrap_seccomp_fd(cmd: &mut Command, seccomp_rx: &std::io::PipeReader) {
+    fn attach_bwrap_seccomp_fd(
+        cmd: &mut Command,
+        seccomp_rx: &std::io::PipeReader,
+        max_cpu_secs: u64,
+        max_memory_bytes: u64,
+    ) {
         let raw_fd = seccomp_rx.as_raw_fd();
         cmd.args(["--seccomp", &raw_fd.to_string()]);
-        // SAFETY: `pre_exec` runs between `fork` and `exec` in the child; `fcntl(F_SETFD, 0)`
-        // is async-signal-safe and clears `FD_CLOEXEC` only for `bwrap` in the child process.
+        // SAFETY: `pre_exec` runs between `fork` and `exec` in the child; `fcntl` and `setrlimit`
+        // are async-signal-safe and configure only this child process before `bwrap` execs.
         unsafe {
             cmd.pre_exec(move || {
                 if fcntl(raw_fd, F_SETFD, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+                if max_cpu_secs > 0 {
+                    let rlim = Rlimit {
+                        rlim_cur: max_cpu_secs,
+                        rlim_max: max_cpu_secs,
+                    };
+                    if setrlimit(RLIMIT_CPU, &raw const rlim) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if max_memory_bytes > 0 {
+                    let bytes = max_memory_bytes.max(512 * 1024 * 1024);
+                    let rlim = Rlimit {
+                        rlim_cur: bytes,
+                        rlim_max: bytes,
+                    };
+                    if setrlimit(RLIMIT_AS, &raw const rlim) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
                 }
                 Ok(())
             });
@@ -649,7 +675,7 @@ mod imp {
         for sys_link in ["/bin", "/lib", "/lib64"] {
             append_root_mount(&mut cmd, sys_link);
         }
-        attach_bwrap_seccomp_fd(&mut cmd, &seccomp_rx);
+        attach_bwrap_seccomp_fd(&mut cmd, &seccomp_rx, 0, 0);
         cmd.args(["--proc", "/proc", "--dev", "/dev", "--", "/usr/bin/true"]);
         let out = cmd.stdin(Stdio::null()).output().map_err(|e| {
             SandboxError::ConfinementUnavailable(format!(
@@ -688,11 +714,63 @@ mod imp {
         Ok((buf, exceeded))
     }
 
+    fn is_safe_shell_rel(rel: &str) -> bool {
+        let clean = rel.trim();
+        if clean.is_empty() || clean == "." {
+            return true;
+        }
+        if clean.starts_with('/') || clean.starts_with('\\') || clean.contains('\0') {
+            return false;
+        }
+        !Path::new(clean).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    }
+
+    fn is_safe_env_override(key: &str, val: &str) -> bool {
+        if key.is_empty()
+            || key.contains('\0')
+            || key.contains('=')
+            || val.contains('\0')
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return false;
+        }
+        let upper = key.to_ascii_uppercase();
+        !(upper.starts_with("LD_")
+            || upper.starts_with("DYLD_")
+            || upper.contains("KEY")
+            || upper.contains("TOKEN")
+            || upper.contains("SECRET")
+            || upper.contains("PASSWORD"))
+    }
+
     pub fn spawn_bwrap_confined(
         bwrap_path: &Path,
         max_output_bytes: usize,
         cmd_spec: &ConfinedCommand,
     ) -> Result<ConfinedOutput, SandboxError> {
+        spawn_bwrap_shell_confined(
+            bwrap_path,
+            max_output_bytes,
+            &ConfinedShellSpec {
+                command: cmd_spec.clone(),
+                ..ConfinedShellSpec::default()
+            },
+        )
+    }
+
+    pub fn spawn_bwrap_shell_confined(
+        bwrap_path: &Path,
+        max_output_bytes: usize,
+        shell_spec: &ConfinedShellSpec,
+    ) -> Result<ConfinedOutput, SandboxError> {
+        let cmd_spec = &shell_spec.command;
         let canon_ws = fs::canonicalize(&cmd_spec.workspace_root).map_err(|e| {
             SandboxError::SpawnFailed(format!(
                 "invalid workspace_root `{}`: {e}",
@@ -705,6 +783,12 @@ mod imp {
                 canon_ws.display()
             )));
         }
+        if !is_safe_shell_rel(&shell_spec.cwd_rel) {
+            return Err(SandboxError::PolicyViolation(format!(
+                "unsafe shell cwd `{}`",
+                shell_spec.cwd_rel
+            )));
+        }
 
         let seccomp_rx = create_seccomp_pipe()?;
         let mut cmd = Command::new(bwrap_path);
@@ -715,7 +799,7 @@ mod imp {
             "--clearenv",
             "--setenv",
             "PATH",
-            "/usr/bin:/bin",
+            "/usr/bin:/bin:/opt/cargo/bin",
             "--setenv",
             "HOME",
             "/tmp",
@@ -731,13 +815,38 @@ mod imp {
         }
         let canon_str = canon_ws.to_string_lossy();
         cmd.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
+        let bind_flag = if shell_spec.writable_workspace {
+            "--bind"
+        } else {
+            "--ro-bind"
+        };
+        let clean_cwd = shell_spec
+            .cwd_rel
+            .trim()
+            .trim_start_matches("./")
+            .trim_end_matches('/');
+        let chdir_target = if clean_cwd.is_empty() || clean_cwd == "." {
+            String::from("/workspace")
+        } else {
+            format!("/workspace/{clean_cwd}")
+        };
         cmd.args([
-            "--ro-bind",
+            bind_flag,
             &canon_str,
             "/workspace",
             "--chdir",
-            "/workspace",
+            &chdir_target,
         ]);
+        for (src, dst) in &shell_spec.extra_ro_binds {
+            if Path::new(src).exists() && dst.starts_with('/') && !dst.contains('\0') {
+                cmd.args(["--ro-bind", src, dst]);
+            }
+        }
+        for (k, v) in &shell_spec.env_overrides {
+            if is_safe_env_override(k, v) {
+                cmd.args(["--setenv", k, v]);
+            }
+        }
         for raw_mask in &cmd_spec.masked_rel_paths {
             let clean = raw_mask
                 .trim()
@@ -778,7 +887,12 @@ mod imp {
         if Path::new("/etc/alternatives").is_dir() {
             cmd.args(["--ro-bind", "/etc/alternatives", "/etc/alternatives"]);
         }
-        attach_bwrap_seccomp_fd(&mut cmd, &seccomp_rx);
+        attach_bwrap_seccomp_fd(
+            &mut cmd,
+            &seccomp_rx,
+            shell_spec.max_cpu_secs,
+            shell_spec.max_memory_bytes,
+        );
         cmd.arg("--").arg(&cmd_spec.program).args(&cmd_spec.args);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -944,6 +1058,16 @@ mod imp {
         )))
     }
 
+    pub fn spawn_bwrap_shell_confined(
+        _bwrap_path: &Path,
+        _max_output_bytes: usize,
+        _shell_spec: &ConfinedShellSpec,
+    ) -> Result<ConfinedOutput, SandboxError> {
+        Err(SandboxError::ConfinementUnavailable(String::from(
+            "Linux OS sandbox backend unavailable on macOS",
+        )))
+    }
+
     pub fn resolve_default_bwrap() -> PathBuf {
         PathBuf::from("bwrap")
     }
@@ -999,6 +1123,16 @@ mod imp {
         _bwrap_path: &Path,
         _max_output_bytes: usize,
         _cmd_spec: &ConfinedCommand,
+    ) -> Result<ConfinedOutput, SandboxError> {
+        Err(SandboxError::ConfinementUnavailable(String::from(
+            "Linux OS sandbox backend unavailable on non-Linux target",
+        )))
+    }
+
+    pub fn spawn_bwrap_shell_confined(
+        _bwrap_path: &Path,
+        _max_output_bytes: usize,
+        _shell_spec: &ConfinedShellSpec,
     ) -> Result<ConfinedOutput, SandboxError> {
         Err(SandboxError::ConfinementUnavailable(String::from(
             "Linux OS sandbox backend unavailable on non-Linux target",
@@ -1081,6 +1215,16 @@ impl OsSandboxPort for LinuxOsSandbox {
         _confined: &SandboxConfinedProof,
     ) -> Result<ConfinedOutput, SandboxError> {
         imp::spawn_bwrap_confined(&self.bwrap_path, self.max_output_bytes, &cmd)
+    }
+
+    fn spawn_confined_shell(
+        &mut self,
+        spec: ConfinedShellSpec,
+        _lease: &ActiveLeaseProof,
+        _gate: RuntimeGatedProof,
+        _confined: &SandboxConfinedProof,
+    ) -> Result<ConfinedOutput, SandboxError> {
+        imp::spawn_bwrap_shell_confined(&self.bwrap_path, self.max_output_bytes, &spec)
     }
 }
 

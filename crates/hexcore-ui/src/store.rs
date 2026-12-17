@@ -22,6 +22,9 @@ use hexcore_ports::surface::{
     WorkflowStepSnapshot, WorkflowStepState, wire,
 };
 
+use crate::autocomplete::{
+    active_at_query, apply_at_completion, build_improve_prompt, filter_at_candidates,
+};
 use crate::daily_driver::{
     DailyDriverState, MoeEscalationBanner, OperatingMode, RealmsRecord, Zone2CompactionReport,
 };
@@ -298,6 +301,18 @@ pub enum TimelineCard {
         pct: u8,
         steps: Vec<WorkflowStepSnapshot>,
         status_line: String,
+    },
+    ToolCall {
+        turn_id: u64,
+        call_id: String,
+        tool_name: String,
+        args_preview: String,
+        running: bool,
+        exit_code: Option<i32>,
+        duration_ms: Option<u64>,
+        stdout_sha256: Option<String>,
+        diff_preview: Option<String>,
+        output_preview: String,
     },
     Evidence {
         turn_id: u64,
@@ -577,15 +592,98 @@ impl UiWorkspaceStore {
 
     fn estimate_card_height(card: &TimelineCard) -> u32 {
         match card {
-            TimelineCard::Message { body, .. } => {
+            TimelineCard::Message {
+                body, reasoning, ..
+            } => {
+                let reas_lines = reasoning
+                    .as_ref()
+                    .map_or(0, |r| r.lines().count() as u32 + 1);
                 let lines = (body.len() / 56).max(1) as u32 + body.lines().count() as u32;
-                3 + lines
+                3 + lines + reas_lines
             }
             TimelineCard::WorkflowExecution { .. } => 6,
+            TimelineCard::ToolCall {
+                diff_preview,
+                output_preview,
+                ..
+            } => {
+                let extra = diff_preview
+                    .as_ref()
+                    .map_or(0, |d| d.lines().count().min(6) as u32)
+                    + output_preview.lines().count().min(4) as u32;
+                3 + extra
+            }
             TimelineCard::Evidence { .. } => 3,
             TimelineCard::ApprovalRequired { .. } => 5,
             TimelineCard::SystemNotice { .. } => 2,
         }
+    }
+
+    /// Registers workspace relative paths for `@file` autocomplete (`O(F log F)`).
+    pub fn set_workspace_files(&mut self, mut files: Vec<String>) {
+        files.sort();
+        files.dedup();
+        files.truncate(512);
+        self.daily.workspace_files = files;
+        self.daily.autocomplete_index = 0;
+        self.bump_dirty();
+    }
+
+    /// Returns active `@<query>` autocomplete candidates for the current composer (`O(F * L)`).
+    #[must_use]
+    pub fn active_autocomplete_candidates(&self) -> Vec<&str> {
+        let Some((_, query)) = active_at_query(&self.composer_input) else {
+            return Vec::new();
+        };
+        filter_at_candidates(&self.daily.workspace_files, query, 6)
+    }
+
+    /// Moves the `@file` autocomplete selection cursor (`O(F * L)`).
+    pub fn move_autocomplete_selection(&mut self, delta: i32) {
+        let count = self.active_autocomplete_candidates().len();
+        if count == 0 {
+            self.daily.autocomplete_index = 0;
+            return;
+        }
+        let cur = self.daily.autocomplete_index.min(count - 1) as isize;
+        let next = (cur + delta as isize).rem_euclid(count as isize) as usize;
+        self.daily.autocomplete_index = next;
+        self.bump_dirty();
+    }
+
+    /// Completes the active `@file` selection into `composer_input` (`O(F * L)`).
+    pub fn complete_active_at_file(&mut self) -> bool {
+        let candidates = self.active_autocomplete_candidates();
+        if candidates.is_empty() {
+            return false;
+        }
+        let idx = self.daily.autocomplete_index.min(candidates.len() - 1);
+        let chosen = candidates[idx].to_owned();
+        if apply_at_completion(&mut self.composer_input, &chosen) {
+            self.daily.autocomplete_index = 0;
+            self.bump_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Steps backward (`Up`) in composer prompt history (`O(1)`).
+    pub fn history_up(&mut self) -> bool {
+        let moved = self.daily.history.step_up(&mut self.composer_input);
+        if moved {
+            self.bump_dirty();
+        }
+        moved
+    }
+
+    /// Steps forward (`Down`) in composer prompt history (`O(1)`).
+    pub fn history_down(&mut self) -> bool {
+        let moved = self.daily.history.step_down(&mut self.composer_input);
+        if moved {
+            self.bump_dirty();
+        }
+        moved
     }
 
     pub fn push_card(&mut self, card: TimelineCard) {
@@ -806,6 +904,74 @@ impl UiWorkspaceStore {
                 self.status_notice = Some(preview);
                 self.bump_dirty();
             }
+            SurfaceEvent::ToolCallCard {
+                turn_id,
+                call_id,
+                tool_name,
+                args_preview,
+                running,
+                exit_code,
+                duration_ms,
+                stdout_sha256,
+                diff_preview,
+                output_preview,
+            } => {
+                let mut updated = false;
+                for (idx, card) in self.cards.iter_mut().enumerate().rev() {
+                    if let TimelineCard::ToolCall {
+                        turn_id: c_tid,
+                        call_id: c_id,
+                        running: c_run,
+                        exit_code: c_exit,
+                        duration_ms: c_dur,
+                        stdout_sha256: c_sha,
+                        diff_preview: c_diff,
+                        output_preview: c_out,
+                        ..
+                    } = card
+                        && *c_tid == turn_id.0
+                        && *c_id == call_id
+                    {
+                        *c_run = running;
+                        *c_exit = exit_code;
+                        *c_dur = duration_ms;
+                        *c_sha = stdout_sha256.clone();
+                        *c_diff = diff_preview.clone();
+                        *c_out = output_preview.clone();
+                        let h = Self::estimate_card_height(card);
+                        self.fenwick.set_height(idx, h);
+                        updated = true;
+                        break;
+                    }
+                }
+                if !updated {
+                    self.push_card(TimelineCard::ToolCall {
+                        turn_id: turn_id.0,
+                        call_id,
+                        tool_name: tool_name.clone(),
+                        args_preview,
+                        running,
+                        exit_code,
+                        duration_ms,
+                        stdout_sha256,
+                        diff_preview,
+                        output_preview,
+                    });
+                } else {
+                    self.bump_dirty();
+                }
+                self.push_recent_event(
+                    if exit_code.is_some_and(|c| c != 0) {
+                        StatusTone::Warn
+                    } else if running {
+                        StatusTone::Running
+                    } else {
+                        StatusTone::Ok
+                    },
+                    format!("Tool `{tool_name}`"),
+                    "now",
+                );
+            }
             SurfaceEvent::WorkflowProgress {
                 turn_id,
                 workflow,
@@ -936,7 +1102,7 @@ impl UiWorkspaceStore {
                     pending: false,
                 });
                 self.status_notice = Some(String::from(
-                    "Approval required — press y to approve or n to reject",
+                    "Approval required · [y] allow / [a] session / [n] deny",
                 ));
             }
             SurfaceEvent::TurnFinished { turn_id, status } => {
@@ -1096,14 +1262,30 @@ impl UiWorkspaceStore {
         sub: &mut dyn SubmissionPort,
         lane_override: Option<ComposerLane>,
     ) {
-        let text = self.composer_input.trim().to_owned();
-        if text.is_empty() {
+        let raw_text = self.composer_input.trim().to_owned();
+        if raw_text.is_empty() {
             return;
         }
-        if self.try_handle_slash_command(&text) {
+        if raw_text == "/improve" || raw_text.starts_with("/improve ") {
+            let target = raw_text.strip_prefix("/improve").unwrap_or("").trim();
+            if target.is_empty() {
+                self.status_notice = Some(String::from(
+                    "Usage: /improve <plane|repo> (e.g. HexCore, Acumen, FabricO11y, Realms, Hephaestus)",
+                ));
+                self.composer_input.clear();
+                self.bump_dirty();
+                return;
+            }
+            self.set_operating_mode(OperatingMode::Engineer);
+            self.active_workflow = WorkflowKind::BoundedRsi;
+            self.composer_input = build_improve_prompt(target);
+        } else if self.try_handle_slash_command(&raw_text) {
+            self.daily.history.record(&raw_text);
             self.composer_input.clear();
             return;
         }
+        let text = self.composer_input.trim().to_owned();
+        self.daily.history.record(&raw_text);
 
         let effective_lane = lane_override.unwrap_or(self.composer_lane);
         let is_busy = matches!(self.turn_status, TurnStatus::Active | TurnStatus::Parked);

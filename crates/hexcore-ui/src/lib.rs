@@ -17,11 +17,17 @@
 //!   additive [`hexcore_ports::seam::UiViewSeam`] extension projections over
 //!   [`hexcore_ports::seam::SeamDirectory`].
 
+pub mod autocomplete;
 pub mod daily_driver;
 pub mod fenwick;
 pub mod store;
 pub mod tokens;
 pub mod view;
+
+pub use autocomplete::{
+    ComposerHistory, MAX_COMPOSER_HISTORY, active_at_query, apply_at_completion,
+    build_improve_prompt, filter_at_candidates,
+};
 
 pub use daily_driver::{
     DailyDriverState, MoeEscalationBanner, OperatingMode, RealmsRecord, SessionCheckpoint,

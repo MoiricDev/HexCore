@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use hexcore_kernel::json::Json;
 use hexcore_kernel::ledger::{SessionLedger, ToolCallId, TurnId, TurnStatus, WorkItemId};
 use hexcore_ports::containment::OsSandboxPort;
 use hexcore_ports::model::ModelStreamDelta;
@@ -284,6 +285,49 @@ fn emit_turn_telemetry_and_evidence(
     });
 
     if outcome.verified_citations > 0 || outcome.tool_calls > 0 {
+        for tr in &outcome.trajectory {
+            for (idx, tc) in tr.tool_executions.iter().enumerate() {
+                let parsed = Json::parse(&tc.result_json).ok();
+                let rec = parsed.as_ref().and_then(|j| j.field("execution_receipt"));
+                let exit_code = rec
+                    .and_then(|r| r.field("exit_code"))
+                    .and_then(Json::as_u64_lenient)
+                    .map(|v| v as i32)
+                    .unwrap_or(if tc.ok { 0 } else { 1 });
+                let sha = rec
+                    .and_then(|r| r.field("stdout_sha256"))
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let diff_preview = parsed
+                    .as_ref()
+                    .and_then(|j| j.field("unified_diff"))
+                    .and_then(Json::as_str)
+                    .map(ToOwned::to_owned);
+                let output_preview: String = parsed
+                    .as_ref()
+                    .and_then(|j| j.field("output").or_else(|| j.field("status")))
+                    .and_then(Json::as_str)
+                    .unwrap_or(&tc.result_json)
+                    .chars()
+                    .take(160)
+                    .collect();
+                let elapsed_ms = (tc.duration_ns / 1_000_000).max(1);
+                let args_preview: String = tc.arguments_json.chars().take(72).collect();
+                channel.push_event(SurfaceEvent::ToolCallCard {
+                    turn_id,
+                    call_id: format!("tc-{}-{idx}", turn_id.0),
+                    tool_name: tc.tool_name.clone(),
+                    args_preview,
+                    running: false,
+                    exit_code: Some(exit_code),
+                    duration_ms: Some(elapsed_ms),
+                    stdout_sha256: (!sha.is_empty()).then_some(sha),
+                    diff_preview,
+                    output_preview,
+                });
+            }
+        }
         let title = if outcome.verified_citations > 0 {
             format!("Grounded citations ({})", outcome.verified_citations)
         } else {
@@ -351,7 +395,9 @@ impl InteractiveSurfaceDriver {
         telemetry: &dyn TelemetryPort,
         sandbox: &mut S,
     ) {
-        let mut session = match PersistentSession::open(base_cfg.clone(), router, None) {
+        let mut interactive_cfg = base_cfg.clone();
+        interactive_cfg.interactive_confirm = true;
+        let mut session = match PersistentSession::open(interactive_cfg, router, None) {
             Ok(s) => s,
             Err(err) => {
                 channel.push_event(SurfaceEvent::TextDelta {

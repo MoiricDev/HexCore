@@ -1,6 +1,7 @@
 //! CLI argument parsing and environment allowlist filtering for `hexcore`.
 
 use hexcore_ports::provider::{ProviderPreset, ServiceTier, SpotFallback};
+use hexcore_runtime::OperatingPosture;
 
 use crate::config::validate_profile_name;
 
@@ -87,6 +88,14 @@ pub enum ContextCommand {
     },
 }
 
+/// Confined agent home management subcommands (`hexcore home <init|status|bootstrap-spec>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomeCommand {
+    Init { dir: Option<String> },
+    Status { dir: Option<String> },
+    BootstrapSpec { dir: Option<String> },
+}
+
 /// Options for `hexcore run` (or shorthand `hexcore "<prompt>"`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunOptions {
@@ -114,6 +123,8 @@ pub struct RunOptions {
     pub no_fabric: bool,
     pub context_dir: Option<String>,
     pub no_hierarchy: bool,
+    pub mode: Option<OperatingPosture>,
+    pub improve: Option<String>,
 }
 
 /// Options for interactive multi-turn `hexcore tui` (or bare `hexcore`).
@@ -142,6 +153,8 @@ pub struct TuiOptions {
     pub no_fabric: bool,
     pub context_dir: Option<String>,
     pub no_hierarchy: bool,
+    pub mode: Option<OperatingPosture>,
+    pub improve: Option<String>,
 }
 
 impl Default for TuiOptions {
@@ -170,6 +183,8 @@ impl Default for TuiOptions {
             no_fabric: false,
             context_dir: None,
             no_hierarchy: false,
+            mode: None,
+            improve: None,
         }
     }
 }
@@ -239,6 +254,7 @@ pub enum CliMode {
     Auth(AuthCommand),
     Config(ConfigCommand),
     Context(ContextCommand),
+    Home(HomeCommand),
     Models(ModelsOptions),
     Composable {
         subcommand: String,
@@ -296,6 +312,7 @@ where
         "auth" => parse_auth(iter),
         "config" => parse_config(iter),
         "context" => parse_context(iter),
+        "home" => parse_home(iter),
         "models" => parse_models(iter),
         "run" => parse_run(iter, None),
         "eval" | "wave8-eval" => parse_wave8_eval(iter),
@@ -331,6 +348,8 @@ fn is_shorthand_run_flag(flag: &str) -> bool {
             | "--spot-fallback"
             | "--allow-write"
             | "--budget-usd"
+            | "--mode"
+            | "--improve"
     )
 }
 
@@ -1056,6 +1075,38 @@ where
     }))
 }
 
+fn parse_home<I>(mut iter: I) -> Result<CliAction, String>
+where
+    I: Iterator<Item = String>,
+{
+    let Some(sub) = iter.next() else {
+        return Err(String::from(
+            "missing `home` subcommand; expected `init`, `status`, or `bootstrap-spec`",
+        ));
+    };
+    let mut dir = None;
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--dir" => {
+                let raw = next_flag_value(&mut iter, "--dir", "--dir requires a directory path")?;
+                set_once_opt(&mut dir, raw, "--dir")?;
+            }
+            other => return Err(format!("unknown flag for `home {sub}`: `{other}`")),
+        }
+    }
+    let cmd = match sub.as_str() {
+        "init" => HomeCommand::Init { dir },
+        "status" => HomeCommand::Status { dir },
+        "bootstrap-spec" => HomeCommand::BootstrapSpec { dir },
+        _ => {
+            return Err(format!(
+                "unknown `home` subcommand `{sub}`; expected `init`, `status`, or `bootstrap-spec`"
+            ));
+        }
+    };
+    Ok(CliAction::Execute(CliMode::Home(cmd)))
+}
+
 fn parse_pair<I>(mut iter: I) -> Result<CliAction, String>
 where
     I: Iterator<Item = String>,
@@ -1180,6 +1231,8 @@ where
         no_fabric: run.no_fabric,
         context_dir: run.context_dir,
         no_hierarchy: run.no_hierarchy,
+        mode: run.mode,
+        improve: run.improve,
     }))))
 }
 
@@ -1210,6 +1263,8 @@ where
     let mut no_fabric = false;
     let mut context_dir = None;
     let mut no_hierarchy = false;
+    let mut mode = None;
+    let mut improve = None;
     let mut prompt = initial_prompt;
 
     while let Some(arg) = iter.next() {
@@ -1356,6 +1411,23 @@ where
             "--allow-ephemeral-dev" => {
                 set_bool_flag_once(&mut allow_ephemeral_dev, "--allow-ephemeral-dev")?;
             }
+            "--mode" => {
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--mode",
+                    "--mode requires `chat`, `research`, or `engineer`",
+                )?;
+                let parsed = OperatingPosture::parse(&raw)?;
+                set_once_opt(&mut mode, parsed, "--mode")?;
+            }
+            "--improve" => {
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--improve",
+                    "--improve requires a plane or repo target",
+                )?;
+                set_once_opt(&mut improve, raw, "--improve")?;
+            }
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown flag `{flag}`"));
             }
@@ -1399,6 +1471,8 @@ where
         no_fabric,
         context_dir,
         no_hierarchy,
+        mode,
+        improve,
     }))))
 }
 
@@ -1598,6 +1672,7 @@ pub const fn usage_text() -> &'static str {
         "  hexcore config <show | set [--provider ...] [--model ...] [--service-tier ...] ... | clear>\n",
         "  hexcore config profile <list | show [name] | use <name> | set <name> [...] | remove <name>>\n",
         "  hexcore context <init [--dir <path>] [--initiative <slug>] | status [--dir <path>]>\n",
+        "  hexcore home <init | status | bootstrap-spec> [--dir <path>]\n",
         "  hexcore run [--llm-fake] [--profile <name>] [--provider fireworks|local|acumen] [--base-url <url>]\n",
         "              [--model <id>] [--service-tier standard|spot|priority]\n",
         "              [--spot-fallback none|standard] [--max-retries <n>]\n",
@@ -1605,7 +1680,8 @@ pub const fn usage_text() -> &'static str {
         "              [--context-dir <dir> | --no-hierarchy]\n",
         "              [--budget-usd <usd>] [--fabric-socket <sock> | --no-fabric]\n",
         "              [--acumen-socket <sock>] [--allow-ephemeral-dev]\n",
-        "              [--system <text>] [--max-tokens <n>] [--ask-key] [--save-key]\n",
+        "              [--system <text>] [--mode chat|research|engineer] [--improve <plane|repo>]\n",
+        "              [--max-tokens <n>] [--ask-key] [--save-key]\n",
         "              [--show-reasoning | --no-reasoning] <prompt>\n",
         "  hexcore wave8-eval --exp <s1|s2|s3> [--acumen-socket <sock>] [--dev-url <url>]\n",
         "                     [--spindle-socket <sock>] [--e20v1 <path>] --out <dir>\n",
@@ -1689,6 +1765,8 @@ mod tests {
                 no_fabric: false,
                 context_dir: None,
                 no_hierarchy: false,
+                mode: None,
+                improve: None,
             }))))
         );
         assert_eq!(
@@ -1736,6 +1814,8 @@ mod tests {
                 no_fabric: true,
                 context_dir: Some(String::from(".")),
                 no_hierarchy: false,
+                mode: None,
+                improve: None,
             }))))
         );
         assert_eq!(

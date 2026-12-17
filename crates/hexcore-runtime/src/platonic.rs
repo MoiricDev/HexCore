@@ -1,0 +1,120 @@
+#![forbid(unsafe_code)]
+
+//! Mode-aware grounded system prompts and Platonic Reasoning (`arXiv:2611.41696`)
+//! orthogonal-residual warrant abstention for `Clotho` <-> `Lachesis` <-> `Atropos`.
+//!
+//! Strictly model-agnostic (`xtask arch` rule compliant).
+//! Time complexity: `O(1)` for prompt construction and warrant gating.
+//! Space complexity: `O(B_prompt)` bounded string output.
+
+/// Daily-driver operating posture shared between CLI and TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OperatingPosture {
+    #[default]
+    Chat,
+    Research,
+    Engineer,
+}
+
+impl OperatingPosture {
+    /// Parses `chat`, `research`, or `engineer` (`O(1)`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "chat" => Ok(Self::Chat),
+            "research" => Ok(Self::Research),
+            "engineer" | "engineering" => Ok(Self::Engineer),
+            other => Err(format!(
+                "invalid --mode `{other}`; expected `chat`, `research`, or `engineer`"
+            )),
+        }
+    }
+
+    /// Canonical lowercase label (`O(1)`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Research => "research",
+            Self::Engineer => "engineer",
+        }
+    }
+}
+
+/// Epistemic status returned by [`assess_platonic_handoff`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlatonicWarrantStatus {
+    Warranted,
+    Indeterminate,
+}
+
+/// Result of gating a cross-architecture Platonic latent handoff against orthogonal residual.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlatonicHandoffAssessment {
+    pub status: PlatonicWarrantStatus,
+    pub residual_ratio: f64,
+    pub tau_warrant: f64,
+    pub fallback_full_text: bool,
+    pub reason: String,
+}
+
+/// Evaluates Balestriero & LeCun (`arXiv:2611.41696`) orthogonal-residual warrant abstention:
+/// `||(I - P_span) z||_2 / ||z||_2 > tau_warrant` triggers `Indeterminate` and full-text fallback (`O(1)`).
+#[must_use]
+pub fn assess_platonic_handoff(residual_ratio: f64, tau_warrant: f64) -> PlatonicHandoffAssessment {
+    let valid = residual_ratio.is_finite()
+        && tau_warrant.is_finite()
+        && residual_ratio >= 0.0
+        && tau_warrant > 0.0;
+    if !valid || residual_ratio > tau_warrant {
+        return PlatonicHandoffAssessment {
+            status: PlatonicWarrantStatus::Indeterminate,
+            residual_ratio,
+            tau_warrant,
+            fallback_full_text: true,
+            reason: format!(
+                "OOD orthogonal residual ({residual_ratio:.4} > tau_warrant {tau_warrant:.4}): abstaining and falling back to full-text handoff"
+            ),
+        };
+    }
+    PlatonicHandoffAssessment {
+        status: PlatonicWarrantStatus::Warranted,
+        residual_ratio,
+        tau_warrant,
+        fallback_full_text: false,
+        reason: format!(
+            "In-span Platonic alignment warranted ({residual_ratio:.4} <= tau_warrant {tau_warrant:.4})"
+        ),
+    }
+}
+
+/// Builds the mode-aware grounded system prompt (`O(1)`).
+#[must_use]
+pub fn mode_system_prompt(posture: OperatingPosture, extra_scope_note: Option<&str>) -> String {
+    let mut prompt = match posture {
+        OperatingPosture::Chat => String::from(
+            "You are HexCore, a Sovereign Human-Extension Engineering & Reasoning Agent running inside a confined Linux workspace (`hexagent` home or explicit `--repo`). \
+             Ground every factual claim in direct tool observations (`list_dir`, `find_files`, `read_file`, `read_batch`, `grep_search`, `ast_outline`) and cite exact observed paths and symbols. \
+             Never fabricate file contents, command outputs, or credentials; personal operator paths (`/home/kmosoti/.ssh`, keyrings, raw tokens) are strictly out of bounds. \
+             When information is unverified, report `Indeterminate` clearly instead of guessing.",
+        ),
+        OperatingPosture::Research => String::from(
+            "You are HexCore in Research Mode, applying Platonic Reasoning (`arXiv:2611.41696`, Balestriero & LeCun) over a confined Sovereign workspace. \
+             Separate invariant formal constraints, empirical metrics, falsifiers, and cryptographic `ExecutionReceipt`s (the Platonic task core) from surface model dialect so `Clotho` (edge), `Lachesis` (router), and `Atropos` (frontier verifier) share lossless handoffs. \
+             Use `realms_query`, `fabric_signals`, `acumen_status`, `moirai_route`, `read_batch`, and `grep_search` to ground every claim. \
+             Enforce the Orthogonal-Residual Warrant Abstention Gate: whenever an input or signal lies outside the calibrated span (`residual_ratio > tau_warrant`), classify it as `Indeterminate` and fall back to full-text evidence handoff rather than confabulating.",
+        ),
+        OperatingPosture::Engineer => String::from(
+            "You are HexCore in Engineer Mode, a principal Rust & Linux systems agent operating inside a confined workspace (`hexagent` home or explicit `--repo`). \
+             Inspect first with `list_dir`, `find_files`, `read_batch`, `grep_search`, and `ast_outline`; edit surgically with `edit_file` or `write_file` (or forge reusable tools in `tools/`); and inspect VCS status via `diff_status` and `hephaestus_status`. \
+             Verify every implementation change using `cargo_verify` or `shell_exec`, citing the resulting cryptographic `ExecutionReceipt` (`cmd`, `exit_code`, `stdout_sha256`, `duration_ms`, `trace_id`) wired into `WarrantedFact`s. \
+             Respect `#![forbid(unsafe_code)]`, `<= 350` LOC modular files, and explicit time/space complexity bounds.",
+        ),
+    };
+    if let Some(note) = extra_scope_note
+        && !note.trim().is_empty()
+    {
+        prompt.push(' ');
+        prompt.push_str(note.trim());
+    }
+    prompt
+}

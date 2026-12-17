@@ -7,9 +7,11 @@
 //! Time complexity: `O(log N + V_rows * W)`. Space complexity: `O(V_rows)`.
 
 use hexcore_ui::tokens::{HxTheme, HxToken};
-use hexcore_ui::{NavSection, TimelineCard, UiWorkspaceStore};
+use hexcore_ui::{NavSection, UiWorkspaceStore};
 
+use crate::cards::append_card_rows;
 use crate::layout::{draw_titled_box, ellipsize, tok_color, wrap_text_lines};
+use crate::markdown::StyledRow;
 use crate::render::{Color, FrameBuffer, Rect, Style};
 
 fn draw_divider(fb: &mut FrameBuffer, inner: Rect, row: u16, border: Color, bg: Color) {
@@ -71,12 +73,7 @@ pub(crate) fn render_fenwick_transcript(
     theme: HxTheme,
 ) {
     let bg = tok_color(theme, HxToken::Canvas);
-    let fg = tok_color(theme, HxToken::Text);
-    let muted = tok_color(theme, HxToken::Muted);
-    let primary = tok_color(theme, HxToken::PrimaryText);
     let border = tok_color(theme, HxToken::BorderStrong);
-    let ok = tok_color(theme, HxToken::Ok);
-    let info = tok_color(theme, HxToken::Info);
 
     let title = format!(
         " Transcript · {} cards · Fenwick O(log N) ",
@@ -101,37 +98,12 @@ pub(crate) fn render_fenwick_transcript(
     let vis = store.fenwick.visible_range(scroll_top, span, 2);
 
     let body_w = usize::from(inner.width.saturating_sub(9));
-    let mut rendered_rows: Vec<(Option<(&'static str, Color)>, String)> = Vec::new();
+    let mut rendered_rows: Vec<StyledRow> = Vec::new();
     for idx in vis.start_idx..vis.end_idx {
         let Some(card) = store.cards.get(idx) else {
             continue;
         };
-        let (badge, badge_fg, body): (&str, Color, &str) = match card {
-            TimelineCard::Message { is_user, body, .. } => {
-                if *is_user {
-                    ("YOU", primary, body.as_str())
-                } else {
-                    ("HEX", ok, body.as_str())
-                }
-            }
-            TimelineCard::WorkflowExecution { title, .. } => ("FLW", info, title.as_str()),
-            TimelineCard::Evidence { summary, .. } => ("EVD", info, summary.as_str()),
-            TimelineCard::SystemNotice { text, .. } => ("SYS", muted, text.as_str()),
-            TimelineCard::ApprovalRequired { question, .. } => {
-                ("GTE", tok_color(theme, HxToken::Warn), question.as_str())
-            }
-        };
-        let wrapped = wrap_text_lines(body, body_w, 2);
-        for (li, line) in wrapped.into_iter().enumerate() {
-            rendered_rows.push((
-                if li == 0 {
-                    Some((badge, badge_fg))
-                } else {
-                    None
-                },
-                line,
-            ));
-        }
+        append_card_rows(store, card, body_w, theme, &mut rendered_rows);
     }
 
     let max_rows = usize::from(inner.height);
@@ -140,33 +112,27 @@ pub(crate) fn render_fenwick_transcript(
     } else {
         0
     };
-    for (i, (badge_opt, line)) in rendered_rows
+    for (i, srow) in rendered_rows
         .iter()
         .skip(start_row)
         .take(max_rows)
         .enumerate()
     {
         let row = inner.y + i as u16;
-        if let Some((badge, badge_fg)) = badge_opt {
-            fb.draw_spans(
-                inner.x + 1,
-                row,
-                inner.width.saturating_sub(2),
-                &[
-                    ("[", Style::new().fg(border).bg(bg)),
-                    (badge, Style::new().fg(*badge_fg).bg(bg).bold()),
-                    ("] ", Style::new().fg(border).bg(bg)),
-                    (line.as_str(), Style::new().fg(fg).bg(bg)),
-                ],
-            );
+        if let Some((badge, badge_fg)) = srow.badge {
+            let mut spans: Vec<(&str, Style)> = vec![
+                ("[", Style::new().fg(border).bg(bg)),
+                (badge, Style::new().fg(badge_fg).bg(bg).bold()),
+                ("] ", Style::new().fg(border).bg(bg)),
+            ];
+            for (txt, st) in &srow.spans {
+                spans.push((txt.as_str(), *st));
+            }
+            fb.draw_spans(inner.x + 1, row, inner.width.saturating_sub(2), &spans);
         } else {
-            fb.draw_text(
-                inner.x + 7,
-                row,
-                inner.width.saturating_sub(8),
-                line,
-                Style::new().fg(fg).bg(bg),
-            );
+            let spans: Vec<(&str, Style)> =
+                srow.spans.iter().map(|(t, s)| (t.as_str(), *s)).collect();
+            fb.draw_spans(inner.x + 7, row, inner.width.saturating_sub(8), &spans);
         }
     }
 }

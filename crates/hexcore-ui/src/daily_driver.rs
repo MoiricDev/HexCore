@@ -4,6 +4,8 @@
 //! `/mode`, `/session`, `80% -> 45%` `Zone 2` compaction, `/realms`, and MoE `E_ext`.
 //! Time: `O(S)` sessions, `O(R)` Realms, `O(1)` mode/compaction. Space: `O(S + R + F)`.
 
+use crate::autocomplete::ComposerHistory;
+
 /// Daily-driver operating posture surfaced in the TUI/Web status bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum OperatingMode {
@@ -100,6 +102,9 @@ pub struct DailyDriverState {
     pub compaction_count: u32,
     pub pinned_active_files: Vec<String>,
     pub pinned_warranted_facts: Vec<String>,
+    pub workspace_files: Vec<String>,
+    pub autocomplete_index: usize,
+    pub history: ComposerHistory,
 }
 
 impl Default for DailyDriverState {
@@ -139,6 +144,9 @@ impl Default for DailyDriverState {
             compaction_count: 0,
             pinned_active_files: Vec::new(),
             pinned_warranted_facts: Vec::new(),
+            workspace_files: Vec::new(),
+            autocomplete_index: 0,
+            history: ComposerHistory::default(),
         }
     }
 }

@@ -4,6 +4,8 @@ mod bootstrap;
 mod cli;
 mod cmd_composable;
 mod cmd_cows;
+mod cmd_home;
+mod cmd_w16_walkthrough;
 mod cmd_walkthrough;
 mod cmd_workflows;
 mod config;
@@ -35,10 +37,12 @@ use hexcore_runtime::eval_harness::{
 };
 use hexcore_runtime::{
     AcumenClient, AcumenConfig, AcumenEdgeStatusReport, AcumenTransportMode, ContextHierarchy,
-    DialectRegistry, InteractiveSurfaceDriver, ModelRouter, SessionConfig, SessionDriver,
-    SurfaceChannel, canonicalize_repos, scaffold_context_dir,
+    DialectRegistry, InteractiveSurfaceDriver, ModelRouter, OperatingPosture, SessionConfig,
+    SessionDriver, SurfaceChannel, canonicalize_repos, mode_system_prompt,
+    resolve_or_bootstrap_agent_home, scaffold_context_dir,
 };
-use hexcore_surface_tui::{TuiConfig, run_tui};
+use hexcore_surface_tui::{TuiConfig, run_tui_with_files};
+use hexcore_ui::build_improve_prompt;
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
 #[cfg(feature = "cloud-openai")]
 use llm_openai_compat::{OpenAiCompatAdapter, OpenAiCompatConfig, RetryPolicy, suggest_models};
@@ -50,8 +54,23 @@ use crate::cli::{
     ProfileCommand, RunOptions, TuiOptions, Wave8EvalCliOptions,
 };
 
-const DEFAULT_SYSTEM_PROMPT: &str =
-    "You are HexCore, a concise, accurate Sans-I/O engineering assistant.";
+fn resolve_grounded_system_prompt(
+    explicit: Option<&str>,
+    mode: Option<OperatingPosture>,
+    repos: &BTreeMap<String, std::path::PathBuf>,
+    improve: Option<&str>,
+) -> String {
+    if let Some(s) = explicit {
+        return s.to_owned();
+    }
+    let posture = mode.unwrap_or(if repos.is_empty() {
+        OperatingPosture::Chat
+    } else {
+        OperatingPosture::Engineer
+    });
+    let extra = improve.map(build_improve_prompt);
+    mode_system_prompt(posture, extra.as_deref())
+}
 
 /// Builds the composition-root [`DialectRegistry`] registering outer model-dialect
 /// adapters (`hexcore-dialect-qwen4`, `hexcore-dialect-lfm`) strictly at `hexcore-cli` (`O(1)`).
@@ -96,10 +115,18 @@ fn build_session_config(
     session_cfg
 }
 
-const WORKSPACE_SYSTEM_PROMPT: &str = "\
-You are HexCore, a principal systems engineer operating inside confined workspace tools. \
-Inspect files with `read_slice`, `read_batch`, `read_outline`, `search_literals`, `search_regex`, and `search_files`. \
-Cite exact observed `<alias>:<relative_path>` files in your final response.";
+fn collect_autocomplete_files_for_surface(
+    repos: &BTreeMap<String, std::path::PathBuf>,
+) -> Vec<String> {
+    if !repos.is_empty() {
+        return cmd_home::collect_confined_files(repos, 512);
+    }
+    if let Ok(home) = resolve_or_bootstrap_agent_home(None) {
+        let map = BTreeMap::from([(String::from("hexagent"), home.root)]);
+        return cmd_home::collect_confined_files(&map, 512);
+    }
+    Vec::new()
+}
 
 fn main() -> ExitCode {
     let mut bootstrap = CliSandboxBootstrap::new();
@@ -146,6 +173,13 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("hexcore context error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::Execute(CliMode::Home(cmd)) => match cmd_home::dispatch_home(cmd) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("hexcore home error: {err}");
                 ExitCode::FAILURE
             }
         },
@@ -946,11 +980,16 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         .show_reasoning
         .or(effective.show_reasoning)
         .unwrap_or(false);
-    let system = opts.system.as_deref().unwrap_or(if repos.is_empty() {
-        DEFAULT_SYSTEM_PROMPT
-    } else {
-        WORKSPACE_SYSTEM_PROMPT
-    });
+    let system = resolve_grounded_system_prompt(
+        opts.system.as_deref(),
+        opts.mode,
+        &repos,
+        opts.improve.as_deref(),
+    );
+    let effective_prompt = match &opts.improve {
+        Some(target) => format!("{}\n\n{}", build_improve_prompt(target), opts.prompt),
+        None => opts.prompt.clone(),
+    };
     let limit_nusd = if opts.budget_usd.is_finite() && opts.budget_usd > 0.0 {
         (opts.budget_usd * 1_000_000_000.0) as u64
     } else {
@@ -961,8 +1000,8 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         let mut fake = build_fake_run_adapter(&opts, &repos);
         let mut cfg = build_session_config(
             "cli-run",
-            system,
-            &opts.prompt,
+            &system,
+            &effective_prompt,
             "fake",
             "llm-fake",
             opts.max_turns,
@@ -996,8 +1035,8 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         .map_err(|err| format!("acumen UDS client init failed: {err:?}"))?;
         let mut session_cfg = build_session_config(
             "cli-run",
-            system,
-            &opts.prompt,
+            &system,
+            &effective_prompt,
             "acumen-uds",
             &model_id,
             opts.max_turns,
@@ -1050,8 +1089,8 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         .map_err(|err| format!("acumen mesh client init failed: {err:?}"))?;
         let mut session_cfg = build_session_config(
             "cli-run",
-            system,
-            &opts.prompt,
+            &system,
+            &effective_prompt,
             &endpoint,
             &model_id,
             opts.max_turns,
@@ -1103,8 +1142,8 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
             OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
         let mut session_cfg = build_session_config(
             "cli-run",
-            system,
-            &opts.prompt,
+            &system,
+            &effective_prompt,
             &provider_url,
             &requested_model,
             opts.max_turns,
@@ -1333,11 +1372,13 @@ fn dispatch_interactive_surface(
         .show_reasoning
         .or(effective.show_reasoning)
         .unwrap_or(false);
-    let system = opts.system.as_deref().unwrap_or(if repos.is_empty() {
-        DEFAULT_SYSTEM_PROMPT
-    } else {
-        WORKSPACE_SYSTEM_PROMPT
-    });
+    let system = resolve_grounded_system_prompt(
+        opts.system.as_deref(),
+        opts.mode,
+        &repos,
+        opts.improve.as_deref(),
+    );
+    let workspace_files = collect_autocomplete_files_for_surface(&repos);
     let limit_nusd = if opts.budget_usd.is_finite() && opts.budget_usd > 0.0 {
         (opts.budget_usd * 1_000_000_000.0) as u64
     } else {
@@ -1362,7 +1403,7 @@ fn dispatch_interactive_surface(
         }
         let mut session_cfg = build_session_config(
             spindle_app,
-            system,
+            &system,
             "",
             "fake",
             "llm-fake",
@@ -1373,6 +1414,7 @@ fn dispatch_interactive_surface(
             true,
             dialects,
         );
+        session_cfg.interactive_confirm = true;
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
 
@@ -1400,6 +1442,7 @@ fn dispatch_interactive_surface(
             run_tui_with_worker(
                 &channel,
                 tui_cfg,
+                workspace_files,
                 &session_cfg,
                 &spent_nusd,
                 &*telemetry,
@@ -1426,7 +1469,7 @@ fn dispatch_interactive_surface(
         .map_err(|err| format!("acumen UDS client init failed: {err:?}"))?;
         let mut session_cfg = build_session_config(
             "cli-tui",
-            system,
+            &system,
             "",
             "acumen-uds",
             &model_id,
@@ -1437,6 +1480,7 @@ fn dispatch_interactive_surface(
             false,
             dialects,
         );
+        session_cfg.interactive_confirm = true;
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
         let tui_cfg = TuiConfig {
@@ -1449,6 +1493,7 @@ fn dispatch_interactive_surface(
         let res = run_tui_with_worker(
             &channel,
             tui_cfg,
+            workspace_files,
             &session_cfg,
             &spent_nusd,
             &*telemetry,
@@ -1493,7 +1538,7 @@ fn dispatch_interactive_surface(
         .map_err(|err| format!("acumen mesh client init failed: {err:?}"))?;
         let mut session_cfg = build_session_config(
             spindle_app,
-            system,
+            &system,
             "",
             &endpoint,
             &model_id,
@@ -1504,6 +1549,7 @@ fn dispatch_interactive_surface(
             false,
             dialects,
         );
+        session_cfg.interactive_confirm = true;
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
         let res = if let Some((bind_addr, sock_path, req_auth)) = daemon_bind {
@@ -1530,6 +1576,7 @@ fn dispatch_interactive_surface(
             run_tui_with_worker(
                 &channel,
                 tui_cfg,
+                workspace_files,
                 &session_cfg,
                 &spent_nusd,
                 &*telemetry,
@@ -1574,7 +1621,7 @@ fn dispatch_interactive_surface(
             OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
         let mut session_cfg = build_session_config(
             spindle_app,
-            system,
+            &system,
             "",
             &provider_url,
             &requested_model,
@@ -1585,6 +1632,7 @@ fn dispatch_interactive_surface(
             false,
             dialects,
         );
+        session_cfg.interactive_confirm = true;
         session_cfg.service_tier_label = tier_label;
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
@@ -1613,6 +1661,7 @@ fn dispatch_interactive_surface(
             run_tui_with_worker(
                 &channel,
                 tui_cfg,
+                workspace_files,
                 &session_cfg,
                 &spent_nusd,
                 &*telemetry,
@@ -1634,6 +1683,7 @@ fn dispatch_interactive_surface(
 fn run_tui_with_worker<M>(
     channel: &SurfaceChannel,
     tui_cfg: TuiConfig,
+    workspace_files: Vec<String>,
     session_cfg: &SessionConfig,
     spent_nusd: &AtomicU64,
     telemetry: &dyn TelemetryPort,
@@ -1659,7 +1709,7 @@ where
 
         let mut sub_handle = channel.clone();
         let mut evt_handle = channel.clone();
-        ui_result = run_tui(tui_cfg, &mut sub_handle, &mut evt_handle)
+        ui_result = run_tui_with_files(tui_cfg, workspace_files, &mut sub_handle, &mut evt_handle)
             .map_err(|e| format!("terminal UI error: {e}"));
     });
     ui_result
@@ -1719,6 +1769,8 @@ mod tests {
                 no_fabric: true,
                 context_dir: None,
                 no_hierarchy: true,
+                mode: None,
+                improve: None,
             },
             &dialects,
         )
@@ -1754,6 +1806,8 @@ mod tests {
                 no_fabric: true,
                 context_dir: None,
                 no_hierarchy: true,
+                mode: None,
+                improve: None,
             },
             &dialects,
         )
@@ -1794,6 +1848,8 @@ mod tests {
                 no_fabric: true,
                 context_dir: Some(tmp.to_string_lossy().into_owned()),
                 no_hierarchy: false,
+                mode: None,
+                improve: None,
             },
             &dialects,
         )
@@ -1837,7 +1893,7 @@ mod tests {
 
         let qwen4_cfg = build_session_config(
             "cli-run",
-            DEFAULT_SYSTEM_PROMPT,
+            &mode_system_prompt(OperatingPosture::Engineer, None),
             "verify dialect",
             "acumen-uds",
             "Qwen/Qwen4-35B-A3B",
@@ -1857,7 +1913,7 @@ mod tests {
 
         let lfm_cfg = build_session_config(
             "hexcore-daemon",
-            DEFAULT_SYSTEM_PROMPT,
+            &mode_system_prompt(OperatingPosture::Chat, None),
             "",
             "acumen-uds",
             "lfm2.5-8b-a1b",
@@ -1878,7 +1934,7 @@ mod tests {
 
         let fake_cfg = build_session_config(
             "cli-run",
-            DEFAULT_SYSTEM_PROMPT,
+            &mode_system_prompt(OperatingPosture::Chat, None),
             "fake",
             "fake",
             "Qwen/Qwen4-35B-A3B",

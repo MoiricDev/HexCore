@@ -195,6 +195,18 @@ pub enum SurfaceEvent {
         tool_call_id: ToolCallId,
         preview: String,
     },
+    ToolCallCard {
+        turn_id: TurnId,
+        call_id: String,
+        tool_name: String,
+        args_preview: String,
+        running: bool,
+        exit_code: Option<i32>,
+        duration_ms: Option<u64>,
+        stdout_sha256: Option<String>,
+        diff_preview: Option<String>,
+        output_preview: String,
+    },
     WorkflowProgress {
         turn_id: TurnId,
         workflow: WorkflowKind,
@@ -967,6 +979,45 @@ pub mod wire {
                 );
                 push_json_escaped(&mut out, preview);
             }
+            SurfaceEvent::ToolCallCard {
+                turn_id,
+                call_id,
+                tool_name,
+                args_preview,
+                running,
+                exit_code,
+                duration_ms,
+                stdout_sha256,
+                diff_preview,
+                output_preview,
+            } => {
+                let _ = write!(
+                    out,
+                    ",\"type\":\"tool_call_card\",\"turn_id\":{},\"running\":{},\"call_id\":",
+                    turn_id.0, running
+                );
+                push_json_escaped(&mut out, call_id);
+                out.push_str(",\"tool_name\":");
+                push_json_escaped(&mut out, tool_name);
+                out.push_str(",\"args_preview\":");
+                push_json_escaped(&mut out, args_preview);
+                if let Some(code) = exit_code {
+                    let _ = write!(out, ",\"exit_code\":{code}");
+                }
+                if let Some(ms) = duration_ms {
+                    let _ = write!(out, ",\"duration_ms\":{ms}");
+                }
+                if let Some(sha) = stdout_sha256 {
+                    out.push_str(",\"stdout_sha256\":");
+                    push_json_escaped(&mut out, sha);
+                }
+                if let Some(diff) = diff_preview {
+                    out.push_str(",\"diff_preview\":");
+                    push_json_escaped(&mut out, diff);
+                }
+                out.push_str(",\"output_preview\":");
+                push_json_escaped(&mut out, output_preview);
+            }
             SurfaceEvent::WorkflowProgress {
                 turn_id,
                 workflow,
@@ -1123,6 +1174,47 @@ pub mod wire {
                 ),
                 preview: doc
                     .field("preview")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+            },
+            "tool_call_card" => SurfaceEvent::ToolCallCard {
+                turn_id: turn_id()?,
+                call_id: doc
+                    .field("call_id")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                tool_name: doc
+                    .field("tool_name")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                args_preview: doc
+                    .field("args_preview")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                running: doc
+                    .field("running")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
+                exit_code: doc.field("exit_code").and_then(|v| match v {
+                    Json::Int(i) => Some(*i as i32),
+                    Json::Uint(u) => Some(*u as i32),
+                    _ => None,
+                }),
+                duration_ms: doc.field("duration_ms").and_then(Json::as_u64_lenient),
+                stdout_sha256: doc
+                    .field("stdout_sha256")
+                    .and_then(Json::as_str)
+                    .map(str::to_owned),
+                diff_preview: doc
+                    .field("diff_preview")
+                    .and_then(Json::as_str)
+                    .map(str::to_owned),
+                output_preview: doc
+                    .field("output_preview")
                     .and_then(Json::as_str)
                     .unwrap_or("")
                     .to_owned(),
