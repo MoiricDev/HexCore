@@ -25,6 +25,7 @@ pub mod imprint_export;
 pub mod ledger_wal;
 pub mod noisy_do;
 pub mod store;
+pub mod transition_store;
 pub mod wake_sleep;
 pub mod world_model;
 pub use bitemporal_replay::{
