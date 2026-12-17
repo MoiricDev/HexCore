@@ -18,15 +18,20 @@ pub mod fake;
 pub mod fetcher;
 pub mod handlers;
 pub mod sanitize;
+pub mod search;
 pub mod ssrf;
 
-pub use extract::{MAX_CLAIMS_PER_CHUNK, extract_claims_from_chunk, parse_iso8601_date_to_epoch_s};
+pub use extract::{
+    MAX_CLAIMS_PER_CHUNK, MAX_PROSE_SENTENCES, extract_claims_from_chunk,
+    parse_iso8601_date_to_epoch_s,
+};
 pub use fake::{FakeResponse, FakeWebKnowledgeAdapter};
 pub use fetcher::UreqWebKnowledgeAdapter;
 pub use handlers::{PrimarySourceKind, classify_primary_source};
 pub use sanitize::{
     contains_prompt_injection_directive, sanitize_html_to_text, sanitize_payload,
 };
+pub use search::{build_discovery_urls, url_encode_query};
 pub use ssrf::{
     ParsedHttpsUrl, is_public_routable_ip, parse_and_validate_https_url,
     resolve_and_validate_host, resolve_redirect_url,

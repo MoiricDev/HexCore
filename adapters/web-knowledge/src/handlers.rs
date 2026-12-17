@@ -12,6 +12,8 @@ pub enum PrimarySourceKind {
     GitHubReleaseOrReadme,
     ArxivAtom,
     CratesIo,
+    WikipediaApi,
+    DuckDuckGoInstant,
     GenericWeb,
 }
 
@@ -25,6 +27,8 @@ impl PrimarySourceKind {
             Self::GitHubReleaseOrReadme => "github_release_or_readme",
             Self::ArxivAtom => "arxiv_atom",
             Self::CratesIo => "crates_io",
+            Self::WikipediaApi => "wikipedia_api",
+            Self::DuckDuckGoInstant => "duckduckgo_instant",
             Self::GenericWeb => "generic_web",
         }
     }
@@ -57,9 +61,10 @@ pub fn classify_primary_source(url: &str) -> (PrimarySourceKind, SourceTier) {
         .trim_end_matches('.')
         .to_ascii_lowercase();
     let path_lower = path_and_query.to_ascii_lowercase();
+    let path_only = path_lower.split('?').next().unwrap_or("");
 
     if (host == "huggingface.co" || host == "www.huggingface.co")
-        && path_lower.starts_with("/api/models/")
+        && (path_only == "/api/models" || path_only.starts_with("/api/models/"))
     {
         return (
             PrimarySourceKind::HuggingFaceModelApi,
@@ -84,6 +89,17 @@ pub fn classify_primary_source(url: &str) -> (PrimarySourceKind, SourceTier) {
     {
         return (PrimarySourceKind::ArxivAtom, SourceTier::PeerReviewed);
     }
+    if host == "en.wikipedia.org"
+        && (path_only == "/w/api.php" || path_only.starts_with("/wiki/"))
+    {
+        return (PrimarySourceKind::WikipediaApi, SourceTier::SecondaryWeb);
+    }
+    if host == "api.duckduckgo.com" {
+        return (
+            PrimarySourceKind::DuckDuckGoInstant,
+            SourceTier::SecondaryWeb,
+        );
+    }
     let is_official_inference_host = matches!(
         host.as_str(),
         "api.fireworks.ai"
@@ -92,7 +108,6 @@ pub fn classify_primary_source(url: &str) -> (PrimarySourceKind, SourceTier) {
             | "api.deepseek.com"
             | "openrouter.ai"
     );
-    let path_only = path_lower.split('?').next().unwrap_or("");
     if is_official_inference_host
         && (path_only.ends_with("/v1/models") || path_only.ends_with("/api/v1/models"))
     {
@@ -102,4 +117,42 @@ pub fn classify_primary_source(url: &str) -> (PrimarySourceKind, SourceTier) {
         );
     }
     (PrimarySourceKind::GenericWeb, SourceTier::SecondaryWeb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_wikipedia_duckduckgo_and_hf_search_without_tier_escalation() {
+        assert_eq!(
+            classify_primary_source(
+                "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=DeepSeek"
+            ),
+            (PrimarySourceKind::WikipediaApi, SourceTier::SecondaryWeb)
+        );
+        assert_eq!(
+            classify_primary_source("https://en.wikipedia.org/wiki/DeepSeek"),
+            (PrimarySourceKind::WikipediaApi, SourceTier::SecondaryWeb)
+        );
+        assert_eq!(
+            classify_primary_source("https://api.duckduckgo.com/?q=DeepSeek&format=json"),
+            (
+                PrimarySourceKind::DuckDuckGoInstant,
+                SourceTier::SecondaryWeb
+            )
+        );
+        assert_eq!(
+            classify_primary_source("https://huggingface.co/api/models?search=deepseek&limit=3"),
+            (
+                PrimarySourceKind::HuggingFaceModelApi,
+                SourceTier::PrimaryAuthority
+            )
+        );
+        // Spoofed path must not escalate tier
+        assert_eq!(
+            classify_primary_source("https://evil.example/huggingface.co/api/models?search=x"),
+            (PrimarySourceKind::GenericWeb, SourceTier::SecondaryWeb)
+        );
+    }
 }
