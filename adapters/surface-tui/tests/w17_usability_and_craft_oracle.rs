@@ -355,3 +355,55 @@ fn ctrl_t_toggles_light_and_dark_theme_cleanly() {
         assert_eq!(audit.orphan_ansi_escapes, 0);
     }
 }
+
+#[test]
+fn w17_oracle_short_model_name_and_wrapped_tables_never_truncate() {
+    let mut app = TuiApp::new(TuiConfig {
+        work_item_id: 179,
+        provider_label: String::from("fireworks"),
+        model_label: String::from("accounts/fireworks/models/deepseek-v4p1-flash-1214"),
+        posture_label: String::from("auto-workspace"),
+        show_reasoning: false,
+    });
+    app.store_mut().push_card(TimelineCard::Message {
+        is_user: false,
+        author_label: String::from("HexCore"),
+        age_label: String::from("now"),
+        body: String::from(
+            "| Package | Receipt | Result |\n\
+             | --- | --- | --- |\n\
+             | hexcore-kernel | cargo test --locked --offline -p hexcore-kernel | 84 passed, 0 failed (59 unit + 10 hx1) |\n\
+             | hexcore-memory | cargo test --locked --offline -p hexcore-memory | 21 passed, 0 failed (18 unit + 3 meta) |\n",
+        ),
+        reasoning: None,
+        streaming: false,
+        artifact_count: 0,
+    });
+
+    let screen = app.render(160, 42).plain_text();
+    // 1. Header displays clean short model name, never raw Fireworks resource path.
+    assert!(
+        screen.contains("deepseek-v4p1-flash-1214"),
+        "expected full short model name in header/settings, got:\n{screen}"
+    );
+    assert!(
+        !screen.contains("accounts/fireworks/models"),
+        "raw resource path must not pollute header or settings, got:\n{screen}"
+    );
+    // 2. Left Rail Custody Shield shows crisp non-truncated posture hint.
+    assert!(
+        screen.contains("Auto in workspace"),
+        "expected non-truncated AutoWorkspace hint in Left Rail, got:\n{screen}"
+    );
+    // 3. Markdown table preserves short column (`Package` / `hexcore-kernel`) and wraps long cells without `..`.
+    assert!(
+        screen.contains("Package")
+            && screen.contains("hexcore-kernel")
+            && screen.contains("hexcore-memory"),
+        "short table column must not be crushed to Pac.../hex..., got:\n{screen}"
+    );
+    assert!(
+        screen.contains("84 passed, 0 failed") && screen.contains("59 unit + 10 hx1"),
+        "long table cells must wrap cleanly rather than truncating with .., got:\n{screen}"
+    );
+}

@@ -362,34 +362,70 @@ fn render_markdown_table(
         }
     }
 
-    // Proportionally fit column widths inside `max_w` (accounting for ` │ ` dividers).
+    // Water-fill column widths inside `max_w` (accounting for ` │ ` dividers):
+    // short columns (<= fair share) keep their full natural width so narrow labels
+    // like `Package` / `hexcore-kernel` are never crushed, while wider columns
+    // share the remaining budget proportionally and wrap cleanly across lines.
     let sep_total = ncols.saturating_sub(1) * 3;
     let avail = max_w.saturating_sub(sep_total).max(ncols * 4);
     let sum: usize = widths.iter().sum();
     if sum > avail {
-        let mut remaining = avail;
-        for w in &mut widths {
-            let scaled = ((*w * avail) / sum).max(4).min(remaining);
-            *w = scaled;
-            remaining = remaining.saturating_sub(scaled);
+        let mut locked = vec![false; ncols];
+        let mut remaining_budget = avail;
+        let mut remaining_cols = ncols;
+        loop {
+            if remaining_cols == 0 {
+                break;
+            }
+            let fair = (remaining_budget / remaining_cols).max(4);
+            let mut locked_any = false;
+            for c in 0..ncols {
+                if !locked[c] && widths[c] <= fair {
+                    locked[c] = true;
+                    remaining_budget = remaining_budget.saturating_sub(widths[c]);
+                    remaining_cols -= 1;
+                    locked_any = true;
+                }
+            }
+            if !locked_any {
+                break;
+            }
         }
-        if let Some(last) = widths.last_mut() {
-            *last = last.saturating_add(remaining);
+        if remaining_cols > 0 {
+            let wide_sum: usize = (0..ncols)
+                .filter(|&c| !locked[c])
+                .map(|c| widths[c])
+                .sum::<usize>()
+                .max(1);
+            let mut leftover = remaining_budget;
+            let mut last_wide = None;
+            for c in 0..ncols {
+                if !locked[c] {
+                    let scaled = ((widths[c] * remaining_budget) / wide_sum)
+                        .max(6)
+                        .min(leftover);
+                    widths[c] = scaled;
+                    leftover = leftover.saturating_sub(scaled);
+                    last_wide = Some(c);
+                }
+            }
+            if let Some(c) = last_wide {
+                widths[c] = widths[c].saturating_add(leftover);
+            }
         }
     }
 
     let mut emitted = 0usize;
-    // Header row
-    rows.push(StyledRow::new(
-        badge_opt.take(),
-        format_table_row_spans(
-            &header,
-            &widths,
-            Style::new().fg(primary).bg(bg).bold(),
-            Style::new().fg(border).bg(bg),
-        ),
-    ));
-    emitted += 1;
+    // Header row (wrapped so headers never truncate with `..`)
+    for spans in format_wrapped_table_row_spans(
+        &header,
+        &widths,
+        Style::new().fg(primary).bg(bg).bold(),
+        Style::new().fg(border).bg(bg),
+    ) {
+        rows.push(StyledRow::new(badge_opt.take(), spans));
+        emitted += 1;
+    }
 
     // Hairline divider row
     let mut div = String::new();
@@ -407,43 +443,109 @@ fn render_markdown_table(
     ));
     emitted += 1;
 
-    // Data rows
+    // Data rows (word-wrapped per cell so zero values truncate)
     for r in &data {
-        rows.push(StyledRow::new(
-            None,
-            format_table_row_spans(
-                r,
-                &widths,
-                Style::new().fg(fg).bg(bg),
-                Style::new().fg(border).bg(bg),
-            ),
-        ));
-        emitted += 1;
+        for spans in format_wrapped_table_row_spans(
+            r,
+            &widths,
+            Style::new().fg(fg).bg(bg),
+            Style::new().fg(border).bg(bg),
+        ) {
+            rows.push(StyledRow::new(None, spans));
+            emitted += 1;
+        }
     }
     emitted
 }
 
-fn format_table_row_spans(
+fn wrap_table_cell(text: &str, width: usize) -> Vec<String> {
+    let w = width.max(1);
+    if display_width(text) <= w {
+        return vec![text.to_owned()];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    for word in text.split_whitespace() {
+        let word_w = display_width(word);
+        if cur_w == 0 {
+            if word_w <= w {
+                cur.push_str(word);
+                cur_w = word_w;
+            } else {
+                // Hard-break an overlong single token (e.g. a file path or flag).
+                for ch in word.chars() {
+                    let cw = usize::from(char_display_width(ch));
+                    if cur_w + cw > w && cur_w > 0 {
+                        lines.push(std::mem::take(&mut cur));
+                        cur_w = 0;
+                    }
+                    cur.push(ch);
+                    cur_w += cw;
+                }
+            }
+        } else if cur_w + 1 + word_w <= w {
+            cur.push(' ');
+            cur.push_str(word);
+            cur_w += 1 + word_w;
+        } else {
+            lines.push(std::mem::take(&mut cur));
+            cur_w = 0;
+            if word_w <= w {
+                cur.push_str(word);
+                cur_w = word_w;
+            } else {
+                for ch in word.chars() {
+                    let cw = usize::from(char_display_width(ch));
+                    if cur_w + cw > w && cur_w > 0 {
+                        lines.push(std::mem::take(&mut cur));
+                        cur_w = 0;
+                    }
+                    cur.push(ch);
+                    cur_w += cw;
+                }
+            }
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+fn format_wrapped_table_row_spans(
     cells: &[String],
     widths: &[usize],
     cell_style: Style,
     div_style: Style,
-) -> Vec<StyledSpan> {
-    let mut spans = Vec::with_capacity(widths.len() * 2);
-    for (c, &w) in widths.iter().enumerate() {
-        if c > 0 {
-            spans.push((" │ ".to_owned(), div_style));
+) -> Vec<Vec<StyledSpan>> {
+    let wrapped: Vec<Vec<String>> = widths
+        .iter()
+        .enumerate()
+        .map(|(c, &w)| {
+            let raw = cells.get(c).map(String::as_str).unwrap_or("");
+            wrap_table_cell(raw, w)
+        })
+        .collect();
+    let row_h = wrapped.iter().map(Vec::len).max().unwrap_or(1).max(1);
+    let mut out = Vec::with_capacity(row_h);
+    for line_idx in 0..row_h {
+        let mut spans = Vec::with_capacity(widths.len() * 2);
+        for (c, &w) in widths.iter().enumerate() {
+            if c > 0 {
+                spans.push((" │ ".to_owned(), div_style));
+            }
+            let seg = wrapped[c].get(line_idx).map(String::as_str).unwrap_or("");
+            let pad = w.saturating_sub(display_width(seg));
+            let mut padded = seg.to_owned();
+            for _ in 0..pad {
+                padded.push(' ');
+            }
+            spans.push((padded, cell_style));
         }
-        let raw = cells.get(c).map(String::as_str).unwrap_or("");
-        let clipped = ellipsize(raw, w);
-        let pad = w.saturating_sub(display_width(&clipped));
-        let mut padded = clipped;
-        for _ in 0..pad {
-            padded.push(' ');
-        }
-        spans.push((padded, cell_style));
+        out.push(spans);
     }
-    spans
+    out
 }
 
 fn split_list_item(trimmed: &str) -> Option<(String, &str)> {

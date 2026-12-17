@@ -133,21 +133,12 @@ pub(crate) fn render_sessions_rail(
     };
     let badge = posture.shield_badge();
     let (badge_style, hint_text) = match posture {
-        EditPosture::ReadOnly => (
-            Style::new().fg(ok).bg(bg).bold(),
-            "Safe disk · read only",
-        ),
-        EditPosture::AskEdits => (
-            Style::new().fg(info).bg(bg).bold(),
-            "Prompts before edits",
-        ),
-        EditPosture::AutoWorkspace => (
-            Style::new().fg(warn).bg(bg).bold(),
-            "Workspace edits auto",
-        ),
+        EditPosture::ReadOnly => (Style::new().fg(ok).bg(bg).bold(), "Safe · read only"),
+        EditPosture::AskEdits => (Style::new().fg(info).bg(bg).bold(), "Ask before edits"),
+        EditPosture::AutoWorkspace => (Style::new().fg(warn).bg(bg).bold(), "Auto in workspace"),
         EditPosture::NoBars => (
             Style::new().fg(on_primary).bg(crit).bold(),
-            "FULL HOST UNGUARDED",
+            "FULL HOST ACCESS",
         ),
     };
     let shield_rect = Rect::new(inner.x, shield_row, inner.width, 1);
@@ -1020,10 +1011,19 @@ fn render_settings_tab(
     }
 
     if row < max_row {
-        let meta = format!(
-            "Model: {}/{}",
-            store.cfg.provider_label, store.cfg.model_label
+        let prov = format!("Provider: {}", store.cfg.provider_label);
+        fb.draw_text(
+            area.x + 1,
+            row,
+            area.width.saturating_sub(2),
+            &ellipsize(&prov, usize::from(area.width.saturating_sub(2))),
+            Style::new().fg(muted).bg(bg),
         );
+        row += 1;
+    }
+    if row < max_row {
+        let short_model = crate::layout::short_model_name(&store.cfg.model_label);
+        let meta = format!("Model:    {short_model}");
         fb.draw_text(
             area.x + 1,
             row,
