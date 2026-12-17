@@ -20,9 +20,12 @@ use core::ops::Deref;
 use core::sync::atomic::{Ordering, compiler_fence};
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+
+/// Hard size cap for `credentials.env` (`64 KiB`, `ulimit -v 524288` safe).
+pub const MAX_CREDENTIALS_BYTES: usize = 64 * 1024;
 
 use hexcore_ports::containment::SecretLeaseMaterial;
 use hexcore_ports::provider::{ProviderPreset, bearer_secret};
@@ -146,11 +149,17 @@ pub fn load_store(path: &Path) -> Result<BTreeMap<String, ZeroizingString>, Stri
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(path)
-            .map_err(|e| format!("failed to stat {}: {e}", path.display()))?
-            .permissions()
-            .mode();
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let meta =
+            fs::metadata(path).map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+        let ft = meta.file_type();
+        if ft.is_fifo() || ft.is_socket() {
+            return Err(format!(
+                "refusing non-regular FIFO/socket credential store {}",
+                path.display()
+            ));
+        }
+        let mode = meta.permissions().mode();
         if (mode & 0o077) != 0 {
             return Err(format!(
                 "refusing to read credential store {} with insecure mode {:04o}; run `chmod 600 {}`",
@@ -160,9 +169,37 @@ pub fn load_store(path: &Path) -> Result<BTreeMap<String, ZeroizingString>, Stri
             ));
         }
     }
-    let raw = ZeroizingString::new(
-        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?,
-    );
+    let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    if meta.is_file() && meta.len() > MAX_CREDENTIALS_BYTES as u64 {
+        return Err(format!(
+            "credential store {} exceeds maximum size ({MAX_CREDENTIALS_BYTES} bytes)",
+            path.display()
+        ));
+    }
+    let mut raw_bytes = Vec::new();
+    file.take((MAX_CREDENTIALS_BYTES + 1) as u64)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if raw_bytes.len() > MAX_CREDENTIALS_BYTES {
+        for byte in &mut raw_bytes {
+            *byte = core::hint::black_box(0);
+        }
+        compiler_fence(Ordering::SeqCst);
+        return Err(format!(
+            "credential store {} exceeds maximum size ({MAX_CREDENTIALS_BYTES} bytes)",
+            path.display()
+        ));
+    }
+    let raw_str = String::from_utf8(raw_bytes).map_err(|e| {
+        format!(
+            "credential store {} is not valid UTF-8: {e}",
+            path.display()
+        )
+    })?;
+    let raw = ZeroizingString::new(raw_str);
     let mut entries = BTreeMap::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -297,6 +334,9 @@ pub fn resolve_api_key_noninteractive(
     let store_path = default_store_path()?;
     let provider_name = preset.as_str();
     if let Some(secret) = load_provider_secret(&store_path, provider_name)? {
+        return Ok(Some(secret));
+    }
+    if let Some(secret) = load_provider_secret(&store_path, preset.env_var_name())? {
         return Ok(Some(secret));
     }
 

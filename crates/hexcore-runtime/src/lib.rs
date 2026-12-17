@@ -21,7 +21,10 @@ pub mod warrant_gate;
 pub mod workspace_tools;
 
 pub use composite::{CompositeOutcome, CompositeRunner, CompositeStatus};
-pub use config::{UserConfig, default_config_path, load_config, save_config};
+pub use config::{
+    ProfileConfig, ResolvedUserConfig, UserConfig, default_config_path, load_config, save_config,
+    validate_profile_name,
+};
 pub use credentials::{
     ZeroizingString, clear_provider_key, default_store_path, load_provider_secret, load_store,
     resolve_api_key_noninteractive, store_provider_key, zeroize_string,
@@ -40,7 +43,9 @@ pub use hierarchy::{
     build_deterministic_handoff, enforce_handoff_word_limit, scaffold_context_dir,
     verify_milestone_tool_spec, write_handoff_atomic,
 };
-pub use llm_acumen::{AcumenClient, AcumenConfig, AcumenTransportMode};
+pub use llm_acumen::{
+    AcumenClient, AcumenConfig, AcumenEdgeMetadata, AcumenEdgeStatusReport, AcumenTransportMode,
+};
 pub use pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nusd};
 pub use probes::{profile_probe_tool_spec, verify_probe_tool_spec};
 pub use session::{

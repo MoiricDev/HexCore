@@ -12,14 +12,16 @@ mod surfaces;
 
 use std::collections::BTreeMap;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal as _, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::thread;
 
+use hexcore_app::push_json_escaped;
 use hexcore_dialect_lfm::LfmDialectAdapter;
 use hexcore_dialect_qwen4::Qwen4DialectAdapter;
 use hexcore_ports::containment::SandboxBootstrapPort;
@@ -31,9 +33,9 @@ use hexcore_runtime::eval_harness::{
     EvalExperiment, EvalHarnessConfig, run_eval_harness_with_parser,
 };
 use hexcore_runtime::{
-    AcumenClient, AcumenConfig, AcumenTransportMode, ContextHierarchy, DialectRegistry,
-    InteractiveSurfaceDriver, ModelRouter, SessionConfig, SessionDriver, SurfaceChannel,
-    canonicalize_repos, scaffold_context_dir,
+    AcumenClient, AcumenConfig, AcumenEdgeStatusReport, AcumenTransportMode, ContextHierarchy,
+    DialectRegistry, InteractiveSurfaceDriver, ModelRouter, SessionConfig, SessionDriver,
+    SurfaceChannel, canonicalize_repos, scaffold_context_dir,
 };
 use hexcore_surface_tui::{TuiConfig, run_tui};
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
@@ -44,7 +46,7 @@ use telemetry_fabrico11y::{FabricSpindlePipeline, resolve_spindle_socket};
 use crate::bootstrap::CliSandboxBootstrap;
 use crate::cli::{
     AuthCommand, CliAction, CliMode, ConfigCommand, ContextCommand, DaemonOptions, ModelsOptions,
-    RunOptions, TuiOptions, Wave8EvalCliOptions,
+    ProfileCommand, RunOptions, TuiOptions, Wave8EvalCliOptions,
 };
 
 const DEFAULT_SYSTEM_PROMPT: &str =
@@ -176,12 +178,23 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        CliAction::Execute(CliMode::AttachTui { socket }) => {
-            let saved = config::default_config_path()
-                .and_then(|p| config::load_config(&p))
-                .unwrap_or_default();
-            let model_lbl = saved.model.unwrap_or_else(|| String::from("resident"));
-            match surfaces::dispatch_attach_tui(socket.as_deref(), &model_lbl) {
+        CliAction::Execute(CliMode::AttachTui {
+            socket,
+            profile,
+            verify,
+            base_url,
+            format,
+        }) => {
+            let res = if verify {
+                dispatch_attach_verify(profile, base_url, format)
+            } else {
+                load_user_config_fail_closed(profile.is_some()).and_then(|saved| {
+                    let effective = saved.resolve_effective(profile.as_deref())?;
+                    let model_lbl = effective.model.unwrap_or_else(|| String::from("resident"));
+                    surfaces::dispatch_attach_tui(socket.as_deref(), &model_lbl)
+                })
+            };
+            match res {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("hexcore attach error: {err}");
@@ -265,11 +278,15 @@ fn dispatch_auth(cmd: AuthCommand) -> Result<(), String> {
         AuthCommand::Status => {
             let entries = credentials::load_store(&store_path)?;
             println!("Credential store: {}", store_path.display());
-            for preset in [ProviderPreset::Fireworks, ProviderPreset::Local] {
+            for preset in [
+                ProviderPreset::Fireworks,
+                ProviderPreset::Local,
+                ProviderPreset::Acumen,
+            ] {
                 let name = preset.as_str();
                 let env_name = preset.env_var_name();
                 let in_env = env::var(env_name).is_ok_and(|v| !v.trim().is_empty());
-                let in_store = entries.contains_key(name);
+                let in_store = entries.contains_key(name) || entries.contains_key(env_name);
                 let state = match (in_env, in_store) {
                     (true, true) => format!("configured ({env_name} env + store)"),
                     (true, false) => format!("configured ({env_name} env)"),
@@ -326,6 +343,13 @@ fn dispatch_config(cmd: ConfigCommand) -> Result<(), String> {
             }
             println!("  max_retries    = {}", cfg.max_retries.unwrap_or(3));
             println!("  show_reasoning = {}", cfg.show_reasoning.unwrap_or(false));
+            if let Some(ref active) = cfg.active_profile {
+                println!("  active_profile = {active}");
+            }
+            if !cfg.profiles.is_empty() {
+                let names: Vec<&str> = cfg.profiles.keys().map(String::as_str).collect();
+                println!("  profiles       = {}", names.join(", "));
+            }
             Ok(())
         }
         ConfigCommand::Clear => {
@@ -375,6 +399,358 @@ fn dispatch_config(cmd: ConfigCommand) -> Result<(), String> {
             }
             config::save_config(&cfg_path, &cfg)?;
             println!("Saved defaults to {}.", cfg_path.display());
+            Ok(())
+        }
+        ConfigCommand::Profile(pcmd) => dispatch_config_profile(&cfg_path, pcmd),
+    }
+}
+
+fn load_user_config_fail_closed(require_path: bool) -> Result<config::UserConfig, String> {
+    match config::default_config_path() {
+        Ok(path) => config::load_config(&path),
+        Err(err) if require_path => Err(err),
+        Err(_) => Ok(config::UserConfig::default()),
+    }
+}
+
+fn format_micro_decimal(micro: u64) -> String {
+    format!("{}.{:06}", micro / 1_000_000, micro % 1_000_000)
+}
+
+fn format_uj_as_mj(uj: u64) -> String {
+    format!("{}.{:03}", uj / 1_000, uj % 1_000)
+}
+
+fn render_edge_status_json(profile: Option<&str>, report: &AcumenEdgeStatusReport) -> String {
+    let mut out = String::from("{\"ok\":true,\"verified\":");
+    let _ = write!(&mut out, "{}", report.verified);
+    if let Some(p) = profile {
+        out.push_str(",\"profile\":");
+        push_json_escaped(&mut out, p);
+    }
+    out.push_str(",\"endpoint\":");
+    push_json_escaped(&mut out, &report.endpoint);
+    let _ = write!(&mut out, ",\"health_ok\":{}", report.health_ok);
+    out.push_str(",\"appliance_state\":");
+    push_json_escaped(&mut out, &report.appliance_state);
+    if let Some(ref scope) = report.mesh_bind_scope {
+        out.push_str(",\"mesh_bind_scope\":");
+        push_json_escaped(&mut out, scope);
+    }
+    let _ = write!(
+        &mut out,
+        ",\"t0_vram_used_mib\":{},\"t0_vram_total_mib\":{},\"t0_vram_headroom_mib\":{},\"t1_ram_used_mib\":{}",
+        report.t0_vram_used_mib,
+        report.t0_vram_total_mib,
+        report.t0_vram_headroom_mib,
+        report.t1_ram_used_mib
+    );
+    if let Some(ram_tot) = report.t1_ram_total_mib {
+        let _ = write!(&mut out, ",\"t1_ram_total_mib\":{ram_tot}");
+    }
+    let _ = write!(
+        &mut out,
+        ",\"t2_nvme_cold_fetches\":{},\"t2_queue_slack_skipped\":{},\"active_capsule_epoch\":{},\"draft_accepted_tau_micro\":{},\"turn_gpu_nvml_uj\":{},\"turn_cpu_rapl_uj\":{},\"turn_total_uj\":{},\"turn_total_mj\":",
+        report.t2_nvme_cold_fetches,
+        report.t2_queue_slack_skipped,
+        report.active_capsule_epoch,
+        report.draft_accepted_tau_micro,
+        report.turn_gpu_nvml_uj,
+        report.turn_cpu_rapl_uj,
+        report.turn_total_uj
+    );
+    push_json_escaped(&mut out, &format_uj_as_mj(report.turn_total_uj));
+    out.push('}');
+    out
+}
+
+fn dispatch_attach_verify(
+    profile: Option<String>,
+    base_url: Option<String>,
+    format: Option<String>,
+) -> Result<(), String> {
+    let saved = load_user_config_fail_closed(profile.is_some())?;
+    let effective = saved.resolve_effective(profile.as_deref())?;
+    if let Some(preset) = effective.provider
+        && preset != ProviderPreset::Acumen
+        && base_url.is_none()
+    {
+        return Err(format!(
+            "`attach --verify` requires an `acumen` profile or explicit `--base-url` (resolved provider `{}`)",
+            preset.as_str()
+        ));
+    }
+    let endpoint = base_url
+        .or(effective.base_url)
+        .unwrap_or_else(|| ProviderPreset::Acumen.default_base_url().to_owned());
+    let model_id = effective
+        .model
+        .unwrap_or_else(|| ProviderPreset::Acumen.default_model().to_owned());
+    let bearer_token = credentials::resolve_api_key_noninteractive(ProviderPreset::Acumen)?
+        .ok_or_else(|| {
+            String::from(
+                "missing ACUMEN_API_KEY: set ACUMEN_API_KEY env or run `hexcore auth set acumen`",
+            )
+        })?;
+    let client = AcumenClient::new(AcumenConfig {
+        transport: AcumenTransportMode::AuthenticatedMeshHttp {
+            endpoint,
+            bearer_token,
+        },
+        model_id,
+        read_timeout_ms: 10_000,
+    })
+    .map_err(|err| format!("acumen mesh client init failed: {err:?}"))?;
+    let report = client
+        .verify_edge_status()
+        .map_err(|err| format!("edge verification failed: {err:?}"))?;
+
+    let use_json = match format.as_deref() {
+        Some("json") => true,
+        Some("text") => false,
+        _ => !io::stdout().is_terminal(),
+    };
+    if use_json {
+        println!(
+            "{}",
+            render_edge_status_json(effective.active_profile.as_deref(), &report)
+        );
+    } else {
+        println!(
+            "Edge verified: {} (state={}, health=ok)",
+            report.endpoint, report.appliance_state
+        );
+        println!(
+            "  T0 VRAM        = {} / {} MiB (headroom {} MiB)",
+            report.t0_vram_used_mib, report.t0_vram_total_mib, report.t0_vram_headroom_mib
+        );
+        println!("  T1 RAM         = {} MiB", report.t1_ram_used_mib);
+        println!(
+            "  T2 NVMe        = {} cold fetches ({} queue-slack skipped)",
+            report.t2_nvme_cold_fetches, report.t2_queue_slack_skipped
+        );
+        println!("  SkillCapsule   = epoch {}", report.active_capsule_epoch);
+        println!(
+            "  Draft tau      = {}",
+            format_micro_decimal(report.draft_accepted_tau_micro)
+        );
+        println!(
+            "  Dual-rail      = {} mJ/turn (GPU {} uJ + CPU {} uJ)",
+            format_uj_as_mj(report.turn_total_uj),
+            report.turn_gpu_nvml_uj,
+            report.turn_cpu_rapl_uj
+        );
+    }
+    Ok(())
+}
+
+fn dispatch_config_profile(cfg_path: &Path, cmd: ProfileCommand) -> Result<(), String> {
+    let mut cfg = config::load_config(cfg_path)?;
+    match cmd {
+        ProfileCommand::List { format } => {
+            let use_json = match format.as_deref() {
+                Some("json") => true,
+                Some("text") => false,
+                _ => !io::stdout().is_terminal(),
+            };
+            if use_json {
+                let mut out = String::from("{\"ok\":true");
+                if let Some(ref active) = cfg.active_profile {
+                    out.push_str(",\"active_profile\":");
+                    push_json_escaped(&mut out, active);
+                }
+                out.push_str(",\"profiles\":[");
+                for (idx, (name, prof)) in cfg.profiles.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    let is_active = cfg.active_profile.as_deref() == Some(name.as_str());
+                    out.push_str("{\"name\":");
+                    push_json_escaped(&mut out, name);
+                    let _ = write!(&mut out, ",\"active\":{is_active}");
+                    if let Some(p) = prof.provider {
+                        out.push_str(",\"provider\":");
+                        push_json_escaped(&mut out, p.as_str());
+                    }
+                    if let Some(ref m) = prof.model {
+                        out.push_str(",\"model\":");
+                        push_json_escaped(&mut out, m);
+                    }
+                    if let Some(ref u) = prof.base_url {
+                        out.push_str(",\"base_url\":");
+                        push_json_escaped(&mut out, u);
+                    }
+                    out.push('}');
+                }
+                out.push_str("]}");
+                println!("{out}");
+            } else if cfg.profiles.is_empty() {
+                println!("No named profiles defined in {}.", cfg_path.display());
+            } else {
+                println!("Named profiles ({}):", cfg_path.display());
+                for (name, prof) in &cfg.profiles {
+                    let marker = if cfg.active_profile.as_deref() == Some(name.as_str()) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    println!(
+                        "  {marker} {name:<16} provider={} model={} base_url={}",
+                        prof.provider.map_or("(inherit)", ProviderPreset::as_str),
+                        prof.model.as_deref().unwrap_or("(default)"),
+                        prof.base_url.as_deref().unwrap_or("(default)")
+                    );
+                }
+            }
+            Ok(())
+        }
+        ProfileCommand::Show { name, format } => {
+            let target = name.or_else(|| cfg.active_profile.clone()).ok_or_else(|| {
+                String::from("no profile specified and no `active_profile` is set in config.toml")
+            })?;
+            let Some(prof) = cfg.profiles.get(&target) else {
+                return Err(format!(
+                    "unknown profile `{target}` in {}",
+                    cfg_path.display()
+                ));
+            };
+            let is_active = cfg.active_profile.as_deref() == Some(target.as_str());
+            let use_json = match format.as_deref() {
+                Some("json") => true,
+                Some("text") => false,
+                _ => !io::stdout().is_terminal(),
+            };
+            if use_json {
+                let mut out = String::from("{\"ok\":true,\"name\":");
+                push_json_escaped(&mut out, &target);
+                let _ = write!(&mut out, ",\"active\":{is_active}");
+                if let Some(p) = prof.provider {
+                    out.push_str(",\"provider\":");
+                    push_json_escaped(&mut out, p.as_str());
+                }
+                if let Some(ref m) = prof.model {
+                    out.push_str(",\"model\":");
+                    push_json_escaped(&mut out, m);
+                }
+                if let Some(ref u) = prof.base_url {
+                    out.push_str(",\"base_url\":");
+                    push_json_escaped(&mut out, u);
+                }
+                if let Some(t) = prof.service_tier {
+                    out.push_str(",\"service_tier\":");
+                    push_json_escaped(&mut out, t.as_str());
+                }
+                if let Some(f) = prof.spot_fallback {
+                    out.push_str(",\"spot_fallback\":");
+                    push_json_escaped(&mut out, f.as_str());
+                }
+                if let Some(n) = prof.max_tokens {
+                    let _ = write!(&mut out, ",\"max_tokens\":{n}");
+                }
+                if let Some(n) = prof.max_retries {
+                    let _ = write!(&mut out, ",\"max_retries\":{n}");
+                }
+                if let Some(b) = prof.show_reasoning {
+                    let _ = write!(&mut out, ",\"show_reasoning\":{b}");
+                }
+                out.push('}');
+                println!("{out}");
+            } else {
+                println!(
+                    "Profile `{target}` (active={is_active}) in {}:",
+                    cfg_path.display()
+                );
+                println!(
+                    "  provider       = {}",
+                    prof.provider.map_or("(inherit)", ProviderPreset::as_str)
+                );
+                println!(
+                    "  model          = {}",
+                    prof.model.as_deref().unwrap_or("(default)")
+                );
+                println!(
+                    "  base_url       = {}",
+                    prof.base_url.as_deref().unwrap_or("(default)")
+                );
+                if let Some(n) = prof.max_tokens {
+                    println!("  max_tokens     = {n}");
+                }
+                if let Some(b) = prof.show_reasoning {
+                    println!("  show_reasoning = {b}");
+                }
+            }
+            Ok(())
+        }
+        ProfileCommand::Use { name } => {
+            if !cfg.profiles.contains_key(&name) {
+                return Err(format!(
+                    "unknown profile `{name}` in {}",
+                    cfg_path.display()
+                ));
+            }
+            cfg.active_profile = Some(name.clone());
+            config::save_config(cfg_path, &cfg)?;
+            println!(
+                "Activated profile `{name}` in {} (top-level defaults preserved).",
+                cfg_path.display()
+            );
+            Ok(())
+        }
+        ProfileCommand::Set {
+            name,
+            provider,
+            model,
+            base_url,
+            service_tier,
+            spot_fallback,
+            max_tokens,
+            max_retries,
+            show_reasoning,
+        } => {
+            let entry = cfg.profiles.entry(name.clone()).or_default();
+            if let Some(v) = provider {
+                entry.provider = Some(v);
+            }
+            if let Some(v) = model {
+                entry.model = Some(v);
+            }
+            if let Some(v) = base_url {
+                entry.base_url = Some(v);
+            }
+            if let Some(v) = service_tier {
+                entry.service_tier = Some(v);
+            }
+            if let Some(v) = spot_fallback {
+                entry.spot_fallback = Some(v);
+            }
+            if let Some(v) = max_tokens {
+                entry.max_tokens = Some(v);
+            }
+            if let Some(v) = max_retries {
+                entry.max_retries = Some(v);
+            }
+            if let Some(v) = show_reasoning {
+                entry.show_reasoning = Some(v);
+            }
+            config::save_config(cfg_path, &cfg)?;
+            println!(
+                "Saved profile `{name}` in {} (top-level defaults preserved).",
+                cfg_path.display()
+            );
+            Ok(())
+        }
+        ProfileCommand::Remove { name } => {
+            if cfg.profiles.remove(&name).is_none() {
+                return Err(format!(
+                    "unknown profile `{name}` in {}",
+                    cfg_path.display()
+                ));
+            }
+            if cfg.active_profile.as_deref() == Some(name.as_str()) {
+                cfg.active_profile = None;
+            }
+            config::save_config(cfg_path, &cfg)?;
+            println!("Removed profile `{name}` from {}.", cfg_path.display());
             Ok(())
         }
     }
@@ -512,9 +888,8 @@ fn dispatch_models(_opts: ModelsOptions) -> Result<(), String> {
 }
 
 fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), String> {
-    let saved = config::default_config_path()
-        .and_then(|p| config::load_config(&p))
-        .unwrap_or_default();
+    let saved = load_user_config_fail_closed(opts.profile.is_some())?;
+    let effective = saved.resolve_effective(opts.profile.as_deref())?;
 
     let telemetry: Arc<dyn TelemetryPort> = if opts.no_fabric {
         Arc::new(NoopTelemetryPort)
@@ -546,10 +921,10 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         let cwd = env::current_dir().map_err(|e| format!("failed to read cwd: {e}"))?;
         ContextHierarchy::discover(opts.context_dir.as_deref().map(Path::new), &repos, &cwd)?
     };
-    let max_tokens = opts.max_tokens.or(saved.max_tokens).unwrap_or(0);
+    let max_tokens = opts.max_tokens.or(effective.max_tokens).unwrap_or(0);
     let show_reasoning = opts
         .show_reasoning
-        .or(saved.show_reasoning)
+        .or(effective.show_reasoning)
         .unwrap_or(false);
     let system = opts.system.as_deref().unwrap_or(if repos.is_empty() {
         DEFAULT_SYSTEM_PROMPT
@@ -588,7 +963,7 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
     if let Some(acumen_sock) = opts.acumen_socket {
         let model_id = opts
             .model
-            .or(saved.model)
+            .or(effective.model)
             .unwrap_or_else(|| String::from("acumen-local"));
         let mut client = AcumenClient::new(AcumenConfig {
             transport: AcumenTransportMode::UnixSocket {
@@ -620,29 +995,79 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         return res;
     }
 
+    let preset = opts
+        .provider
+        .or(effective.provider)
+        .unwrap_or(ProviderPreset::Fireworks);
+
+    if preset == ProviderPreset::Acumen {
+        let endpoint = opts
+            .base_url
+            .or(effective.base_url)
+            .unwrap_or_else(|| ProviderPreset::Acumen.default_base_url().to_owned());
+        let model_id = opts
+            .model
+            .or(effective.model)
+            .unwrap_or_else(|| ProviderPreset::Acumen.default_model().to_owned());
+        let bearer_token = credentials::resolve_api_key(
+            ProviderPreset::Acumen,
+            opts.ask_key,
+            opts.save_key,
+        )?
+        .ok_or_else(|| {
+            String::from(
+                "missing ACUMEN_API_KEY: set ACUMEN_API_KEY env or run `hexcore auth set acumen`",
+            )
+        })?;
+        let mut client = AcumenClient::new(AcumenConfig {
+            transport: AcumenTransportMode::AuthenticatedMeshHttp {
+                endpoint: endpoint.clone(),
+                bearer_token,
+            },
+            model_id: model_id.clone(),
+            read_timeout_ms: 30_000,
+        })
+        .map_err(|err| format!("acumen mesh client init failed: {err:?}"))?;
+        let mut session_cfg = build_session_config(
+            "cli-run",
+            system,
+            &opts.prompt,
+            &endpoint,
+            &model_id,
+            opts.max_turns,
+            max_tokens,
+            repos,
+            opts.allow_write,
+            false,
+            dialects,
+        );
+        session_cfg.limit_nusd = limit_nusd;
+        session_cfg.hierarchy = hierarchy;
+        let mut router = ModelRouter::new(&mut client);
+        let res = drive_and_render(&mut router, &session_cfg, &*telemetry, show_reasoning);
+        let _ = telemetry.flush();
+        return res;
+    }
+
     #[cfg(feature = "cloud-openai")]
     {
-        let preset = opts
-            .provider
-            .or(saved.provider)
-            .unwrap_or(ProviderPreset::Fireworks);
         let api_key = credentials::resolve_api_key(preset, opts.ask_key, opts.save_key)?;
         let mut cfg = OpenAiCompatConfig::from_preset(preset, api_key);
-        if let Some(url) = opts.base_url.or(saved.base_url) {
+        if let Some(url) = opts.base_url.or(effective.base_url) {
             cfg.base_url = url;
         }
-        if let Some(model) = opts.model.or(saved.model) {
+        if let Some(model) = opts.model.or(effective.model) {
             cfg.model = model;
         }
         cfg.service_tier = opts
             .service_tier
-            .or(saved.service_tier)
+            .or(effective.service_tier)
             .unwrap_or(ServiceTier::Standard);
         cfg.retry_policy = RetryPolicy {
-            max_capacity_retries: opts.max_retries.or(saved.max_retries).unwrap_or(3),
+            max_capacity_retries: opts.max_retries.or(effective.max_retries).unwrap_or(3),
             spot_fallback: opts
                 .spot_fallback
-                .or(saved.spot_fallback)
+                .or(effective.spot_fallback)
                 .unwrap_or(SpotFallback::None),
             ..RetryPolicy::default()
         };
@@ -841,9 +1266,8 @@ fn dispatch_interactive_surface(
     daemon_bind: Option<(&str, Option<&str>, bool)>,
     dialects: &DialectRegistry,
 ) -> Result<(), String> {
-    let saved = config::default_config_path()
-        .and_then(|p| config::load_config(&p))
-        .unwrap_or_default();
+    let saved = load_user_config_fail_closed(opts.profile.is_some())?;
+    let effective = saved.resolve_effective(opts.profile.as_deref())?;
 
     let spindle_app = if daemon_bind.is_some() {
         "hexcore-daemon"
@@ -873,10 +1297,10 @@ fn dispatch_interactive_surface(
         let cwd = env::current_dir().map_err(|e| format!("failed to read cwd: {e}"))?;
         ContextHierarchy::discover(opts.context_dir.as_deref().map(Path::new), &repos, &cwd)?
     };
-    let max_tokens = opts.max_tokens.or(saved.max_tokens).unwrap_or(0);
+    let max_tokens = opts.max_tokens.or(effective.max_tokens).unwrap_or(0);
     let show_reasoning = opts
         .show_reasoning
-        .or(saved.show_reasoning)
+        .or(effective.show_reasoning)
         .unwrap_or(false);
     let system = opts.system.as_deref().unwrap_or(if repos.is_empty() {
         DEFAULT_SYSTEM_PROMPT
@@ -958,7 +1382,7 @@ fn dispatch_interactive_surface(
     if let Some(acumen_sock) = opts.acumen_socket {
         let model_id = opts
             .model
-            .or(saved.model)
+            .or(effective.model)
             .unwrap_or_else(|| String::from("acumen-local"));
         let mut client = AcumenClient::new(AcumenConfig {
             transport: AcumenTransportMode::UnixSocket {
@@ -1003,29 +1427,107 @@ fn dispatch_interactive_surface(
         return res;
     }
 
+    let preset = opts
+        .provider
+        .or(effective.provider)
+        .unwrap_or(ProviderPreset::Fireworks);
+
+    if preset == ProviderPreset::Acumen {
+        let endpoint = opts
+            .base_url
+            .or(effective.base_url)
+            .unwrap_or_else(|| ProviderPreset::Acumen.default_base_url().to_owned());
+        let model_id = opts
+            .model
+            .or(effective.model)
+            .unwrap_or_else(|| ProviderPreset::Acumen.default_model().to_owned());
+        let bearer_token = credentials::resolve_api_key(
+            ProviderPreset::Acumen,
+            opts.ask_key,
+            opts.save_key,
+        )?
+        .ok_or_else(|| {
+            String::from(
+                "missing ACUMEN_API_KEY: set ACUMEN_API_KEY env or run `hexcore auth set acumen`",
+            )
+        })?;
+        let mut client = AcumenClient::new(AcumenConfig {
+            transport: AcumenTransportMode::AuthenticatedMeshHttp {
+                endpoint: endpoint.clone(),
+                bearer_token,
+            },
+            model_id: model_id.clone(),
+            read_timeout_ms: 30_000,
+        })
+        .map_err(|err| format!("acumen mesh client init failed: {err:?}"))?;
+        let mut session_cfg = build_session_config(
+            spindle_app,
+            system,
+            "",
+            &endpoint,
+            &model_id,
+            opts.max_turns,
+            max_tokens,
+            repos,
+            opts.allow_write,
+            false,
+            dialects,
+        );
+        session_cfg.limit_nusd = limit_nusd;
+        session_cfg.hierarchy = hierarchy;
+        let res = if let Some((bind_addr, sock_path, req_auth)) = daemon_bind {
+            surfaces::run_resident_daemon(
+                bind_addr,
+                sock_path,
+                req_auth,
+                &model_id,
+                "acumen",
+                &posture_label,
+                &session_cfg,
+                &spent_nusd,
+                &*telemetry,
+                &mut client,
+            )
+        } else {
+            let tui_cfg = TuiConfig {
+                work_item_id: work_item_id.0,
+                provider_label: String::from("acumen"),
+                model_label: model_id,
+                posture_label,
+                show_reasoning,
+            };
+            run_tui_with_worker(
+                &channel,
+                tui_cfg,
+                &session_cfg,
+                &spent_nusd,
+                &*telemetry,
+                &mut client,
+            )
+        };
+        let _ = telemetry.flush();
+        return res;
+    }
+
     #[cfg(feature = "cloud-openai")]
     {
-        let preset = opts
-            .provider
-            .or(saved.provider)
-            .unwrap_or(ProviderPreset::Fireworks);
         let api_key = credentials::resolve_api_key(preset, opts.ask_key, opts.save_key)?;
         let mut cfg = OpenAiCompatConfig::from_preset(preset, api_key);
-        if let Some(url) = opts.base_url.or(saved.base_url) {
+        if let Some(url) = opts.base_url.or(effective.base_url) {
             cfg.base_url = url;
         }
-        if let Some(model) = opts.model.or(saved.model) {
+        if let Some(model) = opts.model.or(effective.model) {
             cfg.model = model;
         }
         cfg.service_tier = opts
             .service_tier
-            .or(saved.service_tier)
+            .or(effective.service_tier)
             .unwrap_or(ServiceTier::Standard);
         cfg.retry_policy = RetryPolicy {
-            max_capacity_retries: opts.max_retries.or(saved.max_retries).unwrap_or(3),
+            max_capacity_retries: opts.max_retries.or(effective.max_retries).unwrap_or(3),
             spot_fallback: opts
                 .spot_fallback
-                .or(saved.spot_fallback)
+                .or(effective.spot_fallback)
                 .unwrap_or(SpotFallback::None),
             ..RetryPolicy::default()
         };
@@ -1164,6 +1666,7 @@ mod tests {
             RunOptions {
                 prompt: String::from("test single-brain cli"),
                 llm_fake: true,
+                profile: None,
                 provider: None,
                 base_url: None,
                 model: None,
@@ -1198,6 +1701,7 @@ mod tests {
             RunOptions {
                 prompt: String::from("inspect sample repo"),
                 llm_fake: true,
+                profile: None,
                 provider: None,
                 base_url: None,
                 model: None,
@@ -1237,6 +1741,7 @@ mod tests {
             RunOptions {
                 prompt: String::from("run with hierarchy"),
                 llm_fake: true,
+                profile: None,
                 provider: None,
                 base_url: None,
                 model: None,

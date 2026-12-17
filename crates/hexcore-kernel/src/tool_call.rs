@@ -185,11 +185,12 @@ fn validate_strict_tool_arg_json(val: &Json) -> Result<(), ToolCallParseError> {
         ))),
         Json::Float(f) => {
             if !f.is_finite()
+                || !(*f as f32).is_finite()
                 || (*f == 0.0 && f.is_sign_negative())
                 || (*f < 0.0 && (*f as f32) == 0.0)
             {
                 return Err(ToolCallParseError::MalformedJson(String::from(
-                    "strict JSON tool arguments forbid non-finite or negative-zero/underflow floats",
+                    "strict JSON tool arguments forbid non-finite, f32-overflow, or negative-zero/underflow floats",
                 )));
             }
             Ok(())
