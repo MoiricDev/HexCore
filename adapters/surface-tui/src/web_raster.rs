@@ -115,7 +115,7 @@ pub fn render_web_desktop_png(store: &UiWorkspaceStore) -> Vec<u8> {
     );
     let mut hit_map = crate::layout::UiHitMap::default();
     render_nav_rail(store, &mut fb, cols[0], theme, false, &mut hit_map);
-    render_fenwick_transcript(store, &mut fb, cols[1], theme, false, 0);
+    render_fenwick_transcript(store, &mut fb, cols[1], theme, false, 0, false);
     render_inspector_drawer(store, &mut fb, cols[2], theme);
     render_composer(
         store,
@@ -209,7 +209,7 @@ pub fn render_web_mobile_png(store: &UiWorkspaceStore) -> Vec<u8> {
 
     // Mobile Transcript + Composer
     let mut hit_map = crate::layout::UiHitMap::default();
-    render_fenwick_transcript(store, &mut fb, rows[1], theme, false, 0);
+    render_fenwick_transcript(store, &mut fb, rows[1], theme, false, 0, false);
     render_composer(
         store,
         &mut fb,

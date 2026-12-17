@@ -62,6 +62,8 @@ pub struct TuiApp {
     focus: FocusPane,
     composer_cursor: usize,
     scroll_from_bottom: usize,
+    show_tools: bool,
+    zen_mode: bool,
 }
 
 impl TuiApp {
@@ -83,6 +85,8 @@ impl TuiApp {
             focus: FocusPane::Composer,
             composer_cursor: 0,
             scroll_from_bottom: 0,
+            show_tools: false,
+            zen_mode: false,
         }
     }
 
@@ -202,6 +206,24 @@ impl TuiApp {
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('t')) {
             self.toggle_theme();
+            return TuiAction::Continue;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('o')) {
+            self.show_tools = !self.show_tools;
+            self.store.status_notice = Some(if self.show_tools {
+                String::from("Tools: expanded")
+            } else {
+                String::from("Tools: collapsed summary")
+            });
+            return TuiAction::Continue;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('b')) {
+            self.zen_mode = !self.zen_mode;
+            self.store.status_notice = Some(if self.zen_mode {
+                String::from("Zen focus mode ON (Ctrl+B to restore)")
+            } else {
+                String::from("Zen focus mode OFF")
+            });
             return TuiAction::Continue;
         }
         if key.modifiers.alt
@@ -464,6 +486,20 @@ impl TuiApp {
                 }
                 if self.hit_map.btn_reasoning.contains(c, r) {
                     self.store.toggle_reasoning();
+                } else if self.hit_map.btn_tools.contains(c, r) {
+                    self.show_tools = !self.show_tools;
+                    self.store.status_notice = Some(if self.show_tools {
+                        String::from("Tools: expanded")
+                    } else {
+                        String::from("Tools: collapsed summary")
+                    });
+                } else if self.hit_map.btn_zen.contains(c, r) {
+                    self.zen_mode = !self.zen_mode;
+                    self.store.status_notice = Some(if self.zen_mode {
+                        String::from("Zen focus mode ON")
+                    } else {
+                        String::from("Zen focus mode OFF")
+                    });
                 } else if self.hit_map.btn_theme.contains(c, r) {
                     self.toggle_theme();
                 } else if self.hit_map.btn_abort.is_some_and(|b| b.contains(c, r)) {
@@ -489,6 +525,8 @@ impl TuiApp {
             focus: self.focus,
             composer_cursor: self.composer_cursor.min(self.store.composer_input.len()),
             scroll_from_bottom: self.scroll_from_bottom,
+            show_tools: self.show_tools,
+            zen_mode: self.zen_mode,
         }
     }
 
