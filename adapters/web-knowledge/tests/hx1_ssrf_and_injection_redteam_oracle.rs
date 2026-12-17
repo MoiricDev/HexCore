@@ -247,3 +247,52 @@ fn hx1_h1_sanitization_enforces_64kib_cap() {
     let stripped = sanitize_html_to_text("<script>alert(1)</script><p>safe-token</p>");
     assert_eq!(stripped, "safe-token");
 }
+
+#[test]
+fn review_blocker_host_spoofing_ipv6_tunnels_obfuscated_ipv4_and_linear_sanitizer() {
+    use hexcore_ports::knowledge::SourceTier;
+    use hexcore_web_knowledge::classify_primary_source;
+
+    for spoof in [
+        "https://evil.example/huggingface.co/api/models/deepseek-ai/DeepSeek-V3",
+        "https://evil.example/api.github.com/repos/MoiricDev/HexCore",
+        "https://evil.example/crates.io/api/v1/crates/ureq",
+        "https://evil.example/v1/models",
+        "https://evil.example/export.arxiv.org/api/query?id_list=2611.41696",
+    ] {
+        let (_kind, tier) = classify_primary_source(spoof);
+        assert_eq!(
+            tier,
+            SourceTier::SecondaryWeb,
+            "spoofed URL `{spoof}` must not escalate above SecondaryWeb"
+        );
+    }
+
+    assert_eq!(
+        classify_primary_source("https://huggingface.co/api/models/deepseek-ai/DeepSeek-V3").1,
+        SourceTier::PrimaryAuthority
+    );
+    assert_eq!(
+        classify_primary_source("https://export.arxiv.org/api/query?id_list=2611.41696").1,
+        SourceTier::PeerReviewed
+    );
+
+    for blocked in [
+        "https://[2001::1]/a",
+        "https://[2001:2::1]/a",
+        "https://0177.0.0.1/a",
+        "https://127.1/a",
+    ] {
+        assert!(
+            parse_and_validate_https_url(blocked).is_err(),
+            "SSRF guard must block `{blocked}`"
+        );
+    }
+
+    let many_scripts = format!(
+        "{}<p>ok-linear</p>",
+        "<script>var x=1;</script>".repeat(500)
+    );
+    let cleaned = sanitize_html_to_text(&many_scripts);
+    assert_eq!(cleaned, "ok-linear");
+}

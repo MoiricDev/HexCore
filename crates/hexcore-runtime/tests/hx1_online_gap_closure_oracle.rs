@@ -481,3 +481,35 @@ fn hx1_h4_tier1_supersedes_tier3_contested_preserved_and_no_raw_html_leaks() {
 
     let _ = fs::remove_dir_all(&home_root);
 }
+
+#[test]
+fn review_blocker_allow_write_never_unlocks_net_egress() {
+    use hexcore_ports::containment::{GateDecision, ResolvedArgs};
+    use hexcore_runtime::workspace_tools::build_workspace_policy_gate_interactive;
+
+    let home_root = temp_dir("allow-write-no-net");
+    let mut repos = BTreeMap::new();
+    repos.insert(String::from("demo"), home_root.clone());
+
+    let mut gate = build_workspace_policy_gate_interactive(
+        &repos,
+        true,
+        false,
+        Arc::new(AtomicBool::new(true)),
+        None,
+    );
+    let args = ResolvedArgs {
+        call_id: String::from("c1"),
+        tool_name: String::from("web_fetch_external"),
+        canonical_json: String::from(
+            r#"{"url":"https://huggingface.co/api/models/deepseek-ai/DeepSeek-V3"}"#,
+        ),
+    };
+    let decision = gate.evaluate(args);
+    assert!(
+        matches!(decision, GateDecision::Denied { .. }),
+        "allow_write must never silently unlock web_fetch_external: {decision:?}"
+    );
+
+    let _ = fs::remove_dir_all(&home_root);
+}
