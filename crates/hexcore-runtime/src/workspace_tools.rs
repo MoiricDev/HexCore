@@ -33,6 +33,7 @@ use hexcore_workspace::{SpillHandle, SpillLineWindow, SpillStore, WorkspaceError
 use crate::agent_home::is_forbidden_operator_path;
 use crate::fs_tools::exec_w16_fs_tool;
 use crate::hierarchy::{ContextHierarchy, HierarchyPolicyEvaluator};
+use crate::knowledge_tools::{exec_web_verify_fact_runtime, process_allow_net};
 use crate::plane_tools::exec_w16_plane_tool;
 use crate::probes::{
     exec_profile_probe, exec_verify_probe, profile_probe_tool_spec, verify_probe_tool_spec,
@@ -224,6 +225,15 @@ pub fn workspace_tool_specs(allow_write: bool) -> Vec<ToolSpec> {
             ),
         },
         ToolSpec {
+            name: String::from("web_verify_fact"),
+            description: String::from(
+                "Checks local Realms canon first; on miss or stale TTL, gates a quarantined HTTPS probe through PolicyGate, verifies SpanInclusionProofs, resolves claims in the Aletheia bitemporal lattice, pins warranted facts to EpistemicBlackboard, and persists them to Realms. Never returns raw HTML.",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"subject\":{\"type\":\"string\"},\"predicate\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"urls\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"ttl_s\":{\"type\":\"integer\"},\"force_refresh\":{\"type\":\"boolean\"},\"repo\":{\"type\":\"string\"}},\"required\":[\"query\"]}",
+            ),
+        },
+        ToolSpec {
             name: String::from("read_slice"),
             description: String::from(
                 "Reads numbered lines (<= 160 lines, <= 16 KiB) from a UTF-8 file inside a registered `--repo` alias.",
@@ -355,6 +365,8 @@ const WORKSPACE_TOOL_NAMES: &[&str] = &[
     "fabric_signals",
     "acumen_status",
     "moirai_route",
+    "web_verify_fact",
+    "web_fetch_external",
     "read_slice",
     "read_batch",
     "read_outline",
@@ -552,6 +564,37 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
             }
             "realms_query" | "hephaestus_status" | "fabric_signals" | "acumen_status"
             | "moirai_route" => {}
+            "web_verify_fact" | "web_fetch_external" => {
+                if let Some(u) = parsed.field("url").and_then(Json::as_str)
+                    && let Err(err) = hexcore_web_knowledge::parse_and_validate_https_url(u)
+                {
+                    return Self::deny(err.to_string());
+                }
+                if let Some(urls) = parsed.field("urls").and_then(Json::as_array) {
+                    for item in urls {
+                        if let Some(u) = item.as_str()
+                            && let Err(err) =
+                                hexcore_web_knowledge::parse_and_validate_https_url(u)
+                        {
+                            return Self::deny(err.to_string());
+                        }
+                    }
+                }
+                let net_unlocked = writes_unlocked || process_allow_net();
+                if args.tool_name == "web_fetch_external" && !net_unlocked {
+                    if self.interactive_confirm {
+                        return InterventionVerdict::Confirm {
+                            rule_id: String::from("net-egress-approval"),
+                            prompt: String::from(
+                                "Approve quarantined HTTPS knowledge fetch? [y] allow once / [a] allow session / [n] deny",
+                            ),
+                        };
+                    }
+                    return Self::deny(
+                        "external HTTPS fetch disabled in offline posture; pass `--allow-net` or approve interactively",
+                    );
+                }
+            }
             "forge_manifest_sync" => {
                 if args.canonical_json != "{\"rel_path\":\"tools/manifest.toml\"}" {
                     return Self::deny("invalid forge manifest sync arguments");
@@ -994,6 +1037,14 @@ where
 {
     if let Some(res) = exec_w16_plane_tool(name, args_json, repos) {
         return res;
+    }
+    if name == "web_verify_fact" {
+        return exec_web_verify_fact_runtime(
+            args_json,
+            repos,
+            allow_write_or_session || process_allow_net(),
+            false,
+        );
     }
     let masked_rel_paths: &[String] = hierarchy
         .map(|h| h.out_of_scope_prefixes.as_slice())

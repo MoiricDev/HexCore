@@ -21,6 +21,7 @@ members = [
     "adapters/surface-tui",
     "adapters/surface-web",
     "adapters/topology",
+    "adapters/web-knowledge",
     "adapters/workspace",
     "xtask",
 ]
@@ -41,6 +42,7 @@ default-members = [
     "adapters/sandbox",
     "adapters/surface-tui",
     "adapters/topology",
+    "adapters/web-knowledge",
     "adapters/workspace",
 ]
 
@@ -75,6 +77,7 @@ hexcore-surface-tui = { path = "adapters/surface-tui" }
 hexcore-surface-web = { path = "adapters/surface-web" }
 hexcore-topology = { path = "adapters/topology" }
 hexcore-verification = { path = "adapters/verification" }
+hexcore-web-knowledge = { path = "adapters/web-knowledge" }
 hexcore-workspace = { path = "adapters/workspace" }
 proptest = "1"
 dhat = "0.3"

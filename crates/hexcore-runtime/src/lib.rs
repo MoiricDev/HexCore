@@ -15,6 +15,7 @@ pub mod eval_harness;
 pub mod fs_tools;
 pub mod hierarchy;
 mod home_path_guard;
+pub mod knowledge_tools;
 pub mod plane_tools;
 pub mod platonic;
 pub mod pricing;
