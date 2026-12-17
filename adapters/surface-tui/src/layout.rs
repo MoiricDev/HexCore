@@ -326,14 +326,26 @@ pub fn render_workspace_frame_with_state(
         "•"
     };
     let no_bars = store.is_no_bars();
-    let model_max = if header_rect.width < 90 {
-        10
-    } else if no_bars && header_rect.width < 120 {
-        14
+    let short_model = short_model_name(&store.cfg.model_label);
+    let rail_toggles_w: u16 = if header_rect.width >= 96 { 22 } else { 0 };
+    let no_bars_badge = if header_rect.width >= 96 {
+        " ⚠ NO_BARS · FULL HOST "
     } else {
-        28
+        " ⚠ NO_BARS "
     };
-    let model_lbl = ellipsize(&store.cfg.model_label, model_max);
+    let fixed_prefix_w = 9 // " HEXCORE "
+        + 3 // " • "
+        + status_label.len()
+        + 3 // " │ "
+        + store.operating_mode().badge().len()
+        + 3 // " │ "
+        + store.cfg.provider_label.len()
+        + 3 // " · "
+        + if no_bars { no_bars_badge.len() + 2 } else { 0 };
+    let model_max = usize::from(header_rect.width.saturating_sub(rail_toggles_w))
+        .saturating_sub(fixed_prefix_w + 1)
+        .max(10);
+    let model_lbl = ellipsize(short_model, model_max);
 
     let mut hdr_spans: Vec<(&str, Style)> = vec![
         (
@@ -360,14 +372,9 @@ pub fn render_workspace_frame_with_state(
             store.cfg.provider_label.as_str(),
             Style::new().fg(fg_text).bg(bg_surface),
         ),
-        ("/", Style::new().fg(fg_muted).bg(bg_surface)),
+        (" · ", Style::new().fg(fg_muted).bg(bg_surface)),
         (&model_lbl, Style::new().fg(fg_info).bg(bg_surface)),
     ];
-    let no_bars_badge = if header_rect.width >= 96 {
-        " ⚠ NO_BARS · FULL HOST "
-    } else {
-        " ⚠ NO_BARS "
-    };
     if no_bars {
         hdr_spans.push((" ", Style::new().bg(bg_surface)));
         hdr_spans.push((
@@ -375,7 +382,6 @@ pub fn render_workspace_frame_with_state(
             Style::new().fg(fg_on_primary).bg(fg_crit).bold(),
         ));
     }
-    let rail_toggles_w: u16 = if header_rect.width >= 96 { 22 } else { 0 };
     fb.draw_spans(
         header_rect.x,
         header_rect.y,
@@ -469,7 +475,7 @@ pub fn render_workspace_frame_with_state(
             let cols = split_horizontal(
                 body_rect,
                 &[
-                    Constraint::Length(22),
+                    Constraint::Length(24),
                     Constraint::Min(56),
                     Constraint::Length(40),
                 ],
@@ -480,7 +486,7 @@ pub fn render_workspace_frame_with_state(
             let cols = split_horizontal(
                 body_rect,
                 &[
-                    Constraint::Length(20),
+                    Constraint::Length(22),
                     Constraint::Min(44),
                     Constraint::Length(34),
                 ],
@@ -606,4 +612,16 @@ pub fn render_workspace_frame_with_state(
         hit_map.cursor_pos = None;
     }
     hit_map
+}
+
+/// Extracts a concise human-readable model name from cloud resource paths
+/// (e.g. `accounts/fireworks/models/deepseek-v4p1-flash-1214` -> `deepseek-v4p1-flash-1214`)
+/// in `O(L)` time and `O(1)` space.
+#[must_use]
+pub(crate) fn short_model_name(raw: &str) -> &str {
+    let trimmed = raw.trim().trim_end_matches('/');
+    match trimmed.rsplit_once('/') {
+        Some((_, leaf)) if !leaf.is_empty() => leaf,
+        _ => trimmed,
+    }
 }
