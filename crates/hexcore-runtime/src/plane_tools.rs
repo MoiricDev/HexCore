@@ -48,6 +48,17 @@ fn find_local_bin(name: &str) -> Option<PathBuf> {
 }
 
 fn exec_realms_query(args_json: &str, repos: &BTreeMap<String, PathBuf>) -> (String, bool, bool) {
+    let bin = find_local_bin("realms");
+    exec_realms_query_with_bin(bin.as_deref(), args_json, repos)
+}
+
+/// Executes `realms_query` using an explicit `realms` binary path (or confined vault fallback
+/// when `bin` is `None`). Exposed for deterministic offline verification (`O(1)` dispatch).
+pub fn exec_realms_query_with_bin(
+    bin: Option<&Path>,
+    args_json: &str,
+    repos: &BTreeMap<String, PathBuf>,
+) -> (String, bool, bool) {
     let Ok(parsed) = Json::parse(args_json) else {
         return (json_error("invalid arguments JSON"), false, true);
     };
@@ -70,9 +81,9 @@ fn exec_realms_query(args_json: &str, repos: &BTreeMap<String, PathBuf>) -> (Str
         );
     }
 
-    if let Some(bin) = find_local_bin("realms") {
-        let mut cmd = Command::new(&bin);
-        cmd.args(["search", query]);
+    if let Some(bin) = bin {
+        let mut cmd = Command::new(bin);
+        cmd.args(["claim", "search", "--query", query]);
         cmd.stdin(Stdio::null());
         if let Ok(out) = cmd.output()
             && out.status.success()

@@ -21,7 +21,7 @@
 //! records, `B_fetch <= 64 KiB` sanitized bytes, and `C` extracted claims.
 //! Space complexity: `O(B_fetch + C)`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -38,15 +38,17 @@ use hexcore_kernel::aletheia::{
 };
 use hexcore_kernel::epistemic::{DigestAnchor, FactId, mint_oracle_warrant};
 use hexcore_kernel::json::{Json, push_json_escaped};
+use hexcore_kernel::surf_fsm::{SurfAction, SurfBudget, SurfEvent, SurfFsm, SurfResolution};
 use hexcore_memory::EpistemicBlackboard;
 use hexcore_ports::blackboard::{FactBlackboardPort, RelationKind};
 use hexcore_ports::containment::{
     EvaluatorTier, GateDecision, InterventionVerdict, PolicyEvaluator, PolicyGate, ResolvedArgs,
 };
-use hexcore_ports::knowledge::{WebFetchRequest, WebKnowledgePort};
+use hexcore_ports::knowledge::{UntrustedEvidenceChunk, WebFetchRequest, WebKnowledgePort};
 use hexcore_ports::verification::sha256_bytes;
 use hexcore_web_knowledge::{
-    UreqWebKnowledgeAdapter, classify_primary_source, parse_and_validate_https_url,
+    UreqWebKnowledgeAdapter, build_discovery_urls, classify_primary_source,
+    parse_and_validate_https_url,
 };
 
 use crate::workspace_tools::{hex_encode, json_error};
@@ -584,29 +586,87 @@ fn current_epoch_s() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn derive_default_urls_from_query(query: &str) -> Vec<String> {
-    let trimmed = query.trim();
-    if trimmed.starts_with("https://") {
-        return vec![trimmed.to_owned()];
+fn tier_rank(tier: SourceTier) -> u8 {
+    match tier {
+        SourceTier::PrimaryAuthority => 0,
+        SourceTier::PeerReviewed => 1,
+        SourceTier::SecondaryWeb => 2,
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(pos) = lower.find("arxiv:") {
-        let rest = &trimmed[pos + 6..];
-        let id: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == 'v')
-            .collect();
-        if !id.is_empty() {
-            return vec![format!("https://export.arxiv.org/api/query?id_list={id}")];
+}
+
+fn is_higher_tier_url(url: &str) -> bool {
+    let (_, tier) = classify_primary_source(url);
+    matches!(tier, SourceTier::PrimaryAuthority | SourceTier::PeerReviewed)
+}
+
+fn has_unprobed_higher_tier(pool: &[String], probed: &BTreeSet<String>) -> bool {
+    pool.iter()
+        .any(|u| !probed.contains(u) && is_higher_tier_url(u))
+}
+
+fn rewrite_query_for_fallback(query: &str, subject_opt: Option<&str>) -> String {
+    if let Some(subj) = subject_opt {
+        let trimmed = subj.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(query.trim()) {
+            return trimmed.to_owned();
         }
     }
-    Vec::new()
+    let tokens: Vec<&str> = query
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '.')
+        .filter(|t| t.len() >= 3)
+        .take(4)
+        .collect();
+    if tokens.is_empty() {
+        query.trim().to_owned()
+    } else {
+        tokens.join(" ")
+    }
+}
+
+struct SurfTrace<'a> {
+    states: &'a [&'static str],
+    urls_probed: &'a [String],
+    hops_used: u8,
+    tie_breaker_used: bool,
+    partial_errors: &'a [String],
+}
+
+fn push_surf_trace_json(out: &mut String, trace: &SurfTrace<'_>) {
+    out.push_str(",\"surf_trace\":{\"states\":[");
+    for (idx, st) in trace.states.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_escaped(out, st);
+    }
+    out.push_str("],\"urls_probed\":[");
+    for (idx, u) in trace.urls_probed.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_escaped(out, u);
+    }
+    out.push_str(&format!(
+        "],\"hops_used\":{},\"tie_breaker_used\":{}",
+        trace.hops_used, trace.tie_breaker_used
+    ));
+    out.push_str(",\"partial_errors\":[");
+    for (idx, err) in trace.partial_errors.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_escaped(out, err);
+    }
+    out.push_str("]}");
 }
 
 /// Executes `web_verify_fact` with an explicit [`WebKnowledgePort`], [`PolicyGate`],
 /// [`EpistemicBlackboard`], [`RealmsBackend`], and `now_epoch_s` clock (`O(R_local + B + C log C)`).
 ///
-/// Designed for both live runtime execution and `$0` offline deterministic oracles.
+/// Driven by [`SurfFsm`] (`LocalCheck` -> `SearchDiscover` -> `TriageUrls` ->
+/// `FetchQuarantined` -> `ExtractAndVerify` -> `SynthesizeOrBacktrack` -> `Done`),
+/// supporting bare natural-language discovery via [`build_discovery_urls`], partial
+/// URL failure tolerance, and 1 bounded Tier-1 tie-breaker hop on `Contested`.
 pub fn exec_web_verify_fact_with_port<P: WebKnowledgePort>(
     args_json: &str,
     port: &P,
@@ -637,7 +697,25 @@ pub fn exec_web_verify_fact_with_port<P: WebKnowledgePort>(
         .and_then(Json::as_bool)
         .unwrap_or(false);
 
-    if query.is_empty() && subject_opt.is_none() && parsed.field("url").is_none() {
+    let mut explicit_urls: Vec<String> = Vec::new();
+    if let Some(u) = parsed.field("url").and_then(Json::as_str) {
+        let trimmed = u.trim();
+        if !trimmed.is_empty() && !explicit_urls.iter().any(|x| x == trimmed) {
+            explicit_urls.push(trimmed.to_owned());
+        }
+    }
+    if let Some(arr) = parsed.field("urls").and_then(Json::as_array) {
+        for item in arr {
+            if let Some(u) = item.as_str() {
+                let trimmed = u.trim();
+                if !trimmed.is_empty() && !explicit_urls.iter().any(|x| x == trimmed) {
+                    explicit_urls.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
+
+    if query.is_empty() && subject_opt.is_none() && explicit_urls.is_empty() {
         return (
             json_error("`web_verify_fact` requires `query`, `subject`, or `url`"),
             false,
@@ -645,7 +723,14 @@ pub fn exec_web_verify_fact_with_port<P: WebKnowledgePort>(
         );
     }
 
-    // 1. Local Realms canon check first (0 network bytes on fresh hit).
+    let mut fsm = SurfFsm::new(SurfBudget::new(3, 4));
+    let mut states_visited: Vec<&'static str> = vec![fsm.state().as_str()];
+    let mut urls_probed: Vec<String> = Vec::new();
+    let mut probed_set: BTreeSet<String> = BTreeSet::new();
+    let mut fetch_errors: Vec<String> = Vec::new();
+
+    // 1. LocalCheck: Realms canon check first (0 network bytes on fresh hit).
+    debug_assert!(fsm.capabilities().allows_local_read());
     let local_hits = search_local_realms(realms, query, subject_opt, pred_opt);
     let freshest_local = local_hits.iter().max_by_key(|r| r.observed_at);
     let (local_fresh_hit, local_age_s) = match freshest_local {
@@ -665,149 +750,291 @@ pub fn exec_web_verify_fact_with_port<P: WebKnowledgePort>(
     });
 
     if voc_local.decision == VocNetGateDecision::LocalCacheHit {
+        let _ = fsm.step(SurfEvent::LocalHit);
+        states_visited.push(fsm.state().as_str());
+        let trace = SurfTrace {
+            states: &states_visited,
+            urls_probed: &urls_probed,
+            hops_used: fsm.budget().hops_used,
+            tie_breaker_used: fsm.budget().tie_breaker_used,
+            partial_errors: &fetch_errors,
+        };
         return (
-            render_local_cache_hit_json(query, &local_hits, voc_local.local_ttl_remaining_s),
+            render_local_cache_hit_json(
+                query,
+                &local_hits,
+                voc_local.local_ttl_remaining_s,
+                &trace,
+            ),
             true,
             false,
         );
     }
 
-    // 2. Collect target URLs for external fetch.
-    let mut urls: Vec<String> = Vec::new();
-    if let Some(u) = parsed.field("url").and_then(Json::as_str) {
-        urls.push(u.trim().to_owned());
-    }
-    if let Some(arr) = parsed.field("urls").and_then(Json::as_array) {
-        for item in arr {
-            if let Some(u) = item.as_str() {
-                urls.push(u.trim().to_owned());
-            }
-        }
-    }
-    if urls.is_empty() {
-        urls = derive_default_urls_from_query(query);
-    }
-    if urls.is_empty() {
-        return (
-            json_error("local Realms missed and no `url`/`urls` target was provided for external verification"),
-            false,
-            false,
-        );
-    }
+    let mut action = fsm.step(SurfEvent::LocalMiss);
+    states_visited.push(fsm.state().as_str());
 
-    // 3. Gate outbound HTTPS fetch via PolicyGate (`[y] allow / [a] session` or Deny).
-    let mut gate_args = String::from("{\"query\":");
-    push_json_escaped(&mut gate_args, query);
-    gate_args.push_str(",\"urls\":[");
-    for (idx, u) in urls.iter().enumerate() {
-        if idx > 0 {
-            gate_args.push(',');
-        }
-        push_json_escaped(&mut gate_args, u);
-    }
-    gate_args.push_str("]}");
+    let discovery_seed = if !query.is_empty() {
+        query
+    } else {
+        subject_opt.unwrap_or("")
+    };
+    let mut candidate_pool: Vec<String> = if explicit_urls.is_empty() {
+        build_discovery_urls(discovery_seed)
+    } else {
+        explicit_urls.clone()
+    };
 
-    match gate.evaluate(ResolvedArgs {
-        tool_name: String::from("web_fetch_external"),
-        call_id: String::from("web_verify_fact_net"),
-        canonical_json: gate_args,
-    }) {
-        GateDecision::Cleared { .. } | GateDecision::Guided { .. } => {}
-        GateDecision::ConfirmPending {
-            rule_id, prompt, ..
-        } => {
-            let mut out = String::from("{\"ok\":false,\"requires_confirmation\":true,\"rule_id\":");
-            push_json_escaped(&mut out, &rule_id);
-            out.push_str(",\"prompt\":");
-            push_json_escaped(&mut out, &prompt);
-            out.push_str(",\"net_bytes\":0}");
-            return (out, false, false);
-        }
-        GateDecision::Denied {
-            rule_id, reason, ..
-        } => {
-            let mut out = String::from("{\"ok\":false,\"policy_denied\":true,\"rule_id\":");
-            push_json_escaped(&mut out, &rule_id);
-            out.push_str(",\"error\":");
-            push_json_escaped(&mut out, &reason);
-            out.push_str(",\"net_bytes\":0}");
-            return (out, false, false);
-        }
-    }
-
-    // 4. Fetch, sanitize, extract claims, and cryptographically verify SpanInclusionProofs.
     let mut verified_candidates: Vec<VerifiedClaimCandidate> = Vec::new();
+    let mut warranted_facts: Vec<WarrantedFact> = Vec::new();
+    let mut contested_pairs: Vec<(ClaimWitness, ClaimWitness)> = Vec::new();
     let mut total_net_bytes: usize = 0;
-    let mut fetch_errors: Vec<String> = Vec::new();
+    let mut tie_breaker_mode = false;
+    let mut hop_candidates: Vec<String> = Vec::new();
+    let mut triaged_urls: Vec<String> = Vec::new();
+    let mut fetched_chunks: Vec<UntrustedEvidenceChunk> = Vec::new();
 
-    for url in &urls {
-        let (_, expected_tier) = classify_primary_source(url);
-        let req = WebFetchRequest::new(url.clone(), query.to_owned(), expected_tier);
-        let chunk = match port.fetch(&req) {
-            Ok(c) => c,
-            Err(err) => {
-                fetch_errors.push(err.to_string());
-                continue;
-            }
-        };
-        total_net_bytes = total_net_bytes.saturating_add(chunk.sanitized_bytes.len());
-        let computed_sha = sha256_bytes(&chunk.sanitized_bytes);
-        let candidates = match port.extract_claims(&chunk) {
-            Ok(c) => c,
-            Err(err) => {
-                fetch_errors.push(err.to_string());
-                continue;
-            }
-        };
-        for cand in candidates {
-            if let Ok(verified) = cand.verify_into_kernel(&chunk.sanitized_bytes, computed_sha) {
-                let subj_ok = subject_opt.is_none_or(|s| {
-                    verified
-                        .triple
-                        .subject
-                        .to_ascii_lowercase()
-                        .contains(&s.to_ascii_lowercase())
-                });
-                let pred_ok =
-                    pred_opt.is_none_or(|p| verified.triple.predicate.eq_ignore_ascii_case(p));
-                if subj_ok && pred_ok {
-                    verified_candidates.push(verified);
+    // 2. Drive SurfFsm across SearchDiscover -> TriageUrls -> FetchQuarantined ->
+    //    ExtractAndVerify -> SynthesizeOrBacktrack until Done.
+    while !fsm.is_done() {
+        match action {
+            SurfAction::DiscoverUrls | SurfAction::Tier1TieBreaker | SurfAction::RewriteQuery => {
+                debug_assert!(fsm.capabilities().allows_search_discover());
+                if matches!(action, SurfAction::Tier1TieBreaker) {
+                    tie_breaker_mode = true;
+                } else if matches!(action, SurfAction::RewriteQuery) && explicit_urls.is_empty() {
+                    let rewritten = rewrite_query_for_fallback(discovery_seed, subject_opt);
+                    for u in build_discovery_urls(&rewritten) {
+                        if !candidate_pool.iter().any(|existing| existing == &u) {
+                            candidate_pool.push(u);
+                        }
+                    }
                 }
+
+                hop_candidates.clear();
+                for u in &candidate_pool {
+                    if probed_set.contains(u) {
+                        continue;
+                    }
+                    if tie_breaker_mode && !is_higher_tier_url(u) {
+                        continue;
+                    }
+                    hop_candidates.push(u.clone());
+                }
+
+                let count = hop_candidates.len().min(usize::from(u8::MAX)) as u8;
+                action = fsm.step(SurfEvent::UrlsDiscovered { count });
+                states_visited.push(fsm.state().as_str());
+            }
+            SurfAction::TriageUrls { limit } => {
+                if tie_breaker_mode {
+                    hop_candidates.sort_by_key(|u| tier_rank(classify_primary_source(u).1));
+                }
+                triaged_urls = hop_candidates
+                    .iter()
+                    .take(usize::from(limit))
+                    .cloned()
+                    .collect();
+                let selected = triaged_urls.len().min(usize::from(u8::MAX)) as u8;
+                action = fsm.step(SurfEvent::UrlsTriaged { selected });
+                states_visited.push(fsm.state().as_str());
+            }
+            SurfAction::FetchQuarantined { max_urls } => {
+                debug_assert!(fsm.capabilities().allows_fetch_quarantined());
+                let batch: Vec<String> = triaged_urls
+                    .iter()
+                    .take(usize::from(max_urls))
+                    .cloned()
+                    .collect();
+
+                // Gate outbound HTTPS fetch via PolicyGate (`[y] allow / [a] session` or Deny).
+                let mut gate_args = String::from("{\"query\":");
+                push_json_escaped(&mut gate_args, query);
+                gate_args.push_str(",\"urls\":[");
+                for (idx, u) in batch.iter().enumerate() {
+                    if idx > 0 {
+                        gate_args.push(',');
+                    }
+                    push_json_escaped(&mut gate_args, u);
+                }
+                gate_args.push_str("]}");
+
+                match gate.evaluate(ResolvedArgs {
+                    tool_name: String::from("web_fetch_external"),
+                    call_id: String::from("web_verify_fact_net"),
+                    canonical_json: gate_args,
+                }) {
+                    GateDecision::Cleared { .. } | GateDecision::Guided { .. } => {}
+                    GateDecision::ConfirmPending {
+                        rule_id, prompt, ..
+                    } => {
+                        let mut out = String::from(
+                            "{\"ok\":false,\"requires_confirmation\":true,\"rule_id\":",
+                        );
+                        push_json_escaped(&mut out, &rule_id);
+                        out.push_str(",\"prompt\":");
+                        push_json_escaped(&mut out, &prompt);
+                        out.push_str(",\"net_bytes\":0");
+                        let trace = SurfTrace {
+                            states: &states_visited,
+                            urls_probed: &urls_probed,
+                            hops_used: fsm.budget().hops_used,
+                            tie_breaker_used: fsm.budget().tie_breaker_used,
+                            partial_errors: &fetch_errors,
+                        };
+                        push_surf_trace_json(&mut out, &trace);
+                        out.push('}');
+                        return (out, false, false);
+                    }
+                    GateDecision::Denied {
+                        rule_id, reason, ..
+                    } => {
+                        let mut out =
+                            String::from("{\"ok\":false,\"policy_denied\":true,\"rule_id\":");
+                        push_json_escaped(&mut out, &rule_id);
+                        out.push_str(",\"error\":");
+                        push_json_escaped(&mut out, &reason);
+                        out.push_str(",\"net_bytes\":0");
+                        let trace = SurfTrace {
+                            states: &states_visited,
+                            urls_probed: &urls_probed,
+                            hops_used: fsm.budget().hops_used,
+                            tie_breaker_used: fsm.budget().tie_breaker_used,
+                            partial_errors: &fetch_errors,
+                        };
+                        push_surf_trace_json(&mut out, &trace);
+                        out.push('}');
+                        return (out, false, false);
+                    }
+                }
+
+                // Fetch each triaged URL, tolerating partial failures (e.g. 404 on URL #1).
+                fetched_chunks.clear();
+                for url in &batch {
+                    probed_set.insert(url.clone());
+                    urls_probed.push(url.clone());
+                    let (_, expected_tier) = classify_primary_source(url);
+                    let req = WebFetchRequest::new(url.clone(), query.to_owned(), expected_tier);
+                    match port.fetch(&req) {
+                        Ok(chunk) => {
+                            total_net_bytes =
+                                total_net_bytes.saturating_add(chunk.sanitized_bytes.len());
+                            fetched_chunks.push(chunk);
+                        }
+                        Err(err) => {
+                            fetch_errors.push(err.to_string());
+                        }
+                    }
+                }
+
+                let count = fetched_chunks.len().min(usize::from(u8::MAX)) as u8;
+                action = fsm.step(SurfEvent::ChunksFetched { count });
+                states_visited.push(fsm.state().as_str());
+            }
+            SurfAction::ExtractAndVerify => {
+                debug_assert!(fsm.capabilities().allows_extract_claims());
+                for chunk in &fetched_chunks {
+                    let computed_sha = sha256_bytes(&chunk.sanitized_bytes);
+                    let candidates = match port.extract_claims(chunk) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            fetch_errors.push(err.to_string());
+                            continue;
+                        }
+                    };
+                    for cand in candidates {
+                        if let Ok(verified) =
+                            cand.verify_into_kernel(&chunk.sanitized_bytes, computed_sha)
+                        {
+                            let subj_ok = subject_opt.is_none_or(|s| {
+                                verified
+                                    .triple
+                                    .subject
+                                    .to_ascii_lowercase()
+                                    .contains(&s.to_ascii_lowercase())
+                            });
+                            let pred_ok = pred_opt
+                                .is_none_or(|p| verified.triple.predicate.eq_ignore_ascii_case(p));
+                            if subj_ok && pred_ok {
+                                verified_candidates.push(verified);
+                            }
+                        }
+                    }
+                }
+                let verified_count =
+                    verified_candidates.len().min(usize::from(u16::MAX)) as u16;
+                action = fsm.step(SurfEvent::ClaimsExtracted { verified_count });
+                states_visited.push(fsm.state().as_str());
+            }
+            SurfAction::Synthesize { .. } => {
+                let outcomes = resolve_claim_groups(&verified_candidates, now_epoch_s);
+                warranted_facts.clear();
+                contested_pairs.clear();
+                for outcome in outcomes {
+                    match outcome {
+                        ResolutionOutcome::Warranted(fact) => warranted_facts.push(fact),
+                        ResolutionOutcome::Contested(wa, wb) => contested_pairs.push((wa, wb)),
+                        ResolutionOutcome::Invalidated(_) | ResolutionOutcome::Indeterminate => {}
+                    }
+                }
+
+                let resolution = if !contested_pairs.is_empty()
+                    && !fsm.budget().tie_breaker_used
+                    && has_unprobed_higher_tier(&candidate_pool, &probed_set)
+                {
+                    SurfResolution::Contested
+                } else if !warranted_facts.is_empty() {
+                    SurfResolution::Warranted
+                } else if !contested_pairs.is_empty() {
+                    SurfResolution::Contested
+                } else {
+                    SurfResolution::Empty
+                };
+
+                action = fsm.step(SurfEvent::SynthesisEvaluated(resolution));
+                states_visited.push(fsm.state().as_str());
+            }
+            SurfAction::FinishLocal
+            | SurfAction::EmitWarranted
+            | SurfAction::EmitContested
+            | SurfAction::FailClosedIndeterminate
+            | SurfAction::RejectedTransition { .. } => {
+                break;
             }
         }
     }
 
-    if verified_candidates.is_empty() {
+    let trace = SurfTrace {
+        states: &states_visited,
+        urls_probed: &urls_probed,
+        hops_used: fsm.budget().hops_used,
+        tie_breaker_used: fsm.budget().tie_breaker_used,
+        partial_errors: &fetch_errors,
+    };
+
+    if warranted_facts.is_empty() && contested_pairs.is_empty() {
         let msg = if fetch_errors.is_empty() {
             String::from("external fetch yielded zero span-verified claims")
         } else {
             fetch_errors.join("; ")
         };
-        return (json_error(&msg), false, false);
+        let mut out = String::from("{\"ok\":false,\"error\":");
+        push_json_escaped(&mut out, &msg);
+        out.push_str(&format!(",\"net_bytes\":{total_net_bytes}"));
+        push_surf_trace_json(&mut out, &trace);
+        out.push('}');
+        return (out, false, false);
     }
 
-    // 5. Resolve via Aletheia paraconsistent bitemporal lattice.
-    let outcomes = resolve_claim_groups(&verified_candidates, now_epoch_s);
-    let mut warranted_facts: Vec<WarrantedFact> = Vec::new();
-    let mut contested_pairs: Vec<(ClaimWitness, ClaimWitness)> = Vec::new();
+    // 3. Pin promoted WarrantedFacts into EpistemicBlackboard and persist to Realms.
     let mut persisted_ids: Vec<String> = Vec::new();
     let mut pinned_fact_ids: Vec<u64> = Vec::new();
-
-    for outcome in outcomes {
-        match outcome {
-            ResolutionOutcome::Warranted(fact) => {
-                if let Some(fid) = pin_warranted_fact_to_blackboard(blackboard, &fact) {
-                    pinned_fact_ids.push(fid.0);
-                }
-                if let Ok(rec) = persist_warranted_fact_to_realms(realms, &fact) {
-                    persisted_ids.push(rec.id);
-                }
-                warranted_facts.push(fact);
-            }
-            ResolutionOutcome::Contested(wa, wb) => {
-                contested_pairs.push((wa, wb));
-            }
-            ResolutionOutcome::Invalidated(_) | ResolutionOutcome::Indeterminate => {}
+    for fact in &warranted_facts {
+        if let Some(fid) = pin_warranted_fact_to_blackboard(blackboard, fact) {
+            pinned_fact_ids.push(fid.0);
+        }
+        if let Ok(rec) = persist_warranted_fact_to_realms(realms, fact) {
+            persisted_ids.push(rec.id);
         }
     }
 
@@ -818,8 +1045,13 @@ pub fn exec_web_verify_fact_with_port<P: WebKnowledgePort>(
         &contested_pairs,
         &persisted_ids,
         &pinned_fact_ids,
+        &trace,
     );
-    (out, !warranted_facts.is_empty() || !contested_pairs.is_empty(), false)
+    (
+        out,
+        !warranted_facts.is_empty() || !contested_pairs.is_empty(),
+        false,
+    )
 }
 
 /// Runtime entry point wired into `workspace_tools::execute_workspace_tool_with_shell`.
@@ -856,6 +1088,7 @@ fn render_local_cache_hit_json(
     query: &str,
     hits: &[RealmsCanonRecord],
     ttl_remaining_s: u64,
+    trace: &SurfTrace<'_>,
 ) -> String {
     let mut out = String::from(
         "{\"ok\":true,\"source\":\"realms_local_canon\",\"voc_decision\":\"local_cache_hit\",\"net_bytes\":0,\"ttl_remaining_s\":",
@@ -870,7 +1103,9 @@ fn render_local_cache_hit_json(
         }
         out.push_str(&rec.to_json_line());
     }
-    out.push_str("],\"contested\":[]}");
+    out.push_str("],\"contested\":[]");
+    push_surf_trace_json(&mut out, trace);
+    out.push('}');
     out
 }
 
@@ -881,6 +1116,7 @@ fn render_resolution_json(
     contested: &[(ClaimWitness, ClaimWitness)],
     persisted_ids: &[String],
     pinned_fact_ids: &[u64],
+    trace: &SurfTrace<'_>,
 ) -> String {
     let mut out = String::from(
         "{\"ok\":true,\"source\":\"external_verified\",\"voc_decision\":\"external_probe_warranted\",\"net_bytes\":",
@@ -920,7 +1156,9 @@ fn render_resolution_json(
         }
         out.push_str(&fid.to_string());
     }
-    out.push_str("]}");
+    out.push(']');
+    push_surf_trace_json(&mut out, trace);
+    out.push('}');
     out
 }
 
