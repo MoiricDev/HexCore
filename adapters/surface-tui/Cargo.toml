@@ -11,3 +11,4 @@ workspace = true
 
 [dependencies]
 hexcore-ports.workspace = true
+hexcore-ui.workspace = true
