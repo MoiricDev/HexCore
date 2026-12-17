@@ -23,6 +23,7 @@ pub mod ledger;
 pub mod prefix_slot;
 pub mod reasoning_budget;
 pub mod step;
+pub mod surf_fsm;
 pub mod telemetry;
 pub mod tool_call;
 pub mod voc;
