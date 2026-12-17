@@ -275,3 +275,28 @@ Default zero-dependency sovereign builds of `hexcore` connect directly to local 
 - `config.toml` preserves top-level defaults (`provider`, `model`, `base_url`, `service_tier`, `spot_fallback`, `max_tokens`, `max_retries`, `show_reasoning`) untouched alongside `[profiles.<name>]` sections managed through `hexcore config profile <list|show|use|set|remove>`.
 - Passing `--profile <name>` on `hexcore run`, `hexcore tui`, or `hexcore attach` selects the named profile without mutating top-level defaults and prevents cross-provider `model` or `base_url` inheritance when a profile switches providers.
 - All CLI input, config, and credential reads enforce hard byte ceilings (`ulimit -v 524288` safe), lossless `u64` decoding, and canonical flag/numeric parsing (`exit 2` on invalid input, `0 B` `stderr` on clean machine pipes).
+
+## Wave 15 Daily-Driver Responsive TUI, MoE `E_ext` Escalation, and Pure-Rust PNG Visual Audit
+
+### Unified `hexcore-ui` + `FenwickViewport` Cutover (`adapters/surface-tui`)
+
+- **Shared Sans-I/O state machine:** `adapters/surface-tui` delegates timeline storage, slash-command state, interaction posture, and virtualized row indexing to `crates/hexcore-ui::UiWorkspaceStore` and `FenwickViewport` (`O(log N)` height updates and visible-range queries; `MAX_TIMELINE_CARDS >= 4,096`).
+- **Dirty-cell ANSI diffing and synchronized output:** `FrameBuffer::diff_to_ansi` compares front and back cell grids and emits minimal cursor-addressed SGR runs wrapped inside DEC synchronized output markers (`\x1b[?2026h` ... `\x1b[?2026l`), maintaining `p99 < 2,000 us` (`2.0 ms`) at `N >= 2,000` transcript cards with zero cell collisions, zero wide-UTF8 shifts, and zero orphan ANSI escapes across `68x20`, `80x24`, `100x32`, `120x36`, and `160x45` viewports.
+- **Daily-driver ergonomics:**
+  - Multi-line composer with cursor editing and terminal bracketed paste (`\x1b[?2004h` / `\x1b[200~...\x1b[201~`) that inserts pasted newlines without premature turn submission.
+  - Durable `WalLedgerStore` session controls (`/session {save,resume,fork,search,export}`).
+  - Automatic `80% -> <= 45%` `Zone 2` rolling context compaction pinning Zone 1 system prompt, active files, and verified `WarrantedFacts` (`warranted_facts_lost_on_compaction == 0`).
+  - Operating posture switching (`/mode {chat,research,engineer}`) surfaced directly in the status bar.
+  - Live `Realms` Knowledge bridge (`NavSection::Knowledge` and `/realms {search,claim,show}`) respecting `Private` vs. `Public` visibility boundaries.
+
+### MoE `E_ext -> DeepSeek-1214` Escalation and One-Shot `--profile` Fix (`W15-H4`)
+
+- **SSE `event: moe_escalate` contract:** `adapters/llm-acumen` parses named `event: moe_escalate` SSE frames carrying `{layer, score_bps, band, posture, recommended_model}` into `ModelStreamDelta::MoeEscalate(MoeEscalationSignal)` without buffering to EOF.
+- **Three configurable escalation postures:** `auto_escalate` (immediate prefill handoff to `DeepSeek-1214`), `confirm_escalate` (operator confirmation before cloud dispatch), and `two_band_hysteresis` (local execution below `tau_low`, immediate escalation at/above `tau_high`, local draft + warrant fallback in `[tau_low, tau_high)`), paired with an explicit `1214-spot` teacher capture hook for verified resolutions.
+- **One-shot shorthand `--profile` fix:** Invoking `hexcore --profile <name> "<prompt>"` (or other valid run flags preceding a shorthand prompt) dispatches directly to `parse_run` and exits `0` on clean completion.
+
+### Pure-Rust `FrameBuffer -> Truecolor PNG` Rasterizer and 2-Pass Multimodal `DeepSeek-1214` Audit (`W15-H5b`)
+
+- `adapters/surface-tui` ships a zero-external-dependency pure-Rust `FrameBuffer -> Truecolor PNG` rasterizer using `hexcore-ui` `v0.2` `#RRGGBB` tokens (`44/44` WCAG 2.2 AA contrast pairs).
+- `hexcore ui walkthrough` renders deterministic TUI frames across `80x24`, `120x36`, and `160x45` (plus `68x20` and `100x32` geometry checks), audits Pass-1 and Pass-2 PNGs live against `accounts/fireworks/models/deepseek-v4p1-flash-1214` (`<= $0.50` cap, zero key logging), and emits a schema-valid `w15_verify_emergence hexcore-ui` receipt with `0` remaining Pass-2 high/medium visual defects.
+
