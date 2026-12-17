@@ -18,6 +18,7 @@ pub mod containment;
 pub mod dialect;
 pub mod escalation;
 pub mod intervention;
+pub mod knowledge;
 pub mod ledger_store;
 pub mod model;
 pub mod provider;
