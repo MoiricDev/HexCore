@@ -60,14 +60,49 @@ pub(crate) fn run(subcommand: &str, args: &[String], dialects: &DialectRegistry)
             ExitCode::from(3)
         }
         Err(PipeError::Usage(msg)) => {
+            if requested_machine_json_format(args) {
+                let code = if msg.contains("exceeds maximum size") {
+                    "input_too_large"
+                } else {
+                    "invalid_input"
+                };
+                if emit_rejection(None, OutputFormat::Json, code, &msg, None).is_err() {
+                    return ExitCode::from(1);
+                }
+                return ExitCode::from(2);
+            }
             eprintln!("hexcore usage error: {msg}");
             ExitCode::from(2)
         }
         Err(PipeError::Io(msg)) => {
+            if requested_machine_json_format(args) {
+                let code = if msg.contains("FIFO/socket") {
+                    "unsupported_file_type"
+                } else {
+                    "io_error"
+                };
+                let _ = emit_rejection(None, OutputFormat::Json, code, &msg, None);
+                return ExitCode::from(1);
+            }
             eprintln!("hexcore io error: {msg}");
             ExitCode::from(1)
         }
     }
+}
+
+fn requested_machine_json_format(args: &[String]) -> bool {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--format"
+            && let Some(val) = iter.next()
+        {
+            return matches!(val.as_str(), "json" | "ndjson");
+        }
+        if let Some(val) = arg.strip_prefix("--format=") {
+            return matches!(val, "json" | "ndjson");
+        }
+    }
+    false
 }
 
 fn descriptor_to_json(d: &CapabilityDescriptor) -> String {

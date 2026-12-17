@@ -93,10 +93,12 @@ pub struct MouseEvent {
 }
 
 /// Decoded terminal input event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalEvent {
     Key(KeyEvent),
     Mouse(MouseEvent),
+    /// Bracketed-paste payload (`\x1b[200~...\x1b[201~`) with `\r\n`/`\r` normalized to `\n`.
+    Paste(String),
 }
 
 /// Parses raw terminal stdin bytes into [`TerminalEvent`] values (`O(bytes.len())`).
@@ -109,7 +111,36 @@ pub fn parse_input_events(bytes: &[u8]) -> Vec<TerminalEvent> {
         let b = bytes[i];
         match b {
             0x1b => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                if bytes[i..].starts_with(b"\x1b[200~") {
+                    let body_start = i + 6;
+                    let end_marker = b"\x1b[201~";
+                    let (raw_body, next_idx) = if let Some(rel_end) = bytes[body_start..]
+                        .windows(end_marker.len())
+                        .position(|w| w == end_marker)
+                    {
+                        (
+                            &bytes[body_start..body_start + rel_end],
+                            body_start + rel_end + end_marker.len(),
+                        )
+                    } else {
+                        (&bytes[body_start..], bytes.len())
+                    };
+                    let text = String::from_utf8_lossy(raw_body)
+                        .replace("\r\n", "\n")
+                        .replace('\r', "\n");
+                    events.push(TerminalEvent::Paste(text));
+                    i = next_idx;
+                } else if i + 1 < bytes.len() && (bytes[i + 1] == b'\r' || bytes[i + 1] == b'\n') {
+                    events.push(TerminalEvent::Key(KeyEvent::new(
+                        KeyCode::Enter,
+                        KeyModifiers {
+                            control: false,
+                            alt: true,
+                            shift: false,
+                        },
+                    )));
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
                     let (consumed, ev) = parse_csi(&bytes[i + 2..]);
                     if let Some(e) = ev {
                         events.push(e);
@@ -231,6 +262,22 @@ fn parse_csi(rest: &[u8]) -> (usize, Option<TerminalEvent>) {
             Some(b"4" | b"8") => Some(KeyCode::End),
             Some(b"5") => Some(KeyCode::PageUp),
             Some(b"6") => Some(KeyCode::PageDown),
+            _ => None,
+        },
+        b'u' => match params {
+            b"13;2" => {
+                return (
+                    consumed,
+                    Some(TerminalEvent::Key(KeyEvent::new(
+                        KeyCode::Enter,
+                        KeyModifiers {
+                            control: false,
+                            alt: false,
+                            shift: true,
+                        },
+                    ))),
+                );
+            }
             _ => None,
         },
         _ => None,

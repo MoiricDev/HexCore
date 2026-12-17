@@ -160,12 +160,35 @@ pub enum Color {
     DarkGray,
     LightCyan,
     White,
+    Rgb(u8, u8, u8),
 }
 
 impl Color {
+    fn write_fg(self, out: &mut String) {
+        match self {
+            Self::Rgb(r, g, b) => {
+                let _ = write!(out, "38;2;{r};{g};{b}");
+            }
+            _ => {
+                let _ = write!(out, "{}", self.fg_code());
+            }
+        }
+    }
+
+    fn write_bg(self, out: &mut String) {
+        match self {
+            Self::Rgb(r, g, b) => {
+                let _ = write!(out, "48;2;{r};{g};{b}");
+            }
+            _ => {
+                let _ = write!(out, "{}", self.bg_code());
+            }
+        }
+    }
+
     const fn fg_code(self) -> u8 {
         match self {
-            Self::Reset => 39,
+            Self::Reset | Self::Rgb(_, _, _) => 39,
             Self::Black => 30,
             Self::Red => 31,
             Self::Green => 32,
@@ -182,7 +205,7 @@ impl Color {
 
     const fn bg_code(self) -> u8 {
         match self {
-            Self::Reset => 49,
+            Self::Reset | Self::Rgb(_, _, _) => 49,
             Self::Black => 40,
             Self::Red => 41,
             Self::Green => 42,
@@ -240,6 +263,8 @@ impl Style {
 pub struct Cell {
     pub ch: char,
     pub style: Style,
+    /// `true` when this cell is the trailing half of a 2-column wide UTF-8 character.
+    pub continuation: bool,
 }
 
 impl Default for Cell {
@@ -247,7 +272,45 @@ impl Default for Cell {
         Self {
             ch: ' ',
             style: Style::default(),
+            continuation: false,
         }
+    }
+}
+
+/// Deterministic geometry & escape-hygiene audit returned by [`FrameBuffer::audit_geometry`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GeometryAudit {
+    pub cell_collisions: u64,
+    pub wide_utf8_shifts: u64,
+    pub orphan_ansi_escapes: u64,
+}
+
+/// Returns terminal display column width (`0`, `1`, or `2`) for `ch` (`O(1)`).
+#[must_use]
+pub const fn char_display_width(ch: char) -> u16 {
+    let cp = ch as u32;
+    if cp < 0x20 || cp == 0x7F {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x2FFFD
+    ) {
+        2
+    } else {
+        1
     }
 }
 
@@ -275,10 +338,34 @@ impl FrameBuffer {
         Rect::new(0, 0, self.width, self.height)
     }
 
+    #[must_use]
+    pub fn cell(&self, col: u16, row: u16) -> Option<Cell> {
+        if col < self.width && row < self.height {
+            let idx = usize::from(row) * usize::from(self.width) + usize::from(col);
+            self.cells.get(idx).copied()
+        } else {
+            None
+        }
+    }
+
     pub fn set_cell(&mut self, col: u16, row: u16, ch: char, style: Style) {
         if col < self.width && row < self.height {
             let idx = usize::from(row) * usize::from(self.width) + usize::from(col);
-            self.cells[idx] = Cell { ch, style };
+            self.cells[idx] = Cell {
+                ch,
+                style,
+                continuation: false,
+            };
+        }
+    }
+
+    pub fn fill_rect(&mut self, rect: Rect, style: Style) {
+        let max_y = rect.y.saturating_add(rect.height).min(self.height);
+        let max_x = rect.x.saturating_add(rect.width).min(self.width);
+        for row in rect.y..max_y {
+            for col in rect.x..max_x {
+                self.set_cell(col, row, ' ', style);
+            }
         }
     }
 
@@ -307,11 +394,27 @@ impl FrameBuffer {
         let limit = max_width.min(self.width.saturating_sub(col));
         let mut written = 0u16;
         for ch in text.chars() {
-            if written >= limit {
+            if ch == '\x1b' || ch.is_control() {
+                continue;
+            }
+            let w = char_display_width(ch);
+            if w == 0 {
+                continue;
+            }
+            if written.saturating_add(w) > limit {
                 break;
             }
             self.set_cell(col + written, row, ch, style);
-            written += 1;
+            if w == 2 && col + written + 1 < self.width {
+                let idx =
+                    usize::from(row) * usize::from(self.width) + usize::from(col + written + 1);
+                self.cells[idx] = Cell {
+                    ch: ' ',
+                    style,
+                    continuation: true,
+                };
+            }
+            written += w;
         }
         written
     }
@@ -374,6 +477,9 @@ impl FrameBuffer {
             let start = usize::from(row) * usize::from(self.width);
             let end = start + usize::from(self.width);
             for cell in &self.cells[start..end] {
+                if cell.continuation {
+                    continue;
+                }
                 if active_style != Some(cell.style) {
                     write_sgr(&mut out, cell.style);
                     active_style = Some(cell.style);
@@ -383,6 +489,98 @@ impl FrameBuffer {
         }
         out.push_str("\x1b[0m");
         out
+    }
+
+    /// Encodes the full grid wrapped in DEC synchronized output markers (`\x1b[?2026h`..`\x1b[?2026l`).
+    #[must_use]
+    pub fn render_to_ansi_sync(&self) -> String {
+        let body = self.render_to_ansi();
+        let mut out = String::with_capacity(body.len() + 16);
+        out.push_str("\x1b[?2026h");
+        out.push_str(&body);
+        out.push_str("\x1b[?2026l");
+        out
+    }
+
+    /// Emits minimal cursor-addressed dirty-cell ANSI diff against `prev`, wrapped in `\x1b[?2026h`..`\x1b[?2026l`.
+    ///
+    /// Time complexity: `O(W * H)` cell scan, `O(Delta_cells)` emitted ANSI bytes.
+    #[must_use]
+    pub fn diff_to_ansi(&self, prev: &Self) -> String {
+        if self.width != prev.width || self.height != prev.height {
+            return self.render_to_ansi_sync();
+        }
+        let mut out = String::with_capacity(256);
+        out.push_str("\x1b[?2026h");
+        let mut active_style: Option<Style> = None;
+        let w = usize::from(self.width);
+
+        for row in 0..self.height {
+            let row_off = usize::from(row) * w;
+            let mut col = 0u16;
+            while col < self.width {
+                let idx = row_off + usize::from(col);
+                let cur = self.cells[idx];
+                if cur == prev.cells[idx] || cur.continuation {
+                    col += 1;
+                    continue;
+                }
+                let _ = write!(out, "\x1b[{};{}H", row + 1, col + 1);
+                while col < self.width {
+                    let cidx = row_off + usize::from(col);
+                    let cell = self.cells[cidx];
+                    if cell == prev.cells[cidx] {
+                        break;
+                    }
+                    if cell.continuation {
+                        col += 1;
+                        continue;
+                    }
+                    if active_style != Some(cell.style) {
+                        write_sgr(&mut out, cell.style);
+                        active_style = Some(cell.style);
+                    }
+                    out.push(cell.ch);
+                    col += char_display_width(cell.ch).max(1);
+                }
+            }
+        }
+        if active_style.is_some() {
+            out.push_str("\x1b[0m");
+        }
+        out.push_str("\x1b[?2026l");
+        out
+    }
+
+    /// Audits cell grid invariants: zero wide-UTF8 shifts, zero cell collisions, zero orphan ANSI escapes.
+    #[must_use]
+    pub fn audit_geometry(&self) -> GeometryAudit {
+        let mut audit = GeometryAudit::default();
+        let w = usize::from(self.width);
+        for row in 0..usize::from(self.height) {
+            let mut col = 0usize;
+            while col < w {
+                let cell = self.cells[row * w + col];
+                if cell.ch == '\x1b' {
+                    audit.orphan_ansi_escapes += 1;
+                }
+                if cell.continuation {
+                    audit.cell_collisions += 1;
+                    col += 1;
+                    continue;
+                }
+                let cw = usize::from(char_display_width(cell.ch).max(1));
+                if cw == 2 {
+                    if col + 1 >= w || !self.cells[row * w + col + 1].continuation {
+                        audit.wide_utf8_shifts += 1;
+                    }
+                    col += 2;
+                } else {
+                    col += 1;
+                }
+            }
+        }
+        audit
     }
 
     /// Returns the plain-text representation of the grid without ANSI escapes.
@@ -395,7 +593,11 @@ impl FrameBuffer {
             }
             let start = usize::from(row) * usize::from(self.width);
             let end = start + usize::from(self.width);
-            let line: String = self.cells[start..end].iter().map(|c| c.ch).collect();
+            let line: String = self.cells[start..end]
+                .iter()
+                .filter(|c| !c.continuation)
+                .map(|c| c.ch)
+                .collect();
             out.push_str(line.trim_end());
         }
         out
@@ -404,15 +606,14 @@ impl FrameBuffer {
 
 fn write_sgr(out: &mut String, style: Style) {
     if style.bold {
-        let _ = write!(
-            out,
-            "\x1b[0;1;{};{}m",
-            style.fg.fg_code(),
-            style.bg.bg_code()
-        );
+        out.push_str("\x1b[0;1;");
     } else {
-        let _ = write!(out, "\x1b[0;{};{}m", style.fg.fg_code(), style.bg.bg_code());
+        out.push_str("\x1b[0;");
     }
+    style.fg.write_fg(out);
+    out.push(';');
+    style.bg.write_bg(out);
+    out.push('m');
 }
 
 /// Wraps styled logical lines to `max_width` columns without trimming whitespace.

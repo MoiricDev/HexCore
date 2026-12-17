@@ -4,6 +4,7 @@ mod bootstrap;
 mod cli;
 mod cmd_composable;
 mod cmd_cows;
+mod cmd_walkthrough;
 mod cmd_workflows;
 mod config;
 mod credentials;
@@ -155,6 +156,25 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        CliAction::Execute(CliMode::UiWalkthrough {
+            out_dir,
+            offline,
+            pass_label,
+            audit_json,
+        }) => {
+            match cmd_walkthrough::dispatch_ui_walkthrough(cmd_walkthrough::UiWalkthroughOptions {
+                out_dir,
+                offline,
+                pass_label,
+                audit_json,
+            }) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("hexcore ui walkthrough error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         CliAction::Execute(CliMode::Run(opts)) => match dispatch_run(*opts, &dialects) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -1195,6 +1215,17 @@ fn drive_and_render(
                     let _ = writeln!(
                         stderr,
                         "\n[tool_call #{index} id={call_id} name={tool_name}] {json_args_fragment}"
+                    );
+                }
+                ModelStreamDelta::MoeEscalate(sig) => {
+                    let _ = writeln!(
+                        stderr,
+                        "\n[moe_escalate] layer={} score_bps={} band={} posture={} target={}",
+                        sig.layer,
+                        sig.score_bps,
+                        sig.band.as_str(),
+                        sig.posture.as_str(),
+                        sig.recommended_model
                     );
                 }
                 ModelStreamDelta::TurnSealed(receipt) => {

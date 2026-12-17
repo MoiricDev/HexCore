@@ -931,6 +931,7 @@ impl PersistentSession {
                                 sse_frames = *f;
                                 capacity_retries = *r;
                             }
+                            ModelStreamDelta::MoeEscalate(_) => {}
                             ModelStreamDelta::TurnSealed(receipt) => {
                                 turn_tokens = receipt.usage;
                                 ttft_ns = receipt.timing.ttft_ns;

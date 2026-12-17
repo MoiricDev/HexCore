@@ -17,11 +17,16 @@
 //!   additive [`hexcore_ports::seam::UiViewSeam`] extension projections over
 //!   [`hexcore_ports::seam::SeamDirectory`].
 
+pub mod daily_driver;
 pub mod fenwick;
 pub mod store;
 pub mod tokens;
 pub mod view;
 
+pub use daily_driver::{
+    DailyDriverState, MoeEscalationBanner, OperatingMode, RealmsRecord, SessionCheckpoint,
+    Zone2CompactionReport,
+};
 pub use fenwick::{FenwickViewport, VisibleRange};
 pub use store::{
     ComfortPrefs, ComposerLane, DensityMode, InspectorSheetState, InspectorTab, InteractionState,

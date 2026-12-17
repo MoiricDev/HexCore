@@ -29,6 +29,10 @@ pub use hexcore_kernel::voc::{
 };
 
 pub use crate::compaction::{CompactionRequest, DynCompressionPort, SpanCompressionPort};
+pub use crate::escalation::{
+    MoeEscalationAction, MoeEscalationBand, MoeEscalationPosture, MoeEscalationSignal,
+    TeacherCaptureHookRecord,
+};
 
 /// Function-tool declaration passed in the deterministic Zone 1 tool prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,6 +296,8 @@ pub enum ModelStreamDelta {
         sse_frames: u32,
         capacity_retries: u32,
     },
+    /// MoE-native `E_ext` escalation signal emitted during prefill (`event: moe_escalate`).
+    MoeEscalate(MoeEscalationSignal),
     /// Terminal event closing a deliberative attempt stream with an audited [`StochasticReceipt`].
     TurnSealed(StochasticReceipt<StopReason>),
     /// Legacy terminal event closing an attempt stream.
