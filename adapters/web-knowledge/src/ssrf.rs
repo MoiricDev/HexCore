@@ -130,8 +130,10 @@ fn is_public_routable_ipv6(v6: Ipv6Addr) -> bool {
     if (seg[0] & 0xff00) == 0xff00 {
         return false;
     }
-    // Documentation (2001:db8::/32)
-    if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+    // Documentation (2001:db8::/32), Teredo (2001::/32), and benchmarking (2001:2::/48)
+    if seg[0] == 0x2001
+        && (seg[1] == 0x0db8 || seg[1] == 0x0000 || (seg[1] == 0x0002 && seg[2] == 0x0000))
+    {
         return false;
     }
     // 6to4 (2002::/16) -> validate embedded IPv4
@@ -179,6 +181,39 @@ fn parse_obfuscated_ipv4(host: &str) -> Option<Ipv4Addr> {
         && let Ok(val) = host.parse::<u32>()
     {
         return Some(Ipv4Addr::from(val));
+    }
+    // Reject dotted octal (`0177.0.0.1`), hex-octet (`0x7f.0.0.1`), and shorthand (`127.1`, `10.0.1`).
+    let parts: Vec<&str> = host.split('.').collect();
+    if (2..=4).contains(&parts.len()) && parts.iter().all(|p| !p.is_empty()) {
+        let mut parsed_parts = Vec::with_capacity(parts.len());
+        let mut is_obfuscated = parts.len() < 4;
+        for part in &parts {
+            let val = if let Some(hex) = part
+                .strip_prefix("0x")
+                .or_else(|| part.strip_prefix("0X"))
+            {
+                is_obfuscated = true;
+                u32::from_str_radix(hex, 16).ok()?
+            } else if part.len() > 1 && part.starts_with('0') {
+                is_obfuscated = true;
+                u32::from_str_radix(&part[1..], 8).ok()?
+            } else {
+                part.parse::<u32>().ok()?
+            };
+            parsed_parts.push(val);
+        }
+        if !is_obfuscated {
+            return None;
+        }
+        let ip_u32 = match parsed_parts.as_slice() {
+            [a, b] if *a <= 0xff && *b <= 0x00ff_ffff => (*a << 24) | *b,
+            [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (*a << 24) | (*b << 16) | *c,
+            [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
+                (*a << 24) | (*b << 16) | (*c << 8) | *d
+            }
+            _ => return None,
+        };
+        return Some(Ipv4Addr::from(ip_u32));
     }
     None
 }

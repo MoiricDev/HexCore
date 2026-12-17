@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 hexcore-kernel = { workspace = true }
 hexcore-ports = { workspace = true }
-ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [lints]
 workspace = true

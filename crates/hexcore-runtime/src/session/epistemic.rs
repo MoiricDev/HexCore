@@ -407,6 +407,31 @@ pub(crate) fn update_blackboard_after_tool(
             return None;
         }
         if let Ok(res_json) = Json::parse(result_json) {
+            if tool_name == "web_verify_fact"
+                && ok
+                && let Some(facts) = res_json.field("warranted_facts").and_then(Json::as_array)
+            {
+                for item in facts {
+                    if let (Some(subj), Some(pred), Some(obj)) = (
+                        item.field("subject").and_then(Json::as_str),
+                        item.field("predicate").and_then(Json::as_str),
+                        item.field("object").and_then(Json::as_str),
+                    ) {
+                        let digest = sha256_bytes(format!("{subj}:{pred}={obj}").as_bytes());
+                        let anchor = DigestAnchor {
+                            repo_hash: 0,
+                            path_hash: digest,
+                            pre_image: digest,
+                        };
+                        let _ = bb.ingest_observed(
+                            subj.to_owned(),
+                            hexcore_ports::blackboard::RelationKind::Supports,
+                            format!("{pred}={obj}"),
+                            anchor,
+                        );
+                    }
+                }
+            }
             if let Some(content) = res_json.field("content").and_then(Json::as_str)
                 && let Some(path) = res_json
                     .field("rel_path")

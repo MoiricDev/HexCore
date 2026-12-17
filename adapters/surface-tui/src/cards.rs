@@ -106,7 +106,7 @@ pub(crate) fn append_card_rows(
                 _ => String::new(),
             };
             rows.push(StyledRow {
-                badge: Some(("TLS", info)),
+                badge: Some(("TOL", info)),
                 spans: vec![
                     (
                         ellipsize(tool_name, body_w.min(22)),

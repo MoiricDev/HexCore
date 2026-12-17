@@ -12,6 +12,7 @@
 //! Space complexity: `O(min(B, MAX_WEB_EVIDENCE_BYTES))`.
 
 use std::io::Read;
+use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hexcore_ports::knowledge::{
@@ -19,6 +20,8 @@ use hexcore_ports::knowledge::{
     WebFetchRequest, WebKnowledgePort,
 };
 use hexcore_ports::verification::sha256_bytes;
+use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 use crate::extract::extract_claims_from_chunk;
 use crate::handlers::classify_primary_source;
@@ -42,6 +45,29 @@ impl Default for UreqWebKnowledgeAdapter {
     }
 }
 
+#[derive(Debug)]
+struct PinnedSsrfResolver {
+    addrs: Vec<SocketAddr>,
+}
+
+impl Resolver for PinnedSsrfResolver {
+    fn resolve(
+        &self,
+        _uri: &ureq::http::Uri,
+        _config: &ureq::config::Config,
+        _timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let mut out = self.empty();
+        for &addr in self.addrs.iter().take(16) {
+            out.push(addr);
+        }
+        if out.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(out)
+    }
+}
+
 impl UreqWebKnowledgeAdapter {
     /// Creates a new credential-stripped [`UreqWebKnowledgeAdapter`] (`O(1)`).
     #[must_use]
@@ -51,12 +77,12 @@ impl UreqWebKnowledgeAdapter {
         }
     }
 
-    fn build_agent(&self, timeout_ms: u64) -> ureq::Agent {
+    fn build_agent(&self, timeout_ms: u64, pinned_addrs: Vec<SocketAddr>) -> ureq::Agent {
         let clamped_ms = timeout_ms.clamp(500, 30_000);
         let timeout = Duration::from_millis(clamped_ms);
         let connect_timeout = Duration::from_millis(clamped_ms.min(5_000));
         let tls_cfg = ureq::tls::TlsConfig::builder()
-            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .root_certs(ureq::tls::RootCerts::WebPki)
             .build();
         let cfg = ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -67,7 +93,13 @@ impl UreqWebKnowledgeAdapter {
             .timeout_per_read(Some(timeout))
             .tls_config(tls_cfg)
             .build();
-        ureq::Agent::new_with_config(cfg)
+        ureq::Agent::with_parts(
+            cfg,
+            DefaultConnector::default(),
+            PinnedSsrfResolver {
+                addrs: pinned_addrs,
+            },
+        )
     }
 }
 
@@ -75,11 +107,10 @@ impl WebKnowledgePort for UreqWebKnowledgeAdapter {
     fn fetch(&self, request: &WebFetchRequest) -> Result<UntrustedEvidenceChunk, KnowledgeError> {
         let cap = request.effective_max_bytes().clamp(1, MAX_WEB_EVIDENCE_BYTES);
         let max_hops = request.max_redirects.min(5);
-        let agent = self.build_agent(request.timeout_ms);
 
         let mut parsed = parse_and_validate_https_url(&request.url)?;
         for hop in 0..=max_hops {
-            resolve_and_validate_host(&parsed.host, parsed.port).map_err(|err| {
+            let pinned_addrs = resolve_and_validate_host(&parsed.host, parsed.port).map_err(|err| {
                 if hop == 0 {
                     err
                 } else {
@@ -89,6 +120,7 @@ impl WebKnowledgePort for UreqWebKnowledgeAdapter {
                     }
                 }
             })?;
+            let agent = self.build_agent(request.timeout_ms, pinned_addrs);
 
             let resp = agent
                 .get(&parsed.raw)
