@@ -50,32 +50,32 @@ pub(crate) fn append_card_rows(
                 let line_cnt = reas.lines().count().max(1);
                 let unit = if line_cnt == 1 { "line" } else { "lines" };
                 if store.show_reasoning {
-                    rows.push(StyledRow {
-                        badge: badge_opt.take(),
-                        spans: vec![(
+                    rows.push(StyledRow::new(
+                        badge_opt.take(),
+                        vec![(
                             format!("▾ THINK ({line_cnt} {unit})"),
                             Style::new().fg(info).bg(bg).bold(),
                         )],
-                    });
+                    ));
                     for rline in reas.lines().take(4) {
                         for w in wrap_text_lines(rline, body_w.saturating_sub(2), 2) {
-                            rows.push(StyledRow {
-                                badge: None,
-                                spans: vec![
+                            rows.push(StyledRow::new(
+                                None,
+                                vec![
                                     ("│ ".to_owned(), Style::new().fg(info).bg(bg)),
                                     (w, Style::new().fg(muted).bg(bg)),
                                 ],
-                            });
+                            ));
                         }
                     }
                 } else {
-                    rows.push(StyledRow {
-                        badge: badge_opt.take(),
-                        spans: vec![(
+                    rows.push(StyledRow::new(
+                        badge_opt.take(),
+                        vec![(
                             format!("▸ THINK ({line_cnt} {unit} hidden · Ctrl+R)"),
                             Style::new().fg(muted).bg(bg),
                         )],
-                    });
+                    ));
                 }
             }
             append_markdown_rows(body, body_w, theme, badge_opt, *streaming, rows);
@@ -105,9 +105,9 @@ pub(crate) fn append_card_rows(
                 Some(s) if !s.is_empty() => format!(" sha:{s}"),
                 _ => String::new(),
             };
-            rows.push(StyledRow {
-                badge: Some(("TOL", info)),
-                spans: vec![
+            rows.push(StyledRow::new(
+                Some(("TOL", info)),
+                vec![
                     (
                         ellipsize(tool_name, body_w.min(22)),
                         Style::new().fg(primary).bg(bg).bold(),
@@ -123,32 +123,32 @@ pub(crate) fn append_card_rows(
                         Style::new().fg(muted).bg(bg),
                     ),
                 ],
-            });
+            ));
             let clean_args = summarize_tool_args(tool_name, args_preview);
             if !clean_args.is_empty() {
-                rows.push(StyledRow {
-                    badge: None,
-                    spans: vec![(
+                rows.push(StyledRow::new(
+                    None,
+                    vec![(
                         ellipsize(&clean_args, body_w),
                         Style::new().fg(muted).bg(bg),
                     )],
-                });
+                ));
             }
             if let Some(diff) = diff_preview.as_deref() {
                 for line in diff.lines().take(8) {
-                    rows.push(StyledRow {
-                        badge: None,
-                        spans: vec![style_diff_line(line, body_w, theme)],
-                    });
+                    rows.push(StyledRow::new(
+                        None,
+                        vec![style_diff_line(line, body_w, theme)],
+                    ));
                 }
             } else if !output_preview.trim().is_empty() {
                 let clean_out = summarize_tool_output(output_preview);
                 for line in clean_out.lines().take(2) {
                     if !line.trim().is_empty() {
-                        rows.push(StyledRow {
-                            badge: None,
-                            spans: vec![(ellipsize(line, body_w), Style::new().fg(fg).bg(bg))],
-                        });
+                        rows.push(StyledRow::new(
+                            None,
+                            vec![(ellipsize(line, body_w), Style::new().fg(fg).bg(bg))],
+                        ));
                     }
                 }
             }
@@ -158,16 +158,16 @@ pub(crate) fn append_card_rows(
             pct,
             status_line,
             ..
-        } => rows.push(StyledRow {
-            badge: Some(("FLW", info)),
-            spans: vec![(
+        } => rows.push(StyledRow::new(
+            Some(("FLW", info)),
+            vec![(
                 ellipsize(&format!("{title} ({pct}%) · {status_line}"), body_w),
                 Style::new().fg(fg).bg(bg),
             )],
-        }),
-        TimelineCard::Evidence { title, summary, .. } => rows.push(StyledRow {
-            badge: Some(("EVD", ok)),
-            spans: vec![
+        )),
+        TimelineCard::Evidence { title, summary, .. } => rows.push(StyledRow::new(
+            Some(("EVD", ok)),
+            vec![
                 (
                     format!("{}: ", ellipsize(title, body_w / 2)),
                     Style::new().fg(ok).bg(bg).bold(),
@@ -177,7 +177,7 @@ pub(crate) fn append_card_rows(
                     Style::new().fg(fg).bg(bg),
                 ),
             ],
-        }),
+        )),
         TimelineCard::SystemNotice { tone, text } => {
             let t_fg = match tone {
                 StatusTone::Warn | StatusTone::Attention => warn,
@@ -186,25 +186,22 @@ pub(crate) fn append_card_rows(
                 _ => muted,
             };
             for (li, line) in wrap_text_lines(text, body_w, 2).into_iter().enumerate() {
-                rows.push(StyledRow {
-                    badge: (li == 0).then_some(("SYS", t_fg)),
-                    spans: vec![(line, Style::new().fg(t_fg).bg(bg))],
-                });
+                rows.push(StyledRow::new(
+                    (li == 0).then_some(("SYS", t_fg)),
+                    vec![(line, Style::new().fg(t_fg).bg(bg))],
+                ));
             }
         }
         TimelineCard::ApprovalRequired { question, .. } => {
             for (li, line) in wrap_text_lines(question, body_w, 2).into_iter().enumerate() {
-                rows.push(StyledRow {
-                    badge: (li == 0).then_some(("GTE", warn)),
-                    spans: vec![(line, Style::new().fg(warn).bg(bg).bold())],
-                });
+                rows.push(StyledRow::new(
+                    (li == 0).then_some(("GTE", warn)),
+                    vec![(line, Style::new().fg(warn).bg(bg).bold())],
+                ));
             }
         }
     }
-    rows.push(StyledRow {
-        badge: None,
-        spans: Vec::new(),
-    });
+    rows.push(StyledRow::blank());
 }
 
 fn extract_json_str<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
@@ -304,7 +301,9 @@ fn summarize_tool_output(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    if !trimmed.starts_with('{') {
+    let is_json_fragment = trimmed.starts_with('"')
+        && (trimmed.contains("exit_code") || trimmed.contains("stdout_sha256"));
+    if !trimmed.starts_with('{') && !is_json_fragment {
         return trimmed.to_owned();
     }
     if let Some(err) = extract_json_str(trimmed, "error") {
@@ -335,7 +334,10 @@ fn summarize_tool_output(raw: &str) -> String {
     {
         return format!("verified · {path}");
     }
-    if trimmed.contains("\"ok\":true") {
+    if let Some(sha) = extract_json_str(trimmed, "stdout_sha256") {
+        return format!("verified · sha:{}", &sha[..sha.len().min(8)]);
+    }
+    if trimmed.contains("\"exit_code\":0") || trimmed.contains("\"ok\":true") {
         return String::from("ok");
     }
     if trimmed.contains("\"ok\":false") {

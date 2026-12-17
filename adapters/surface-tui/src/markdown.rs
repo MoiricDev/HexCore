@@ -20,6 +20,25 @@ pub(crate) type StyledSpan = (String, Style);
 pub(crate) struct StyledRow {
     pub badge: Option<(&'static str, Color)>,
     pub spans: Vec<StyledSpan>,
+    pub tool_group_start: Option<usize>,
+}
+
+impl StyledRow {
+    pub(crate) fn new(badge: Option<(&'static str, Color)>, spans: Vec<StyledSpan>) -> Self {
+        Self {
+            badge,
+            spans,
+            tool_group_start: None,
+        }
+    }
+
+    pub(crate) fn blank() -> Self {
+        Self {
+            badge: None,
+            spans: Vec::new(),
+            tool_group_start: None,
+        }
+    }
 }
 
 const RUST_KEYWORDS: &[&str] = &[
@@ -72,7 +91,7 @@ pub(crate) fn append_markdown_rows(
     let info = tok_color(theme, HxToken::Info);
     let border = tok_color(theme, HxToken::Border);
 
-    let prose_w = body_w.clamp(16, 86);
+    let prose_w = body_w.clamp(16, 112);
     let raw_lines: Vec<&str> = body.lines().collect();
     let mut i = 0usize;
     let mut in_fence = false;
@@ -96,10 +115,7 @@ pub(crate) fn append_markdown_rows(
             } else {
                 highlight_code_line(raw, body_w, theme)
             };
-            rows.push(StyledRow {
-                badge: badge_opt.take(),
-                spans,
-            });
+            rows.push(StyledRow::new(badge_opt.take(), spans));
             i += 1;
             continue;
         }
@@ -116,7 +132,7 @@ pub(crate) fn append_markdown_rows(
             }
             let added = render_markdown_table(
                 &raw_lines[start..i],
-                body_w.min(96),
+                body_w.min(112),
                 theme,
                 &mut badge_opt,
                 rows,
@@ -131,10 +147,7 @@ pub(crate) fn append_markdown_rows(
                 .is_some_and(|r| r.badge.is_some() || !r.spans.is_empty())
             {
                 line_budget += 1;
-                rows.push(StyledRow {
-                    badge: None,
-                    spans: Vec::new(),
-                });
+                rows.push(StyledRow::blank());
             }
             i += 1;
             continue;
@@ -143,10 +156,10 @@ pub(crate) fn append_markdown_rows(
         if is_horizontal_rule(trimmed) {
             line_budget += 1;
             let rule = "─".repeat(prose_w.min(48));
-            rows.push(StyledRow {
-                badge: badge_opt.take(),
-                spans: vec![(rule, Style::new().fg(border).bg(bg))],
-            });
+            rows.push(StyledRow::new(
+                badge_opt.take(),
+                vec![(rule, Style::new().fg(border).bg(bg))],
+            ));
             i += 1;
             continue;
         }
@@ -159,21 +172,18 @@ pub(crate) fn append_markdown_rows(
                     .last()
                     .is_some_and(|r| r.badge.is_some() || !r.spans.is_empty())
                 {
-                    rows.push(StyledRow {
-                        badge: None,
-                        spans: Vec::new(),
-                    });
+                    rows.push(StyledRow::blank());
                     line_budget += 1;
                 }
                 let h_fg = if level <= 2 { primary } else { info };
                 let clean = strip_inline_markers(heading);
-                rows.push(StyledRow {
-                    badge: badge_opt.take(),
-                    spans: vec![(
+                rows.push(StyledRow::new(
+                    badge_opt.take(),
+                    vec![(
                         ellipsize(&clean, prose_w),
                         Style::new().fg(h_fg).bg(bg).bold(),
                     )],
-                });
+                ));
                 line_budget += 1;
                 i += 1;
                 continue;
@@ -188,10 +198,7 @@ pub(crate) fn append_markdown_rows(
                 }
                 let mut line_spans = vec![("│ ".to_owned(), Style::new().fg(info).bg(bg))];
                 line_spans.extend(wspans);
-                rows.push(StyledRow {
-                    badge: badge_opt.take(),
-                    spans: line_spans,
-                });
+                rows.push(StyledRow::new(badge_opt.take(), line_spans));
                 line_budget += 1;
             }
             i += 1;
@@ -213,38 +220,32 @@ pub(crate) fn append_markdown_rows(
                     vec![(indent.clone(), Style::new().fg(fg).bg(bg))]
                 };
                 line_spans.extend(wspans);
-                rows.push(StyledRow {
-                    badge: badge_opt.take(),
-                    spans: line_spans,
-                });
+                rows.push(StyledRow::new(badge_opt.take(), line_spans));
                 line_budget += 1;
             }
             i += 1;
             continue;
         }
 
-        // Handle rare mid-stream heading concatenation (e.g. `reporting.## Heading`).
+        // Handle rare mid-stream heading concatenation (e.g. `reporting.## Heading`, `"claims."## Answer`).
         let mut segments: Vec<(&str, bool)> = Vec::new();
-        if let Some(hpos) = raw.find(".## ") {
-            segments.push((&raw[..=hpos], false));
-            segments.push((raw[hpos + 1..].trim_start_matches('#').trim(), true));
+        if let Some(hstart) = find_concatenated_heading(raw) {
+            segments.push((&raw[..hstart], false));
+            segments.push((raw[hstart..].trim_start_matches('#').trim(), true));
         } else {
             segments.push((raw, false));
         }
 
         for (seg, is_hdr) in segments {
             if is_hdr {
-                rows.push(StyledRow {
-                    badge: None,
-                    spans: Vec::new(),
-                });
-                rows.push(StyledRow {
-                    badge: badge_opt.take(),
-                    spans: vec![(
+                rows.push(StyledRow::blank());
+                rows.push(StyledRow::new(
+                    badge_opt.take(),
+                    vec![(
                         ellipsize(&strip_inline_markers(seg), prose_w),
                         Style::new().fg(primary).bg(bg).bold(),
                     )],
-                });
+                ));
                 line_budget += 2;
                 continue;
             }
@@ -253,10 +254,7 @@ pub(crate) fn append_markdown_rows(
                 if line_budget >= 512 {
                     break;
                 }
-                rows.push(StyledRow {
-                    badge: badge_opt.take(),
-                    spans: wspans,
-                });
+                rows.push(StyledRow::new(badge_opt.take(), wspans));
                 line_budget += 1;
             }
         }
@@ -270,15 +268,32 @@ pub(crate) fn append_markdown_rows(
             last.spans
                 .push((" ▍".to_owned(), Style::new().fg(primary).bg(bg).bold()));
         } else if let Some(b) = badge_opt {
-            rows.push(StyledRow {
-                badge: Some(b),
-                spans: vec![(
+            rows.push(StyledRow::new(
+                Some(b),
+                vec![(
                     if streaming { "▍" } else { "" }.to_owned(),
                     Style::new().fg(primary).bg(bg),
                 )],
-            });
+            ));
         }
     }
+}
+
+fn find_concatenated_heading(raw: &str) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = raw[search..].find("## ") {
+        let pos = search + rel;
+        let mut hash_start = pos;
+        while hash_start > 0 && bytes[hash_start - 1] == b'#' {
+            hash_start -= 1;
+        }
+        if hash_start > 0 && matches!(bytes[hash_start - 1], b'.' | b'"' | b'!' | b'?') {
+            return Some(hash_start);
+        }
+        search = pos + 3;
+    }
+    None
 }
 
 fn is_horizontal_rule(trimmed: &str) -> bool {
@@ -362,15 +377,15 @@ fn render_markdown_table(
 
     let mut emitted = 0usize;
     // Header row
-    rows.push(StyledRow {
-        badge: badge_opt.take(),
-        spans: format_table_row_spans(
+    rows.push(StyledRow::new(
+        badge_opt.take(),
+        format_table_row_spans(
             &header,
             &widths,
             Style::new().fg(primary).bg(bg).bold(),
             Style::new().fg(border).bg(bg),
         ),
-    });
+    ));
     emitted += 1;
 
     // Hairline divider row
@@ -383,23 +398,23 @@ fn render_markdown_table(
             div.push('─');
         }
     }
-    rows.push(StyledRow {
-        badge: None,
-        spans: vec![(div, Style::new().fg(border).bg(bg))],
-    });
+    rows.push(StyledRow::new(
+        None,
+        vec![(div, Style::new().fg(border).bg(bg))],
+    ));
     emitted += 1;
 
     // Data rows
     for r in &data {
-        rows.push(StyledRow {
-            badge: None,
-            spans: format_table_row_spans(
+        rows.push(StyledRow::new(
+            None,
+            format_table_row_spans(
                 r,
                 &widths,
                 Style::new().fg(fg).bg(bg),
                 Style::new().fg(border).bg(bg),
             ),
-        });
+        ));
         emitted += 1;
     }
     emitted
@@ -447,7 +462,46 @@ fn split_list_item(trimmed: &str) -> Option<(String, &str)> {
 }
 
 fn strip_inline_markers(text: &str) -> String {
-    text.replace("**", "").replace('`', "")
+    let cleaned = text.replace("**", "").replace('`', "");
+    let mut out = String::with_capacity(cleaned.len());
+    let bytes = cleaned.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &cleaned[i..];
+        if rest.starts_with('*')
+            && rest[1..].chars().next().is_some_and(|c| !c.is_whitespace() && c != '*')
+            && let Some(end) = find_single_asterisk_close(&rest[1..])
+        {
+            let inner = &rest[1..1 + end];
+            if !inner.is_empty() && !inner.ends_with(char::is_whitespace) {
+                out.push_str(inner);
+                i += 2 + end;
+                continue;
+            }
+        }
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn find_single_asterisk_close(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = s[pos..].find('*') {
+        let idx = pos + rel;
+        let next_is_star = bytes.get(idx + 1) == Some(&b'*');
+        let prev_is_star = idx > 0 && bytes[idx - 1] == b'*';
+        if !next_is_star && !prev_is_star {
+            return Some(idx);
+        }
+        pos = idx + 1;
+    }
+    None
 }
 
 fn display_width(text: &str) -> usize {
@@ -456,7 +510,7 @@ fn display_width(text: &str) -> usize {
         .sum()
 }
 
-/// Single-pass `O(L)` inline Markdown lexer (`**bold**`, `` `code` ``, `[label](url)`).
+/// Single-pass `O(L)` inline Markdown lexer (`**bold**`, `*italic*`, `` `code` ``, `[label](url)`).
 /// Unclosed delimiters mid-stream degrade cleanly to plain text without style leaks.
 fn lex_inline_markdown(
     line: &str,
@@ -467,6 +521,7 @@ fn lex_inline_markdown(
 ) -> Vec<StyledSpan> {
     let plain = Style::new().fg(fg).bg(bg);
     let bold = Style::new().fg(fg).bg(bg).bold();
+    let italic = Style::new().fg(primary).bg(bg);
     let code = Style::new().fg(info).bg(bg).bold();
     let link = Style::new().fg(primary).bg(bg).bold();
 
@@ -504,6 +559,19 @@ fn lex_inline_markdown(
             }
             i += 4 + end;
             continue;
+        }
+        if rest.starts_with('*')
+            && !rest.starts_with("**")
+            && rest[1..].chars().next().is_some_and(|c| !c.is_whitespace() && c != '*')
+            && let Some(end) = find_single_asterisk_close(&rest[1..])
+        {
+            let inner = &rest[1..1 + end];
+            if !inner.is_empty() && !inner.ends_with(char::is_whitespace) {
+                flush(&mut cur, &mut out, plain);
+                out.push((inner.to_owned(), italic));
+                i += 2 + end;
+                continue;
+            }
         }
         if rest.starts_with('[')
             && let Some(mid) = rest[1..].find("](")

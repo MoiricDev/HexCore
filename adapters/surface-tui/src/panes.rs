@@ -6,6 +6,8 @@
 //!
 //! Time complexity: `O(log N + V_rows * W)`. Space complexity: `O(V_rows)`.
 
+use std::collections::BTreeSet;
+
 use hexcore_ui::tokens::{HxTheme, HxToken};
 use hexcore_ui::{NavSection, TimelineCard, UiWorkspaceStore};
 
@@ -81,6 +83,7 @@ pub(crate) fn render_nav_rail(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_fenwick_transcript(
     store: &UiWorkspaceStore,
     fb: &mut FrameBuffer,
@@ -89,6 +92,8 @@ pub(crate) fn render_fenwick_transcript(
     focused: bool,
     scroll_from_bottom: usize,
     show_tools: bool,
+    expanded_tool_groups: &BTreeSet<usize>,
+    hit_map: &mut UiHitMap,
 ) {
     let bg = tok_color(theme, HxToken::Canvas);
     let border = tok_color(theme, HxToken::Border);
@@ -106,7 +111,8 @@ pub(crate) fn render_fenwick_transcript(
         return;
     }
 
-    let body_w = usize::from(inner.width.saturating_sub(10));
+    let pad = if inner.width >= 24 { 2u16 } else { 1u16 };
+    let body_w = usize::from(inner.width.saturating_sub(pad.saturating_mul(2) + 6)).max(12);
     let max_rows = usize::from(inner.height);
     let effective_scroll = if store.auto_scroll {
         0
@@ -116,7 +122,7 @@ pub(crate) fn render_fenwick_transcript(
     let needed_rows = max_rows.saturating_add(effective_scroll).saturating_add(8);
 
     // Collect only enough tail cards to cover `max_rows + effective_scroll` (`O(V_rows)`).
-    // When `!show_tools`, collapse contiguous ToolCall (+ adjacent Evidence) runs into one summary pill.
+    // Group contiguous ToolCall runs into clickable collapsible groups (collapsed by default).
     let mut chunks: Vec<Vec<StyledRow>> = Vec::new();
     let mut collected = 0usize;
     let cards_len = store.cards.len();
@@ -124,7 +130,7 @@ pub(crate) fn render_fenwick_transcript(
     while idx > 0 && collected < needed_rows {
         idx -= 1;
         let card = &store.cards[idx];
-        if !show_tools && matches!(card, TimelineCard::ToolCall { .. }) {
+        if matches!(card, TimelineCard::ToolCall { .. }) {
             let group_end = idx + 1;
             let mut group_start = idx;
             while group_start > 0
@@ -135,13 +141,21 @@ pub(crate) fn render_fenwick_transcript(
             {
                 group_start -= 1;
             }
-            let summary_rows = render_collapsed_tool_group(
+            let is_expanded = show_tools || expanded_tool_groups.contains(&group_start);
+            let mut group_rows = render_tool_group_header(
                 store.cards.range(group_start..group_end),
+                group_start,
+                is_expanded,
                 body_w,
                 theme,
             );
-            collected += summary_rows.len();
-            chunks.push(summary_rows);
+            if is_expanded {
+                for g in group_start..group_end {
+                    append_card_rows(store, &store.cards[g], body_w, theme, &mut group_rows);
+                }
+            }
+            collected += group_rows.len();
+            chunks.push(group_rows);
             idx = group_start;
             continue;
         }
@@ -172,6 +186,11 @@ pub(crate) fn render_fenwick_transcript(
         .enumerate()
     {
         let row = inner.y + i as u16;
+        if let Some(group_start) = srow.tool_group_start {
+            hit_map
+                .tool_group_hits
+                .push((group_start, Rect::new(inner.x, row, inner.width, 1)));
+        }
         if srow.badge.is_none() && srow.spans.is_empty() {
             continue;
         }
@@ -184,11 +203,21 @@ pub(crate) fn render_fenwick_transcript(
             for (txt, st) in &srow.spans {
                 spans.push((txt.as_str(), *st));
             }
-            fb.draw_spans(inner.x + 1, row, inner.width.saturating_sub(3), &spans);
+            fb.draw_spans(
+                inner.x + pad,
+                row,
+                inner.width.saturating_sub(pad.saturating_mul(2)),
+                &spans,
+            );
         } else {
             let spans: Vec<(&str, Style)> =
                 srow.spans.iter().map(|(t, s)| (t.as_str(), *s)).collect();
-            fb.draw_spans(inner.x + 7, row, inner.width.saturating_sub(9), &spans);
+            fb.draw_spans(
+                inner.x + pad + 6,
+                row,
+                inner.width.saturating_sub(pad.saturating_mul(2) + 6),
+                &spans,
+            );
         }
     }
 
@@ -215,8 +244,10 @@ pub(crate) fn render_fenwick_transcript(
     }
 }
 
-fn render_collapsed_tool_group<'a>(
+fn render_tool_group_header<'a>(
     group: impl IntoIterator<Item = &'a TimelineCard>,
+    group_start: usize,
+    expanded: bool,
     body_w: usize,
     theme: HxTheme,
 ) -> Vec<StyledRow> {
@@ -261,6 +292,13 @@ fn render_collapsed_tool_group<'a>(
         }
     }
 
+    let arrow = if expanded { "▾" } else { "▸" };
+    let hint = if expanded {
+        "click to collapse"
+    } else {
+        "click or Ctrl+O"
+    };
+
     let pill = if total == 1
         && let Some((name, code, ms)) = single_info
     {
@@ -276,7 +314,7 @@ fn render_collapsed_tool_group<'a>(
             String::from("OK")
         };
         let dur = ms.map_or(String::new(), |d| format!(" {d}ms"));
-        format!("▸ 1 tool · {name} [{st}]{dur} · Ctrl+O")
+        format!("{arrow} 1 tool · {name} [{st}]{dur} · {hint}")
     } else {
         let dur_txt = if total_ms >= 1000 {
             format!("{:.1}s", total_ms as f64 / 1000.0)
@@ -291,42 +329,34 @@ fn render_collapsed_tool_group<'a>(
             format!("{ok_cnt} ok · {dur_txt}")
         };
         let sample = names.join(", ");
-        format!("▸ {total} tools ({status_part}) · {sample} · Ctrl+O")
+        format!("{arrow} {total} tools ({status_part}) · {sample} · {hint}")
     };
 
     let pill_fg = if running_cnt > 0 {
         warn
     } else if err_cnt > 0 {
         crit
+    } else if expanded || total == 1 {
+        primary
+    } else if ok_cnt > 0 {
+        muted
     } else {
         ok
     };
 
-    vec![
-        StyledRow {
-            badge: Some(("TOL", info)),
-            spans: vec![(
-                ellipsize(&pill, body_w),
-                Style::new()
-                    .fg(if total == 1 { primary } else { pill_fg })
-                    .bg(bg),
-            )],
-        },
-        StyledRow {
-            badge: None,
-            spans: Vec::new(),
-        },
-    ]
-    .into_iter()
-    .map(|mut r| {
-        if r.badge.is_some() && err_cnt == 0 && running_cnt == 0 && total > 1 {
-            for (_, st) in &mut r.spans {
-                st.fg = muted;
-            }
+    let mut header_row = StyledRow {
+        badge: Some(("TOL", info)),
+        spans: vec![(ellipsize(&pill, body_w), Style::new().fg(pill_fg).bg(bg))],
+        tool_group_start: Some(group_start),
+    };
+    if expanded {
+        for (_, st) in &mut header_row.spans {
+            *st = st.bold();
         }
-        r
-    })
-    .collect()
+        vec![header_row]
+    } else {
+        vec![header_row, StyledRow::blank()]
+    }
 }
 
 pub(crate) fn render_conversations_stage(
@@ -508,8 +538,7 @@ pub(crate) fn render_help_stage(
         ("Alt+1..Alt+7 / Click", "Switch Moiric Loom sections (1=Overview .. 7=Help)"),
         ("Shift+Tab / Click", "Cycle or set focus (Composer / Moiric Loom / Transcript)"),
         ("Ctrl+T", "Toggle Light / Dark theme (warm paper Light mode reduces glare)"),
-        ("Ctrl+O", "Expand or collapse tool-call bursts in the transcript"),
-        ("Ctrl+B", "Toggle Zen focus mode (hides sidebars for centered reading lane)"),
+        ("Ctrl+O / Click [TOL]", "Expand or collapse tool-call groups in the transcript"),
         ("Ctrl+R", "Collapse or expand model THINK blocks"),
         ("Left / Right / Home / End", "Move cursor inside Composer (Ctrl+A/E/U/W supported)"),
         ("Alt+Enter / Shift+Enter", "Insert newline in Composer; Enter sends"),

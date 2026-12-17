@@ -19,6 +19,7 @@ pub mod render;
 mod tty;
 pub mod web_raster;
 
+use std::collections::BTreeSet;
 use std::io;
 
 use hexcore_ports::surface::{EventStreamPort, SubmissionPort, TurnStatus};
@@ -63,7 +64,7 @@ pub struct TuiApp {
     composer_cursor: usize,
     scroll_from_bottom: usize,
     show_tools: bool,
-    zen_mode: bool,
+    expanded_tool_groups: BTreeSet<usize>,
 }
 
 impl TuiApp {
@@ -86,7 +87,7 @@ impl TuiApp {
             composer_cursor: 0,
             scroll_from_bottom: 0,
             show_tools: false,
-            zen_mode: false,
+            expanded_tool_groups: BTreeSet::new(),
         }
     }
 
@@ -99,6 +100,12 @@ impl TuiApp {
     /// Mutably borrows the underlying [`UiWorkspaceStore`] (`O(1)`).
     pub fn store_mut(&mut self) -> &mut UiWorkspaceStore {
         &mut self.store
+    }
+
+    /// Borrows the last rendered [`UiHitMap`] (`O(1)`).
+    #[must_use]
+    pub const fn hit_map(&self) -> &UiHitMap {
+        &self.hit_map
     }
 
     /// Returns the current multi-line composer buffer (`O(1)`).
@@ -210,19 +217,13 @@ impl TuiApp {
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('o')) {
             self.show_tools = !self.show_tools;
+            if !self.show_tools {
+                self.expanded_tool_groups.clear();
+            }
             self.store.status_notice = Some(if self.show_tools {
                 String::from("Tools: expanded")
             } else {
                 String::from("Tools: collapsed summary")
-            });
-            return TuiAction::Continue;
-        }
-        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('b')) {
-            self.zen_mode = !self.zen_mode;
-            self.store.status_notice = Some(if self.zen_mode {
-                String::from("Zen focus mode ON (Ctrl+B to restore)")
-            } else {
-                String::from("Zen focus mode OFF")
             });
             return TuiAction::Continue;
         }
@@ -488,17 +489,13 @@ impl TuiApp {
                     self.store.toggle_reasoning();
                 } else if self.hit_map.btn_tools.contains(c, r) {
                     self.show_tools = !self.show_tools;
+                    if !self.show_tools {
+                        self.expanded_tool_groups.clear();
+                    }
                     self.store.status_notice = Some(if self.show_tools {
                         String::from("Tools: expanded")
                     } else {
                         String::from("Tools: collapsed summary")
-                    });
-                } else if self.hit_map.btn_zen.contains(c, r) {
-                    self.zen_mode = !self.zen_mode;
-                    self.store.status_notice = Some(if self.zen_mode {
-                        String::from("Zen focus mode ON")
-                    } else {
-                        String::from("Zen focus mode OFF")
                     });
                 } else if self.hit_map.btn_theme.contains(c, r) {
                     self.toggle_theme();
@@ -509,6 +506,24 @@ impl TuiApp {
                     self.composer_cursor = self.store.composer_input.len();
                     self.scroll_from_bottom = 0;
                     self.store.auto_scroll = true;
+                } else if let Some(&(group_start, _)) = self
+                    .hit_map
+                    .tool_group_hits
+                    .iter()
+                    .find(|(_, rect)| rect.contains(c, r))
+                {
+                    if self.show_tools {
+                        self.show_tools = false;
+                        self.expanded_tool_groups.remove(&group_start);
+                        self.store.status_notice = Some(String::from("Tool group collapsed"));
+                    } else if self.expanded_tool_groups.contains(&group_start) {
+                        self.expanded_tool_groups.remove(&group_start);
+                        self.store.status_notice = Some(String::from("Tool group collapsed"));
+                    } else {
+                        self.expanded_tool_groups.insert(group_start);
+                        self.store.status_notice = Some(String::from("Tool group expanded"));
+                    }
+                    self.focus = FocusPane::Transcript;
                 } else if self.hit_map.composer.contains(c, r) {
                     self.focus = FocusPane::Composer;
                 } else if self.hit_map.transcript.contains(c, r) {
@@ -526,7 +541,7 @@ impl TuiApp {
             composer_cursor: self.composer_cursor.min(self.store.composer_input.len()),
             scroll_from_bottom: self.scroll_from_bottom,
             show_tools: self.show_tools,
-            zen_mode: self.zen_mode,
+            expanded_tool_groups: self.expanded_tool_groups.clone(),
         }
     }
 
