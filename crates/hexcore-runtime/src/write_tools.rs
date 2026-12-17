@@ -15,7 +15,7 @@ use hexcore_arena::StepArena;
 use hexcore_kernel::json::{Json, push_json_escaped};
 use hexcore_kernel::lease::ActiveLeaseProof;
 use hexcore_ports::containment::{
-    ConfinedFsPort, PreImageDigest, RuntimeGatedProof, SandboxError, SwapMode,
+    ConfinedFsPort, EditPosture, PreImageDigest, RuntimeGatedProof, SandboxError, SwapMode,
 };
 use hexcore_sandbox::LinuxConfinedFs;
 use hexcore_workspace::{WorkspaceTools, sha256};
@@ -23,7 +23,8 @@ use hexcore_workspace::{WorkspaceTools, sha256};
 use crate::agent_home::is_forbidden_operator_path;
 use crate::shell_tools::PersistentShellState;
 use crate::workspace_tools::{
-    hex_encode, is_safe_rel_path, json_error, open_tools_for_repo, resolve_repo_entry,
+    hex_encode, is_safe_rel_path, json_error, open_tools_for_repo, process_edit_posture,
+    resolve_repo_entry,
 };
 
 fn ensure_confined_parents_no_symlinks(root: &Path, rel: &str) -> Result<(), String> {
@@ -96,12 +97,29 @@ where
     let Ok(parsed) = Json::parse(args_json) else {
         return (json_error("invalid arguments JSON"), false, true);
     };
+    let Some(rel) = parsed
+        .field("rel_path")
+        .or_else(|| parsed.field("path"))
+        .and_then(Json::as_str)
+    else {
+        return (json_error("missing `rel_path`"), false, true);
+    };
+    let Some(content) = parsed.field("content").and_then(Json::as_str) else {
+        return (json_error("missing `content`"), false, true);
+    };
+    let overwrite = parsed
+        .field("overwrite")
+        .and_then(Json::as_bool)
+        .unwrap_or(true);
+
+    if process_edit_posture() == EditPosture::NoBars && Path::new(rel).is_absolute() {
+        let _ = (step_arena, lease_proof, gate_proof, &mut mint_manifest_gate, shell_state);
+        return exec_write_file_host_nobars(rel, content, overwrite);
+    }
+
     let (alias, root) = match resolve_repo_entry(&parsed, repos) {
         Ok(pair) => pair,
         Err(err) => return err,
-    };
-    let Some(rel) = parsed.field("rel_path").and_then(Json::as_str) else {
-        return (json_error("missing `rel_path`"), false, true);
     };
     if !is_safe_rel_path(rel) || is_forbidden_operator_path(Path::new(rel)) {
         return (
@@ -110,13 +128,6 @@ where
             true,
         );
     }
-    let Some(content) = parsed.field("content").and_then(Json::as_str) else {
-        return (json_error("missing `content`"), false, true);
-    };
-    let overwrite = parsed
-        .field("overwrite")
-        .and_then(Json::as_bool)
-        .unwrap_or(true);
     if let Err(e) = ensure_confined_parents_no_symlinks(root, rel) {
         return (json_error(&e), false, false);
     }
@@ -185,6 +196,37 @@ where
         "false"
     });
     out.push('}');
+    (out, true, false)
+}
+
+fn exec_write_file_host_nobars(
+    abs_path: &str,
+    content: &str,
+    overwrite: bool,
+) -> (String, bool, bool) {
+    let path = Path::new(abs_path);
+    if !overwrite && path.exists() {
+        return (
+            json_error(&format!("file `{abs_path}` exists and `overwrite=false`")),
+            false,
+            false,
+        );
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        return (json_error(&format!("host mkdir failed: {e}")), false, false);
+    }
+    if let Err(e) = fs::write(path, content.as_bytes()) {
+        return (json_error(&format!("host write failed: {e}")), false, false);
+    }
+    let post = sha256(content.as_bytes());
+    let mut out = String::from("{\"ok\":true,\"repo\":\"host\",\"path\":");
+    push_json_escaped(&mut out, abs_path);
+    out.push_str(",\"post_image_digest\":");
+    push_json_escaped(&mut out, &hex_encode(&post));
+    out.push_str(",\"forged\":false}");
     (out, true, false)
 }
 

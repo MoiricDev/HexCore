@@ -27,7 +27,7 @@ use std::thread;
 use hexcore_app::push_json_escaped;
 use hexcore_dialect_lfm::LfmDialectAdapter;
 use hexcore_dialect_qwen4::Qwen4DialectAdapter;
-use hexcore_ports::containment::SandboxBootstrapPort;
+use hexcore_ports::containment::{EditPosture, SandboxBootstrapPort};
 use hexcore_ports::model::{ModelStreamDelta, StopReason};
 use hexcore_ports::provider::{ProviderPreset, ServiceTier, SpotFallback};
 use hexcore_ports::surface::WorkItemId;
@@ -941,8 +941,43 @@ fn dispatch_models(_opts: ModelsOptions) -> Result<(), String> {
     Err(String::from(CLOUD_OPENAI_DISABLED_MSG))
 }
 
+fn resolve_edit_posture(explicit: Option<EditPosture>, allow_write: bool) -> EditPosture {
+    match explicit {
+        Some(posture) => posture,
+        None if allow_write => EditPosture::AutoWorkspace,
+        None => EditPosture::AskEdits,
+    }
+}
+
+fn emit_edit_posture_warning(posture: EditPosture) {
+    if let Some(banner) = posture.warning_banner() {
+        if io::stderr().is_terminal() {
+            eprintln!(
+                "\x1b[1;31m{banner}\nWARNING: NO_BARS mode enabled — full host filesystem, shell, and network access active without sandbox confinement!\x1b[0m"
+            );
+        } else {
+            eprintln!(
+                "{banner}\nWARNING: NO_BARS mode enabled — full host filesystem, shell, and network access active without sandbox confinement!"
+            );
+        }
+    }
+}
+
 fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), String> {
-    hexcore_runtime::knowledge_tools::set_process_allow_net(opts.allow_net);
+    let edit_posture = resolve_edit_posture(opts.edit_mode, opts.allow_write);
+    let effective_allow_write = match edit_posture {
+        EditPosture::ReadOnly => false,
+        EditPosture::AskEdits => opts.allow_write,
+        EditPosture::AutoWorkspace | EditPosture::NoBars => true,
+    };
+    let effective_allow_net = match edit_posture {
+        EditPosture::ReadOnly => false,
+        EditPosture::NoBars => true,
+        EditPosture::AskEdits | EditPosture::AutoWorkspace => opts.allow_net,
+    };
+    hexcore_runtime::workspace_tools::set_process_edit_posture(edit_posture);
+    hexcore_runtime::knowledge_tools::set_process_allow_net(effective_allow_net);
+    emit_edit_posture_warning(edit_posture);
     let saved = load_user_config_fail_closed(opts.profile.is_some())?;
     let effective = saved.resolve_effective(opts.profile.as_deref())?;
 
@@ -1008,7 +1043,7 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
             opts.max_turns,
             max_tokens,
             repos,
-            opts.allow_write,
+            effective_allow_write,
             true,
             dialects,
         );
@@ -1043,7 +1078,7 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
             opts.max_turns,
             max_tokens,
             repos,
-            opts.allow_write,
+            effective_allow_write,
             false,
             dialects,
         );
@@ -1097,7 +1132,7 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
             opts.max_turns,
             max_tokens,
             repos,
-            opts.allow_write,
+            effective_allow_write,
             false,
             dialects,
         );
@@ -1150,7 +1185,7 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
             opts.max_turns,
             max_tokens,
             repos,
-            opts.allow_write,
+            effective_allow_write,
             false,
             dialects,
         );
@@ -1337,7 +1372,20 @@ fn dispatch_interactive_surface(
     daemon_bind: Option<(&str, Option<&str>, bool)>,
     dialects: &DialectRegistry,
 ) -> Result<(), String> {
-    hexcore_runtime::knowledge_tools::set_process_allow_net(opts.allow_net);
+    let edit_posture = resolve_edit_posture(opts.edit_mode, opts.allow_write);
+    let effective_allow_write = match edit_posture {
+        EditPosture::ReadOnly => false,
+        EditPosture::AskEdits => opts.allow_write,
+        EditPosture::AutoWorkspace | EditPosture::NoBars => true,
+    };
+    let effective_allow_net = match edit_posture {
+        EditPosture::ReadOnly => false,
+        EditPosture::NoBars => true,
+        EditPosture::AskEdits | EditPosture::AutoWorkspace => opts.allow_net,
+    };
+    hexcore_runtime::workspace_tools::set_process_edit_posture(edit_posture);
+    hexcore_runtime::knowledge_tools::set_process_allow_net(effective_allow_net);
+    emit_edit_posture_warning(edit_posture);
     let saved = load_user_config_fail_closed(opts.profile.is_some())?;
     let effective = saved.resolve_effective(opts.profile.as_deref())?;
 
@@ -1386,11 +1434,7 @@ fn dispatch_interactive_surface(
     } else {
         0
     };
-    let posture_label = if opts.allow_write {
-        String::from("write-enabled")
-    } else {
-        String::from("read-only")
-    };
+    let posture_label = edit_posture.tui_label().to_owned();
 
     let work_item_id = WorkItemId(1);
     let channel = SurfaceChannel::new(work_item_id, 64, 512);
@@ -1412,7 +1456,7 @@ fn dispatch_interactive_surface(
             opts.max_turns,
             max_tokens,
             repos,
-            opts.allow_write,
+            effective_allow_write,
             true,
             dialects,
         );
@@ -1478,7 +1522,7 @@ fn dispatch_interactive_surface(
             opts.max_turns,
             max_tokens,
             repos,
-            opts.allow_write,
+            effective_allow_write,
             false,
             dialects,
         );
@@ -1547,7 +1591,7 @@ fn dispatch_interactive_surface(
             opts.max_turns,
             max_tokens,
             repos,
-            opts.allow_write,
+            effective_allow_write,
             false,
             dialects,
         );
@@ -1630,7 +1674,7 @@ fn dispatch_interactive_surface(
             opts.max_turns,
             max_tokens,
             repos,
-            opts.allow_write,
+            effective_allow_write,
             false,
             dialects,
         );
@@ -1765,6 +1809,7 @@ mod tests {
                 max_turns: 4,
                 allow_write: false,
                 allow_net: false,
+                edit_mode: None,
                 budget_usd: 1.00,
                 fabric_socket: None,
                 acumen_socket: None,
@@ -1803,6 +1848,7 @@ mod tests {
                 max_turns: 4,
                 allow_write: false,
                 allow_net: false,
+                edit_mode: None,
                 budget_usd: 1.00,
                 fabric_socket: None,
                 acumen_socket: None,
@@ -1846,6 +1892,7 @@ mod tests {
                 max_turns: 2,
                 allow_write: false,
                 allow_net: false,
+                edit_mode: None,
                 budget_usd: 1.00,
                 fabric_socket: None,
                 acumen_socket: None,
@@ -1951,5 +1998,24 @@ mod tests {
             &dialects,
         );
         assert_eq!(fake_cfg.dialect.family_id, "generic");
+    }
+
+    #[test]
+    fn cli_edit_posture_resolution_and_nobars_label() {
+        assert_eq!(resolve_edit_posture(None, false), EditPosture::AskEdits);
+        assert_eq!(resolve_edit_posture(None, true), EditPosture::AutoWorkspace);
+        assert_eq!(
+            resolve_edit_posture(Some(EditPosture::ReadOnly), true),
+            EditPosture::ReadOnly
+        );
+        assert_eq!(
+            resolve_edit_posture(Some(EditPosture::NoBars), false),
+            EditPosture::NoBars
+        );
+        assert_eq!(EditPosture::NoBars.tui_label(), "NO_BARS (FULL HOST)");
+        assert_eq!(
+            EditPosture::NoBars.warning_banner(),
+            Some("⚠ NO_BARS · FULL HOST ACCESS")
+        );
     }
 }

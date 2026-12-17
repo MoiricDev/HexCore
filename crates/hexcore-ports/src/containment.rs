@@ -27,6 +27,96 @@ pub use crate::intervention::gate::{
     ResolvedArgs, RuntimeGatedProof,
 };
 
+/// Workspace and host-access edit/execution posture.
+///
+/// Defaults to [`EditPosture::AskEdits`]. [`EditPosture::NoBars`] is strictly
+/// explicit opt-in and never a default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditPosture {
+    /// Zero file writes, zero shell writes, zero outbound network.
+    ReadOnly,
+    /// Default safe mode: writes and external network prompt via [`PolicyGate`].
+    #[default]
+    AskEdits,
+    /// Auto-approves edits and `cargo_verify` inside mounted `--repo` workspaces
+    /// while preserving OS sandbox confinement, secret guards, and network gating.
+    AutoWorkspace,
+    /// FULL HOST SYSTEM ACCESS (explicit opt-in ONLY, never default).
+    /// Bypasses workspace path confinement, `bwrap` confinement on `shell_exec`,
+    /// and `PolicyGate` write/exec/net prompts while keeping output secret redaction
+    /// and prominent warning banners.
+    NoBars,
+}
+
+impl EditPosture {
+    /// Parses a CLI `--edit-mode` string (`O(|raw|)`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read-only" | "readonly" | "ro" => Ok(Self::ReadOnly),
+            "ask-edits" | "ask" => Ok(Self::AskEdits),
+            "auto-workspace" | "auto" | "workspace" => Ok(Self::AutoWorkspace),
+            "no-bars" | "nobars" => Ok(Self::NoBars),
+            other => Err(format!(
+                "invalid edit mode `{other}`; expected `read-only`, `ask-edits`, `auto-workspace`, or `no-bars`"
+            )),
+        }
+    }
+
+    /// Returns the canonical kebab-case identifier (`O(1)`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::AskEdits => "ask-edits",
+            Self::AutoWorkspace => "auto-workspace",
+            Self::NoBars => "no-bars",
+        }
+    }
+
+    /// Returns a high-visibility warning banner when unconfined host access is armed (`O(1)`).
+    #[must_use]
+    pub const fn warning_banner(self) -> Option<&'static str> {
+        match self {
+            Self::NoBars => Some("⚠ NO_BARS · FULL HOST ACCESS"),
+            Self::ReadOnly | Self::AskEdits | Self::AutoWorkspace => None,
+        }
+    }
+
+    /// Returns the TUI status-bar posture label (`O(1)`).
+    #[must_use]
+    pub const fn tui_label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::AskEdits => "ask-edits",
+            Self::AutoWorkspace => "auto-workspace",
+            Self::NoBars => "NO_BARS (FULL HOST)",
+        }
+    }
+
+    /// Encodes this posture into a compact `u8` for lock-free atomic storage (`O(1)`).
+    #[must_use]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::ReadOnly => 0,
+            Self::AskEdits => 1,
+            Self::AutoWorkspace => 2,
+            Self::NoBars => 3,
+        }
+    }
+
+    /// Decodes a compact `u8` into [`EditPosture`], failing safe to [`Self::AskEdits`] (`O(1)`).
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::ReadOnly,
+            1 => Self::AskEdits,
+            2 => Self::AutoWorkspace,
+            3 => Self::NoBars,
+            _ => Self::AskEdits,
+        }
+    }
+}
+
 /// Unforgeable zero-sized proof token certifying OS kernel confinement and
 /// pre-main process hardening initialized cleanly.
 ///
@@ -790,5 +880,36 @@ mod tests {
             raw_value: vec![b's', b'e', b'c', b'r', b'e', b't'],
         };
         drop(secret);
+    }
+
+    #[test]
+    fn edit_posture_parse_banner_and_atomic_roundtrip() {
+        use super::EditPosture;
+
+        assert_eq!(EditPosture::default(), EditPosture::AskEdits);
+        for (raw, expected, canonical, has_banner) in [
+            ("read-only", EditPosture::ReadOnly, "read-only", false),
+            ("ask-edits", EditPosture::AskEdits, "ask-edits", false),
+            (
+                "auto-workspace",
+                EditPosture::AutoWorkspace,
+                "auto-workspace",
+                false,
+            ),
+            ("no-bars", EditPosture::NoBars, "no-bars", true),
+        ] {
+            let parsed = EditPosture::parse(raw).expect("valid edit posture");
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.as_str(), canonical);
+            assert_eq!(EditPosture::from_u8(parsed.to_u8()), parsed);
+            assert_eq!(parsed.warning_banner().is_some(), has_banner);
+        }
+        assert_eq!(
+            EditPosture::NoBars.warning_banner(),
+            Some("⚠ NO_BARS · FULL HOST ACCESS")
+        );
+        assert_eq!(EditPosture::NoBars.tui_label(), "NO_BARS (FULL HOST)");
+        assert!(EditPosture::parse("invalid-mode").is_err());
+        assert_eq!(EditPosture::from_u8(99), EditPosture::AskEdits);
     }
 }

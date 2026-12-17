@@ -8,19 +8,20 @@
 //! Space complexity: `O(F)` bounded by `256` entries for directory listing.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use hexcore_arena::StepArena;
 use hexcore_kernel::json::{Json, push_json_escaped};
 use hexcore_kernel::lease::ActiveLeaseProof;
-use hexcore_ports::containment::{ConfinedFsPort, RuntimeGatedProof};
+use hexcore_ports::containment::{ConfinedFsPort, EditPosture, RuntimeGatedProof};
 
 use crate::agent_home::is_forbidden_operator_path;
 use crate::shell_tools::PersistentShellState;
 use crate::workspace_tools::{
     exec_patch_apply, exec_read_outline, exec_read_slice, exec_read_symbol, exec_search_files,
     exec_search_literals, exec_search_regex, is_safe_rel_path, json_error, open_tools_for_repo,
-    resolve_repo_entry,
+    process_edit_posture, resolve_repo_entry,
 };
 use crate::write_tools::exec_write_file;
 
@@ -85,14 +86,18 @@ pub(crate) fn exec_list_dir(
     let Ok(parsed) = Json::parse(args_json) else {
         return (json_error("invalid arguments JSON"), false, true);
     };
+    let rel = parsed
+        .field("rel_path")
+        .or_else(|| parsed.field("path"))
+        .and_then(Json::as_str)
+        .unwrap_or(".");
+    if process_edit_posture() == EditPosture::NoBars && Path::new(rel).is_absolute() {
+        return exec_list_dir_host_nobars(rel);
+    }
     let (alias, root) = match resolve_repo_entry(&parsed, repos) {
         Ok(pair) => pair,
         Err(err) => return err,
     };
-    let rel = parsed
-        .field("rel_path")
-        .and_then(Json::as_str)
-        .unwrap_or(".");
     if !is_safe_rel_path(rel) || is_forbidden_operator_path(Path::new(rel)) {
         return (
             json_error(&format!("unsafe or forbidden `rel_path` `{rel}`")),
@@ -131,6 +136,40 @@ pub(crate) fn exec_list_dir(
         }
         Err(err) => (json_error(&format!("{err:?}")), false, false),
     }
+}
+
+fn exec_list_dir_host_nobars(abs_path: &str) -> (String, bool, bool) {
+    let rd = match fs::read_dir(abs_path) {
+        Ok(r) => r,
+        Err(e) => return (json_error(&format!("host read_dir failed: {e}")), false, false),
+    };
+    let mut entries: Vec<(String, &'static str)> = Vec::new();
+    for item in rd.take(256).flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        let kind = match item.file_type() {
+            Ok(ft) if ft.is_dir() => "dir",
+            Ok(ft) if ft.is_file() => "file",
+            Ok(ft) if ft.is_symlink() => "symlink",
+            _ => "other",
+        };
+        entries.push((name, kind));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = String::from("{\"ok\":true,\"repo\":\"host\",\"rel_path\":");
+    push_json_escaped(&mut out, abs_path);
+    out.push_str(",\"entries\":[");
+    for (idx, (name, kind)) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"name\":");
+        push_json_escaped(&mut out, name);
+        out.push_str(",\"kind\":\"");
+        out.push_str(kind);
+        out.push_str("\"}");
+    }
+    out.push_str("]}");
+    (out, true, false)
 }
 
 fn exec_find_files_alias(

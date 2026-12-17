@@ -10,14 +10,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use hexcore_arena::{ArenaHandle, SessionSpillStore, StepArena};
 use hexcore_kernel::json::{Json, push_json_escaped};
 use hexcore_kernel::lease::ActiveLeaseProof;
 use hexcore_ports::containment::{
-    ConfinedCommand, EvaluatorTier, InterventionVerdict, OsSandboxPort, PolicyEvaluator,
-    PolicyGate, ResolvedArgs, RuntimeGatedProof, attest_sandbox_confined,
+    ConfinedCommand, EditPosture, EvaluatorTier, InterventionVerdict, OsSandboxPort,
+    PolicyEvaluator, PolicyGate, ResolvedArgs, RuntimeGatedProof, attest_sandbox_confined,
 };
 use hexcore_ports::model::ToolSpec;
 use hexcore_sandbox::LinuxConfinedFs;
@@ -40,6 +40,59 @@ use crate::probes::{
 };
 use crate::shell_tools::{ExecutionReceipt, PersistentShellState, exec_shell_exec};
 use crate::verify_tools::{exec_cargo_verify, exec_diff_status};
+
+/// Process-wide [`EditPosture`] (defaults to [`EditPosture::AskEdits`]; mutated safely via atomics).
+static PROCESS_EDIT_POSTURE: AtomicU8 = AtomicU8::new(EditPosture::AskEdits.to_u8());
+
+/// Sets the process-wide [`EditPosture`] (`O(1)`).
+pub fn set_process_edit_posture(posture: EditPosture) {
+    PROCESS_EDIT_POSTURE.store(posture.to_u8(), Ordering::Release);
+}
+
+/// Reads the process-wide [`EditPosture`] (`O(1)`).
+#[must_use]
+pub fn process_edit_posture() -> EditPosture {
+    EditPosture::from_u8(PROCESS_EDIT_POSTURE.load(Ordering::Acquire))
+}
+
+/// Redacts common credential token shapes in unconfined host output (`O(|text|)`).
+#[must_use]
+pub(crate) fn redact_host_secrets(text: &str) -> String {
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "fw_",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "AKIA",
+        "AIza",
+    ];
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        let matched = PREFIXES.iter().find(|&&p| rest.starts_with(p));
+        if let Some(&prefix) = matched {
+            let mut end = i + prefix.len();
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric()
+                    || matches!(bytes[end], b'_' | b'-' | b'.'))
+            {
+                end += 1;
+            }
+            if end.saturating_sub(i) >= prefix.len() + 12 {
+                out.push_str("[REDACTED]");
+                i = end;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
 
 /// Bridges `hexcore_arena::SessionSpillStore` into `hexcore_workspace::SpillStore`
 /// without introducing a lateral adapter dependency (`xtask arch` Rule 3).
@@ -398,6 +451,7 @@ pub(crate) struct WorkspacePolicyEvaluator {
     allow_write: bool,
     interactive_confirm: bool,
     session_writes_approved: Arc<AtomicBool>,
+    edit_posture_override: Option<EditPosture>,
 }
 
 impl WorkspacePolicyEvaluator {
@@ -471,6 +525,15 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
         if args.canonical_json.contains('\0') {
             return Self::deny("null byte in arguments");
         }
+
+        let posture = self
+            .edit_posture_override
+            .unwrap_or_else(process_edit_posture);
+
+        if posture == EditPosture::NoBars {
+            return InterventionVerdict::Proceed;
+        }
+
         let lower = args.canonical_json.to_ascii_lowercase();
         if lower.contains("/etc/shadow")
             || lower.contains("credentials.env")
@@ -486,14 +549,22 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
             return Self::deny("forbidden secret/metadata or operator credential target");
         }
 
-        let writes_unlocked =
+        let session_or_flag_writes =
             self.allow_write || self.session_writes_approved.load(Ordering::Relaxed);
-        if matches!(
+        let is_workspace_edit_tool = matches!(
             args.tool_name.as_str(),
-            "patch_apply" | "exec_command" | "profile_probe" | "edit_file" | "write_file"
-        ) && !writes_unlocked
-        {
-            if self.interactive_confirm {
+            "patch_apply" | "edit_file" | "write_file"
+        );
+        let is_mutating_tool = is_workspace_edit_tool
+            || matches!(args.tool_name.as_str(), "exec_command" | "profile_probe");
+        let writes_unlocked = match posture {
+            EditPosture::ReadOnly => false,
+            EditPosture::AskEdits => session_or_flag_writes,
+            EditPosture::AutoWorkspace => session_or_flag_writes || is_workspace_edit_tool,
+            EditPosture::NoBars => true,
+        };
+        if is_mutating_tool && !writes_unlocked {
+            if posture != EditPosture::ReadOnly && self.interactive_confirm {
                 return InterventionVerdict::Confirm {
                     rule_id: String::from("write-exec-approval"),
                     prompt: format!(
@@ -503,7 +574,7 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
                 };
             }
             return Self::deny(format!(
-                "`{}` disabled in ReadOnly posture; pass `--allow-write` to enable",
+                "`{}` disabled in ReadOnly posture; pass `--allow-write` or `--edit-mode auto-workspace` to enable",
                 args.tool_name
             ));
         }
@@ -548,8 +619,10 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
                     .and_then(Json::as_bool)
                     .unwrap_or(false)
                     || shell_cmd_looks_mutating(cmd);
-                if writable && !writes_unlocked {
-                    if self.interactive_confirm {
+                let shell_writes_unlocked =
+                    posture != EditPosture::ReadOnly && session_or_flag_writes;
+                if writable && !shell_writes_unlocked {
+                    if posture != EditPosture::ReadOnly && self.interactive_confirm {
                         return InterventionVerdict::Confirm {
                             rule_id: String::from("write-exec-approval"),
                             prompt: format!(
@@ -580,9 +653,9 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
                         }
                     }
                 }
-                let net_unlocked = process_allow_net();
+                let net_unlocked = posture != EditPosture::ReadOnly && process_allow_net();
                 if args.tool_name == "web_fetch_external" && !net_unlocked {
-                    if self.interactive_confirm {
+                    if posture != EditPosture::ReadOnly && self.interactive_confirm {
                         return InterventionVerdict::Confirm {
                             rule_id: String::from("net-egress-approval"),
                             prompt: String::from(
@@ -684,14 +757,39 @@ pub fn build_workspace_policy_gate_interactive(
     session_writes_approved: Arc<AtomicBool>,
     hierarchy: Option<&ContextHierarchy>,
 ) -> PolicyGate {
+    build_workspace_policy_gate_with_posture(
+        repos,
+        allow_write,
+        interactive_confirm,
+        session_writes_approved,
+        hierarchy,
+        None,
+    )
+}
+
+/// Builds a [`PolicyGate`] with an explicit [`EditPosture`] override (or `None` to honor
+/// [`process_edit_posture`]).
+#[must_use]
+pub fn build_workspace_policy_gate_with_posture(
+    repos: &BTreeMap<String, PathBuf>,
+    allow_write: bool,
+    interactive_confirm: bool,
+    session_writes_approved: Arc<AtomicBool>,
+    hierarchy: Option<&ContextHierarchy>,
+    edit_posture_override: Option<EditPosture>,
+) -> PolicyGate {
     let mut gate = PolicyGate::new();
     gate.register(Box::new(WorkspacePolicyEvaluator {
         allowed_repos: repos.keys().cloned().collect(),
         allow_write,
         interactive_confirm,
         session_writes_approved,
+        edit_posture_override,
     }));
-    if let Some(h) = hierarchy {
+    let effective = edit_posture_override.unwrap_or_else(process_edit_posture);
+    if effective != EditPosture::NoBars
+        && let Some(h) = hierarchy
+    {
         gate.register(Box::new(HierarchyPolicyEvaluator {
             out_of_scope_prefixes: h.out_of_scope_prefixes.clone(),
             allowed_paths: h.allowed_paths.clone(),
@@ -1042,7 +1140,7 @@ where
         return exec_web_verify_fact_runtime(
             args_json,
             repos,
-            process_allow_net(),
+            process_allow_net() || process_edit_posture() == EditPosture::NoBars,
             true,
         );
     }
@@ -1179,11 +1277,11 @@ pub(crate) fn exec_read_slice(
     let Ok(parsed) = Json::parse(args_json) else {
         return (json_error("invalid arguments JSON"), false, true);
     };
-    let (alias, root) = match resolve_repo_entry(&parsed, repos) {
-        Ok(pair) => pair,
-        Err(err) => return err,
-    };
-    let Some(rel) = parsed.field("rel_path").and_then(Json::as_str) else {
+    let Some(rel) = parsed
+        .field("rel_path")
+        .or_else(|| parsed.field("path"))
+        .and_then(Json::as_str)
+    else {
         return (json_error("missing `rel_path`"), false, true);
     };
     let start_line = parsed
@@ -1195,8 +1293,16 @@ pub(crate) fn exec_read_slice(
         .field("end_line")
         .and_then(Json::as_u64_lenient)
         .unwrap_or((start_line + DEFAULT_SLICE_MAX_LINES - 1) as u64) as usize;
-
     let max_bytes = scaled_tool_byte_cap(usable_input_tokens, DEFAULT_SLICE_MAX_BYTES);
+
+    if process_edit_posture() == EditPosture::NoBars && Path::new(rel).is_absolute() {
+        return exec_read_slice_host_nobars(rel, start_line, end_line, max_bytes);
+    }
+
+    let (alias, root) = match resolve_repo_entry(&parsed, repos) {
+        Ok(pair) => pair,
+        Err(err) => return err,
+    };
     let tools = match open_tools_for_repo(root) {
         Ok(t) => t,
         Err(e) => return (json_error(&e), false, false),
@@ -1228,6 +1334,52 @@ pub(crate) fn exec_read_slice(
         }
         Err(err) => (json_error(&err.to_string()), false, false),
     }
+}
+
+fn exec_read_slice_host_nobars(
+    abs_path: &str,
+    start_line: usize,
+    end_line: usize,
+    max_bytes: usize,
+) -> (String, bool, bool) {
+    let raw = match fs::read_to_string(abs_path) {
+        Ok(s) => s,
+        Err(e) => return (json_error(&format!("host read failed: {e}")), false, false),
+    };
+    let lines: Vec<&str> = raw.lines().collect();
+    let total_lines = lines.len();
+    let clamped_start = start_line.max(1);
+    let max_end = clamped_start.saturating_add(DEFAULT_SLICE_MAX_LINES.saturating_sub(1));
+    let clamped_end = end_line.min(max_end).min(total_lines);
+    let mut content = String::new();
+    let mut truncated = clamped_end < total_lines && end_line > clamped_end;
+    let mut actual_end = clamped_start.saturating_sub(1);
+    if clamped_start <= total_lines {
+        for (idx, line) in lines
+            .iter()
+            .enumerate()
+            .skip(clamped_start - 1)
+            .take(clamped_end.saturating_sub(clamped_start - 1))
+        {
+            let numbered = format!("{}: {}\n", idx + 1, line);
+            if content.len().saturating_add(numbered.len()) > max_bytes {
+                truncated = true;
+                break;
+            }
+            content.push_str(&numbered);
+            actual_end = idx + 1;
+        }
+    }
+    let redacted = redact_host_secrets(&content);
+    let mut out = String::from("{\"ok\":true,\"repo\":\"host\",\"rel_path\":");
+    push_json_escaped(&mut out, abs_path);
+    out.push_str(&format!(
+        ",\"start_line\":{},\"end_line\":{},\"total_lines\":{},\"truncated\":{},\"content\":",
+        clamped_start, actual_end, total_lines, truncated
+    ));
+    push_json_escaped(&mut out, &redacted);
+    out.push('}');
+    (out, true, false)
 }
 
 fn exec_read_batch(
@@ -1837,11 +1989,11 @@ pub(crate) fn exec_patch_apply(
     let Ok(parsed) = Json::parse(args_json) else {
         return (json_error("invalid arguments JSON"), false, true);
     };
-    let (alias, root) = match resolve_repo_entry(&parsed, repos) {
-        Ok(pair) => pair,
-        Err(err) => return err,
-    };
-    let Some(rel) = parsed.field("rel_path").and_then(Json::as_str) else {
+    let Some(rel) = parsed
+        .field("rel_path")
+        .or_else(|| parsed.field("path"))
+        .and_then(Json::as_str)
+    else {
         return (json_error("missing `rel_path`"), false, true);
     };
     let allow_create = parsed
@@ -1861,6 +2013,16 @@ pub(crate) fn exec_patch_apply(
     };
     let hunks = match parse_hunks(&parsed) {
         Ok(h) => h,
+        Err(err) => return err,
+    };
+
+    if process_edit_posture() == EditPosture::NoBars && Path::new(rel).is_absolute() {
+        let _ = (lease_proof, gate_proof);
+        return exec_patch_apply_host_nobars(rel, &hunks, allow_create, expected_pre);
+    }
+
+    let (alias, root) = match resolve_repo_entry(&parsed, repos) {
+        Ok(pair) => pair,
         Err(err) => return err,
     };
     let mut tools = match open_tools_for_repo(root) {
@@ -1898,6 +2060,63 @@ pub(crate) fn exec_patch_apply(
         }
         Err(err) => (json_error(&err.to_string()), false, false),
     }
+}
+
+fn exec_patch_apply_host_nobars(
+    abs_path: &str,
+    hunks: &[PatchHunk],
+    allow_create: bool,
+    expected_pre: Option<[u8; 32]>,
+) -> (String, bool, bool) {
+    let path = Path::new(abs_path);
+    let existing = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && allow_create => String::new(),
+        Err(e) => return (json_error(&format!("host read failed: {e}")), false, false),
+    };
+    let pre_digest = hexcore_workspace::sha256(existing.as_bytes());
+    if let Some(expected) = expected_pre
+        && pre_digest != expected
+    {
+        return (
+            json_error("expected_pre_image_digest did not match current file digest"),
+            false,
+            false,
+        );
+    }
+    let mut next = existing;
+    for hunk in hunks {
+        if hunk.search.is_empty() && next.is_empty() && allow_create {
+            next = hunk.replace.clone();
+            continue;
+        }
+        let Some(pos) = next.find(&hunk.search) else {
+            return (
+                json_error("patch hunk search text not found in host file"),
+                false,
+                false,
+            );
+        };
+        next.replace_range(pos..pos + hunk.search.len(), &hunk.replace);
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        return (json_error(&format!("host mkdir failed: {e}")), false, false);
+    }
+    if let Err(e) = fs::write(path, next.as_bytes()) {
+        return (json_error(&format!("host write failed: {e}")), false, false);
+    }
+    let post_digest = hexcore_workspace::sha256(next.as_bytes());
+    let mut out = String::from("{\"ok\":true,\"repo\":\"host\",\"path\":");
+    push_json_escaped(&mut out, abs_path);
+    out.push_str(",\"pre_image_digest\":");
+    push_json_escaped(&mut out, &hex_encode(&pre_digest));
+    out.push_str(",\"post_image_digest\":");
+    push_json_escaped(&mut out, &hex_encode(&post_digest));
+    out.push_str(",\"unified_diff\":\"\"}");
+    (out, true, false)
 }
 
 fn exec_confined_command<S: OsSandboxPort>(
@@ -2423,5 +2642,125 @@ mod tests {
 
         drop(guard);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn edit_posture_policy_gate_enforces_all_four_levels() {
+        let mut repos = BTreeMap::new();
+        repos.insert(String::from("app"), PathBuf::from("/tmp/fake-repo"));
+        let session_flag = Arc::new(AtomicBool::new(false));
+
+        let write_req = || ResolvedArgs {
+            tool_name: String::from("write_file"),
+            call_id: String::from("w1"),
+            canonical_json: String::from("{\"rel_path\":\"src/lib.rs\",\"content\":\"ok\"}"),
+        };
+        let host_read_req = || ResolvedArgs {
+            tool_name: String::from("read_file"),
+            call_id: String::from("r1"),
+            canonical_json: String::from("{\"rel_path\":\"/etc/hosts\"}"),
+        };
+        let shell_req = || ResolvedArgs {
+            tool_name: String::from("shell_exec"),
+            call_id: String::from("s1"),
+            canonical_json: String::from("{\"cmd\":\"echo hi > out.txt\",\"writable\":true}"),
+        };
+        let net_req = || ResolvedArgs {
+            tool_name: String::from("web_fetch_external"),
+            call_id: String::from("n1"),
+            canonical_json: String::from("{\"url\":\"https://example.com/doc\"}"),
+        };
+
+        // 1. ReadOnly denies writes, writable shell, and external net even with interactive_confirm=true.
+        let mut ro = build_workspace_policy_gate_with_posture(
+            &repos,
+            true,
+            true,
+            Arc::clone(&session_flag),
+            None,
+            Some(EditPosture::ReadOnly),
+        );
+        assert!(matches!(ro.evaluate(write_req()), GateDecision::Denied { .. }));
+        assert!(matches!(ro.evaluate(shell_req()), GateDecision::Denied { .. }));
+        assert!(matches!(ro.evaluate(net_req()), GateDecision::Denied { .. }));
+
+        // 2. AskEdits prompts via ConfirmPending when interactive_confirm=true.
+        let mut ask = build_workspace_policy_gate_with_posture(
+            &repos,
+            false,
+            true,
+            Arc::clone(&session_flag),
+            None,
+            Some(EditPosture::AskEdits),
+        );
+        assert!(matches!(
+            ask.evaluate(write_req()),
+            GateDecision::ConfirmPending { .. }
+        ));
+        assert!(matches!(
+            ask.evaluate(shell_req()),
+            GateDecision::ConfirmPending { .. }
+        ));
+        assert!(matches!(
+            ask.evaluate(net_req()),
+            GateDecision::ConfirmPending { .. }
+        ));
+
+        // 3. AutoWorkspace clears workspace edits without unlocking host paths or outbound net.
+        let mut auto_ws = build_workspace_policy_gate_with_posture(
+            &repos,
+            false,
+            true,
+            Arc::clone(&session_flag),
+            None,
+            Some(EditPosture::AutoWorkspace),
+        );
+        assert!(matches!(
+            auto_ws.evaluate(write_req()),
+            GateDecision::Cleared { .. }
+        ));
+        assert!(matches!(
+            auto_ws.evaluate(host_read_req()),
+            GateDecision::Denied { .. }
+        ));
+        assert!(matches!(
+            auto_ws.evaluate(net_req()),
+            GateDecision::ConfirmPending { .. }
+        ));
+
+        // 4. NoBars clears full host reads, writes, shell_exec, and web_fetch_external.
+        let mut nobars = build_workspace_policy_gate_with_posture(
+            &repos,
+            false,
+            false,
+            Arc::clone(&session_flag),
+            None,
+            Some(EditPosture::NoBars),
+        );
+        assert!(matches!(
+            nobars.evaluate(write_req()),
+            GateDecision::Cleared { .. }
+        ));
+        assert!(matches!(
+            nobars.evaluate(host_read_req()),
+            GateDecision::Cleared { .. }
+        ));
+        assert!(matches!(
+            nobars.evaluate(shell_req()),
+            GateDecision::Cleared { .. }
+        ));
+        assert!(matches!(
+            nobars.evaluate(net_req()),
+            GateDecision::Cleared { .. }
+        ));
+        assert_eq!(
+            EditPosture::NoBars.warning_banner(),
+            Some("⚠ NO_BARS · FULL HOST ACCESS")
+        );
+
+        // Output secret redaction stays active for unconfined host output.
+        let redacted = redact_host_secrets("token=sk-1234567890abcdef1234 ok");
+        assert!(redacted.contains("[REDACTED]"));
+        assert!(!redacted.contains("sk-1234567890abcdef1234"));
     }
 }
