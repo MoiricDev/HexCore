@@ -5,8 +5,10 @@
 //!
 //! Time complexity: `O(log N + V_rows * W)`. Space complexity: `O(V_rows)`.
 
+use std::collections::BTreeSet;
+
 use hexcore_ui::tokens::{HxTheme, HxToken, token_rgb};
-use hexcore_ui::{NavSection, UiWorkspaceStore};
+use hexcore_ui::{NavSection, OperatingMode, UiWorkspaceStore};
 
 use crate::chrome::{
     render_approval_modal, render_autocomplete_popup, render_composer, render_footer,
@@ -30,28 +32,28 @@ pub enum FocusPane {
 }
 
 /// Interactive view state passed into [`render_workspace_frame_with_state`].
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TuiViewState {
     pub focus: FocusPane,
     pub composer_cursor: usize,
     pub scroll_from_bottom: usize,
     pub show_tools: bool,
-    pub zen_mode: bool,
+    pub expanded_tool_groups: BTreeSet<usize>,
 }
 
 /// Clickable UI hit-target rectangles recorded during frame layout (`O(1)` lookup).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct UiHitMap {
     pub nav_rail: Option<Rect>,
     pub nav_items: [(NavSection, Rect); 7],
     pub transcript: Rect,
     pub composer: Rect,
     pub inspector: Option<Rect>,
+    pub tool_group_hits: Vec<(usize, Rect)>,
     pub btn_send: Rect,
     pub btn_abort: Option<Rect>,
     pub btn_reasoning: Rect,
     pub btn_tools: Rect,
-    pub btn_zen: Rect,
     pub btn_theme: Rect,
     pub btn_quit: Rect,
     pub modal_approve: Option<Rect>,
@@ -77,11 +79,11 @@ impl Default for UiHitMap {
             transcript: Rect::default(),
             composer: Rect::default(),
             inspector: None,
+            tool_group_hits: Vec::new(),
             btn_send: Rect::default(),
             btn_abort: None,
             btn_reasoning: Rect::default(),
             btn_tools: Rect::default(),
-            btn_zen: Rect::default(),
             btn_theme: Rect::default(),
             btn_quit: Rect::default(),
             modal_approve: None,
@@ -204,7 +206,7 @@ pub fn render_workspace_frame(store: &UiWorkspaceStore, fb: &mut FrameBuffer) ->
             composer_cursor: store.composer_input.len(),
             scroll_from_bottom: 0,
             show_tools: false,
-            zen_mode: false,
+            expanded_tool_groups: BTreeSet::new(),
         },
         fb,
     )
@@ -352,33 +354,61 @@ pub fn render_workspace_frame_with_state(
         Style::new().fg(sub_fg).bg(bg_surface),
     );
 
-    // 2. Responsive Body Breakpoints (68..160 cols), or Zen centered reading lane (`Ctrl+B`)
-    let (nav_opt, stage_rect, insp_opt) = if view.zen_mode {
-        let lane_w = body_rect.width.min(96);
-        let pad_x = body_rect.width.saturating_sub(lane_w) / 2;
-        (
-            None,
-            Rect::new(body_rect.x + pad_x, body_rect.y, lane_w, body_rect.height),
-            None,
-        )
-    } else if body_rect.width >= 150 {
-        let cols = split_horizontal(
-            body_rect,
-            &[
-                Constraint::Length(22),
-                Constraint::Min(60),
-                Constraint::Length(44),
-            ],
-        );
-        (Some(cols[0]), cols[1], Some(cols[2]))
-    } else if body_rect.width >= 96 {
-        let cols = split_horizontal(
-            body_rect,
-            &[Constraint::Percentage(62), Constraint::Min(38)],
-        );
-        (None, cols[0], Some(cols[1]))
-    } else {
-        (None, body_rect, None)
+    // 2. Mode-Adaptive Responsive Body Breakpoints (68..165+ cols)
+    let (nav_opt, stage_rect, insp_opt) = match store.operating_mode() {
+        OperatingMode::Chat => {
+            if body_rect.width >= 140 {
+                let cols = split_horizontal(
+                    body_rect,
+                    &[Constraint::Length(20), Constraint::Min(60)],
+                );
+                (Some(cols[0]), cols[1], None)
+            } else {
+                (None, body_rect, None)
+            }
+        }
+        OperatingMode::Research => {
+            if body_rect.width >= 165 {
+                let cols = split_horizontal(
+                    body_rect,
+                    &[
+                        Constraint::Length(20),
+                        Constraint::Min(60),
+                        Constraint::Length(36),
+                    ],
+                );
+                (Some(cols[0]), cols[1], Some(cols[2]))
+            } else if body_rect.width >= 96 {
+                let cols = split_horizontal(
+                    body_rect,
+                    &[Constraint::Length(20), Constraint::Min(60)],
+                );
+                (Some(cols[0]), cols[1], None)
+            } else {
+                (None, body_rect, None)
+            }
+        }
+        OperatingMode::Engineer => {
+            if body_rect.width >= 140 {
+                let cols = split_horizontal(
+                    body_rect,
+                    &[
+                        Constraint::Length(20),
+                        Constraint::Min(60),
+                        Constraint::Length(38),
+                    ],
+                );
+                (Some(cols[0]), cols[1], Some(cols[2]))
+            } else if body_rect.width >= 96 {
+                let cols = split_horizontal(
+                    body_rect,
+                    &[Constraint::Percentage(62), Constraint::Min(36)],
+                );
+                (None, cols[0], Some(cols[1]))
+            } else {
+                (None, body_rect, None)
+            }
+        }
     };
 
     let ac_candidates = store.active_autocomplete_candidates();
@@ -417,6 +447,8 @@ pub fn render_workspace_frame_with_state(
                 stage_focused,
                 view.scroll_from_bottom,
                 view.show_tools,
+                &view.expanded_tool_groups,
+                &mut hit_map,
             );
         }
         NavSection::Conversations => {
@@ -486,7 +518,6 @@ pub fn render_workspace_frame_with_state(
         footer_rect,
         theme,
         view.show_tools,
-        view.zen_mode,
         &mut hit_map,
     );
     render_approval_modal(store, fb, stage_rect, theme, &mut hit_map);

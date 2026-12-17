@@ -6,6 +6,8 @@
 //!
 //! Time complexity: `O(W * H)`. Space complexity: `O(W * H * 8 * 16 * 3)`.
 
+use std::collections::BTreeSet;
+
 use hexcore_ui::tokens::HxToken;
 use hexcore_ui::{MobileTab, StageTab, UiWorkspaceStore};
 
@@ -114,8 +116,19 @@ pub fn render_web_desktop_png(store: &UiWorkspaceStore) -> Vec<u8> {
         ],
     );
     let mut hit_map = crate::layout::UiHitMap::default();
+    let empty_groups = BTreeSet::new();
     render_nav_rail(store, &mut fb, cols[0], theme, false, &mut hit_map);
-    render_fenwick_transcript(store, &mut fb, cols[1], theme, false, 0, false);
+    render_fenwick_transcript(
+        store,
+        &mut fb,
+        cols[1],
+        theme,
+        false,
+        0,
+        false,
+        &empty_groups,
+        &mut hit_map,
+    );
     render_inspector_drawer(store, &mut fb, cols[2], theme);
     render_composer(
         store,
@@ -209,7 +222,18 @@ pub fn render_web_mobile_png(store: &UiWorkspaceStore) -> Vec<u8> {
 
     // Mobile Transcript + Composer
     let mut hit_map = crate::layout::UiHitMap::default();
-    render_fenwick_transcript(store, &mut fb, rows[1], theme, false, 0, false);
+    let empty_groups = BTreeSet::new();
+    render_fenwick_transcript(
+        store,
+        &mut fb,
+        rows[1],
+        theme,
+        false,
+        0,
+        false,
+        &empty_groups,
+        &mut hit_map,
+    );
     render_composer(
         store,
         &mut fb,
