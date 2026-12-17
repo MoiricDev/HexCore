@@ -253,3 +253,25 @@ Architecture claims in HexCore remain provisional until backed by reproducible r
 - **Deterministic Replay Property Suite.** Feeds recorded `SessionEvent` logs and adversarial `Steer` / crash fault schedules into `hexcore-kernel::step`, verifying identical output states and idempotent `request_id` deduplication.
 - **Containment Boundary Fixtures.** Exercises dynamic path concatenation inside the WASM sandbox to verify runtime-value denial, tests secret-directory read denial inside the OS sandbox, and verifies zero raw credentials exist in sandbox process environments.
 - **Milestone Delivery Traceability.** Implementation phases, Epics, and sequenced issues are tracked in [02-delivery-sequence.md](02-delivery-sequence.md).
+
+## Sovereign Remote Mesh Streaming and Named Profiles
+
+Default zero-dependency sovereign builds of `hexcore` connect directly to local or private encrypted mesh `Acumen` endpoints without enabling external HTTP or TLS crates (`--features cloud-openai` remains strictly optional for public cloud providers).
+
+### Authenticated Mesh HTTP Transport (`ProviderPreset::Acumen`)
+
+- **Zero-dependency transport:** `adapters/llm-acumen` speaks HTTP/1.1 strictly over `std::net::TcpStream` with zero external HTTP dependencies and sets `TCP_NODELAY` (`stream.set_nodelay(true)`) immediately after connect to eliminate 40 ms Nagle / Delayed-ACK stalls on incremental token bursts.
+- **Fail-closed endpoint allowlist:** `AcumenTransportMode::AuthenticatedMeshHttp` refuses wildcard bind targets (`0.0.0.0`, `[::]`), embedded URL credentials, non-`http://` schemes, LAN RFC 1918 ranges (`192.168.0.0/16`), and public internet addresses over plaintext HTTP. Permitted targets are loopback (`127.0.0.1`, `[::1]`, `localhost`) and private encrypted mesh networks (`100.64.0.0/10` Tailscale CGNAT, `fc00::/7` IPv6 ULA, `10.77.0.0/24`, and `*.ts.net` mesh hostnames). Hostnames (`localhost`, `*.ts.net`) are resolved before connecting and every selected `SocketAddr` IP is verified against the loopback or private mesh allowlist prior to `TcpStream::connect`.
+- **Zeroizing credential custody:** `ProviderPreset::Acumen` resolves `ACUMEN_API_KEY` exclusively from the process environment or owner-only (`0600`) `credentials.env` into a zeroizing `SecretLeaseMaterial` bearer header. Credentials are never accepted on CLI `argv` and any secret key (`api_key`, `bearer_token`, `token`, `secret`, `acumen_api_key`) in `config.toml` is rejected fail-closed.
+
+### Incremental Line-by-Line SSE Streaming and Edge Telemetry
+
+- **Zero EOF buffering:** Both `stream_chat` callbacks and `ModelStreamPort` / `DeliberativeStreamPort` iterators read SSE `data: ...` frames incrementally from `BufReader<TcpStream>` (supporting both raw `text/event-stream` and `Transfer-Encoding: chunked` framing), emitting each delta immediately upon arrival before server EOF or subsequent chunks.
+- **Edge telemetry and UTF-8 integrity:** Response headers (`X-Acumen-*`) and SSE usage/edge metadata populate `AcumenEdgeMetadata` (`draft_tau_micro`, `capsule_epoch`, `gpu_nvml_uj`, `cpu_rapl_uj`, `utf8_fffd_count`). Wire bytes are decoded with strict UTF-8 validation and replacement characters (`U+FFFD`) are counted explicitly so clean streams satisfy `utf8_fffd_count == 0`.
+- **Edge health verification (`hexcore attach --profile <name> --verify`):** Queries `GET /health` and `GET /v1/edge/status` over `AcumenClient` with bounded reads and strict RFC 8259 JSON decoding (rejecting `null`, duplicate keys, negative zero, float overflow/underflow, and arithmetic overflow) to verify 3-pipe VRAM/RAM/NVMe health (`>= 256 MiB` VRAM headroom when `serving`; `0 MiB` VRAM when `idle_parked`), active `SkillCapsule` epoch, speculative draft acceptance length ($\bar{\tau} \ge 1.0$ when `serving`), and dual-rail GPU NVML + CPU RAPL energy per turn.
+
+### Non-Destructive Named Profiles (`[profiles.<name>]`)
+
+- `config.toml` preserves top-level defaults (`provider`, `model`, `base_url`, `service_tier`, `spot_fallback`, `max_tokens`, `max_retries`, `show_reasoning`) untouched alongside `[profiles.<name>]` sections managed through `hexcore config profile <list|show|use|set|remove>`.
+- Passing `--profile <name>` on `hexcore run`, `hexcore tui`, or `hexcore attach` selects the named profile without mutating top-level defaults and prevents cross-provider `model` or `base_url` inheritance when a profile switches providers.
+- All CLI input, config, and credential reads enforce hard byte ceilings (`ulimit -v 524288` safe), lossless `u64` decoding, and canonical flag/numeric parsing (`exit 2` on invalid input, `0 B` `stderr` on clean machine pipes).
