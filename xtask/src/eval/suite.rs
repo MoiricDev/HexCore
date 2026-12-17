@@ -381,7 +381,9 @@ where
             ModelStreamDelta::Terminal(reason) => {
                 stop_reason = reason;
             }
-            ModelStreamDelta::ToolCallFragment { .. } | ModelStreamDelta::StreamTiming { .. } => {}
+            ModelStreamDelta::ToolCallFragment { .. }
+            | ModelStreamDelta::StreamTiming { .. }
+            | ModelStreamDelta::MoeEscalate(_) => {}
         }
     }
     let model_us = t0.elapsed().as_micros();
