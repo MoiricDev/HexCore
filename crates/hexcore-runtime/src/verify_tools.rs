@@ -108,19 +108,22 @@ pub(crate) fn exec_cargo_verify<S: OsSandboxPort>(
         .field("mode")
         .and_then(Json::as_str)
         .unwrap_or("check");
+    let pkg = parsed
+        .field("package")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && !p.starts_with('-'));
     let mut args = match mode {
         "check" => vec!["check", "--locked", "--offline"],
         "test" => vec!["test", "--locked", "--offline"],
-        "clippy" => vec![
-            "clippy",
-            "--all-targets",
-            "--locked",
-            "--offline",
-            "--",
-            "-D",
-            "warnings",
-        ],
-        "fmt" => vec!["fmt", "--all", "--check"],
+        "clippy" => vec!["clippy", "--all-targets", "--locked", "--offline"],
+        "fmt" => {
+            if pkg.is_some() {
+                vec!["fmt", "--check"]
+            } else {
+                vec!["fmt", "--all", "--check"]
+            }
+        }
         other => {
             return (
                 json_error(&format!("unsupported cargo_verify mode `{other}`")),
@@ -132,12 +135,19 @@ pub(crate) fn exec_cargo_verify<S: OsSandboxPort>(
     .into_iter()
     .map(str::to_owned)
     .collect::<Vec<_>>();
-    if let Some(pkg) = parsed.field("package").and_then(Json::as_str)
-        && !pkg.trim().is_empty()
-        && !pkg.starts_with('-')
-    {
-        args.push(String::from("-p"));
-        args.push(pkg.trim().to_owned());
+    if let Some(pkg) = pkg {
+        if mode == "fmt" {
+            args.insert(1, String::from("-p"));
+            args.insert(2, pkg.to_owned());
+        } else {
+            args.push(String::from("-p"));
+            args.push(pkg.to_owned());
+        }
+    }
+    if mode == "clippy" {
+        args.push(String::from("--"));
+        args.push(String::from("-D"));
+        args.push(String::from("warnings"));
     }
     let att = match sandbox.verify_confinement() {
         Ok(a) => a,

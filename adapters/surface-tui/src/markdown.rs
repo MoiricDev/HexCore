@@ -69,8 +69,9 @@ pub(crate) fn append_markdown_rows(
     let mut in_fence = false;
     let mut is_diff_fence = false;
     let mut line_budget = 0usize;
+    let prose_w = body_w.min(92);
     for raw in body.lines() {
-        if line_budget >= 16 {
+        if line_budget >= 512 {
             break;
         }
         let trimmed = raw.trim_start();
@@ -92,29 +93,39 @@ pub(crate) fn append_markdown_rows(
             });
             continue;
         }
+        if trimmed.is_empty() {
+            if !rows.is_empty() {
+                line_budget += 1;
+                rows.push(StyledRow {
+                    badge: None,
+                    spans: Vec::new(),
+                });
+            }
+            continue;
+        }
         if trimmed.starts_with('#') {
             line_budget += 1;
             let heading = trimmed.trim_start_matches('#').trim();
             rows.push(StyledRow {
                 badge: badge_opt.take(),
                 spans: vec![(
-                    ellipsize(heading, body_w),
+                    ellipsize(heading, prose_w),
                     Style::new().fg(primary).bg(bg).bold(),
                 )],
             });
             continue;
         }
-        for w in wrap_text_lines(raw, body_w, 3) {
+        for w in wrap_text_lines(raw, prose_w, 64) {
+            if line_budget >= 512 {
+                break;
+            }
             line_budget += 1;
-            let spans = if w.contains('`') {
-                highlight_inline_code(&w, fg, info, bg, code_bg)
-            } else if w.starts_with("- ") || w.starts_with("* ") {
-                vec![
-                    ("• ".to_owned(), Style::new().fg(primary).bg(bg).bold()),
-                    (w[2..].to_owned(), Style::new().fg(fg).bg(bg)),
-                ]
+            let spans = if let Some(rest) = w.strip_prefix("- ").or_else(|| w.strip_prefix("* ")) {
+                let mut s = vec![("• ".to_owned(), Style::new().fg(primary).bg(bg).bold())];
+                s.extend(highlight_inline_markdown(rest, fg, info, bg, code_bg));
+                s
             } else {
-                vec![(w, Style::new().fg(fg).bg(bg))]
+                highlight_inline_markdown(&w, fg, info, bg, code_bg)
             };
             rows.push(StyledRow {
                 badge: badge_opt.take(),
@@ -140,7 +151,7 @@ pub(crate) fn append_markdown_rows(
     }
 }
 
-fn highlight_inline_code(
+fn highlight_inline_markdown(
     line: &str,
     fg: Color,
     info: Color,
@@ -154,9 +165,23 @@ fn highlight_inline_code(
         }
         if idx % 2 == 1 {
             out.push((part.to_owned(), Style::new().fg(info).bg(bg).bold()));
+        } else if part.contains("**") {
+            for (bidx, seg) in part.split("**").enumerate() {
+                if seg.is_empty() {
+                    continue;
+                }
+                if bidx % 2 == 1 {
+                    out.push((seg.to_owned(), Style::new().fg(fg).bg(bg).bold()));
+                } else {
+                    out.push((seg.to_owned(), Style::new().fg(fg).bg(bg)));
+                }
+            }
         } else {
             out.push((part.to_owned(), Style::new().fg(fg).bg(bg)));
         }
+    }
+    if out.is_empty() {
+        out.push((String::new(), Style::new().fg(fg).bg(bg)));
     }
     out
 }

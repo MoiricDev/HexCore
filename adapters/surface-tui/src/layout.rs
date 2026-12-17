@@ -12,23 +12,78 @@ use crate::chrome::{
     render_approval_modal, render_autocomplete_popup, render_composer, render_footer,
 };
 use crate::panes::{
-    render_fenwick_transcript, render_inspector_drawer, render_knowledge_stage, render_nav_rail,
+    render_activity_stage, render_conversations_stage, render_fenwick_transcript,
+    render_help_stage, render_inspector_drawer, render_knowledge_stage, render_nav_rail,
+    render_settings_stage, render_workflows_stage,
 };
 use crate::render::{
     Color, Constraint, FrameBuffer, Rect, Style, split_horizontal, split_vertical,
 };
 
+/// Active keyboard focus pane in the TUI.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum FocusPane {
+    #[default]
+    Composer,
+    Transcript,
+    NavRail,
+}
+
+/// Interactive view state passed into [`render_workspace_frame_with_state`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TuiViewState {
+    pub focus: FocusPane,
+    pub composer_cursor: usize,
+    pub scroll_from_bottom: usize,
+}
+
 /// Clickable UI hit-target rectangles recorded during frame layout (`O(1)` lookup).
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct UiHitMap {
+    pub nav_rail: Option<Rect>,
+    pub nav_items: [(NavSection, Rect); 7],
     pub transcript: Rect,
+    pub composer: Rect,
+    pub inspector: Option<Rect>,
     pub btn_send: Rect,
     pub btn_abort: Option<Rect>,
     pub btn_reasoning: Rect,
+    pub btn_theme: Rect,
     pub btn_quit: Rect,
     pub modal_approve: Option<Rect>,
     pub modal_session: Option<Rect>,
     pub modal_deny: Option<Rect>,
+    /// 0-based `(col, row)` where the terminal hardware cursor should be shown when focused.
+    pub cursor_pos: Option<(u16, u16)>,
+}
+
+impl Default for UiHitMap {
+    fn default() -> Self {
+        Self {
+            nav_rail: None,
+            nav_items: [
+                (NavSection::Overview, Rect::default()),
+                (NavSection::Conversations, Rect::default()),
+                (NavSection::Workflows, Rect::default()),
+                (NavSection::Activity, Rect::default()),
+                (NavSection::Knowledge, Rect::default()),
+                (NavSection::Settings, Rect::default()),
+                (NavSection::Help, Rect::default()),
+            ],
+            transcript: Rect::default(),
+            composer: Rect::default(),
+            inspector: None,
+            btn_send: Rect::default(),
+            btn_abort: None,
+            btn_reasoning: Rect::default(),
+            btn_theme: Rect::default(),
+            btn_quit: Rect::default(),
+            modal_approve: None,
+            modal_session: None,
+            modal_deny: None,
+            cursor_pos: None,
+        }
+    }
 }
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -99,13 +154,28 @@ pub(crate) fn draw_titled_box(
     theme: HxTheme,
     bg: Color,
 ) {
-    fb.draw_box(
-        rect,
-        None,
-        Style::new()
-            .fg(tok_color(theme, HxToken::BorderStrong))
-            .bg(bg),
-    );
+    draw_titled_box_focused(fb, rect, title, theme, bg, false);
+}
+
+pub(crate) fn draw_titled_box_focused(
+    fb: &mut FrameBuffer,
+    rect: Rect,
+    title: &str,
+    theme: HxTheme,
+    bg: Color,
+    focused: bool,
+) {
+    let border_tok = if focused {
+        HxToken::Primary
+    } else {
+        HxToken::Border
+    };
+    let title_tok = if focused {
+        HxToken::PrimaryText
+    } else {
+        HxToken::Text
+    };
+    fb.draw_box(rect, None, Style::new().fg(tok_color(theme, border_tok)).bg(bg));
     let avail = rect.width.saturating_sub(4) as usize;
     if avail > 2 {
         let clipped = ellipsize(title, avail);
@@ -114,16 +184,30 @@ pub(crate) fn draw_titled_box(
             rect.y,
             rect.width.saturating_sub(3),
             &clipped,
-            Style::new()
-                .fg(tok_color(theme, HxToken::Text))
-                .bg(bg)
-                .bold(),
+            Style::new().fg(tok_color(theme, title_tok)).bg(bg).bold(),
         );
     }
 }
 
-/// Renders `store` onto `fb` using `FenwickViewport` visible-range queries (`O(log N + W*H)`).
+/// Renders `store` onto `fb` using default view state (`O(log N + W*H)`).
 pub fn render_workspace_frame(store: &UiWorkspaceStore, fb: &mut FrameBuffer) -> UiHitMap {
+    render_workspace_frame_with_state(
+        store,
+        TuiViewState {
+            focus: FocusPane::Composer,
+            composer_cursor: store.composer_input.len(),
+            scroll_from_bottom: 0,
+        },
+        fb,
+    )
+}
+
+/// Renders `store` onto `fb` with explicit focus, composer cursor, and line-scroll state (`O(log N + W*H)`).
+pub fn render_workspace_frame_with_state(
+    store: &UiWorkspaceStore,
+    view: TuiViewState,
+    fb: &mut FrameBuffer,
+) -> UiHitMap {
     let theme = store.prefs.resolved_theme;
     let bg_canvas = tok_color(theme, HxToken::Canvas);
     let bg_surface = tok_color(theme, HxToken::Surface);
@@ -288,23 +372,70 @@ pub fn render_workspace_frame(store: &UiWorkspaceStore, fb: &mut FrameBuffer) ->
     };
 
     if let Some(nav_rect) = nav_opt {
-        render_nav_rail(store, fb, nav_rect, theme);
+        hit_map.nav_rail = Some(nav_rect);
+        render_nav_rail(
+            store,
+            fb,
+            nav_rect,
+            theme,
+            view.focus == FocusPane::NavRail,
+            &mut hit_map,
+        );
     }
     hit_map.transcript = main_stage_rect;
-    if store.nav_section == NavSection::Knowledge {
-        render_knowledge_stage(store, fb, main_stage_rect, theme);
-    } else {
-        render_fenwick_transcript(store, fb, main_stage_rect, theme);
+    let stage_focused = view.focus == FocusPane::Transcript;
+    match store.nav_section {
+        NavSection::Overview => {
+            render_fenwick_transcript(
+                store,
+                fb,
+                main_stage_rect,
+                theme,
+                stage_focused,
+                view.scroll_from_bottom,
+            );
+        }
+        NavSection::Conversations => {
+            render_conversations_stage(store, fb, main_stage_rect, theme, stage_focused);
+        }
+        NavSection::Workflows => {
+            render_workflows_stage(store, fb, main_stage_rect, theme, stage_focused);
+        }
+        NavSection::Activity => {
+            render_activity_stage(store, fb, main_stage_rect, theme, stage_focused);
+        }
+        NavSection::Knowledge => {
+            render_knowledge_stage(store, fb, main_stage_rect, theme);
+        }
+        NavSection::Settings => {
+            render_settings_stage(store, fb, main_stage_rect, theme, stage_focused);
+        }
+        NavSection::Help => {
+            render_help_stage(store, fb, main_stage_rect, theme, stage_focused);
+        }
     }
     if let Some(ac_rect) = ac_rect_opt {
         render_autocomplete_popup(store, fb, ac_rect, theme);
     }
     if let Some(insp_rect) = insp_opt {
+        hit_map.inspector = Some(insp_rect);
         render_inspector_drawer(store, fb, insp_rect, theme);
     }
 
-    render_composer(store, fb, composer_rect, theme);
+    hit_map.composer = composer_rect;
+    render_composer(
+        store,
+        fb,
+        composer_rect,
+        theme,
+        view.focus == FocusPane::Composer,
+        view.composer_cursor,
+        &mut hit_map,
+    );
     render_footer(store, fb, footer_rect, theme, &mut hit_map);
     render_approval_modal(store, fb, stage_rect, theme, &mut hit_map);
+    if store.active_approval().is_some() {
+        hit_map.cursor_pos = None;
+    }
     hit_map
 }

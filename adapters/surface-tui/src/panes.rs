@@ -7,10 +7,12 @@
 //! Time complexity: `O(log N + V_rows * W)`. Space complexity: `O(V_rows)`.
 
 use hexcore_ui::tokens::{HxTheme, HxToken};
-use hexcore_ui::{NavSection, UiWorkspaceStore};
+use hexcore_ui::{NavSection, TimelineCard, UiWorkspaceStore};
 
 use crate::cards::append_card_rows;
-use crate::layout::{draw_titled_box, ellipsize, tok_color, wrap_text_lines};
+use crate::layout::{
+    UiHitMap, draw_titled_box, draw_titled_box_focused, ellipsize, tok_color, wrap_text_lines,
+};
 use crate::markdown::StyledRow;
 use crate::render::{Color, FrameBuffer, Rect, Style};
 
@@ -30,6 +32,8 @@ pub(crate) fn render_nav_rail(
     fb: &mut FrameBuffer,
     rect: Rect,
     theme: HxTheme,
+    focused: bool,
+    hit_map: &mut UiHitMap,
 ) {
     let bg = tok_color(theme, HxToken::Surface);
     let soft = tok_color(theme, HxToken::Soft);
@@ -38,30 +42,41 @@ pub(crate) fn render_nav_rail(
     let primary = tok_color(theme, HxToken::PrimaryText);
 
     fb.fill_rect(rect, Style::new().fg(fg).bg(bg));
-    draw_titled_box(fb, rect, " Moiric Loom ", theme, bg);
+    draw_titled_box_focused(fb, rect, " Moiric Loom ", theme, bg, focused);
     let inner = rect.inner(1);
     for (i, sec) in NavSection::ALL.iter().enumerate() {
         let row = inner.y.saturating_add(i as u16);
         if row >= inner.y + inner.height {
             break;
         }
+        let row_rect = Rect::new(inner.x, row, inner.width, 1);
+        hit_map.nav_items[i] = (*sec, row_rect);
         let active = *sec == store.nav_section;
         let row_bg = if active { soft } else { bg };
-        fb.fill_rect(
-            Rect::new(inner.x, row, inner.width, 1),
-            Style::new().fg(fg).bg(row_bg),
-        );
-        let marker = if active { " ▸ " } else { "   " };
+        fb.fill_rect(row_rect, Style::new().fg(fg).bg(row_bg));
+        let marker = if active { "▸ " } else { "  " };
+        let num = format!("{} ", i + 1);
         let st = if active {
             Style::new().fg(primary).bg(row_bg).bold()
         } else {
             Style::new().fg(muted).bg(row_bg)
         };
+        let num_st = Style::new().fg(if active { primary } else { fg }).bg(row_bg);
         fb.draw_spans(
             inner.x,
             row,
             inner.width,
-            &[(marker, st), (sec.label(), st)],
+            &[(marker, st), (&num, num_st), (sec.label(), st)],
+        );
+    }
+    if inner.height > 9 {
+        let hint_row = inner.y + inner.height - 1;
+        fb.draw_text(
+            inner.x + 1,
+            hint_row,
+            inner.width.saturating_sub(2),
+            "Click or Alt+1..7",
+            Style::new().fg(muted).bg(bg),
         );
     }
 }
@@ -71,47 +86,60 @@ pub(crate) fn render_fenwick_transcript(
     fb: &mut FrameBuffer,
     rect: Rect,
     theme: HxTheme,
+    focused: bool,
+    scroll_from_bottom: usize,
 ) {
     let bg = tok_color(theme, HxToken::Canvas);
-    let border = tok_color(theme, HxToken::BorderStrong);
+    let border = tok_color(theme, HxToken::Border);
 
-    let title = format!(
-        " Transcript · {} cards · Fenwick O(log N) ",
-        store.cards.len()
-    );
-    draw_titled_box(fb, rect, &title, theme, bg);
+    let scroll_tag = if store.auto_scroll || scroll_from_bottom == 0 {
+        String::from("LIVE")
+    } else {
+        format!("↑{scroll_from_bottom} lines · End:Live")
+    };
+    let title = format!(" Transcript · {} cards · {scroll_tag} ", store.cards.len());
+    draw_titled_box_focused(fb, rect, &title, theme, bg, focused);
     let inner = rect.inner(1);
     if inner.width < 12 || inner.height == 0 {
         return;
     }
 
-    let total_h = store.fenwick.total_height();
-    let card_cnt = (store.cards.len().max(1) as u32).max(1);
-    let avg_card_h = (total_h / card_cnt).max(48);
-    let span = u32::from(inner.height).saturating_mul(avg_card_h);
-    let max_scroll = total_h.saturating_sub(span);
-    let scroll_top = if store.auto_scroll {
-        max_scroll
-    } else {
-        store.scroll_offset.min(max_scroll)
-    };
-    let vis = store.fenwick.visible_range(scroll_top, span, 2);
-
     let body_w = usize::from(inner.width.saturating_sub(9));
-    let mut rendered_rows: Vec<StyledRow> = Vec::new();
-    for idx in vis.start_idx..vis.end_idx {
-        let Some(card) = store.cards.get(idx) else {
-            continue;
-        };
-        append_card_rows(store, card, body_w, theme, &mut rendered_rows);
+    let max_rows = usize::from(inner.height);
+    let effective_scroll = if store.auto_scroll {
+        0
+    } else {
+        scroll_from_bottom
+    };
+    let needed_rows = max_rows.saturating_add(effective_scroll).saturating_add(8);
+
+    // Collect only enough tail cards to cover `max_rows + effective_scroll` (`O(V_rows)`).
+    let mut chunks: Vec<Vec<StyledRow>> = Vec::new();
+    let mut collected = 0usize;
+    for card in store.cards.iter().rev() {
+        let mut card_rows = Vec::new();
+        append_card_rows(store, card, body_w, theme, &mut card_rows);
+        collected += card_rows.len();
+        chunks.push(card_rows);
+        if collected >= needed_rows {
+            break;
+        }
+    }
+    let mut rendered_rows: Vec<StyledRow> = Vec::with_capacity(collected);
+    for chunk in chunks.into_iter().rev() {
+        rendered_rows.extend(chunk);
+    }
+    while rendered_rows
+        .last()
+        .is_some_and(|r| r.badge.is_none() && r.spans.is_empty())
+    {
+        rendered_rows.pop();
     }
 
-    let max_rows = usize::from(inner.height);
-    let start_row = if store.auto_scroll {
-        rendered_rows.len().saturating_sub(max_rows)
-    } else {
-        0
-    };
+    let max_scroll = rendered_rows.len().saturating_sub(max_rows);
+    let clamped_scroll = effective_scroll.min(max_scroll);
+    let start_row = max_scroll.saturating_sub(clamped_scroll);
+
     for (i, srow) in rendered_rows
         .iter()
         .skip(start_row)
@@ -119,6 +147,9 @@ pub(crate) fn render_fenwick_transcript(
         .enumerate()
     {
         let row = inner.y + i as u16;
+        if srow.badge.is_none() && srow.spans.is_empty() {
+            continue;
+        }
         if let Some((badge, badge_fg)) = srow.badge {
             let mut spans: Vec<(&str, Style)> = vec![
                 ("[", Style::new().fg(border).bg(bg)),
@@ -134,6 +165,220 @@ pub(crate) fn render_fenwick_transcript(
                 srow.spans.iter().map(|(t, s)| (t.as_str(), *s)).collect();
             fb.draw_spans(inner.x + 7, row, inner.width.saturating_sub(8), &spans);
         }
+    }
+}
+
+pub(crate) fn render_conversations_stage(
+    store: &UiWorkspaceStore,
+    fb: &mut FrameBuffer,
+    rect: Rect,
+    theme: HxTheme,
+    focused: bool,
+) {
+    let bg = tok_color(theme, HxToken::Canvas);
+    let fg = tok_color(theme, HxToken::Text);
+    let muted = tok_color(theme, HxToken::Muted);
+    let primary = tok_color(theme, HxToken::PrimaryText);
+    let ok = tok_color(theme, HxToken::Ok);
+    draw_titled_box_focused(fb, rect, " Conversations · Active Session ", theme, bg, focused);
+    let inner = rect.inner(1);
+    let mut row = inner.y;
+    let max_row = inner.y + inner.height;
+    let w = inner.width.saturating_sub(2);
+    let user_turns = store
+        .cards
+        .iter()
+        .filter(|c| matches!(c, TimelineCard::Message { is_user: true, .. }))
+        .count();
+    let lines = [
+        (format!("Session: {}", store.daily.active_session_name), primary, true),
+        (format!("Mode: {} · Posture: {}", store.operating_mode().as_str(), store.cfg.posture_label), ok, false),
+        (format!("Turns: {user_turns} · Cards: {} · Zone 2: {}%", store.cards.len(), store.daily.zone2_usage_pct), fg, false),
+        (String::from("Use `/session new <name>` or `/mode chat|research|engineer` in Composer."), muted, false),
+    ];
+    for (txt, color, bold) in lines {
+        if row >= max_row {
+            break;
+        }
+        let st = if bold {
+            Style::new().fg(color).bg(bg).bold()
+        } else {
+            Style::new().fg(color).bg(bg)
+        };
+        fb.draw_text(inner.x + 1, row, w, &ellipsize(&txt, usize::from(w)), st);
+        row += 2;
+    }
+}
+
+pub(crate) fn render_workflows_stage(
+    store: &UiWorkspaceStore,
+    fb: &mut FrameBuffer,
+    rect: Rect,
+    theme: HxTheme,
+    focused: bool,
+) {
+    let bg = tok_color(theme, HxToken::Canvas);
+    let muted = tok_color(theme, HxToken::Muted);
+    let primary = tok_color(theme, HxToken::PrimaryText);
+    let ok = tok_color(theme, HxToken::Ok);
+    let crit = tok_color(theme, HxToken::Crit);
+    draw_titled_box_focused(fb, rect, " Workflows & Tool Receipts ", theme, bg, focused);
+    let inner = rect.inner(1);
+    let mut row = inner.y;
+    let max_row = inner.y + inner.height;
+    let w = inner.width.saturating_sub(2);
+    let mut found = false;
+    for card in &store.cards {
+        if row >= max_row {
+            break;
+        }
+        match card {
+            TimelineCard::WorkflowExecution { title, pct, status_line, .. } => {
+                found = true;
+                let txt = format!("[FLW {pct}%] {title} · {status_line}");
+                fb.draw_text(inner.x + 1, row, w, &ellipsize(&txt, usize::from(w)), Style::new().fg(primary).bg(bg).bold());
+                row += 1;
+            }
+            TimelineCard::ToolCall { tool_name, exit_code, duration_ms, stdout_sha256, .. } => {
+                found = true;
+                let code = exit_code.unwrap_or(0);
+                let st_fg = if code == 0 { ok } else { crit };
+                let dur = duration_ms.map_or(String::new(), |ms| format!("{ms}ms"));
+                let sha = stdout_sha256.as_deref().map_or("", |s| &s[..s.len().min(8)]);
+                let txt = format!("[exit:{code}] {tool_name} · {dur} {sha}");
+                fb.draw_text(inner.x + 1, row, w, &ellipsize(&txt, usize::from(w)), Style::new().fg(st_fg).bg(bg));
+                row += 1;
+            }
+            _ => {}
+        }
+    }
+    if !found && row < max_row {
+        fb.draw_text(
+            inner.x + 1,
+            row,
+            w,
+            "No workflows or tool calls yet. Try `/improve <plane>` or ask a workspace question.",
+            Style::new().fg(muted).bg(bg),
+        );
+    }
+}
+
+pub(crate) fn render_activity_stage(
+    store: &UiWorkspaceStore,
+    fb: &mut FrameBuffer,
+    rect: Rect,
+    theme: HxTheme,
+    focused: bool,
+) {
+    let bg = tok_color(theme, HxToken::Canvas);
+    let fg = tok_color(theme, HxToken::Text);
+    let muted = tok_color(theme, HxToken::Muted);
+    draw_titled_box_focused(fb, rect, " Activity · Recent Events ", theme, bg, focused);
+    let inner = rect.inner(1);
+    let max_row = inner.y + inner.height;
+    let w = inner.width.saturating_sub(2);
+    if store.recent_events.is_empty() {
+        fb.draw_text(inner.x + 1, inner.y, w, "No recent events recorded.", Style::new().fg(muted).bg(bg));
+        return;
+    }
+    for (row, ev) in (inner.y..max_row).zip(store.recent_events.iter().rev()) {
+        let line = format!("{} {} ({})", ev.tone.terminal_marker(), ev.text, ev.age_label);
+        fb.draw_text(inner.x + 1, row, w, &ellipsize(&line, usize::from(w)), Style::new().fg(fg).bg(bg));
+    }
+}
+
+pub(crate) fn render_settings_stage(
+    store: &UiWorkspaceStore,
+    fb: &mut FrameBuffer,
+    rect: Rect,
+    theme: HxTheme,
+    focused: bool,
+) {
+    let bg = tok_color(theme, HxToken::Canvas);
+    let fg = tok_color(theme, HxToken::Text);
+    let muted = tok_color(theme, HxToken::Muted);
+    let primary = tok_color(theme, HxToken::PrimaryText);
+    let ok = tok_color(theme, HxToken::Ok);
+    draw_titled_box_focused(fb, rect, " Settings & Legibility ", theme, bg, focused);
+    let inner = rect.inner(1);
+    let mut row = inner.y;
+    let max_row = inner.y + inner.height;
+    let w = inner.width.saturating_sub(2);
+    let items = [
+        ("Theme:     ", format!("{} (press Ctrl+T or click footer to toggle Light/Dark)", theme.as_str()), primary),
+        ("Thinking:  ", format!("{} (press Ctrl+R to collapse/expand THINK blocks)", if store.show_reasoning { "Expanded" } else { "Collapsed" }), ok),
+        ("Provider:  ", format!("{} / {}", store.cfg.provider_label, store.cfg.model_label), fg),
+        ("Posture:   ", store.cfg.posture_label.clone(), fg),
+        ("Mode:      ", store.operating_mode().as_str().to_owned(), ok),
+        ("Tip:       ", String::from("Light theme uses warm paper (#F4EFE8) to reduce dark-mode astigmatism halation."), muted),
+    ];
+    for (k, v, col) in items {
+        if row >= max_row {
+            break;
+        }
+        let clipped = ellipsize(&v, usize::from(w.saturating_sub(11)));
+        fb.draw_spans(
+            inner.x + 1,
+            row,
+            w,
+            &[(k, Style::new().fg(muted).bg(bg)), (&clipped, Style::new().fg(col).bg(bg).bold())],
+        );
+        row += 2;
+    }
+}
+
+pub(crate) fn render_help_stage(
+    _store: &UiWorkspaceStore,
+    fb: &mut FrameBuffer,
+    rect: Rect,
+    theme: HxTheme,
+    focused: bool,
+) {
+    let bg = tok_color(theme, HxToken::Canvas);
+    let fg = tok_color(theme, HxToken::Text);
+    let muted = tok_color(theme, HxToken::Muted);
+    let primary = tok_color(theme, HxToken::PrimaryText);
+    draw_titled_box_focused(fb, rect, " Help · Keybindings & Shortcuts ", theme, bg, focused);
+    let inner = rect.inner(1);
+    let mut row = inner.y;
+    let max_row = inner.y + inner.height;
+    let w = inner.width.saturating_sub(2);
+    let rows_data = [
+        ("Alt+1..Alt+7 / Click", "Switch Moiric Loom sections (1=Overview .. 7=Help)"),
+        ("Shift+Tab / Click", "Cycle or set focus (Composer / Moiric Loom / Transcript)"),
+        ("Ctrl+T", "Toggle Light / Dark theme (warm paper Light mode reduces glare)"),
+        ("Ctrl+R", "Collapse or expand model THINK blocks"),
+        ("Left / Right / Home / End", "Move cursor inside Composer (Ctrl+A/E/U/W supported)"),
+        ("Alt+Enter / Shift+Enter", "Insert newline in Composer; Enter sends"),
+        ("Mouse Wheel / PgUp / PgDn", "Scroll transcript smoothly; End jumps back to LIVE"),
+        ("Esc", "Abort active model turn"),
+        ("Ctrl+Q / Ctrl+C", "Quit HexCore cleanly"),
+    ];
+    for (key, desc) in rows_data {
+        if row >= max_row {
+            break;
+        }
+        let kpad = format!("{key:<27}");
+        let dclip = ellipsize(desc, usize::from(w.saturating_sub(27)));
+        fb.draw_spans(
+            inner.x + 1,
+            row,
+            w,
+            &[
+                (&kpad, Style::new().fg(primary).bg(bg).bold()),
+                (&dclip, Style::new().fg(fg).bg(bg)),
+            ],
+        );
+        row += 1;
+    }
+    if row + 1 < max_row {
+        fb.draw_text(
+            inner.x + 1,
+            row + 1,
+            w,
+            "Slash commands: /mode <chat|research|engineer> · /improve <plane> · /realms <q> · /session <name>",
+            Style::new().fg(muted).bg(bg),
+        );
     }
 }
 
@@ -255,7 +500,15 @@ pub(crate) fn render_inspector_drawer(
     };
     kv("Posture:   ", store.cfg.posture_label.as_str(), primary);
     kv("Mode:      ", store.operating_mode().as_str(), ok);
-    kv("VRAM:      ", store.cfg.vram_label.as_str(), ok);
+    let is_local_provider = matches!(
+        store.cfg.provider_label.as_str(),
+        "local" | "acumen" | "acumen-uds"
+    );
+    if is_local_provider {
+        kv("VRAM:      ", store.cfg.vram_label.as_str(), ok);
+    } else {
+        kv("Compute:   ", "cloud (remote)", muted);
+    }
     let z2 = format!("{}% (auto 80->45%)", store.daily.zone2_usage_pct);
     kv(
         "Zone 2:    ",
@@ -276,8 +529,10 @@ pub(crate) fn render_inspector_drawer(
         let sc = format!("L{} ({} bps)", esc.layer, esc.score_bps);
         kv("Router:    ", &sc, warn);
         kv("Target:    ", esc.recommended_model.as_str(), primary);
-    } else {
+    } else if is_local_provider {
         kv("MoE E_ext: ", "local g15-01", ok);
+    } else {
+        kv("Routing:   ", "direct (cloud)", muted);
     }
     drop(kv);
 

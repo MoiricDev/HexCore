@@ -12,7 +12,9 @@ pub enum KeyCode {
     Down,
     Left,
     Right,
+    Home,
     End,
+    Delete,
     PageUp,
     PageDown,
 }
@@ -154,6 +156,7 @@ pub fn parse_input_events(bytes: &[u8]) -> Vec<TerminalEvent> {
                             b'B' => Some(KeyCode::Down),
                             b'C' => Some(KeyCode::Right),
                             b'D' => Some(KeyCode::Left),
+                            b'H' => Some(KeyCode::Home),
                             b'F' => Some(KeyCode::End),
                             _ => None,
                         } {
@@ -164,6 +167,16 @@ pub fn parse_input_events(bytes: &[u8]) -> Vec<TerminalEvent> {
                         events.push(TerminalEvent::Key(KeyEvent::from(KeyCode::Esc)));
                         i += 1;
                     }
+                } else if i + 1 < bytes.len() && (0x20..=0x7e).contains(&bytes[i + 1]) {
+                    events.push(TerminalEvent::Key(KeyEvent::new(
+                        KeyCode::Char(bytes[i + 1] as char),
+                        KeyModifiers {
+                            control: false,
+                            alt: true,
+                            shift: false,
+                        },
+                    )));
+                    i += 2;
                 } else {
                     events.push(TerminalEvent::Key(KeyEvent::from(KeyCode::Esc)));
                     i += 1;
@@ -262,8 +275,24 @@ fn parse_csi(rest: &[u8]) -> (usize, Option<TerminalEvent>) {
         b'B' => Some(KeyCode::Down),
         b'C' => Some(KeyCode::Right),
         b'D' => Some(KeyCode::Left),
+        b'H' => Some(KeyCode::Home),
         b'F' => Some(KeyCode::End),
+        b'Z' => {
+            return (
+                consumed,
+                Some(TerminalEvent::Key(KeyEvent::new(
+                    KeyCode::Tab,
+                    KeyModifiers {
+                        control: false,
+                        alt: false,
+                        shift: true,
+                    },
+                ))),
+            );
+        }
         b'~' => match params.split(|&c| c == b';').next() {
+            Some(b"1" | b"7") => Some(KeyCode::Home),
+            Some(b"3") => Some(KeyCode::Delete),
             Some(b"4" | b"8") => Some(KeyCode::End),
             Some(b"5") => Some(KeyCode::PageUp),
             Some(b"6") => Some(KeyCode::PageDown),

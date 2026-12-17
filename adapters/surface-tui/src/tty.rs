@@ -303,7 +303,7 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = self
             .stdout
-            .write_all(b"\x1b[?25h\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?1049l");
+            .write_all(b"\x1b[0 q\x1b[?25h\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?1049l");
         let _ = self.stdout.flush();
         #[cfg(all(
             target_os = "linux",
