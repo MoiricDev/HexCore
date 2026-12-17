@@ -304,7 +304,7 @@ fn render_collapsed_tool_group<'a>(
 
     vec![
         StyledRow {
-            badge: Some(("TLS", info)),
+            badge: Some(("TOL", info)),
             spans: vec![(
                 ellipsize(&pill, body_w),
                 Style::new()

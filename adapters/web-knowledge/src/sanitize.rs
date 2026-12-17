@@ -43,6 +43,7 @@ fn looks_like_html(text: &str) -> bool {
 #[must_use]
 pub fn sanitize_html_to_text(html: &str) -> String {
     let bytes = html.as_bytes();
+    let html_lower = html.to_ascii_lowercase();
     let mut out = String::with_capacity(html.len().min(MAX_WEB_EVIDENCE_BYTES));
     let mut i = 0usize;
     let mut last_was_space = true;
@@ -72,8 +73,7 @@ pub fn sanitize_html_to_text(html: &str) -> String {
                 "script" | "style" | "noscript" | "svg" | "iframe"
             ) {
                 let close_pat = format!("</{tag_name}");
-                let rest_lower = html[i..].to_ascii_lowercase();
-                if let Some(close_idx) = rest_lower.find(&close_pat) {
+                if let Some(close_idx) = html_lower[i..].find(&close_pat) {
                     let after_close = i + close_idx + close_pat.len();
                     if let Some(close_gt) = html[after_close..].find('>') {
                         i = after_close + close_gt + 1;

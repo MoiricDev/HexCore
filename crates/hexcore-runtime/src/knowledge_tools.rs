@@ -445,7 +445,6 @@ fn parse_realms_cli_search_output(
     if items.is_empty() {
         return None;
     }
-    let now_s = current_epoch_s();
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let subj = item
@@ -464,25 +463,57 @@ fn parse_realms_cli_search_output(
                     .and_then(|v| v.field("value").and_then(Json::as_str).or_else(|| v.as_str()))
             })
             .unwrap_or(trimmed);
-        let sha_hex = hex_encode(&sha256_bytes(obj.as_bytes()));
+        let ev0 = item
+            .field("evidence")
+            .and_then(Json::as_array)
+            .and_then(|arr| arr.first());
+        let sha_hex = ev0
+            .and_then(|e| e.field("doc_sha256").and_then(Json::as_str))
+            .map(str::to_owned)
+            .unwrap_or_else(|| hex_encode(&sha256_bytes(obj.as_bytes())));
+        let src_url = ev0
+            .and_then(|e| e.field("source_url").and_then(Json::as_str))
+            .unwrap_or("realms://local");
+        let quote = ev0
+            .and_then(|e| e.field("verbatim_quote").and_then(Json::as_str))
+            .unwrap_or(obj);
+        let observed_at = item
+            .field("observed_at")
+            .or_else(|| item.field("recorded_at"))
+            .and_then(Json::as_u64_lenient)
+            .unwrap_or(0);
+        let valid_from = item
+            .field("valid_from")
+            .and_then(Json::as_u64_lenient)
+            .unwrap_or(observed_at);
+        let tier = item
+            .field("tier")
+            .and_then(Json::as_str)
+            .filter(|t| {
+                matches!(
+                    *t,
+                    "primary_authority" | "peer_reviewed" | "secondary_web"
+                )
+            })
+            .unwrap_or(SourceTier::SecondaryWeb.as_str());
         let id = item
             .field("id")
             .and_then(Json::as_str)
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("realms-cli:{}", &sha_hex[..12]));
+            .unwrap_or_else(|| format!("realms-cli:{}", &sha_hex[..sha_hex.len().min(12)]));
         out.push(RealmsCanonRecord {
             id,
             subject: subj.to_owned(),
             predicate: pred.to_owned(),
             object: obj.chars().take(512).collect(),
-            tier: String::from(SourceTier::PrimaryAuthority.as_str()),
-            source_url: String::from("realms://local"),
-            verbatim_quote: obj.chars().take(256).collect(),
+            tier: tier.to_owned(),
+            source_url: src_url.to_owned(),
+            verbatim_quote: quote.chars().take(256).collect(),
             doc_sha256_hex: sha_hex,
             byte_offset: 0,
-            byte_len: obj.len().min(256) as u32,
-            observed_at: now_s,
-            valid_from: now_s,
+            byte_len: quote.len().min(256) as u32,
+            observed_at,
+            valid_from,
         });
     }
     Some(out)
@@ -508,7 +539,10 @@ pub fn persist_warranted_fact_to_realms(
     writeln!(file, "{}", record.to_json_line())
         .map_err(|e| format!("failed to write {}: {e}", canon_path.display()))?;
 
+    // Only promote PrimaryAuthority / PeerReviewed facts to public Realms CLI canon.
+    // SecondaryWeb facts remain confined to local session `.hexcore/realms_canon.jsonl`.
     if backend.use_cli()
+        && fact.tier != SourceTier::SecondaryWeb
         && let Some(bin) = find_realms_bin()
     {
         let mut payload = String::from("{\"id\":");

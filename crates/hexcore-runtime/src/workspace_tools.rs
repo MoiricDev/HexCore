@@ -580,7 +580,7 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
                         }
                     }
                 }
-                let net_unlocked = writes_unlocked || process_allow_net();
+                let net_unlocked = process_allow_net();
                 if args.tool_name == "web_fetch_external" && !net_unlocked {
                     if self.interactive_confirm {
                         return InterventionVerdict::Confirm {
@@ -677,7 +677,7 @@ pub fn build_workspace_policy_gate_with_hierarchy(
 
 /// Builds a [`PolicyGate`] with optional interactive approval confirmation and shared session unlock.
 #[must_use]
-pub(crate) fn build_workspace_policy_gate_interactive(
+pub fn build_workspace_policy_gate_interactive(
     repos: &BTreeMap<String, PathBuf>,
     allow_write: bool,
     interactive_confirm: bool,
@@ -1042,8 +1042,8 @@ where
         return exec_web_verify_fact_runtime(
             args_json,
             repos,
-            allow_write_or_session || process_allow_net(),
-            false,
+            process_allow_net(),
+            true,
         );
     }
     let masked_rel_paths: &[String] = hierarchy
