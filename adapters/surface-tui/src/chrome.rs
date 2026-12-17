@@ -8,7 +8,9 @@
 use hexcore_ui::UiWorkspaceStore;
 use hexcore_ui::tokens::{HxTheme, HxToken};
 
-use crate::layout::{UiHitMap, draw_titled_box, ellipsize, tok_color};
+use crate::layout::{
+    UiHitMap, draw_titled_box, draw_titled_box_focused, ellipsize, tok_color,
+};
 use crate::render::{FrameBuffer, Rect, Style};
 
 pub(crate) fn render_composer(
@@ -16,52 +18,105 @@ pub(crate) fn render_composer(
     fb: &mut FrameBuffer,
     composer_rect: Rect,
     theme: HxTheme,
+    focused: bool,
+    cursor_byte: usize,
+    hit_map: &mut UiHitMap,
 ) {
     let bg_elev = tok_color(theme, HxToken::Elev);
     let fg_text = tok_color(theme, HxToken::Text);
     let fg_muted = tok_color(theme, HxToken::Muted);
     let fg_primary = tok_color(theme, HxToken::PrimaryText);
+    let bg_primary = tok_color(theme, HxToken::Primary);
+    let fg_on_primary = tok_color(theme, HxToken::OnPrimary);
 
     fb.fill_rect(composer_rect, Style::new().fg(fg_text).bg(bg_elev));
+    let focus_tag = if focused { "● INPUT" } else { "○ click to type" };
     let comp_title = if composer_rect.width < 92 {
         format!(
-            " Composer ({}) · Enter:Send · Tab:@file ",
+            " {focus_tag} ({}) · Enter:Send · Tab:@file ",
             store.composer_lane.label()
         )
     } else {
         format!(
-            " Composer ({}) · Enter:Send · Alt+Enter:Newline · Tab:@file · Up/Down:History ",
+            " {focus_tag} ({}) · Enter:Send · Alt+Enter:Newline · Tab:@file · Alt+1..7:Loom ",
             store.composer_lane.label()
         )
     };
-    draw_titled_box(fb, composer_rect, &comp_title, theme, bg_elev);
+    draw_titled_box_focused(fb, composer_rect, &comp_title, theme, bg_elev, focused);
     let comp_inner = composer_rect.inner(1);
     if comp_inner.width > 3 && comp_inner.height > 0 {
-        let lines: Vec<&str> = if store.composer_input.is_empty() {
-            vec!["Ask anything, @file, /mode, /improve <plane>, /realms, /session ..."]
-        } else {
-            store.composer_input.split('\n').collect()
-        };
         let is_placeholder = store.composer_input.is_empty();
-        let skip = lines.len().saturating_sub(usize::from(comp_inner.height));
-        for (i, line) in lines.iter().skip(skip).enumerate() {
+        let text_w = usize::from(comp_inner.width.saturating_sub(4));
+        if is_placeholder {
+            let placeholder = ellipsize(
+                "Ask anything, @file, /mode, /improve <plane>, /realms, /session ...",
+                text_w,
+            );
+            fb.draw_spans(
+                comp_inner.x,
+                comp_inner.y,
+                comp_inner.width,
+                &[
+                    (" > ", Style::new().fg(fg_primary).bg(bg_elev).bold()),
+                    (&placeholder, Style::new().fg(fg_muted).bg(bg_elev)),
+                ],
+            );
+            if focused {
+                let cx = comp_inner.x.saturating_add(3);
+                let cy = comp_inner.y;
+                hit_map.cursor_pos = Some((cx, cy));
+            }
+            return;
+        }
+
+        let clamped_cursor = cursor_byte.min(store.composer_input.len());
+        let before = &store.composer_input[..clamped_cursor];
+        let cursor_line_idx = before.bytes().filter(|&b| b == b'\n').count();
+        let cursor_col_chars = before
+            .rsplit('\n')
+            .next()
+            .map_or(0, |s| s.chars().count());
+
+        let lines: Vec<&str> = store.composer_input.split('\n').collect();
+        let max_h = usize::from(comp_inner.height);
+        let skip = if cursor_line_idx >= max_h {
+            cursor_line_idx + 1 - max_h
+        } else {
+            lines.len().saturating_sub(max_h).min(cursor_line_idx)
+        };
+
+        for (i, line) in lines.iter().skip(skip).take(max_h).enumerate() {
+            let line_idx = skip + i;
             let row = comp_inner.y + i as u16;
-            let prefix = if i == 0 { " > " } else { "   " };
-            let st = if is_placeholder {
-                Style::new().fg(fg_muted).bg(bg_elev)
+            let prefix = if line_idx == 0 { " > " } else { "   " };
+            let chars: Vec<char> = line.chars().collect();
+            let h_scroll = if line_idx == cursor_line_idx && cursor_col_chars >= text_w {
+                cursor_col_chars + 1 - text_w
             } else {
-                Style::new().fg(fg_text).bg(bg_elev)
+                0
             };
-            let clipped = ellipsize(line, usize::from(comp_inner.width.saturating_sub(4)));
+            let visible: String = chars.iter().skip(h_scroll).take(text_w).collect();
             fb.draw_spans(
                 comp_inner.x,
                 row,
                 comp_inner.width,
                 &[
                     (prefix, Style::new().fg(fg_primary).bg(bg_elev).bold()),
-                    (&clipped, st),
+                    (&visible, Style::new().fg(fg_text).bg(bg_elev)),
                 ],
             );
+            if focused && line_idx == cursor_line_idx {
+                let rel_col = cursor_col_chars.saturating_sub(h_scroll).min(text_w);
+                let cx = comp_inner.x.saturating_add(3).saturating_add(rel_col as u16);
+                hit_map.cursor_pos = Some((cx, row));
+                let caret_ch = chars.get(cursor_col_chars).copied().unwrap_or(' ');
+                fb.set_cell(
+                    cx,
+                    row,
+                    caret_ch,
+                    Style::new().fg(fg_on_primary).bg(bg_primary).bold(),
+                );
+            }
         }
     }
 }
@@ -108,6 +163,22 @@ pub(crate) fn render_footer(
     );
     hit_map.btn_reasoning = Rect::new(x, y, reas_lbl.len() as u16, 1);
     x = x.saturating_add(reas_lbl.len() as u16 + 2);
+
+    let theme_lbl = match theme {
+        HxTheme::Dark => "[Ctrl+T] Light",
+        HxTheme::Light => "[Ctrl+T] Dark",
+    };
+    if x + (theme_lbl.len() as u16) < footer_rect.x + footer_rect.width {
+        fb.draw_text(
+            x,
+            y,
+            footer_rect.width.saturating_sub(x),
+            theme_lbl,
+            Style::new().fg(fg_primary).bg(bg_surface),
+        );
+        hit_map.btn_theme = Rect::new(x, y, theme_lbl.len() as u16, 1);
+        x = x.saturating_add(theme_lbl.len() as u16 + 2);
+    }
 
     if matches!(
         store.turn_status,

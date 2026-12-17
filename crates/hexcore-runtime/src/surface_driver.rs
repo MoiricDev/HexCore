@@ -285,8 +285,9 @@ fn emit_turn_telemetry_and_evidence(
     });
 
     if outcome.verified_citations > 0 || outcome.tool_calls > 0 {
+        let mut call_seq: usize = 0;
         for tr in &outcome.trajectory {
-            for (idx, tc) in tr.tool_executions.iter().enumerate() {
+            for tc in &tr.tool_executions {
                 let parsed = Json::parse(&tc.result_json).ok();
                 let rec = parsed.as_ref().and_then(|j| j.field("execution_receipt"));
                 let exit_code = rec
@@ -316,7 +317,7 @@ fn emit_turn_telemetry_and_evidence(
                 let args_preview: String = tc.arguments_json.chars().take(72).collect();
                 channel.push_event(SurfaceEvent::ToolCallCard {
                     turn_id,
-                    call_id: format!("tc-{}-{idx}", turn_id.0),
+                    call_id: format!("tc-{}-{call_seq}", turn_id.0),
                     tool_name: tc.tool_name.clone(),
                     args_preview,
                     running: false,
@@ -326,6 +327,7 @@ fn emit_turn_telemetry_and_evidence(
                     diff_preview,
                     output_preview,
                 });
+                call_seq += 1;
             }
         }
         let title = if outcome.verified_citations > 0 {

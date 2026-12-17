@@ -124,28 +124,32 @@ pub(crate) fn append_card_rows(
                     ),
                 ],
             });
-            if !args_preview.trim().is_empty() {
+            let clean_args = summarize_tool_args(tool_name, args_preview);
+            if !clean_args.is_empty() {
                 rows.push(StyledRow {
                     badge: None,
                     spans: vec![(
-                        ellipsize(args_preview, body_w),
+                        ellipsize(&clean_args, body_w),
                         Style::new().fg(muted).bg(bg),
                     )],
                 });
             }
             if let Some(diff) = diff_preview.as_deref() {
-                for line in diff.lines().take(4) {
+                for line in diff.lines().take(8) {
                     rows.push(StyledRow {
                         badge: None,
                         spans: vec![style_diff_line(line, body_w, theme)],
                     });
                 }
             } else if !output_preview.trim().is_empty() {
-                for line in output_preview.lines().take(2) {
-                    rows.push(StyledRow {
-                        badge: None,
-                        spans: vec![(ellipsize(line, body_w), Style::new().fg(fg).bg(bg))],
-                    });
+                let clean_out = summarize_tool_output(output_preview);
+                for line in clean_out.lines().take(2) {
+                    if !line.trim().is_empty() {
+                        rows.push(StyledRow {
+                            badge: None,
+                            spans: vec![(ellipsize(line, body_w), Style::new().fg(fg).bg(bg))],
+                        });
+                    }
                 }
             }
         }
@@ -197,4 +201,145 @@ pub(crate) fn append_card_rows(
             }
         }
     }
+    rows.push(StyledRow {
+        badge: None,
+        spans: Vec::new(),
+    });
+}
+
+fn extract_json_str<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let pos = raw.find(&needle)?;
+    let rest = raw[pos + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut escaped = false;
+    for (idx, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(&rest[..idx]);
+        }
+    }
+    Some(rest)
+}
+
+fn summarize_tool_args(tool_name: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if !trimmed.starts_with('{') {
+        return trimmed.to_owned();
+    }
+    let repo = extract_json_str(trimmed, "repo");
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(r) = repo {
+        parts.push(r.to_owned());
+    }
+    match tool_name {
+        "cargo_verify" => {
+            if let Some(mode) = extract_json_str(trimmed, "mode") {
+                parts.push(format!("cargo {mode}"));
+            }
+            if let Some(pkg) = extract_json_str(trimmed, "package") {
+                parts.push(format!("-p {pkg}"));
+            }
+        }
+        "grep_search" | "search_literals" | "search_regex" => {
+            if let Some(pat) = extract_json_str(trimmed, "pattern") {
+                parts.push(format!("\"{pat}\""));
+            }
+            if let Some(sub) = extract_json_str(trimmed, "subpath") {
+                parts.push(sub.to_owned());
+            }
+        }
+        "read_file" | "read_slice" | "edit_file" | "write_file" | "ast_outline" => {
+            if let Some(path) = extract_json_str(trimmed, "rel_path") {
+                parts.push(path.to_owned());
+            }
+            if let Some(sym) = extract_json_str(trimmed, "symbol") {
+                parts.push(format!("sym:{sym}"));
+            }
+        }
+        "shell_exec" => {
+            if let Some(cmd) = extract_json_str(trimmed, "command") {
+                parts.push(cmd.to_owned());
+            }
+        }
+        "exec_command" => {
+            if let Some(prog) = extract_json_str(trimmed, "program") {
+                parts.push(prog.to_owned());
+            }
+        }
+        "find_files" | "list_dir" => {
+            if let Some(p) = extract_json_str(trimmed, "rel_path")
+                .or_else(|| extract_json_str(trimmed, "glob"))
+                .or_else(|| extract_json_str(trimmed, "pattern"))
+            {
+                parts.push(p.to_owned());
+            }
+        }
+        _ => {
+            for key in ["command", "rel_path", "pattern", "query", "mode", "program"] {
+                if let Some(v) = extract_json_str(trimmed, key) {
+                    parts.push(v.to_owned());
+                    break;
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        return String::from("(structured args)");
+    }
+    parts.join(" · ")
+}
+
+fn summarize_tool_output(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if !trimmed.starts_with('{') {
+        return trimmed.to_owned();
+    }
+    if let Some(err) = extract_json_str(trimmed, "error") {
+        return format!("error: {err}");
+    }
+    if let Some(out) = extract_json_str(trimmed, "output")
+        .or_else(|| extract_json_str(trimmed, "status"))
+        .or_else(|| extract_json_str(trimmed, "summary"))
+    {
+        return out.replace("\\n", "\n");
+    }
+    if trimmed.contains("\"hits\"") {
+        let count = trimmed.matches("\"path\"").count();
+        if let Some(first) = extract_json_str(trimmed, "path") {
+            return format!("{count} match(es) · {first}");
+        }
+        return format!("{count} match(es)");
+    }
+    if trimmed.contains("\"files\"") {
+        let count = trimmed.matches("\"rel_path\"").count();
+        if let Some(first) = extract_json_str(trimmed, "rel_path") {
+            return format!("{count} file(s) · {first}");
+        }
+        return format!("{count} file(s)");
+    }
+    if let Some(path) = extract_json_str(trimmed, "rel_path")
+        .or_else(|| extract_json_str(trimmed, "path"))
+    {
+        return format!("verified · {path}");
+    }
+    if trimmed.contains("\"ok\":true") {
+        return String::from("ok");
+    }
+    if trimmed.contains("\"ok\":false") {
+        return String::from("failed");
+    }
+    String::from("(structured result)")
 }

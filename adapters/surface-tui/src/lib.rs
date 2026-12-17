@@ -22,13 +22,14 @@ pub mod web_raster;
 use std::io;
 
 use hexcore_ports::surface::{EventStreamPort, SubmissionPort, TurnStatus};
-use hexcore_ui::{UiConfig, UiWorkspaceStore};
+use hexcore_ui::tokens::HxTheme;
+use hexcore_ui::{NavSection, ThemePref, UiConfig, UiWorkspaceStore};
 
 use self::input::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind, TerminalEvent,
     parse_input_events,
 };
-use self::layout::{UiHitMap, render_workspace_frame};
+use self::layout::{FocusPane, TuiViewState, UiHitMap, render_workspace_frame_with_state};
 use self::render::FrameBuffer;
 use self::tty::{PollReadResult, TerminalGuard};
 
@@ -58,6 +59,9 @@ pub struct TuiApp {
     store: UiWorkspaceStore,
     prev_frame: Option<FrameBuffer>,
     hit_map: UiHitMap,
+    focus: FocusPane,
+    composer_cursor: usize,
+    scroll_from_bottom: usize,
 }
 
 impl TuiApp {
@@ -76,6 +80,9 @@ impl TuiApp {
             store: UiWorkspaceStore::new(ui_cfg),
             prev_frame: None,
             hit_map: UiHitMap::default(),
+            focus: FocusPane::Composer,
+            composer_cursor: 0,
+            scroll_from_bottom: 0,
         }
     }
 
@@ -103,25 +110,58 @@ impl TuiApp {
 
     /// Adjusts vertical scroll offset (`delta < 0` scrolls up, `delta > 0` scrolls down) (`O(1)`).
     pub fn scroll_by(&mut self, delta: i32) {
-        let total = self.store.fenwick.total_height();
         if delta < 0 {
-            let step = delta.unsigned_abs();
-            let base = if self.store.auto_scroll {
-                total.saturating_sub(1)
-            } else {
-                self.store.scroll_offset
-            };
+            let step = delta.unsigned_abs() as usize;
             self.store.auto_scroll = false;
-            self.store.scroll_offset = base.saturating_sub(step);
+            self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(step);
         } else if delta > 0 {
-            let next = self.store.scroll_offset.saturating_add(delta as u32);
-            if next >= total.saturating_sub(1) {
+            let step = delta as usize;
+            self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(step);
+            if self.scroll_from_bottom == 0 {
                 self.store.auto_scroll = true;
-                self.store.scroll_offset = total.saturating_sub(1);
-            } else {
-                self.store.scroll_offset = next;
             }
         }
+    }
+
+    fn clamp_cursor(&mut self) {
+        let len = self.store.composer_input.len();
+        if self.composer_cursor > len {
+            self.composer_cursor = len;
+        }
+        while self.composer_cursor > 0
+            && !self.store.composer_input.is_char_boundary(self.composer_cursor)
+        {
+            self.composer_cursor -= 1;
+        }
+    }
+
+    fn toggle_theme(&mut self) {
+        let next = match self.store.prefs.resolved_theme {
+            HxTheme::Dark => {
+                self.store.prefs.theme_pref = ThemePref::Light;
+                HxTheme::Light
+            }
+            HxTheme::Light => {
+                self.store.prefs.theme_pref = ThemePref::Dark;
+                HxTheme::Dark
+            }
+        };
+        self.store.prefs.resolved_theme = next;
+        self.store.status_notice = Some(match next {
+            HxTheme::Light => String::from("Theme: Light (low-glare)"),
+            HxTheme::Dark => String::from("Theme: Dark"),
+        });
+    }
+
+    fn move_nav_section(&mut self, delta: isize) {
+        let cur = NavSection::ALL
+            .iter()
+            .position(|&s| s == self.store.nav_section)
+            .unwrap_or(0) as isize;
+        let len = NavSection::ALL.len() as isize;
+        let next = (cur + delta).rem_euclid(len) as usize;
+        self.store.nav_section = NavSection::ALL[next];
+        self.store.status_notice = Some(format!("Loom: {}", self.store.nav_section.label()));
     }
 
     /// Drains up to `max_batch` deltas from `stream` into [`UiWorkspaceStore`] (`O(max_batch)`).
@@ -139,7 +179,10 @@ impl TuiApp {
             TerminalEvent::Key(key) => self.handle_key(key, sub),
             TerminalEvent::Mouse(mouse) => self.handle_mouse(mouse, sub),
             TerminalEvent::Paste(text) => {
-                self.store.composer_input.push_str(&text);
+                self.focus = FocusPane::Composer;
+                self.clamp_cursor();
+                self.store.composer_input.insert_str(self.composer_cursor, &text);
+                self.composer_cursor += text.len();
                 self.store.status_notice = Some(format!("Pasted {} bytes", text.len()));
                 TuiAction::Continue
             }
@@ -155,6 +198,26 @@ impl TuiApp {
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('r')) {
             self.store.toggle_reasoning();
+            return TuiAction::Continue;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('t')) {
+            self.toggle_theme();
+            return TuiAction::Continue;
+        }
+        if key.modifiers.alt
+            && let KeyCode::Char(d @ '1'..='7') = key.code
+        {
+            let idx = (d as u8 - b'1') as usize;
+            self.store.nav_section = NavSection::ALL[idx];
+            self.store.status_notice = Some(format!("Loom: {}", self.store.nav_section.label()));
+            return TuiAction::Continue;
+        }
+        if key.modifiers.shift && matches!(key.code, KeyCode::Tab) {
+            self.focus = match self.focus {
+                FocusPane::Composer => FocusPane::NavRail,
+                FocusPane::NavRail => FocusPane::Transcript,
+                FocusPane::Transcript => FocusPane::Composer,
+            };
             return TuiAction::Continue;
         }
         if let Some((turn_id, _digest, _)) = self.store.active_approval() {
@@ -181,51 +244,177 @@ impl TuiApp {
                 _ => {}
             }
         }
+        if self.focus == FocusPane::NavRail {
+            match key.code {
+                KeyCode::Up => {
+                    self.move_nav_section(-1);
+                    return TuiAction::Continue;
+                }
+                KeyCode::Down => {
+                    self.move_nav_section(1);
+                    return TuiAction::Continue;
+                }
+                KeyCode::Enter | KeyCode::Esc => {
+                    self.focus = FocusPane::Composer;
+                    return TuiAction::Continue;
+                }
+                _ => {}
+            }
+        }
+        if key.modifiers.control {
+            self.clamp_cursor();
+            match key.code {
+                KeyCode::Char('a') => {
+                    self.focus = FocusPane::Composer;
+                    self.composer_cursor = 0;
+                    return TuiAction::Continue;
+                }
+                KeyCode::Char('e') => {
+                    self.focus = FocusPane::Composer;
+                    self.composer_cursor = self.store.composer_input.len();
+                    return TuiAction::Continue;
+                }
+                KeyCode::Char('u') => {
+                    self.focus = FocusPane::Composer;
+                    self.store.composer_input.drain(..self.composer_cursor);
+                    self.composer_cursor = 0;
+                    return TuiAction::Continue;
+                }
+                KeyCode::Char('w') => {
+                    self.focus = FocusPane::Composer;
+                    let prefix = &self.store.composer_input[..self.composer_cursor];
+                    let trimmed_end = prefix.trim_end().len();
+                    let new_pos = prefix[..trimmed_end]
+                        .rfind(char::is_whitespace)
+                        .map_or(0, |i| i + 1);
+                    self.store
+                        .composer_input
+                        .drain(new_pos..self.composer_cursor);
+                    self.composer_cursor = new_pos;
+                    return TuiAction::Continue;
+                }
+                _ => {}
+            }
+        }
         let ac_open = !self.store.active_autocomplete_candidates().is_empty();
+        self.clamp_cursor();
         match key.code {
             KeyCode::Esc => {
                 if matches!(self.store.turn_status, TurnStatus::Active) {
                     self.store.submit_abort(sub);
+                } else {
+                    self.focus = FocusPane::Composer;
                 }
             }
             KeyCode::Tab => {
-                let _ = self.store.complete_active_at_file();
+                if self.store.complete_active_at_file() {
+                    self.composer_cursor = self.store.composer_input.len();
+                }
             }
             KeyCode::Enter => {
+                self.focus = FocusPane::Composer;
                 if key.modifiers.alt || key.modifiers.shift {
-                    self.store.composer_input.push('\n');
+                    self.store.composer_input.insert(self.composer_cursor, '\n');
+                    self.composer_cursor += 1;
                 } else {
                     self.store.submit_composer(sub, None);
+                    self.composer_cursor = self.store.composer_input.len();
+                    self.scroll_from_bottom = 0;
+                    self.store.auto_scroll = true;
                 }
             }
             KeyCode::Backspace => {
+                self.focus = FocusPane::Composer;
                 self.store.daily.history.reset_cursor();
-                self.store.composer_input.pop();
+                if self.composer_cursor > 0
+                    && let Some((prev_idx, _)) = self.store.composer_input[..self.composer_cursor]
+                        .char_indices()
+                        .next_back()
+                {
+                    self.store
+                        .composer_input
+                        .drain(prev_idx..self.composer_cursor);
+                    self.composer_cursor = prev_idx;
+                }
+            }
+            KeyCode::Delete => {
+                self.focus = FocusPane::Composer;
+                self.store.daily.history.reset_cursor();
+                if self.composer_cursor < self.store.composer_input.len()
+                    && let Some(ch) = self.store.composer_input[self.composer_cursor..]
+                        .chars()
+                        .next()
+                {
+                    self.store
+                        .composer_input
+                        .drain(self.composer_cursor..self.composer_cursor + ch.len_utf8());
+                }
             }
             KeyCode::Char(c) => {
+                self.focus = FocusPane::Composer;
                 self.store.daily.history.reset_cursor();
-                self.store.composer_input.push(c);
+                self.store.composer_input.insert(self.composer_cursor, c);
+                self.composer_cursor += c.len_utf8();
+            }
+            KeyCode::Left => {
+                self.focus = FocusPane::Composer;
+                if self.composer_cursor > 0
+                    && let Some((prev_idx, _)) = self.store.composer_input[..self.composer_cursor]
+                        .char_indices()
+                        .next_back()
+                {
+                    self.composer_cursor = prev_idx;
+                }
+            }
+            KeyCode::Right => {
+                self.focus = FocusPane::Composer;
+                if self.composer_cursor < self.store.composer_input.len()
+                    && let Some(ch) = self.store.composer_input[self.composer_cursor..]
+                        .chars()
+                        .next()
+                {
+                    self.composer_cursor += ch.len_utf8();
+                }
+            }
+            KeyCode::Home => {
+                if self.focus == FocusPane::Transcript {
+                    self.scroll_by(-10_000);
+                } else {
+                    self.composer_cursor = 0;
+                }
+            }
+            KeyCode::End => {
+                if self.focus == FocusPane::Transcript || self.store.composer_input.is_empty() {
+                    self.scroll_from_bottom = 0;
+                    self.store.auto_scroll = true;
+                } else {
+                    self.composer_cursor = self.store.composer_input.len();
+                }
             }
             KeyCode::Up => {
-                if ac_open {
+                if self.focus == FocusPane::Transcript {
+                    self.scroll_by(-2);
+                } else if ac_open {
                     self.store.move_autocomplete_selection(-1);
-                } else if !self.store.history_up() {
-                    self.scroll_by(-1);
+                } else if self.store.history_up() {
+                    self.composer_cursor = self.store.composer_input.len();
+                } else {
+                    self.scroll_by(-2);
                 }
             }
             KeyCode::Down => {
-                if ac_open {
+                if self.focus == FocusPane::Transcript {
+                    self.scroll_by(2);
+                } else if ac_open {
                     self.store.move_autocomplete_selection(1);
-                } else if !self.store.history_down() {
-                    self.scroll_by(1);
+                } else if self.store.history_down() {
+                    self.composer_cursor = self.store.composer_input.len();
+                } else {
+                    self.scroll_by(2);
                 }
             }
-            KeyCode::PageUp => self.scroll_by(-10),
-            KeyCode::PageDown => self.scroll_by(10),
-            KeyCode::End => {
-                self.store.auto_scroll = true;
-            }
-            KeyCode::Left | KeyCode::Right => {}
+            KeyCode::PageUp => self.scroll_by(-12),
+            KeyCode::PageDown => self.scroll_by(12),
         }
         TuiAction::Continue
     }
@@ -262,15 +451,32 @@ impl TuiApp {
                         return TuiAction::Continue;
                     }
                 }
+                for (sec, rect) in self.hit_map.nav_items {
+                    if rect.contains(c, r) {
+                        self.store.nav_section = sec;
+                        self.focus = FocusPane::NavRail;
+                        self.store.status_notice = Some(format!("Loom: {}", sec.label()));
+                        return TuiAction::Continue;
+                    }
+                }
                 if self.hit_map.btn_quit.contains(c, r) {
                     return TuiAction::Quit;
                 }
                 if self.hit_map.btn_reasoning.contains(c, r) {
                     self.store.toggle_reasoning();
+                } else if self.hit_map.btn_theme.contains(c, r) {
+                    self.toggle_theme();
                 } else if self.hit_map.btn_abort.is_some_and(|b| b.contains(c, r)) {
                     self.store.submit_abort(sub);
                 } else if self.hit_map.btn_send.contains(c, r) {
                     self.store.submit_composer(sub, None);
+                    self.composer_cursor = self.store.composer_input.len();
+                    self.scroll_from_bottom = 0;
+                    self.store.auto_scroll = true;
+                } else if self.hit_map.composer.contains(c, r) {
+                    self.focus = FocusPane::Composer;
+                } else if self.hit_map.transcript.contains(c, r) {
+                    self.focus = FocusPane::Transcript;
                 }
                 TuiAction::Continue
             }
@@ -278,27 +484,49 @@ impl TuiApp {
         }
     }
 
+    fn view_state(&self) -> TuiViewState {
+        TuiViewState {
+            focus: self.focus,
+            composer_cursor: self.composer_cursor.min(self.store.composer_input.len()),
+            scroll_from_bottom: self.scroll_from_bottom,
+        }
+    }
+
     /// Renders the current workspace into a fresh [`FrameBuffer`] (`O(log N + W * H)`).
     #[must_use]
     pub fn render(&mut self, width: u16, height: u16) -> FrameBuffer {
         let mut fb = FrameBuffer::new(width, height);
-        self.hit_map = render_workspace_frame(&self.store, &mut fb);
+        self.hit_map = render_workspace_frame_with_state(&self.store, self.view_state(), &mut fb);
         fb
     }
 
     /// Renders into an existing [`FrameBuffer`] (`O(log N + W * H)`).
     pub fn render_into(&mut self, fb: &mut FrameBuffer) {
-        self.hit_map = render_workspace_frame(&self.store, fb);
+        self.hit_map = render_workspace_frame_with_state(&self.store, self.view_state(), fb);
     }
 
     /// Renders a synchronized dirty-cell ANSI diff frame (`\x1b[?2026h`..`\x1b[?2026l`) (`O(log N + W * H)`).
     #[must_use]
     pub fn render_diff_ansi(&mut self, width: u16, height: u16) -> String {
         let cur = self.render(width, height);
-        let ansi = match &self.prev_frame {
+        let mut ansi = match &self.prev_frame {
             Some(prev) => cur.diff_to_ansi(prev),
             None => cur.render_to_ansi_sync(),
         };
+        let sync_end = "\x1b[?2026l";
+        let had_sync_end = ansi.ends_with(sync_end);
+        if had_sync_end {
+            ansi.truncate(ansi.len() - sync_end.len());
+        }
+        if let Some((cx, cy)) = self.hit_map.cursor_pos {
+            use std::fmt::Write as _;
+            let _ = write!(ansi, "\x1b[{};{}H\x1b[5 q\x1b[?25h", cy + 1, cx + 1);
+        } else {
+            ansi.push_str("\x1b[?25l");
+        }
+        if had_sync_end {
+            ansi.push_str(sync_end);
+        }
         self.prev_frame = Some(cur);
         ansi
     }

@@ -113,10 +113,19 @@ pub fn render_web_desktop_png(store: &UiWorkspaceStore) -> Vec<u8> {
             Constraint::Length(44),
         ],
     );
-    render_nav_rail(store, &mut fb, cols[0], theme);
-    render_fenwick_transcript(store, &mut fb, cols[1], theme);
+    let mut hit_map = crate::layout::UiHitMap::default();
+    render_nav_rail(store, &mut fb, cols[0], theme, false, &mut hit_map);
+    render_fenwick_transcript(store, &mut fb, cols[1], theme, false, 0);
     render_inspector_drawer(store, &mut fb, cols[2], theme);
-    render_composer(store, &mut fb, rows[3], theme);
+    render_composer(
+        store,
+        &mut fb,
+        rows[3],
+        theme,
+        true,
+        store.composer_input.len(),
+        &mut hit_map,
+    );
 
     fb.fill_rect(rows[4], Style::new().fg(fg_muted).bg(bg_surface));
     fb.draw_text(
@@ -199,8 +208,17 @@ pub fn render_web_mobile_png(store: &UiWorkspaceStore) -> Vec<u8> {
     );
 
     // Mobile Transcript + Composer
-    render_fenwick_transcript(store, &mut fb, rows[1], theme);
-    render_composer(store, &mut fb, rows[2], theme);
+    let mut hit_map = crate::layout::UiHitMap::default();
+    render_fenwick_transcript(store, &mut fb, rows[1], theme, false, 0);
+    render_composer(
+        store,
+        &mut fb,
+        rows[2],
+        theme,
+        true,
+        store.composer_input.len(),
+        &mut hit_map,
+    );
 
     // 4-Item Mobile Bottom Navigation (Chat | Runs | System | Settings)
     fb.fill_rect(rows[3], Style::new().fg(fg_text).bg(bg_surface));
