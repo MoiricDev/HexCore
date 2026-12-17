@@ -164,7 +164,7 @@ pub(crate) fn exec_cargo_verify<S: OsSandboxPort>(
         let cargo_dir = PathBuf::from(&home).join(".cargo");
         let rustup_dir = PathBuf::from(&home).join(".rustup");
         if cargo_dir.is_dir() {
-            for sub in ["bin", "registry", "git", "config.toml"] {
+            for sub in ["bin", "registry", "git"] {
                 let src = cargo_dir.join(sub);
                 if src.exists() {
                     ro_binds.push((
