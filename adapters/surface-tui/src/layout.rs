@@ -8,7 +8,9 @@
 use hexcore_ui::tokens::{HxTheme, HxToken, token_rgb};
 use hexcore_ui::{NavSection, UiWorkspaceStore};
 
-use crate::chrome::{render_approval_modal, render_composer, render_footer};
+use crate::chrome::{
+    render_approval_modal, render_autocomplete_popup, render_composer, render_footer,
+};
 use crate::panes::{
     render_fenwick_transcript, render_inspector_drawer, render_knowledge_stage, render_nav_rail,
 };
@@ -25,6 +27,7 @@ pub struct UiHitMap {
     pub btn_reasoning: Rect,
     pub btn_quit: Rect,
     pub modal_approve: Option<Rect>,
+    pub modal_session: Option<Rect>,
     pub modal_deny: Option<Rect>,
 }
 
@@ -271,14 +274,30 @@ pub fn render_workspace_frame(store: &UiWorkspaceStore, fb: &mut FrameBuffer) ->
         (None, body_rect, None)
     };
 
+    let ac_candidates = store.active_autocomplete_candidates();
+    let ac_open = store.active_approval().is_none()
+        && !ac_candidates.is_empty()
+        && stage_rect.height >= 10
+        && stage_rect.width >= 28;
+    let (main_stage_rect, ac_rect_opt) = if ac_open {
+        let ac_h = (ac_candidates.len() as u16 + 2).min(5);
+        let parts = split_vertical(stage_rect, &[Constraint::Min(5), Constraint::Length(ac_h)]);
+        (parts[0], Some(parts[1]))
+    } else {
+        (stage_rect, None)
+    };
+
     if let Some(nav_rect) = nav_opt {
         render_nav_rail(store, fb, nav_rect, theme);
     }
-    hit_map.transcript = stage_rect;
+    hit_map.transcript = main_stage_rect;
     if store.nav_section == NavSection::Knowledge {
-        render_knowledge_stage(store, fb, stage_rect, theme);
+        render_knowledge_stage(store, fb, main_stage_rect, theme);
     } else {
-        render_fenwick_transcript(store, fb, stage_rect, theme);
+        render_fenwick_transcript(store, fb, main_stage_rect, theme);
+    }
+    if let Some(ac_rect) = ac_rect_opt {
+        render_autocomplete_popup(store, fb, ac_rect, theme);
     }
     if let Some(insp_rect) = insp_opt {
         render_inspector_drawer(store, fb, insp_rect, theme);
@@ -286,6 +305,6 @@ pub fn render_workspace_frame(store: &UiWorkspaceStore, fb: &mut FrameBuffer) ->
 
     render_composer(store, fb, composer_rect, theme);
     render_footer(store, fb, footer_rect, theme, &mut hit_map);
-    render_approval_modal(store, fb, area, theme, &mut hit_map);
+    render_approval_modal(store, fb, stage_rect, theme, &mut hit_map);
     hit_map
 }

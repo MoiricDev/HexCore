@@ -5,21 +5,33 @@
 //! never maintain parallel conversation state or invoke model ports outside
 //! the 9-phase Sans-I/O kernel lifecycle.
 
+pub mod agent_home;
 pub mod catalog;
 pub mod composite;
 pub mod config;
 pub mod credentials;
 pub mod dialect_registry;
 pub mod eval_harness;
+pub mod fs_tools;
 pub mod hierarchy;
+mod home_path_guard;
+pub mod plane_tools;
+pub mod platonic;
 pub mod pricing;
 pub mod probes;
 pub mod session;
+pub mod shell_tools;
 pub mod surface_driver;
 pub mod transducer;
+pub mod verify_tools;
 pub mod warrant_gate;
 pub mod workspace_tools;
+mod write_tools;
 
+pub use agent_home::{
+    AgentHomeInfo, CANONICAL_AGENT_HOME, collect_confined_files, is_forbidden_operator_path,
+    render_declarative_bootstrap_spec, resolve_or_bootstrap_agent_home,
+};
 pub use composite::{CompositeOutcome, CompositeRunner, CompositeStatus};
 pub use config::{
     ProfileConfig, ResolvedUserConfig, UserConfig, default_config_path, load_config, save_config,
@@ -46,12 +58,17 @@ pub use hierarchy::{
 pub use llm_acumen::{
     AcumenClient, AcumenConfig, AcumenEdgeMetadata, AcumenEdgeStatusReport, AcumenTransportMode,
 };
+pub use platonic::{
+    OperatingPosture, PlatonicHandoffAssessment, PlatonicWarrantStatus, assess_platonic_handoff,
+    mode_system_prompt,
+};
 pub use pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nusd};
 pub use probes::{profile_probe_tool_spec, verify_probe_tool_spec};
 pub use session::{
     ExtraToolHandler, ExtraToolOutput, ModelRouter, NeurosymbolicArm, PersistentSession,
     SessionConfig, SessionDriver, SessionOutcome, ToolExecTrace, TurnTrace,
 };
+pub use shell_tools::{ExecutionReceipt, PersistentShellState};
 pub use surface_driver::{InteractiveSurfaceDriver, SurfaceChannel};
 pub use transducer::{
     CegisReportOutcome, ClaimEpistemicStatus, GroundedClaim, GroundedReport,

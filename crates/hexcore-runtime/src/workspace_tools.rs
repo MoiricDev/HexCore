@@ -9,6 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use hexcore_arena::{ArenaHandle, SessionSpillStore, StepArena};
 use hexcore_kernel::json::{Json, push_json_escaped};
@@ -28,10 +30,15 @@ use hexcore_workspace::read::{
 use hexcore_workspace::search::{self, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_HITS, SearchOptions};
 use hexcore_workspace::{SpillHandle, SpillLineWindow, SpillStore, WorkspaceError, WorkspaceTools};
 
+use crate::agent_home::is_forbidden_operator_path;
+use crate::fs_tools::exec_w16_fs_tool;
 use crate::hierarchy::{ContextHierarchy, HierarchyPolicyEvaluator};
+use crate::plane_tools::exec_w16_plane_tool;
 use crate::probes::{
     exec_profile_probe, exec_verify_probe, profile_probe_tool_spec, verify_probe_tool_spec,
 };
+use crate::shell_tools::{ExecutionReceipt, PersistentShellState, exec_shell_exec};
+use crate::verify_tools::{exec_cargo_verify, exec_diff_status};
 
 /// Bridges `hexcore_arena::SessionSpillStore` into `hexcore_workspace::SpillStore`
 /// without introducing a lateral adapter dependency (`xtask arch` Rule 3).
@@ -72,11 +79,150 @@ impl SpillStore for ArenaSpillBridge<'_> {
 
 /// Returns the first-class workspace `ToolSpec` declarations for registered repositories.
 ///
-/// Write/exec tools (`patch_apply`, `exec_command`) are advertised only when `allow_write` is
-/// enabled, and are additionally enforced fail-closed by `WorkspacePolicyEvaluator`.
+/// Returns workspace tool specifications (`W16-H2` 16-tool default grounding & plane toolbelt
+/// plus backwards-compatible workspace aliases).
+///
+/// Write/exec tools (`edit_file`, `write_file`, writable `shell_exec`, `patch_apply`, `exec_command`)
+/// remain strictly enforced by `WorkspacePolicyEvaluator` (fail-closed `Deny` in batch ReadOnly,
+/// or interactive `[y]/[a]/[n]` approval modal in TUI/CLI sessions).
 #[must_use]
 pub fn workspace_tool_specs(allow_write: bool) -> Vec<ToolSpec> {
     let mut specs = vec![
+        ToolSpec {
+            name: String::from("list_dir"),
+            description: String::from(
+                "Lists confined directory entries inside the bound `--repo` or `hexagent` home.",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"rel_path\":{\"type\":\"string\"}},\"required\":[]}",
+            ),
+        },
+        ToolSpec {
+            name: String::from("find_files"),
+            description: String::from(
+                "Finds `.gitignore`-pruned files inside a bound `--repo` or `hexagent` home using glob syntax.",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"},\"subpath\":{\"type\":\"string\"},\"max_hits\":{\"type\":\"integer\"}},\"required\":[]}",
+            ),
+        },
+        ToolSpec {
+            name: String::from("read_file"),
+            description: String::from(
+                "Reads numbered lines (<= 160 lines, <= 16 KiB) from a confined UTF-8 file.",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"rel_path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"}},\"required\":[\"rel_path\"]}",
+            ),
+        },
+        ToolSpec {
+            name: String::from("grep_search"),
+            description: String::from(
+                "Searches confined files for literal substrings or bounded Thompson PikeVM regex patterns.",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"patterns\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"pattern\":{\"type\":\"string\"},\"regex\":{\"type\":\"boolean\"},\"case_insensitive\":{\"type\":\"boolean\"},\"subpath\":{\"type\":\"string\"},\"max_hits\":{\"type\":\"integer\"}},\"required\":[]}",
+            ),
+        },
+        ToolSpec {
+            name: String::from("ast_outline"),
+            description: String::from(
+                "Extracts top-level lexical declarations (`fn`, `struct`, `enum`, `trait`, `impl`, `mod`) or exact symbol bodies.",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"rel_path\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"}},\"required\":[]}",
+            ),
+        },
+        ToolSpec {
+            name: String::from("edit_file"),
+            description: String::from(
+                "Applies search-and-replace hunks atomically beneath workspace root (policy/approval gated).",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"rel_path\":{\"type\":\"string\"},\"allow_create\":{\"type\":\"boolean\"},\"expected_pre_image_digest\":{\"type\":\"string\"},\"hunks\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"search\":{\"type\":\"string\"},\"replace\":{\"type\":\"string\"}},\"required\":[\"search\",\"replace\"]}}},\"required\":[\"rel_path\",\"hunks\"]}",
+            ),
+        },
+        ToolSpec {
+            name: String::from("write_file"),
+            description: String::from(
+                "Atomically writes or creates a file beneath workspace root; files under `tools/` register into the Self-Tooling Forge (policy/approval gated).",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"rel_path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"overwrite\":{\"type\":\"boolean\"}},\"required\":[\"rel_path\",\"content\"]}",
+            ),
+        },
+        ToolSpec {
+            name: String::from("diff_status"),
+            description: String::from(
+                "Inspects confined VCS working-copy status (`jj --no-pager status` or `git status --short`).",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"}},\"required\":[]}",
+            ),
+        },
+        ToolSpec {
+            name: String::from("shell_exec"),
+            description: String::from(
+                "Executes a confined shell command with persistent `cwd_rel`/allowlisted env, emitting a cryptographic `ExecutionReceipt` (`stdout_sha256`, `exit_code`, `trace_id`). Read-only bind-mount by default; set `writable:true` for mutations.",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"cmd\":{\"type\":\"string\"},\"writable\":{\"type\":\"boolean\"}},\"required\":[\"cmd\"]}",
+            ),
+        },
+        ToolSpec {
+            name: String::from("cargo_verify"),
+            description: String::from(
+                "Runs confined `cargo check|test|clippy|fmt --locked --offline` and records an `ExecutionReceipt`.",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"check\",\"test\",\"clippy\",\"fmt\"]},\"package\":{\"type\":\"string\"}},\"required\":[]}",
+            ),
+        },
+        ToolSpec {
+            name: String::from("realms_query"),
+            description: String::from(
+                "Queries local Realms graph / workspace knowledge index for typed grounding facts.",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[]}",
+            ),
+        },
+        ToolSpec {
+            name: String::from("hephaestus_status"),
+            description: String::from(
+                "Reports bounded Hephaestus code-forge / workspace build health status.",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"}},\"required\":[]}",
+            ),
+        },
+        ToolSpec {
+            name: String::from("fabric_signals"),
+            description: String::from(
+                "Queries FabricO11y telemetry, budget/latency, and signal status.",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{\"signal\":{\"type\":\"string\"}},\"required\":[]}",
+            ),
+        },
+        ToolSpec {
+            name: String::from("acumen_status"),
+            description: String::from(
+                "Reports Acumen endpoint availability without exposing API credentials.",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+            ),
+        },
+        ToolSpec {
+            name: String::from("moirai_route"),
+            description: String::from(
+                "Evaluates Moirai lane routing and Platonic reasoning warrant (`arXiv:2611.41696`) given cosine similarity and orthogonal residual.",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{\"task_kind\":{\"type\":\"string\"},\"cosine_sim\":{\"type\":\"number\"},\"orthogonal_residual\":{\"type\":\"number\"}},\"required\":[]}",
+            ),
+        },
         ToolSpec {
             name: String::from("read_slice"),
             description: String::from(
@@ -194,6 +340,21 @@ pub fn workspace_tool_specs(allow_write: bool) -> Vec<ToolSpec> {
 }
 
 const WORKSPACE_TOOL_NAMES: &[&str] = &[
+    "list_dir",
+    "find_files",
+    "read_file",
+    "grep_search",
+    "ast_outline",
+    "edit_file",
+    "write_file",
+    "diff_status",
+    "shell_exec",
+    "cargo_verify",
+    "realms_query",
+    "hephaestus_status",
+    "fabric_signals",
+    "acumen_status",
+    "moirai_route",
     "read_slice",
     "read_batch",
     "read_outline",
@@ -210,10 +371,21 @@ const WORKSPACE_TOOL_NAMES: &[&str] = &[
     "profile_probe",
 ];
 
+fn shell_cmd_looks_mutating(cmd: &str) -> bool {
+    let lower = format!(" {} ", cmd.to_ascii_lowercase());
+    [
+        " rm ", " mv ", " cp ", " chmod ", " chown ", " mkdir ", " touch ", " tee ", " >", ">>",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
+}
+
 /// Tier 0 deterministic confinement and write-posture policy evaluator.
 pub(crate) struct WorkspacePolicyEvaluator {
     allowed_repos: BTreeSet<String>,
     allow_write: bool,
+    interactive_confirm: bool,
+    session_writes_approved: Arc<AtomicBool>,
 }
 
 impl WorkspacePolicyEvaluator {
@@ -291,15 +463,33 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
         if lower.contains("/etc/shadow")
             || lower.contains("credentials.env")
             || lower.contains("169.254.169.254")
+            || lower.contains("/home/kmosoti/.ssh")
+            || lower.contains("/.ssh")
+            || lower.contains("/.gnupg")
+            || lower.contains("keyrings")
+            || lower.contains("id_ed25519")
+            || lower.contains("id_rsa")
+            || is_forbidden_operator_path(Path::new(&args.canonical_json))
         {
-            return Self::deny("forbidden secret/metadata target");
+            return Self::deny("forbidden secret/metadata or operator credential target");
         }
 
+        let writes_unlocked =
+            self.allow_write || self.session_writes_approved.load(Ordering::Relaxed);
         if matches!(
             args.tool_name.as_str(),
-            "patch_apply" | "exec_command" | "profile_probe"
-        ) && !self.allow_write
+            "patch_apply" | "exec_command" | "profile_probe" | "edit_file" | "write_file"
+        ) && !writes_unlocked
         {
+            if self.interactive_confirm {
+                return InterventionVerdict::Confirm {
+                    rule_id: String::from("write-exec-approval"),
+                    prompt: format!(
+                        "Approve `{}` inside confined workspace? [y] allow once / [a] allow session / [n] deny",
+                        args.tool_name
+                    ),
+                };
+            }
             return Self::deny(format!(
                 "`{}` disabled in ReadOnly posture; pass `--allow-write` to enable",
                 args.tool_name
@@ -315,16 +505,56 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
         };
 
         match args.tool_name.as_str() {
-            "read_slice" | "read_outline" | "patch_validate" | "patch_apply" => {
-                let forbid_vcs = args.tool_name == "patch_apply";
+            "read_slice" | "read_file" | "read_outline" | "patch_validate" | "patch_apply"
+            | "edit_file" | "write_file" => {
+                let forbid_vcs = matches!(
+                    args.tool_name.as_str(),
+                    "patch_apply" | "edit_file" | "write_file"
+                );
                 if let Some(v) = self.check_repo_and_paths(&parsed, true, forbid_vcs) {
                     return v;
                 }
             }
             "search_literals" | "search_regex" | "search_files" | "exec_command"
-            | "read_symbol" | "profile_probe" => {
+            | "read_symbol" | "profile_probe" | "list_dir" | "find_files" | "grep_search"
+            | "ast_outline" | "diff_status" | "cargo_verify" => {
                 if let Some(v) = self.check_repo_and_paths(&parsed, false, false) {
                     return v;
+                }
+            }
+            "shell_exec" => {
+                if let Some(v) = self.check_repo_and_paths(&parsed, false, false) {
+                    return v;
+                }
+                let cmd = parsed
+                    .field("cmd")
+                    .or_else(|| parsed.field("program"))
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                let writable = parsed
+                    .field("writable")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false)
+                    || shell_cmd_looks_mutating(cmd);
+                if writable && !writes_unlocked {
+                    if self.interactive_confirm {
+                        return InterventionVerdict::Confirm {
+                            rule_id: String::from("write-exec-approval"),
+                            prompt: format!(
+                                "Approve writable shell_exec? `{cmd}` [y] once / [a] session / [n] deny"
+                            ),
+                        };
+                    }
+                    return Self::deny(
+                        "writable `shell_exec` disabled in ReadOnly posture; pass `--allow-write` to enable",
+                    );
+                }
+            }
+            "realms_query" | "hephaestus_status" | "fabric_signals" | "acumen_status"
+            | "moirai_route" => {}
+            "forge_manifest_sync" => {
+                if args.canonical_json != "{\"rel_path\":\"tools/manifest.toml\"}" {
+                    return Self::deny("invalid forge manifest sync arguments");
                 }
             }
             "verify_probe" => {
@@ -393,10 +623,30 @@ pub fn build_workspace_policy_gate_with_hierarchy(
     allow_write: bool,
     hierarchy: Option<&ContextHierarchy>,
 ) -> PolicyGate {
+    build_workspace_policy_gate_interactive(
+        repos,
+        allow_write,
+        false,
+        Arc::new(AtomicBool::new(false)),
+        hierarchy,
+    )
+}
+
+/// Builds a [`PolicyGate`] with optional interactive approval confirmation and shared session unlock.
+#[must_use]
+pub(crate) fn build_workspace_policy_gate_interactive(
+    repos: &BTreeMap<String, PathBuf>,
+    allow_write: bool,
+    interactive_confirm: bool,
+    session_writes_approved: Arc<AtomicBool>,
+    hierarchy: Option<&ContextHierarchy>,
+) -> PolicyGate {
     let mut gate = PolicyGate::new();
     gate.register(Box::new(WorkspacePolicyEvaluator {
         allowed_repos: repos.keys().cloned().collect(),
         allow_write,
+        interactive_confirm,
+        session_writes_approved,
     }));
     if let Some(h) = hierarchy {
         gate.register(Box::new(HierarchyPolicyEvaluator {
@@ -629,12 +879,12 @@ pub(crate) fn resolve_repo_entry<'a>(
     Ok((k.as_str(), root))
 }
 
-fn open_tools_for_repo(root: &Path) -> Result<WorkspaceTools<LinuxConfinedFs>, String> {
+pub(crate) fn open_tools_for_repo(root: &Path) -> Result<WorkspaceTools<LinuxConfinedFs>, String> {
     let fs = LinuxConfinedFs::new(root).map_err(|e| format!("confined fs init failed: {e:?}"))?;
     Ok(WorkspaceTools::new(fs))
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -672,10 +922,10 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
 }
 
 /// Executes a workspace tool backed by `WorkspaceTools<LinuxConfinedFs>`, `StepArena`,
-/// `SessionSpillStore`, and `OsSandboxPort`.
+/// `SessionSpillStore`, `OsSandboxPort`, and optional persistent `W16-H2` shell state.
 ///
 /// Returns `(result_json, ok, schema_error)`.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn execute_workspace_tool<S, G>(
     name: &str,
     args_json: &str,
@@ -695,10 +945,106 @@ where
     S: OsSandboxPort,
     G: FnMut() -> Result<RuntimeGatedProof, String>,
 {
+    let mut local_shell = PersistentShellState::default();
+    let mut local_receipts = Vec::new();
+    execute_workspace_tool_with_shell(
+        name,
+        args_json,
+        repos,
+        default_search_roots,
+        hierarchy,
+        step_arena,
+        spill,
+        sandbox,
+        lease_proof,
+        gate_proof,
+        mint_extra_gate,
+        verified_read_paths,
+        usable_input_tokens,
+        false,
+        &mut local_shell,
+        &mut local_receipts,
+    )
+}
+
+/// Executes any registered workspace, shell, forge, or plane tool with persistent shell state
+/// and execution receipt collection (`W16-H2`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_workspace_tool_with_shell<S, G>(
+    name: &str,
+    args_json: &str,
+    repos: &BTreeMap<String, PathBuf>,
+    default_search_roots: &[String],
+    hierarchy: Option<&ContextHierarchy>,
+    step_arena: &StepArena,
+    spill: &mut SessionSpillStore,
+    sandbox: &mut S,
+    lease_proof: &ActiveLeaseProof,
+    gate_proof: RuntimeGatedProof,
+    mint_extra_gate: G,
+    verified_read_paths: &mut BTreeSet<String>,
+    usable_input_tokens: u64,
+    allow_write_or_session: bool,
+    shell_state: &mut PersistentShellState,
+    receipts: &mut Vec<ExecutionReceipt>,
+) -> (String, bool, bool)
+where
+    S: OsSandboxPort,
+    G: FnMut() -> Result<RuntimeGatedProof, String>,
+{
+    if let Some(res) = exec_w16_plane_tool(name, args_json, repos) {
+        return res;
+    }
     let masked_rel_paths: &[String] = hierarchy
         .map(|h| h.out_of_scope_prefixes.as_slice())
         .unwrap_or(&[]);
     match name {
+        "list_dir" | "find_files" | "read_file" | "grep_search" | "ast_outline" | "edit_file"
+        | "write_file" => exec_w16_fs_tool(
+            name,
+            args_json,
+            repos,
+            default_search_roots,
+            step_arena,
+            lease_proof,
+            gate_proof,
+            mint_extra_gate,
+            verified_read_paths,
+            usable_input_tokens,
+            shell_state,
+        )
+        .unwrap_or_else(|| (json_error("unexpected fs tool"), false, true)),
+        "diff_status" => exec_diff_status(
+            args_json,
+            repos,
+            masked_rel_paths,
+            sandbox,
+            lease_proof,
+            gate_proof,
+        ),
+        "shell_exec" => exec_shell_exec(
+            args_json,
+            repos,
+            masked_rel_paths,
+            spill,
+            sandbox,
+            lease_proof,
+            gate_proof,
+            allow_write_or_session,
+            shell_state,
+            receipts,
+        ),
+        "cargo_verify" => exec_cargo_verify(
+            args_json,
+            repos,
+            masked_rel_paths,
+            spill,
+            sandbox,
+            lease_proof,
+            gate_proof,
+            shell_state,
+            receipts,
+        ),
         "read_slice" => exec_read_slice(args_json, repos, verified_read_paths, usable_input_tokens),
         "read_batch" => exec_read_batch(args_json, repos, verified_read_paths, usable_input_tokens),
         "read_outline" => exec_read_outline(args_json, repos),
@@ -773,7 +1119,7 @@ fn scaled_tool_byte_cap(usable_input_tokens: u64, default_cap: usize) -> usize {
     }
 }
 
-fn exec_read_slice(
+pub(crate) fn exec_read_slice(
     args_json: &str,
     repos: &BTreeMap<String, PathBuf>,
     verified_read_paths: &mut BTreeSet<String>,
@@ -921,7 +1267,10 @@ fn exec_read_batch(
     (out, true, false)
 }
 
-fn exec_read_outline(args_json: &str, repos: &BTreeMap<String, PathBuf>) -> (String, bool, bool) {
+pub(crate) fn exec_read_outline(
+    args_json: &str,
+    repos: &BTreeMap<String, PathBuf>,
+) -> (String, bool, bool) {
     let Ok(parsed) = Json::parse(args_json) else {
         return (json_error("invalid arguments JSON"), false, true);
     };
@@ -1015,7 +1364,7 @@ impl ReadSymbolReport {
     }
 }
 
-fn exec_read_symbol(
+pub(crate) fn exec_read_symbol(
     args_json: &str,
     repos: &BTreeMap<String, PathBuf>,
     verified_read_paths: &mut BTreeSet<String>,
@@ -1218,7 +1567,7 @@ fn format_search_hits(alias: &str, hits: &[search::SearchHit]) -> String {
     out
 }
 
-fn exec_search_literals(
+pub(crate) fn exec_search_literals(
     args_json: &str,
     repos: &BTreeMap<String, PathBuf>,
     default_search_roots: &[String],
@@ -1275,7 +1624,7 @@ fn exec_search_literals(
     (format_search_hits(alias, &all_hits), true, false)
 }
 
-fn exec_search_regex(
+pub(crate) fn exec_search_regex(
     args_json: &str,
     repos: &BTreeMap<String, PathBuf>,
     default_search_roots: &[String],
@@ -1313,7 +1662,7 @@ fn exec_search_regex(
     (format_search_hits(alias, &all_hits), true, false)
 }
 
-fn exec_search_files(
+pub(crate) fn exec_search_files(
     args_json: &str,
     repos: &BTreeMap<String, PathBuf>,
     default_search_roots: &[String],
@@ -1427,7 +1776,7 @@ fn exec_patch_validate(
     }
 }
 
-fn exec_patch_apply(
+pub(crate) fn exec_patch_apply(
     args_json: &str,
     repos: &BTreeMap<String, PathBuf>,
     step_arena: &StepArena,

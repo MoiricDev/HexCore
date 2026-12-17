@@ -354,6 +354,25 @@ pub fn project_workspace(
                     steps: steps.clone(),
                     status_line: status_line.clone(),
                 },
+                TimelineCard::ToolCall {
+                    turn_id,
+                    tool_name,
+                    args_preview,
+                    exit_code,
+                    output_preview,
+                    ..
+                } => HxComponent::EvidenceRow {
+                    turn_id: *turn_id,
+                    title: match exit_code {
+                        Some(code) => format!("{tool_name} (exit:{code})"),
+                        None => format!("{tool_name} (running)"),
+                    },
+                    summary: if output_preview.is_empty() {
+                        args_preview.clone()
+                    } else {
+                        output_preview.clone()
+                    },
+                },
                 TimelineCard::Evidence {
                     turn_id,
                     title,

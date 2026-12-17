@@ -11,9 +11,10 @@ use std::time::Instant;
 use hexcore_ports::json::Json;
 use hexcore_surface_tui::png_raster::{PngRasterConfig, rasterize_framebuffer_png};
 use hexcore_surface_tui::web_raster::{render_web_desktop_png, render_web_mobile_png};
-use hexcore_surface_tui::{TuiApp, TuiConfig};
+use hexcore_ui::NavSection;
 use hexcore_ui::tokens::{HxTheme, HxToken, contrast_ratio_f64, token_rgb};
-use hexcore_ui::{MoeEscalationBanner, NavSection, OperatingMode, RealmsRecord, TimelineCard};
+
+use crate::cmd_w16_walkthrough::{build_w16_walkthrough_app, render_w16_extra_frames};
 
 /// CLI options for `hexcore ui walkthrough`.
 #[derive(Debug, Clone)]
@@ -40,7 +41,7 @@ pub fn dispatch_ui_walkthrough(opts: UiWalkthroughOptions) -> Result<(), String>
         )
     })?;
 
-    let mut app = build_walkthrough_app();
+    let mut app = build_w16_walkthrough_app();
 
     // 1. Measure p99 dirty-cell ANSI diff render latency over 2,000 cards (64 frames).
     let prime = app.render_diff_ansi(120, 36);
@@ -116,7 +117,7 @@ pub fn dispatch_ui_walkthrough(opts: UiWalkthroughOptions) -> Result<(), String>
         .map_err(|e| format!("failed to write PNG `{}`: {e}", mobile_path.display()))?;
     written_web_pngs.push(mobile_path);
 
-    // Render 4th TUI PNG: Realms Knowledge tab at 160x45.
+    // Render 4th TUI PNG: Realms Knowledge tab at 160x45, plus Wave 16 frames.
     app.store_mut().nav_section = NavSection::Knowledge;
     let fb_realms = app.render(160, 45);
     let realms_path = out_dir.join(format!("{prefix}_160x45_realms.png"));
@@ -126,6 +127,13 @@ pub fn dispatch_ui_walkthrough(opts: UiWalkthroughOptions) -> Result<(), String>
     )
     .map_err(|e| format!("failed to write PNG `{}`: {e}", realms_path.display()))?;
     written_tui_pngs.push(realms_path);
+    render_w16_extra_frames(
+        &mut app,
+        prefix,
+        out_dir,
+        &raster_cfg,
+        &mut written_tui_pngs,
+    )?;
 
     // 6. Parse live DeepSeek-1214 audit JSON when supplied (never fake live_verified=true).
     let parsed_audit = if opts.offline {
@@ -252,60 +260,6 @@ fn parse_audit_json_file(path: &Path) -> Result<ParsedAudit, String> {
         high_defects,
         medium_defects,
     })
-}
-
-fn build_walkthrough_app() -> TuiApp {
-    let mut app = TuiApp::new(TuiConfig {
-        work_item_id: 15,
-        provider_label: String::from("acumen-g15"),
-        model_label: String::from("qwen4-35b-a3b"),
-        posture_label: String::from("auto_escalate"),
-        show_reasoning: true,
-    });
-    app.store_mut().set_operating_mode(OperatingMode::Engineer);
-    app.store_mut()
-        .pin_warranted_fact("W15-H1: SGNTLES2 5.53 MiB <= 6 MiB L3");
-    app.store_mut()
-        .pin_warranted_fact("W15-H4: SGNTESC1 16 KiB AUROC >= 0.85");
-    app.store_mut().upsert_realms_record(RealmsRecord {
-        id: String::from("W15-H2"),
-        title: String::from("Depth-5 B=12 Bushy FP32 TreeWY Speculation"),
-        visibility: String::from("PRIVATE"),
-        summary: String::from(
-            "Frozen student, tau_bar >= 3.65, 30L rel_l2 < 3.5e-7, 0 B rollback.",
-        ),
-    });
-    app.store_mut().upsert_realms_record(RealmsRecord {
-        id: String::from("W15-H3"),
-        title: String::from("10 ms Off-Thread Atomic NVML + RAPL Ring"),
-        visibility: String::from("PRIVATE"),
-        summary: String::from("Eliminates 41.75 ms Ampere SMU tail stall: SSE p95/p50 < 2.0x."),
-    });
-    app.store_mut().set_moe_escalation(MoeEscalationBanner {
-        layer: 39,
-        score_bps: 8_950,
-        band: String::from("high"),
-        posture: String::from("auto_escalate"),
-        recommended_model: String::from("deepseek-v4p1-flash-1214"),
-    });
-    for i in 0..2_000usize {
-        app.store_mut().push_card(TimelineCard::Message {
-            is_user: i % 2 == 0,
-            author_label: String::from(if i % 2 == 0 { "You" } else { "HexCore" }),
-            age_label: String::from("now"),
-            body: if i % 2 == 0 {
-                format!("Turn {i}: verify FenwickViewport O(log N) scroll & MoE E_ext handoff.")
-            } else {
-                format!("Verified turn {i}: dirty-cell ANSI diff active, 0 cell collisions, Zone 2 pinned.")
-            },
-            reasoning: None,
-            artifact_count: 0,
-            streaming: false,
-        });
-    }
-    app.store_mut().composer_input =
-        String::from("Verify W15-H5b TUI & Web layouts\n/mode engineer");
-    app
 }
 
 fn audit_wcag_44_pairs() -> (u64, u64) {

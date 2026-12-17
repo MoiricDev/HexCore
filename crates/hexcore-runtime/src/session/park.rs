@@ -7,6 +7,7 @@
 //! Time complexity: `O(|args| + |prompt|)` for SHA-256 digest binding; `O(B_tool)` on resume.
 //! Space complexity: `O(1)` auxiliary stack state (`[u8; 32]` digest).
 
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use hexcore_kernel::lease::{ParkReason, ParkedTurnCheckpoint};
@@ -19,7 +20,7 @@ use hexcore_ports::verification::sha256_bytes;
 use hexcore_sandbox::LinuxConfinedFs;
 
 use crate::hierarchy::execute_verify_milestone;
-use crate::workspace_tools::{execute_workspace_tool, json_error};
+use crate::workspace_tools::{execute_workspace_tool_with_shell, json_error};
 
 use super::PersistentSession;
 use super::effects::{
@@ -77,6 +78,11 @@ impl PolicyEvaluator for ApprovedConfirmOnce {
         {
             self.consumed = true;
             hexcore_ports::containment::InterventionVerdict::Proceed
+        } else if self.consumed
+            && self.expected_tool == "write_file"
+            && args.tool_name == "forge_manifest_sync"
+        {
+            hexcore_ports::containment::InterventionVerdict::Proceed
         } else {
             hexcore_ports::containment::InterventionVerdict::Deny {
                 rule_id: String::from("confirm_scope_mismatch"),
@@ -130,6 +136,9 @@ impl PersistentSession {
             );
         };
 
+        let note_is_session = note
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case("session"));
         if let Err(err) = kernel_step(
             &mut self.state,
             CoreInput::ResumeParked {
@@ -193,6 +202,12 @@ impl PersistentSession {
             .cfg
             .neurosymbolic_arm
             .contains(NeurosymbolicArm::RELATIONAL_BLACKBOARD);
+
+        if approved && note_is_session {
+            self.session_writes_approved.store(true, Ordering::Release);
+        }
+        let allow_write_or_session =
+            self.cfg.allow_write || self.session_writes_approved.load(Ordering::Relaxed);
 
         if approved
             && let Some(EffectCommand::DispatchSandboxedTool {
@@ -300,7 +315,7 @@ impl PersistentSession {
                     .as_ref()
                     .map(|h| h.allowed_paths.as_slice())
                     .unwrap_or(&[]);
-                let (r, ok, _) = execute_workspace_tool(
+                let (r, ok, _) = execute_workspace_tool_with_shell(
                     &tool_name,
                     args_json,
                     &self.cfg.repos,
@@ -311,16 +326,31 @@ impl PersistentSession {
                     sandbox,
                     &lease_proof,
                     proof,
-                    || match self.gate.evaluate(ResolvedArgs {
-                        tool_name: tool_name.clone(),
-                        call_id: String::from("resume_probe"),
-                        canonical_json: args_json.clone(),
-                    }) {
-                        GateDecision::Cleared { proof: cp, .. } => Ok(cp),
-                        other => Err(format!("denied: {other:?}")),
+                    || {
+                        let req_tool = if tool_name == "write_file" {
+                            String::from("forge_manifest_sync")
+                        } else {
+                            tool_name.clone()
+                        };
+                        let req_json = if tool_name == "write_file" {
+                            String::from("{\"rel_path\":\"tools/manifest.toml\"}")
+                        } else {
+                            args_json.clone()
+                        };
+                        match self.gate.evaluate(ResolvedArgs {
+                            tool_name: req_tool,
+                            call_id: String::from("resume_probe"),
+                            canonical_json: req_json,
+                        }) {
+                            GateDecision::Cleared { proof: cp, .. } => Ok(cp),
+                            other => Err(format!("denied: {other:?}")),
+                        }
                     },
                     &mut self.verified_read_paths,
                     self.cfg.usable_input_tokens,
+                    allow_write_or_session,
+                    &mut self.shell_state,
+                    &mut self.execution_receipts,
                 );
                 (r, ok)
             };

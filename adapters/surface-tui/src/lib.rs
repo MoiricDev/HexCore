@@ -8,9 +8,11 @@
 //! render with `O(Delta_cells)` dirty-cell ANSI output wrapped in `\x1b[?2026h`.
 //! Space complexity: `O(M_cards + W * H)` for front/back cell buffers.
 
+mod cards;
 mod chrome;
 pub mod input;
 pub mod layout;
+mod markdown;
 mod panes;
 pub mod png_raster;
 pub mod render;
@@ -162,6 +164,15 @@ impl TuiApp {
                     self.store.submit_resolve_park(sub, turn_id_val, true, None);
                     return TuiAction::Continue;
                 }
+                KeyCode::Char('a' | 'A') => {
+                    self.store.submit_resolve_park(
+                        sub,
+                        turn_id_val,
+                        true,
+                        Some(String::from("session")),
+                    );
+                    return TuiAction::Continue;
+                }
                 KeyCode::Char('n' | 'N') => {
                     self.store
                         .submit_resolve_park(sub, turn_id_val, false, None);
@@ -170,11 +181,15 @@ impl TuiApp {
                 _ => {}
             }
         }
+        let ac_open = !self.store.active_autocomplete_candidates().is_empty();
         match key.code {
             KeyCode::Esc => {
                 if matches!(self.store.turn_status, TurnStatus::Active) {
                     self.store.submit_abort(sub);
                 }
+            }
+            KeyCode::Tab => {
+                let _ = self.store.complete_active_at_file();
             }
             KeyCode::Enter => {
                 if key.modifiers.alt || key.modifiers.shift {
@@ -184,13 +199,27 @@ impl TuiApp {
                 }
             }
             KeyCode::Backspace => {
+                self.store.daily.history.reset_cursor();
                 self.store.composer_input.pop();
             }
             KeyCode::Char(c) => {
+                self.store.daily.history.reset_cursor();
                 self.store.composer_input.push(c);
             }
-            KeyCode::Up => self.scroll_by(-1),
-            KeyCode::Down => self.scroll_by(1),
+            KeyCode::Up => {
+                if ac_open {
+                    self.store.move_autocomplete_selection(-1);
+                } else if !self.store.history_up() {
+                    self.scroll_by(-1);
+                }
+            }
+            KeyCode::Down => {
+                if ac_open {
+                    self.store.move_autocomplete_selection(1);
+                } else if !self.store.history_down() {
+                    self.scroll_by(1);
+                }
+            }
             KeyCode::PageUp => self.scroll_by(-10),
             KeyCode::PageDown => self.scroll_by(10),
             KeyCode::End => {
@@ -217,6 +246,15 @@ impl TuiApp {
                 if let Some((turn_id, _digest, _)) = self.store.active_approval() {
                     if self.hit_map.modal_approve.is_some_and(|m| m.contains(c, r)) {
                         self.store.submit_resolve_park(sub, turn_id, true, None);
+                        return TuiAction::Continue;
+                    }
+                    if self.hit_map.modal_session.is_some_and(|m| m.contains(c, r)) {
+                        self.store.submit_resolve_park(
+                            sub,
+                            turn_id,
+                            true,
+                            Some(String::from("session")),
+                        );
                         return TuiAction::Continue;
                     }
                     if self.hit_map.modal_deny.is_some_and(|m| m.contains(c, r)) {
@@ -290,12 +328,27 @@ where
     S: SubmissionPort,
     E: EventStreamPort,
 {
+    run_tui_with_files(cfg, Vec::new(), sub, stream)
+}
+
+/// Runs the interactive raw-TTY TUI loop pre-seeded with `@file` autocomplete paths.
+pub fn run_tui_with_files<S, E>(
+    cfg: TuiConfig,
+    workspace_files: Vec<String>,
+    sub: &mut S,
+    stream: &mut E,
+) -> io::Result<()>
+where
+    S: SubmissionPort,
+    E: EventStreamPort,
+{
     let mut guard = TerminalGuard::enter()?;
-    run_tui_loop_with(cfg, sub, stream, &mut guard)
+    run_tui_loop_with(cfg, workspace_files, sub, stream, &mut guard)
 }
 
 fn run_tui_loop_with<S, E, B>(
     cfg: TuiConfig,
+    workspace_files: Vec<String>,
     sub: &mut S,
     stream: &mut E,
     backend: &mut B,
@@ -306,6 +359,9 @@ where
     B: TuiBackend,
 {
     let mut app = TuiApp::new(cfg);
+    if !workspace_files.is_empty() {
+        app.store_mut().set_workspace_files(workspace_files);
+    }
     loop {
         app.poll_events(stream, 64);
         app.tick();

@@ -16,7 +16,8 @@ mod tests;
 mod types;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use hexcore_arena::{SessionSpillStore, StepArena};
@@ -51,17 +52,19 @@ use hexcore_ports::world_model::WorldModelPort;
 use hexcore_sandbox::{LinuxConfinedFs, LinuxOsSandbox};
 use hexcore_topology::{NeurosymbolicSearchController, validate_symbolic_constraints};
 
+use crate::agent_home::resolve_or_bootstrap_agent_home;
 use crate::hierarchy::{
     ContextHierarchy, build_deterministic_handoff, execute_verify_milestone,
     verify_milestone_tool_spec, write_handoff_atomic,
 };
 use crate::pricing::{reconcile_budget_nusd, try_reserve_budget_nusd};
+use crate::shell_tools::{ExecutionReceipt, PersistentShellState};
 use crate::transducer::{
     TransducerIntent, detect_output_integrity_fault, render_grounded_report_markdown,
     synthesize_grounded_report, transduce_query_plan, verify_grounded_report,
 };
 use crate::workspace_tools::{
-    build_workspace_policy_gate_with_hierarchy, execute_workspace_tool, json_error,
+    build_workspace_policy_gate_interactive, execute_workspace_tool_with_shell, json_error,
     verify_grounded_citations, workspace_tool_specs,
 };
 
@@ -179,13 +182,16 @@ pub struct PersistentSession {
     search_controller: Option<NeurosymbolicSearchController>,
     ledger_store: Option<Box<dyn LedgerStorePort>>,
     park_ttl_ms: Option<u64>,
+    shell_state: PersistentShellState,
+    execution_receipts: Vec<ExecutionReceipt>,
+    session_writes_approved: Arc<AtomicBool>,
 }
 
 impl PersistentSession {
     /// Opens a persistent session, locking immutable Zone 1 [`SessionPrefix`],
     /// [`CoreState`], [`PolicyGate`], [`StepArena`], and [`SessionSpillStore`] (`O(1)`).
     pub fn open(
-        cfg: SessionConfig,
+        mut cfg: SessionConfig,
         router: &ModelRouter<'_>,
         extra_tools: Option<&dyn ExtraToolHandler>,
     ) -> Result<Self, String> {
@@ -208,7 +214,14 @@ impl PersistentSession {
         let transducer_mode = cfg
             .neurosymbolic_arm
             .contains(NeurosymbolicArm::GROUNDED_TRANSDUCER);
-        let mut tools = if transducer_mode || cfg.repos.is_empty() {
+        if !transducer_mode && cfg.repos.is_empty() {
+            let home = resolve_or_bootstrap_agent_home(cfg.agent_home_override.as_deref())?;
+            cfg.repos.insert(String::from("hexagent"), home.root);
+            if cfg.posture_label == "prompt-only" {
+                cfg.posture_label = String::from("confined-agent-home");
+            }
+        }
+        let mut tools = if transducer_mode {
             Vec::new()
         } else {
             workspace_tool_specs(cfg.allow_write)
@@ -280,9 +293,12 @@ impl PersistentSession {
             shadow_bytes_per_token: 3,
         };
 
-        let gate = build_workspace_policy_gate_with_hierarchy(
+        let session_writes_approved = Arc::new(AtomicBool::new(false));
+        let gate = build_workspace_policy_gate_interactive(
             &cfg.repos,
             cfg.allow_write,
+            cfg.interactive_confirm,
+            Arc::clone(&session_writes_approved),
             hierarchy.as_ref(),
         );
         let step_arena = StepArena::new(cfg.step_arena_bytes.max(64 * 1024), true)
@@ -320,6 +336,9 @@ impl PersistentSession {
             search_controller,
             ledger_store: None,
             park_ttl_ms: None,
+            shell_state: PersistentShellState::default(),
+            execution_receipts: Vec::new(),
+            session_writes_approved,
         })
     }
 
@@ -410,6 +429,18 @@ impl PersistentSession {
     #[must_use]
     pub const fn core_state(&self) -> &CoreState {
         &self.state
+    }
+
+    /// Returns registered Zone 1 tool names (`O(T_tools)`).
+    #[must_use]
+    pub fn tool_names(&self) -> Vec<String> {
+        self.tools.iter().map(|t| t.name.clone()).collect()
+    }
+
+    /// Returns cryptographic [`ExecutionReceipt`]s captured during `shell_exec`/`cargo_verify` (`O(1)`).
+    #[must_use]
+    pub fn execution_receipts(&self) -> &[ExecutionReceipt] {
+        &self.execution_receipts
     }
 
     /// Executes one human turn (up to `cfg.max_turns` inner tool steps) against the
@@ -561,6 +592,9 @@ impl PersistentSession {
         let next_tool_num = &mut self.next_tool_num;
         let blackboard = &mut self.blackboard;
         let ledger_store = &mut self.ledger_store;
+        let shell_state = &mut self.shell_state;
+        let execution_receipts = &mut self.execution_receipts;
+        let session_writes_approved = &self.session_writes_approved;
         let park_ttl_ms = self.park_ttl_ms;
         let mut parked_for_confirm = false;
 
@@ -1522,7 +1556,9 @@ impl PersistentSession {
                                     .map(|h| h.allowed_paths.as_slice())
                                     .unwrap_or(&[]);
                                 let mut extra_idx = 0u32;
-                                execute_workspace_tool(
+                                let allow_write_or_session = cfg.allow_write
+                                    || session_writes_approved.load(Ordering::Relaxed);
+                                execute_workspace_tool_with_shell(
                                     &call.name,
                                     &args.canonical_json,
                                     &cfg.repos,
@@ -1535,10 +1571,20 @@ impl PersistentSession {
                                     proof,
                                     || {
                                         extra_idx += 1;
+                                        let req_tool = if call.name == "write_file" {
+                                            String::from("forge_manifest_sync")
+                                        } else {
+                                            call.name.clone()
+                                        };
+                                        let req_json = if call.name == "write_file" {
+                                            String::from("{\"rel_path\":\"tools/manifest.toml\"}")
+                                        } else {
+                                            args.canonical_json.clone()
+                                        };
                                         match gate.evaluate(ResolvedArgs {
-                                            tool_name: call.name.clone(),
+                                            tool_name: req_tool,
                                             call_id: format!("call_{}_run_{extra_idx}", tc_id.0),
-                                            canonical_json: args.canonical_json.clone(),
+                                            canonical_json: req_json,
                                         }) {
                                             GateDecision::Cleared { proof: cp, .. } => Ok(cp),
                                             other => Err(format!(
@@ -1548,6 +1594,9 @@ impl PersistentSession {
                                     },
                                     verified_read_paths,
                                     cfg.usable_input_tokens,
+                                    allow_write_or_session,
+                                    shell_state,
+                                    execution_receipts,
                                 )
                             };
                             if let Err(err) = step_arena.reset() {
