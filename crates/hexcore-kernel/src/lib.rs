@@ -28,3 +28,4 @@ pub mod telemetry;
 pub mod tool_call;
 pub mod voc;
 pub mod warrant;
+pub mod world_model_slice;
