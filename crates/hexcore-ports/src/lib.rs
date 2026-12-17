@@ -16,6 +16,7 @@ pub mod blackboard;
 pub mod compaction;
 pub mod containment;
 pub mod dialect;
+pub mod escalation;
 pub mod intervention;
 pub mod ledger_store;
 pub mod model;

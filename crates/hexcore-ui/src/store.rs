@@ -22,11 +22,14 @@ use hexcore_ports::surface::{
     WorkflowStepSnapshot, WorkflowStepState, wire,
 };
 
+use crate::daily_driver::{
+    DailyDriverState, MoeEscalationBanner, OperatingMode, RealmsRecord, Zone2CompactionReport,
+};
 use crate::fenwick::FenwickViewport;
 use crate::tokens::{HxTheme, TerminalColorCap};
 
-/// Maximum retained cards in the timeline ring (`O(1)` amortized bound).
-pub const MAX_TIMELINE_CARDS: usize = 512;
+/// Maximum retained cards in the timeline ring (`O(1)` amortized bound; supports `>= 2,000` cards).
+pub const MAX_TIMELINE_CARDS: usize = 4_096;
 
 /// Maximum retained rows in the Inspector `Recent events` feed.
 pub const MAX_RECENT_EVENTS: usize = 32;
@@ -398,6 +401,7 @@ pub struct UiWorkspaceStore {
     pub active_steps: Vec<WorkflowStepSnapshot>,
     pub runtime: RuntimeStateSummary,
     pub recent_events: VecDeque<RecentEventRow>,
+    pub daily: DailyDriverState,
     pub dirty_generation: u64,
 }
 
@@ -446,6 +450,7 @@ impl UiWorkspaceStore {
                 ..RuntimeStateSummary::default()
             },
             recent_events: VecDeque::new(),
+            daily: DailyDriverState::default(),
             dirty_generation: 1,
         };
         store.push_card(TimelineCard::SystemNotice {
@@ -461,6 +466,60 @@ impl UiWorkspaceStore {
     #[must_use]
     pub const fn work_item_id(&self) -> WorkItemId {
         WorkItemId(self.cfg.work_item_id)
+    }
+
+    /// Active daily-driver operating posture (`/mode {chat,research,engineer}`) (`O(1)`).
+    #[must_use]
+    pub const fn operating_mode(&self) -> OperatingMode {
+        self.daily.mode
+    }
+
+    /// Sets the active operating posture and marks the workspace dirty (`O(1)`).
+    pub fn set_operating_mode(&mut self, mode: OperatingMode) {
+        self.daily.mode = mode;
+        self.status_notice = Some(format!("Operating mode: {}", mode.badge()));
+        self.bump_dirty();
+    }
+
+    /// Updates the MoE `E_ext -> DeepSeek-1214` escalation banner (`O(1)`).
+    pub fn set_moe_escalation(&mut self, banner: MoeEscalationBanner) {
+        self.status_notice = Some(format!(
+            "MoE E_ext L{} ({} bps, {}) -> {}",
+            banner.layer, banner.score_bps, banner.posture, banner.recommended_model
+        ));
+        self.daily.moe_escalation = Some(banner);
+        self.bump_dirty();
+    }
+
+    /// Pins a verified `WarrantedFact` across `Zone 2` compactions (`O(F)`).
+    pub fn pin_warranted_fact(&mut self, fact: impl Into<String>) {
+        self.daily.pin_warranted_fact(fact);
+        self.bump_dirty();
+    }
+
+    /// Returns pinned `WarrantedFacts` (`O(1)`).
+    #[must_use]
+    pub fn pinned_warranted_facts(&self) -> &[String] {
+        &self.daily.pinned_warranted_facts
+    }
+
+    /// Triggers `80% -> 45%` `Zone 2` rolling context compaction when `current_usage_pct >= 80` (`O(1)`).
+    pub fn compact_zone2_if_needed(&mut self, current_usage_pct: u8) -> Zone2CompactionReport {
+        let report = self.daily.compact_zone2_if_needed(current_usage_pct);
+        if report.triggered {
+            self.status_notice = Some(format!(
+                "Zone 2 compacted {}% -> {}% ({} pinned facts preserved)",
+                report.before_pct, report.after_pct, report.pinned_warranted_facts
+            ));
+            self.bump_dirty();
+        }
+        report
+    }
+
+    /// Inserts or updates a `Realms` Knowledge record (`O(R)`).
+    pub fn upsert_realms_record(&mut self, record: RealmsRecord) {
+        self.daily.upsert_realms_record(record);
+        self.bump_dirty();
     }
 
     /// Advances the deterministic animation tick counter (respecting `prefs.reduced_motion`) (`O(1)`).
@@ -985,6 +1044,48 @@ impl UiWorkspaceStore {
                 }
                 true
             }
+            "/mode" => {
+                if let Some(arg) = parts.next() {
+                    if let Some(mode) = OperatingMode::parse(arg) {
+                        self.set_operating_mode(mode);
+                    } else {
+                        self.status_notice = Some(format!(
+                            "Unknown mode `{arg}` (expected: chat, research, engineer)"
+                        ));
+                        self.bump_dirty();
+                    }
+                } else {
+                    self.status_notice = Some(format!(
+                        "Active mode: {} (options: chat, research, engineer)",
+                        self.daily.mode.badge()
+                    ));
+                    self.bump_dirty();
+                }
+                true
+            }
+            "/session" => {
+                let rest = trimmed.strip_prefix("/session").unwrap_or("").trim();
+                let msg = self.daily.handle_session_command(rest, self.cards.len());
+                self.status_notice = Some(msg);
+                self.bump_dirty();
+                true
+            }
+            "/realms" => {
+                let rest = trimmed.strip_prefix("/realms").unwrap_or("").trim();
+                self.nav_section = NavSection::Knowledge;
+                let msg = self.daily.handle_realms_command(rest);
+                self.status_notice = Some(msg);
+                self.bump_dirty();
+                true
+            }
+            "/compact" => {
+                let pct = parts
+                    .next()
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .unwrap_or(80);
+                let _ = self.compact_zone2_if_needed(pct);
+                true
+            }
             _ => false,
         }
     }
@@ -1013,7 +1114,8 @@ impl UiWorkspaceStore {
             }
             (false, _) => SubmissionKind::NewTurn {
                 text: text.clone(),
-                workflow: Some(self.active_workflow),
+                workflow: (self.active_workflow != WorkflowKind::Generalist)
+                    .then_some(self.active_workflow),
             },
         };
         let label = match &kind {

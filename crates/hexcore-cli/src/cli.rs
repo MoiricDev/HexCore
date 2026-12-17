@@ -244,6 +244,12 @@ pub enum CliMode {
         subcommand: String,
         args: Vec<String>,
     },
+    UiWalkthrough {
+        out_dir: String,
+        offline: bool,
+        pass_label: String,
+        audit_json: Option<String>,
+    },
     Rpc,
     Mcp,
     InternalSandboxReexec {
@@ -299,10 +305,80 @@ where
             args: iter.collect(),
         })),
         "ci" => parse_ci(iter),
+        "ui" => parse_ui(iter),
         "--internal-sandbox-reexec" => parse_reexec(iter),
+        flag if is_shorthand_run_flag(flag) => parse_run(std::iter::once(first).chain(iter), None),
         flag if flag.starts_with('-') => Err(format!("unknown flag `{flag}` (use --help)")),
         shorthand_prompt => parse_run(iter, Some(shorthand_prompt.to_owned())),
     }
+}
+
+fn is_shorthand_run_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--profile"
+            | "--provider"
+            | "--model"
+            | "--base-url"
+            | "--llm-fake"
+            | "--no-fabric"
+            | "--no-hierarchy"
+            | "--show-reasoning"
+            | "--no-reasoning"
+            | "--system"
+            | "--max-tokens"
+            | "--service-tier"
+            | "--spot-fallback"
+            | "--allow-write"
+            | "--budget-usd"
+    )
+}
+
+fn parse_ui<I>(mut iter: I) -> Result<CliAction, String>
+where
+    I: Iterator<Item = String>,
+{
+    let Some(sub) = iter.next() else {
+        return Err(String::from(
+            "missing `ui` subcommand; expected `walkthrough`",
+        ));
+    };
+    if sub != "walkthrough" {
+        return Err(format!(
+            "unknown `ui` subcommand `{sub}`; expected `walkthrough`"
+        ));
+    }
+    let mut out_dir = String::from(".");
+    let mut offline = false;
+    let mut pass_label = String::from("pass1");
+    let mut audit_json = None;
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--offline" => offline = true,
+            "--out-dir" => {
+                out_dir = next_flag_value(&mut iter, "--out-dir", "--out-dir requires a path")?;
+            }
+            "--pass" => {
+                pass_label = next_flag_value(&mut iter, "--pass", "--pass requires a label")?;
+            }
+            "--audit-json" => {
+                audit_json = Some(next_flag_value(
+                    &mut iter,
+                    "--audit-json",
+                    "--audit-json requires a path",
+                )?);
+            }
+            other => {
+                return Err(format!("unknown argument for `ui walkthrough`: `{other}`"));
+            }
+        }
+    }
+    Ok(CliAction::Execute(CliMode::UiWalkthrough {
+        out_dir,
+        offline,
+        pass_label,
+        audit_json,
+    }))
 }
 
 fn parse_auth<I>(mut iter: I) -> Result<CliAction, String>

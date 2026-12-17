@@ -224,7 +224,7 @@ impl TerminalGuard {
             let orig_termios = sys::enter_raw_mode()?;
             let mut stdout = io::stdout();
             if let Err(err) = stdout
-                .write_all(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?25l")
+                .write_all(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?25l")
                 .and_then(|()| stdout.flush())
             {
                 sys::restore_termios(&orig_termios);
@@ -303,7 +303,7 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = self
             .stdout
-            .write_all(b"\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?1049l");
+            .write_all(b"\x1b[?25h\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?1049l");
         let _ = self.stdout.flush();
         #[cfg(all(
             target_os = "linux",

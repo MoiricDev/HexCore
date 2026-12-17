@@ -895,6 +895,7 @@ pub struct IncrementalSseStream {
     edge_meta: AcumenEdgeMetadata,
     shared_meta: Arc<Mutex<AcumenEdgeMetadata>>,
     pending: VecDeque<ModelStreamDelta>,
+    current_event: Option<String>,
     finished: bool,
 }
 
@@ -961,7 +962,15 @@ impl Iterator for IncrementalSseStream {
                 }
             };
             let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with(':') {
+            if trimmed.is_empty() {
+                self.current_event = None;
+                continue;
+            }
+            if trimmed.starts_with(':') {
+                continue;
+            }
+            if let Some(ev_name) = trimmed.strip_prefix("event:") {
+                self.current_event = Some(ev_name.trim().to_owned());
                 continue;
             }
             let Some(data) = trimmed.strip_prefix("data:") else {
@@ -972,6 +981,7 @@ impl Iterator for IncrementalSseStream {
                 continue;
             }
             if data == "[DONE]" {
+                self.current_event = None;
                 self.seal_stream();
                 continue;
             }
@@ -984,6 +994,13 @@ impl Iterator for IncrementalSseStream {
                     return Some(Err(ModelPortError::MalformedProtocolFrame(e)));
                 }
             };
+            let active_event = self.current_event.take();
+            if active_event.as_deref() == Some("moe_escalate")
+                && let Some(sig) = crate::escalation::parse_moe_escalate_json(&json)
+            {
+                self.pending.push_back(ModelStreamDelta::MoeEscalate(sig));
+                continue;
+            }
 
             ingest_edge_json_fields(&mut self.edge_meta, &json);
             for sub in ["usage", "edge_metadata", "acumen", "x_acumen", "metadata"] {
@@ -1138,6 +1155,7 @@ pub fn open_http_chat_stream(
                 edge_meta: head.edge_meta,
                 shared_meta,
                 pending: VecDeque::new(),
+                current_event: None,
                 finished: false,
             },
         )));
@@ -1153,7 +1171,9 @@ pub fn open_http_chat_stream(
     let body_str = String::from_utf8(body_bytes)
         .map_err(|e| ModelPortError::MalformedProtocolFrame(format!("utf8 http body: {e}")))?;
     let mut edge_meta = head.edge_meta;
-    let deltas = if body_str.trim_start().starts_with("data:") {
+    let deltas = if body_str.trim_start().starts_with("data:")
+        || body_str.trim_start().starts_with("event:")
+    {
         parse_sse_stream_buffered(&body_str, model_id, &mut edge_meta)?
     } else {
         parse_json_completion(&body_str, model_id, &mut edge_meta)?
@@ -1625,10 +1645,10 @@ fn encode_chat_body(
     let mut out = String::with_capacity(prompt.total_bytes() + 256);
     out.push_str("{\"model\":");
     push_json_escaped(&mut out, model_id);
-    out.push_str(&format!(
-        ",\"max_tokens\":{},\"stream\":true,\"messages\":[",
-        prompt.max_output_tokens
-    ));
+    if prompt.max_output_tokens > 0 {
+        out.push_str(&format!(",\"max_tokens\":{}", prompt.max_output_tokens));
+    }
+    out.push_str(",\"stream\":true,\"messages\":[");
     if let Some(structured) = &prompt.structured {
         for (i, msg) in structured.messages.iter().enumerate() {
             if i > 0 {
@@ -1790,8 +1810,18 @@ fn parse_sse_stream_buffered(
     let mut deltas = Vec::new();
     let mut stop_reason = StopReason::EndTurn;
     let mut usage = TokenBreakdown::default();
+    let mut current_event: Option<String> = None;
     for raw_line in body.lines() {
-        let Some(data) = raw_line.trim().strip_prefix("data:") else {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            current_event = None;
+            continue;
+        }
+        if let Some(ev_name) = trimmed.strip_prefix("event:") {
+            current_event = Some(ev_name.trim().to_owned());
+            continue;
+        }
+        let Some(data) = trimmed.strip_prefix("data:") else {
             continue;
         };
         let data = data.trim();
@@ -1802,6 +1832,12 @@ fn parse_sse_stream_buffered(
             break;
         }
         let json = Json::parse(data).map_err(ModelPortError::MalformedProtocolFrame)?;
+        if current_event.take().as_deref() == Some("moe_escalate")
+            && let Some(sig) = crate::escalation::parse_moe_escalate_json(&json)
+        {
+            deltas.push(ModelStreamDelta::MoeEscalate(sig));
+            continue;
+        }
         ingest_edge_json_fields(edge_meta, &json);
         for sub in ["usage", "edge_metadata", "acumen", "x_acumen", "metadata"] {
             if let Some(sub_obj) = json.field(sub) {

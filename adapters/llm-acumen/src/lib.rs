@@ -19,6 +19,7 @@ use hexcore_ports::model::{
 };
 use hexcore_ports::verification::sha256_bytes;
 
+pub mod escalation;
 pub mod http_dev;
 pub mod wire;
 
