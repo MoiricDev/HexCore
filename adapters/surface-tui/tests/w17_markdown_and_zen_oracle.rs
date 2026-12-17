@@ -21,6 +21,7 @@ use hexcore_surface_tui::input::{
     KeyModifiers, MouseButton, MouseEvent, MouseEventKind, parse_input_events,
 };
 use hexcore_surface_tui::{TuiApp, TuiConfig};
+use hexcore_ui::daily_driver::WorkbenchTab;
 use hexcore_ui::{OperatingMode, TimelineCard};
 
 struct RecordingSubPort;
@@ -240,16 +241,16 @@ fn contiguous_tool_calls_collapse_by_default_and_toggle_via_click_and_ctrl_o() {
 fn mode_adaptive_layout_adapts_drawers_per_mode_with_zero_collisions() {
     let mut app = TuiApp::new(sample_cfg());
 
-    // Chat mode (default): clean reading canvas, no right Telemetry drawer, no [Ctrl+B] Zen button.
+    // Chat mode (default): clean wide canvas, Left Sessions Rail at 160 cols, Right Workbench collapsed.
     assert_eq!(app.store().operating_mode(), OperatingMode::Chat);
     let chat_wide = app.render(160, 40).plain_text();
     assert!(
-        chat_wide.contains("Moiric Loom"),
-        "Chat mode at 160 cols should show compact Moiric Loom:\n{chat_wide}"
+        chat_wide.contains("Sessions"),
+        "Chat mode at 160 cols should show Left Sessions Rail:\n{chat_wide}"
     );
     assert!(
-        !chat_wide.contains("Telemetry & Custody"),
-        "Chat mode must hide right Telemetry & Custody drawer:\n{chat_wide}"
+        !chat_wide.contains("Workbench []]"),
+        "Chat mode must start with Right Workbench collapsed:\n{chat_wide}"
     );
     assert!(
         !chat_wide.contains("Zen"),
@@ -258,33 +259,33 @@ fn mode_adaptive_layout_adapts_drawers_per_mode_with_zero_collisions() {
 
     let chat_med = app.render(120, 36).plain_text();
     assert!(
-        !chat_med.contains("Moiric Loom"),
-        "Chat mode below 140 cols should hide Moiric Loom for wide transcript:\n{chat_med}"
+        !chat_med.contains("Sessions [[]"),
+        "Chat mode below 140 cols should hide Left Sessions Rail for wide transcript:\n{chat_med}"
     );
     assert!(
-        !chat_med.contains("Telemetry & Custody"),
-        "Chat mode below 140 cols must hide Telemetry & Custody:\n{chat_med}"
+        !chat_med.contains("Workbench []]"),
+        "Chat mode below 140 cols must keep Right Workbench collapsed:\n{chat_med}"
     );
 
-    // Research mode: Moiric Loom + wide stage; Telemetry only at >= 165.
+    // Research mode: opens Right Workbench on Realms.
     app.store_mut().set_operating_mode(OperatingMode::Research);
+    assert_eq!(app.store().daily.workbench_tab, WorkbenchTab::Realms);
     let research_160 = app.render(160, 40).plain_text();
-    assert!(research_160.contains("Moiric Loom"));
-    assert!(!research_160.contains("Telemetry & Custody"));
-    let research_170 = app.render(170, 40).plain_text();
-    assert!(research_170.contains("Moiric Loom"));
-    assert!(research_170.contains("Telemetry & Custody"));
+    assert!(research_160.contains("Sessions [[]"));
+    assert!(research_160.contains("Workbench []]"));
+    assert!(research_160.contains("[+ Pin]"));
 
-    // Engineer mode: full 3-column workbench at >= 140 cols.
+    // Engineer mode: opens Right Workbench on Trace.
     app.store_mut().set_operating_mode(OperatingMode::Engineer);
+    assert_eq!(app.store().daily.workbench_tab, WorkbenchTab::Trace);
     let eng_wide = app.render(160, 40).plain_text();
     assert!(
-        eng_wide.contains("Moiric Loom"),
-        "Engineer mode must show Moiric Loom at 160 cols:\n{eng_wide}"
+        eng_wide.contains("Sessions [[]"),
+        "Engineer mode must show Left Sessions Rail at 160 cols:\n{eng_wide}"
     );
     assert!(
-        eng_wide.contains("Telemetry & Custody"),
-        "Engineer mode must show Telemetry & Custody at 160 cols:\n{eng_wide}"
+        eng_wide.contains("Workbench []]") && eng_wide.contains("Live Tool Receipts"),
+        "Engineer mode must show Right Workbench on Trace at 160 cols:\n{eng_wide}"
     );
 
     // Zero geometry collisions across all 3 modes and all 5 breakpoints.

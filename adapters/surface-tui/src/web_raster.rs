@@ -13,7 +13,9 @@ use hexcore_ui::{MobileTab, StageTab, UiWorkspaceStore};
 
 use crate::chrome::render_composer;
 use crate::layout::{ellipsize, tok_color};
-use crate::panes::{render_fenwick_transcript, render_inspector_drawer, render_nav_rail};
+use crate::panes::{
+    render_fenwick_transcript, render_sessions_rail, render_workbench_drawer,
+};
 use crate::png_raster::{PngRasterConfig, rasterize_framebuffer_png};
 use crate::render::{Constraint, FrameBuffer, Rect, Style, split_horizontal, split_vertical};
 
@@ -117,7 +119,7 @@ pub fn render_web_desktop_png(store: &UiWorkspaceStore) -> Vec<u8> {
     );
     let mut hit_map = crate::layout::UiHitMap::default();
     let empty_groups = BTreeSet::new();
-    render_nav_rail(store, &mut fb, cols[0], theme, false, &mut hit_map);
+    render_sessions_rail(store, &mut fb, cols[0], theme, false, &mut hit_map);
     render_fenwick_transcript(
         store,
         &mut fb,
@@ -130,7 +132,7 @@ pub fn render_web_desktop_png(store: &UiWorkspaceStore) -> Vec<u8> {
         &empty_groups,
         &mut hit_map,
     );
-    render_inspector_drawer(store, &mut fb, cols[2], theme);
+    render_workbench_drawer(store, &mut fb, cols[2], theme, false, &mut hit_map);
     render_composer(
         store,
         &mut fb,

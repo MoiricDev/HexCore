@@ -23,14 +23,18 @@ use std::collections::BTreeSet;
 use std::io;
 
 use hexcore_ports::surface::{EventStreamPort, SubmissionPort, TurnStatus};
+use hexcore_ui::daily_driver::{EditPosture, WorkbenchTab};
 use hexcore_ui::tokens::HxTheme;
 use hexcore_ui::{NavSection, ThemePref, UiConfig, UiWorkspaceStore};
 
+use self::chrome::{PALETTE_ENTRIES, PaletteAction};
 use self::input::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind, TerminalEvent,
     parse_input_events,
 };
-use self::layout::{FocusPane, TuiViewState, UiHitMap, render_workspace_frame_with_state};
+use self::layout::{
+    FocusPane, SettingsAction, TuiViewState, UiHitMap, render_workspace_frame_with_state,
+};
 use self::render::FrameBuffer;
 use self::tty::{PollReadResult, TerminalGuard};
 
@@ -66,6 +70,10 @@ pub struct TuiApp {
     show_tools: bool,
     expanded_tool_groups: BTreeSet<usize>,
     toggled_think_cards: BTreeSet<usize>,
+    left_rail_open: Option<bool>,
+    right_rail_open: Option<bool>,
+    palette_open: bool,
+    palette_index: usize,
 }
 
 impl TuiApp {
@@ -90,6 +98,10 @@ impl TuiApp {
             show_tools: false,
             expanded_tool_groups: BTreeSet::new(),
             toggled_think_cards: BTreeSet::new(),
+            left_rail_open: None,
+            right_rail_open: None,
+            palette_open: false,
+            palette_index: 0,
         }
     }
 
@@ -173,8 +185,123 @@ impl TuiApp {
             .unwrap_or(0) as isize;
         let len = NavSection::ALL.len() as isize;
         let next = (cur + delta).rem_euclid(len) as usize;
-        self.store.nav_section = NavSection::ALL[next];
-        self.store.status_notice = Some(format!("Loom: {}", self.store.nav_section.label()));
+        self.route_nav_section(NavSection::ALL[next]);
+    }
+
+    fn route_nav_section(&mut self, sec: NavSection) {
+        self.store.nav_section = sec;
+        match sec {
+            NavSection::Overview => {
+                self.palette_open = false;
+                self.focus = FocusPane::Transcript;
+            }
+            NavSection::Conversations => {
+                self.palette_open = false;
+                self.left_rail_open = Some(true);
+            }
+            NavSection::Workflows => {
+                self.palette_open = false;
+                self.right_rail_open = Some(true);
+                self.store.daily.workbench_tab = WorkbenchTab::Workflows;
+            }
+            NavSection::Activity => {
+                self.palette_open = false;
+                self.right_rail_open = Some(true);
+                self.store.daily.workbench_tab = WorkbenchTab::Trace;
+            }
+            NavSection::Knowledge => {
+                self.palette_open = false;
+                self.right_rail_open = Some(true);
+                self.store.daily.workbench_tab = WorkbenchTab::Realms;
+            }
+            NavSection::Settings => {
+                self.palette_open = false;
+                self.right_rail_open = Some(true);
+                self.store.daily.workbench_tab = WorkbenchTab::Settings;
+            }
+            NavSection::Help => {
+                self.palette_open = true;
+                self.palette_index = 0;
+            }
+        }
+        self.store.status_notice = Some(format!("Workbench: {}", sec.label()));
+    }
+
+    fn toggle_left_rail(&mut self) {
+        let currently_open = self
+            .left_rail_open
+            .unwrap_or(self.hit_map.nav_rail.is_some());
+        let next = !currently_open;
+        self.left_rail_open = Some(next);
+        self.store.status_notice = Some(if next {
+            String::from("Sessions rail: opened")
+        } else {
+            String::from("Sessions rail: collapsed")
+        });
+    }
+
+    fn toggle_right_rail(&mut self) {
+        let currently_open = self
+            .right_rail_open
+            .unwrap_or(self.hit_map.inspector.is_some());
+        let next = !currently_open;
+        self.right_rail_open = Some(next);
+        self.store.status_notice = Some(if next {
+            format!(
+                "Workbench: opened ({})",
+                self.store.daily.workbench_tab.label()
+            )
+        } else {
+            String::from("Workbench: collapsed")
+        });
+    }
+
+    fn toggle_tools(&mut self) {
+        self.show_tools = !self.show_tools;
+        if !self.show_tools {
+            self.expanded_tool_groups.clear();
+        }
+        self.store.status_notice = Some(if self.show_tools {
+            String::from("Tools: expanded")
+        } else {
+            String::from("Tools: collapsed summary")
+        });
+    }
+
+    fn submit_composer_and_sync_rails(&mut self, sub: &mut dyn SubmissionPort) {
+        let trimmed = self.store.composer_input.trim().to_owned();
+        self.store.submit_composer(sub, None);
+        self.composer_cursor = self.store.composer_input.len();
+        self.scroll_from_bottom = 0;
+        self.store.auto_scroll = true;
+        if trimmed.starts_with("/mode ") {
+            self.right_rail_open = None;
+        } else if trimmed.starts_with("/realms") {
+            self.right_rail_open = Some(true);
+            self.store.daily.workbench_tab = WorkbenchTab::Realms;
+        }
+    }
+
+    fn execute_palette_entry(&mut self, idx: usize, sub: &mut dyn SubmissionPort) {
+        self.palette_open = false;
+        let Some(entry) = PALETTE_ENTRIES.get(idx) else {
+            return;
+        };
+        match entry.action {
+            PaletteAction::Slash(cmd) => {
+                self.store.composer_input = cmd.to_owned();
+                self.submit_composer_and_sync_rails(sub);
+            }
+            PaletteAction::ToggleLeftRail => self.toggle_left_rail(),
+            PaletteAction::ToggleRightRail => self.toggle_right_rail(),
+            PaletteAction::ToggleTheme => self.toggle_theme(),
+            PaletteAction::ToggleThinking => {
+                self.store.toggle_reasoning();
+                self.toggled_think_cards.clear();
+            }
+            PaletteAction::ToggleTools => self.toggle_tools(),
+            PaletteAction::Close => {}
+        }
     }
 
     /// Drains up to `max_batch` deltas from `stream` into [`UiWorkspaceStore`] (`O(max_batch)`).
@@ -209,6 +336,14 @@ impl TuiApp {
         {
             return TuiAction::Quit;
         }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('k')) {
+            self.palette_open = !self.palette_open;
+            if self.palette_open {
+                self.palette_index = 0;
+                self.store.status_notice = Some(String::from("Command & Help Palette (Esc closes)"));
+            }
+            return TuiAction::Continue;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('r')) {
             self.store.toggle_reasoning();
             self.toggled_think_cards.clear();
@@ -219,24 +354,52 @@ impl TuiApp {
             return TuiAction::Continue;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('o')) {
-            self.show_tools = !self.show_tools;
-            if !self.show_tools {
-                self.expanded_tool_groups.clear();
-            }
-            self.store.status_notice = Some(if self.show_tools {
-                String::from("Tools: expanded")
-            } else {
-                String::from("Tools: collapsed summary")
-            });
+            self.toggle_tools();
             return TuiAction::Continue;
         }
         if key.modifiers.alt
             && let KeyCode::Char(d @ '1'..='7') = key.code
         {
             let idx = (d as u8 - b'1') as usize;
-            self.store.nav_section = NavSection::ALL[idx];
-            self.store.status_notice = Some(format!("Loom: {}", self.store.nav_section.label()));
+            self.route_nav_section(NavSection::ALL[idx]);
             return TuiAction::Continue;
+        }
+        if self.palette_open {
+            match key.code {
+                KeyCode::Esc => {
+                    self.palette_open = false;
+                }
+                KeyCode::Up => {
+                    let len = PALETTE_ENTRIES.len();
+                    self.palette_index = (self.palette_index + len - 1) % len;
+                }
+                KeyCode::Down => {
+                    let len = PALETTE_ENTRIES.len();
+                    self.palette_index = (self.palette_index + 1) % len;
+                }
+                KeyCode::Enter => {
+                    self.execute_palette_entry(self.palette_index, sub);
+                }
+                _ => {}
+            }
+            return TuiAction::Continue;
+        }
+        if !key.modifiers.control
+            && (self.focus != FocusPane::Composer
+                || self.store.composer_input.is_empty()
+                || key.modifiers.alt)
+        {
+            match key.code {
+                KeyCode::Char('[') => {
+                    self.toggle_left_rail();
+                    return TuiAction::Continue;
+                }
+                KeyCode::Char(']') => {
+                    self.toggle_right_rail();
+                    return TuiAction::Continue;
+                }
+                _ => {}
+            }
         }
         if key.modifiers.shift && matches!(key.code, KeyCode::Tab) {
             self.focus = match self.focus {
@@ -343,10 +506,7 @@ impl TuiApp {
                     self.store.composer_input.insert(self.composer_cursor, '\n');
                     self.composer_cursor += 1;
                 } else {
-                    self.store.submit_composer(sub, None);
-                    self.composer_cursor = self.store.composer_input.len();
-                    self.scroll_from_bottom = 0;
-                    self.store.auto_scroll = true;
+                    self.submit_composer_and_sync_rails(sub);
                 }
             }
             KeyCode::Backspace => {
@@ -477,13 +637,121 @@ impl TuiApp {
                         return TuiAction::Continue;
                     }
                 }
-                for (sec, rect) in self.hit_map.nav_items {
+                if self.palette_open {
+                    if let Some(&(idx, _)) = self
+                        .hit_map
+                        .palette_item_hits
+                        .iter()
+                        .find(|(_, rect)| rect.contains(c, r))
+                    {
+                        self.execute_palette_entry(idx, sub);
+                    } else {
+                        self.palette_open = false;
+                    }
+                    return TuiAction::Continue;
+                }
+                if self
+                    .hit_map
+                    .btn_toggle_left_rail
+                    .is_some_and(|rect| rect.contains(c, r))
+                {
+                    self.toggle_left_rail();
+                    return TuiAction::Continue;
+                }
+                if self
+                    .hit_map
+                    .btn_toggle_right_rail
+                    .is_some_and(|rect| rect.contains(c, r))
+                {
+                    self.toggle_right_rail();
+                    return TuiAction::Continue;
+                }
+                if self
+                    .hit_map
+                    .btn_new_session
+                    .is_some_and(|rect| rect.contains(c, r))
+                {
+                    let msg = self.store.daily.create_new_session(self.store.cards.len());
+                    self.store.status_notice = Some(msg);
+                    return TuiAction::Continue;
+                }
+                if let Some((name, _)) = self
+                    .hit_map
+                    .session_hits
+                    .iter()
+                    .find(|(_, rect)| rect.contains(c, r))
+                    .cloned()
+                {
+                    self.store.daily.active_session_name = name.clone();
+                    self.store.status_notice = Some(format!("Switched session: `{name}`"));
+                    return TuiAction::Continue;
+                }
+                if self
+                    .hit_map
+                    .btn_custody_shield
+                    .is_some_and(|rect| rect.contains(c, r))
+                {
+                    self.right_rail_open = Some(true);
+                    self.store.daily.workbench_tab = WorkbenchTab::Settings;
+                    self.store.status_notice = Some(String::from("Workbench: Settings"));
+                    return TuiAction::Continue;
+                }
+                for (tab, rect) in self.hit_map.workbench_tabs {
                     if rect.contains(c, r) {
-                        self.store.nav_section = sec;
-                        self.focus = FocusPane::NavRail;
-                        self.store.status_notice = Some(format!("Loom: {}", sec.label()));
+                        self.store.daily.workbench_tab = tab;
+                        self.store.status_notice = Some(format!("Workbench: {}", tab.label()));
                         return TuiAction::Continue;
                     }
+                }
+                if let Some((fact, _)) = self
+                    .hit_map
+                    .realms_pin_hits
+                    .iter()
+                    .find(|(_, rect)| rect.contains(c, r))
+                    .cloned()
+                {
+                    self.store.pin_warranted_fact(fact.clone());
+                    self.store.status_notice = Some(format!("Pinned WarrantedFact: {fact}"));
+                    return TuiAction::Continue;
+                }
+                if let Some((cmd, _)) = self
+                    .hit_map
+                    .workflow_launch_hits
+                    .iter()
+                    .find(|(_, rect)| rect.contains(c, r))
+                    .cloned()
+                {
+                    self.store.composer_input = cmd;
+                    self.submit_composer_and_sync_rails(sub);
+                    return TuiAction::Continue;
+                }
+                if let Some(&(action, _)) = self
+                    .hit_map
+                    .settings_toggle_hits
+                    .iter()
+                    .find(|(_, rect)| rect.contains(c, r))
+                {
+                    match action {
+                        SettingsAction::ToggleTheme => self.toggle_theme(),
+                        SettingsAction::CycleEditPosture => {
+                            let next = if self.store.is_no_bars() {
+                                EditPosture::ReadOnly
+                            } else {
+                                self.store.daily.edit_posture.next()
+                            };
+                            if next == EditPosture::NoBars {
+                                self.store.request_no_bars_posture(false);
+                            } else {
+                                self.store.set_edit_posture(next);
+                            }
+                        }
+                        SettingsAction::ToggleThinking => {
+                            self.store.toggle_reasoning();
+                            self.toggled_think_cards.clear();
+                        }
+                        SettingsAction::ToggleToolCards => self.toggle_tools(),
+                    }
+                    return TuiAction::Continue;
                 }
                 for &(card_idx, rect) in &self.hit_map.think_card_hits {
                     if rect.contains(c, r) {
@@ -497,28 +765,20 @@ impl TuiApp {
                 if self.hit_map.btn_quit.contains(c, r) {
                     return TuiAction::Quit;
                 }
-                if self.hit_map.btn_reasoning.contains(c, r) {
+                if self.hit_map.btn_palette.contains(c, r) {
+                    self.palette_open = !self.palette_open;
+                    self.palette_index = 0;
+                } else if self.hit_map.btn_reasoning.contains(c, r) {
                     self.store.toggle_reasoning();
                     self.toggled_think_cards.clear();
                 } else if self.hit_map.btn_tools.contains(c, r) {
-                    self.show_tools = !self.show_tools;
-                    if !self.show_tools {
-                        self.expanded_tool_groups.clear();
-                    }
-                    self.store.status_notice = Some(if self.show_tools {
-                        String::from("Tools: expanded")
-                    } else {
-                        String::from("Tools: collapsed summary")
-                    });
+                    self.toggle_tools();
                 } else if self.hit_map.btn_theme.contains(c, r) {
                     self.toggle_theme();
                 } else if self.hit_map.btn_abort.is_some_and(|b| b.contains(c, r)) {
                     self.store.submit_abort(sub);
                 } else if self.hit_map.btn_send.contains(c, r) {
-                    self.store.submit_composer(sub, None);
-                    self.composer_cursor = self.store.composer_input.len();
-                    self.scroll_from_bottom = 0;
-                    self.store.auto_scroll = true;
+                    self.submit_composer_and_sync_rails(sub);
                 } else if let Some(&(group_start, _)) = self
                     .hit_map
                     .tool_group_hits
@@ -556,6 +816,10 @@ impl TuiApp {
             show_tools: self.show_tools,
             expanded_tool_groups: self.expanded_tool_groups.clone(),
             toggled_think_cards: self.toggled_think_cards.clone(),
+            left_rail_open: self.left_rail_open,
+            right_rail_open: self.right_rail_open,
+            palette_open: self.palette_open,
+            palette_index: self.palette_index,
         }
     }
 

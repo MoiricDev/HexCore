@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! Chrome sub-renderers for [`crate::layout`]: Multi-line Composer, Two-Group
-//! Actionable Footer Bar, and PolicyGate Confirm Modal.
+//! Actionable Footer Bar, Universal `Ctrl+K` Command & Help Palette, and
+//! PolicyGate Confirm Modal.
 //!
 //! Time complexity: `O(W * H_chrome)`. Space complexity: `O(W)`.
 
@@ -12,6 +13,114 @@ use crate::layout::{
     UiHitMap, draw_titled_box, draw_titled_box_focused, ellipsize, tok_color,
 };
 use crate::render::{FrameBuffer, Rect, Style};
+
+/// Action executed when a [`PaletteEntry`] is clicked or activated with `Enter`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaletteAction {
+    Slash(&'static str),
+    ToggleLeftRail,
+    ToggleRightRail,
+    ToggleTheme,
+    ToggleThinking,
+    ToggleTools,
+    Close,
+}
+
+/// One row inside the universal `Ctrl+K` Command & Help Palette overlay.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PaletteEntry {
+    pub label: &'static str,
+    pub desc: &'static str,
+    pub action: PaletteAction,
+}
+
+pub(crate) const PALETTE_ENTRIES: &[PaletteEntry] = &[
+    PaletteEntry {
+        label: "/mode chat",
+        desc: "Clean wide transcript canvas (Right Workbench collapsed)",
+        action: PaletteAction::Slash("/mode chat"),
+    },
+    PaletteEntry {
+        label: "/mode research",
+        desc: "Research split workbench (Right Workbench -> Realms)",
+        action: PaletteAction::Slash("/mode research"),
+    },
+    PaletteEntry {
+        label: "/mode engineer",
+        desc: "Engineer split workbench (Right Workbench -> Trace)",
+        action: PaletteAction::Slash("/mode engineer"),
+    },
+    PaletteEntry {
+        label: "/posture read-only",
+        desc: "Custody shield: read-only disk posture",
+        action: PaletteAction::Slash("/posture read-only"),
+    },
+    PaletteEntry {
+        label: "/posture ask-edits",
+        desc: "Custody shield: ask before workspace edits",
+        action: PaletteAction::Slash("/posture ask-edits"),
+    },
+    PaletteEntry {
+        label: "/posture auto-workspace",
+        desc: "Custody shield: auto-approve workspace edits",
+        action: PaletteAction::Slash("/posture auto-workspace"),
+    },
+    PaletteEntry {
+        label: "/posture no-bars",
+        desc: "⚠ Arm FULL HOST NO_BARS posture (requires confirm)",
+        action: PaletteAction::Slash("/posture no-bars"),
+    },
+    PaletteEntry {
+        label: "/improve HexCore",
+        desc: "Launch Bounded RSI improvement workflow",
+        action: PaletteAction::Slash("/improve HexCore"),
+    },
+    PaletteEntry {
+        label: "/realms search",
+        desc: "Open Realms Knowledge canon in Right Workbench",
+        action: PaletteAction::Slash("/realms search"),
+    },
+    PaletteEntry {
+        label: "/session new",
+        desc: "Create a fresh isolated session in Left Rail",
+        action: PaletteAction::Slash("/session new"),
+    },
+    PaletteEntry {
+        label: "/compact",
+        desc: "Run Zone 2 KV compaction (preserving WarrantedFacts)",
+        action: PaletteAction::Slash("/compact"),
+    },
+    PaletteEntry {
+        label: "[",
+        desc: "Toggle Left Sessions Rail",
+        action: PaletteAction::ToggleLeftRail,
+    },
+    PaletteEntry {
+        label: "]",
+        desc: "Toggle Right Workbench drawer",
+        action: PaletteAction::ToggleRightRail,
+    },
+    PaletteEntry {
+        label: "Ctrl+T",
+        desc: "Toggle Warm Paper Light / Obsidian Dark theme",
+        action: PaletteAction::ToggleTheme,
+    },
+    PaletteEntry {
+        label: "Ctrl+R",
+        desc: "Show or hide model THINK reasoning blocks",
+        action: PaletteAction::ToggleThinking,
+    },
+    PaletteEntry {
+        label: "Ctrl+O",
+        desc: "Expand or collapse [TOL] tool-call groups",
+        action: PaletteAction::ToggleTools,
+    },
+    PaletteEntry {
+        label: "Ctrl+K / Esc",
+        desc: "Open or close this Command & Help Palette",
+        action: PaletteAction::Close,
+    },
+];
 
 pub(crate) fn render_composer(
     store: &UiWorkspaceStore,
@@ -38,7 +147,7 @@ pub(crate) fn render_composer(
         )
     } else {
         format!(
-            " {focus_tag} ({}) · Enter:Send · Alt+Enter:Newline · Tab:@file · Alt+1..7:Loom ",
+            " {focus_tag} ({}) · Enter:Send · Alt+Enter:Newline · Tab:@file · Ctrl+K:Palette · [/]:Rails ",
             store.composer_lane.label()
         )
     };
@@ -49,7 +158,7 @@ pub(crate) fn render_composer(
         let text_w = usize::from(comp_inner.width.saturating_sub(4));
         if is_placeholder {
             let placeholder = ellipsize(
-                "Ask anything, @file, /mode, /improve <plane>, /realms, /session ...",
+                "Ask anything, @file, /mode, /posture, /improve <plane>, /realms, /session ...",
                 text_w,
             );
             fb.draw_spans(
@@ -196,6 +305,19 @@ pub(crate) fn render_footer(
         );
         hit_map.btn_theme = Rect::new(x, y, theme_lbl.len() as u16, 1);
         x = x.saturating_add(theme_lbl.len() as u16 + 2);
+    }
+
+    let palette_lbl = "[Ctrl+K] Palette";
+    if x + (palette_lbl.len() as u16) < footer_rect.x + footer_rect.width {
+        fb.draw_text(
+            x,
+            y,
+            footer_rect.width.saturating_sub(x),
+            palette_lbl,
+            Style::new().fg(fg_primary).bg(bg_surface).bold(),
+        );
+        hit_map.btn_palette = Rect::new(x, y, palette_lbl.len() as u16, 1);
+        x = x.saturating_add(palette_lbl.len() as u16 + 2);
     }
 
     if matches!(
@@ -379,4 +501,101 @@ pub(crate) fn render_approval_modal(
             hit_map.modal_deny = Some(Rect::new(bx, btn_y, den_lbl.len() as u16, 1));
         }
     }
+}
+
+pub(crate) fn render_command_palette(
+    _store: &UiWorkspaceStore,
+    fb: &mut FrameBuffer,
+    body_rect: Rect,
+    theme: HxTheme,
+    selected_idx: usize,
+    hit_map: &mut UiHitMap,
+) {
+    if body_rect.width < 32 || body_rect.height < 8 {
+        return;
+    }
+    let bg_elev = tok_color(theme, HxToken::Elev);
+    let bg_soft = tok_color(theme, HxToken::Soft);
+    let fg_text = tok_color(theme, HxToken::Text);
+    let fg_muted = tok_color(theme, HxToken::Muted);
+    let fg_primary = tok_color(theme, HxToken::PrimaryText);
+
+    let modal_w = body_rect.width.saturating_sub(6).clamp(30, 82);
+    let max_items = PALETTE_ENTRIES.len() as u16;
+    let modal_h = body_rect
+        .height
+        .saturating_sub(2)
+        .clamp(6, max_items.saturating_add(4));
+    let mx = body_rect.x + body_rect.width.saturating_sub(modal_w) / 2;
+    let my = body_rect.y + body_rect.height.saturating_sub(modal_h) / 2;
+    let modal = Rect::new(mx, my, modal_w, modal_h);
+
+    fb.fill_rect(modal, Style::new().fg(fg_text).bg(bg_elev));
+    draw_titled_box_focused(
+        fb,
+        modal,
+        " Command & Help Palette · Keybindings & Slash Commands (Esc:Close) ",
+        theme,
+        bg_elev,
+        true,
+    );
+    let inner = modal.inner(1);
+    if inner.height < 2 || inner.width < 20 {
+        return;
+    }
+    let visible_rows = usize::from(inner.height.saturating_sub(1));
+    let clamped_sel = selected_idx.min(PALETTE_ENTRIES.len().saturating_sub(1));
+    let scroll_top = if clamped_sel >= visible_rows {
+        clamped_sel + 1 - visible_rows
+    } else {
+        0
+    };
+
+    let key_col_w = if inner.width >= 54 { 24usize } else { 16usize };
+    for (row_offset, (idx, entry)) in PALETTE_ENTRIES
+        .iter()
+        .enumerate()
+        .skip(scroll_top)
+        .take(visible_rows)
+        .enumerate()
+    {
+        let row = inner.y + row_offset as u16;
+        let is_sel = idx == clamped_sel;
+        let rbg = if is_sel { bg_soft } else { bg_elev };
+        let item_rect = Rect::new(inner.x, row, inner.width, 1);
+        fb.fill_rect(item_rect, Style::new().fg(fg_text).bg(rbg));
+        let prefix = if is_sel { "▸ " } else { "  " };
+        let lbl = ellipsize(entry.label, key_col_w);
+        let padded_lbl = format!("{lbl:<key_col_w$}");
+        let desc_w = usize::from(inner.width).saturating_sub(key_col_w + 4);
+        let desc = ellipsize(entry.desc, desc_w);
+        fb.draw_spans(
+            inner.x,
+            row,
+            inner.width,
+            &[
+                (prefix, Style::new().fg(fg_primary).bg(rbg).bold()),
+                (
+                    &padded_lbl,
+                    Style::new()
+                        .fg(if is_sel { fg_primary } else { fg_text })
+                        .bg(rbg)
+                        .bold(),
+                ),
+                (" ", Style::new().bg(rbg)),
+                (&desc, Style::new().fg(fg_muted).bg(rbg)),
+            ],
+        );
+        hit_map.palette_item_hits.push((idx, item_rect));
+    }
+
+    let foot_y = inner.y + inner.height - 1;
+    let hint = "Click or Up/Down + Enter to run · Esc closes · [ / ] toggle rails";
+    fb.draw_text(
+        inner.x + 1,
+        foot_y,
+        inner.width.saturating_sub(2),
+        &ellipsize(hint, usize::from(inner.width.saturating_sub(2))),
+        Style::new().fg(fg_muted).bg(bg_elev),
+    );
 }

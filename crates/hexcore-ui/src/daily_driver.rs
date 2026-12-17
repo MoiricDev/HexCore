@@ -6,6 +6,110 @@
 
 use crate::autocomplete::ComposerHistory;
 
+/// Interactive tabs inside the collapsible Right Workbench drawer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum WorkbenchTab {
+    #[default]
+    Trace,
+    Realms,
+    Workflows,
+    Settings,
+}
+
+impl WorkbenchTab {
+    pub const ALL: [Self; 4] = [Self::Trace, Self::Realms, Self::Workflows, Self::Settings];
+
+    /// Compact tab label (`O(1)`).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Trace => "Trace",
+            Self::Realms => "Realms",
+            Self::Workflows => "Workflows",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+/// Plain-English custody / edit-mode posture surfaced in the Left Rail and header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum EditPosture {
+    #[default]
+    ReadOnly,
+    AskEdits,
+    AutoWorkspace,
+    NoBars,
+}
+
+impl EditPosture {
+    pub const ALL: [Self; 4] = [
+        Self::ReadOnly,
+        Self::AskEdits,
+        Self::AutoWorkspace,
+        Self::NoBars,
+    ];
+
+    /// Canonical CLI posture identifier (`O(1)`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::AskEdits => "ask-edits",
+            Self::AutoWorkspace => "auto-workspace",
+            Self::NoBars => "NO_BARS",
+        }
+    }
+
+    /// Plain-English shield badge for the Left Sessions Rail (`O(1)`).
+    #[must_use]
+    pub const fn shield_badge(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "READ-ONLY",
+            Self::AskEdits => "ASK EDITS",
+            Self::AutoWorkspace => "AUTO WORKSPACE",
+            Self::NoBars => "⚠ NO_BARS",
+        }
+    }
+
+    /// Parses `/posture <arg>` (`O(1)`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read-only" | "readonly" | "workspace-readonly" => Some(Self::ReadOnly),
+            "ask-edits" | "ask" | "write-enabled" => Some(Self::AskEdits),
+            "auto-workspace" | "auto" | "auto_escalate" => Some(Self::AutoWorkspace),
+            "no-bars" | "no_bars" | "nobars" => Some(Self::NoBars),
+            _ => None,
+        }
+    }
+
+    /// Infers an [`EditPosture`] from a free-form `posture_label` string (`O(L)`).
+    #[must_use]
+    pub fn from_posture_label(label: &str) -> Self {
+        let lower = label.to_ascii_lowercase();
+        if lower.contains("no_bars") || lower.contains("no-bars") || lower.contains("nobars") {
+            Self::NoBars
+        } else if lower.contains("auto") {
+            Self::AutoWorkspace
+        } else if lower.contains("ask") || lower.contains("write") {
+            Self::AskEdits
+        } else {
+            Self::ReadOnly
+        }
+    }
+
+    /// Advances to the next posture in Settings toggle order (`O(1)`).
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::ReadOnly => Self::AskEdits,
+            Self::AskEdits => Self::AutoWorkspace,
+            Self::AutoWorkspace => Self::NoBars,
+            Self::NoBars => Self::ReadOnly,
+        }
+    }
+}
+
 /// Daily-driver operating posture surfaced in the TUI/Web status bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum OperatingMode {
@@ -92,6 +196,9 @@ pub struct SessionCheckpoint {
 #[derive(Clone, Debug)]
 pub struct DailyDriverState {
     pub mode: OperatingMode,
+    pub workbench_tab: WorkbenchTab,
+    pub edit_posture: EditPosture,
+    pub no_bars_warning_pending: bool,
     pub sessions: Vec<SessionCheckpoint>,
     pub active_session_name: String,
     pub realms_records: Vec<RealmsRecord>,
@@ -111,6 +218,9 @@ impl Default for DailyDriverState {
     fn default() -> Self {
         Self {
             mode: OperatingMode::Chat,
+            workbench_tab: WorkbenchTab::Trace,
+            edit_posture: EditPosture::ReadOnly,
+            no_bars_warning_pending: false,
             sessions: Vec::new(),
             active_session_name: String::from("default"),
             realms_records: vec![
@@ -224,12 +334,46 @@ impl DailyDriverState {
             .collect()
     }
 
-    /// Handles `/session {save,resume,fork,search,export}` locally (`O(S)`).
+    /// Creates and activates a fresh named session checkpoint (`O(S)`).
+    pub fn create_new_session(&mut self, card_count: usize) -> String {
+        let idx = self.sessions.len() + 1;
+        let name = format!("session-{idx}");
+        self.sessions.push(SessionCheckpoint {
+            name: name.clone(),
+            card_count,
+            mode: self.mode,
+            summary: format!("Fresh session `{name}`"),
+        });
+        self.active_session_name = name.clone();
+        format!("Created session `{name}`")
+    }
+
+    /// Handles `/session {new,save,resume,fork,search,export}` locally (`O(S)`).
     pub fn handle_session_command(&mut self, args: &str, card_count: usize) -> String {
         let mut parts = args.split_whitespace();
         let sub = parts.next().unwrap_or("list");
         let name = parts.next().unwrap_or("default");
         match sub {
+            "new" => {
+                let target = if name == "default" {
+                    format!("session-{}", self.sessions.len() + 1)
+                } else {
+                    name.to_owned()
+                };
+                let cp = SessionCheckpoint {
+                    name: target.clone(),
+                    card_count,
+                    mode: self.mode,
+                    summary: format!("Fresh session `{target}`"),
+                };
+                if let Some(slot) = self.sessions.iter_mut().find(|s| s.name == target) {
+                    *slot = cp;
+                } else {
+                    self.sessions.push(cp);
+                }
+                self.active_session_name = target.clone();
+                format!("Created session `{target}`")
+            }
             "save" => {
                 let cp = SessionCheckpoint {
                     name: name.to_owned(),

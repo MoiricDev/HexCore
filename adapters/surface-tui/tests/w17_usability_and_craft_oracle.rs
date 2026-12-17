@@ -17,6 +17,7 @@ use hexcore_surface_tui::input::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind, parse_input_events,
 };
 use hexcore_surface_tui::{TuiApp, TuiConfig};
+use hexcore_ui::daily_driver::{EditPosture, WorkbenchTab};
 use hexcore_ui::tokens::HxTheme;
 use hexcore_ui::{NavSection, TimelineCard};
 
@@ -99,48 +100,172 @@ fn composer_shows_blinking_hardware_cursor_and_supports_midline_editing() {
 }
 
 #[test]
-fn moiric_loom_rail_is_clickable_and_alt_number_navigable_with_distinct_views() {
+fn split_workbench_alt_routes_tabs_and_palette_without_wiping_transcript() {
     let mut app = TuiApp::new(sample_cfg());
+    app.store_mut().push_card(TimelineCard::Message {
+        is_user: false,
+        author_label: String::from("HexCore"),
+        age_label: String::from("now"),
+        body: String::from("Live transcript anchor message stays visible."),
+        reasoning: None,
+        artifact_count: 0,
+        streaming: false,
+    });
     let mut sub = RecordingSubPort::new();
     let _fb = app.render(160, 40);
 
-    // Click row 2 inside the Moiric Loom rail (Knowledge is index 4 -> y = header(2) + border(1) + 4 = 7).
+    // Alt+5 opens Right Workbench on Realms while keeping live Transcript visible.
+    for ev in parse_input_events(b"\x1b5") {
+        app.handle_terminal_event(ev, &mut sub);
+    }
+    assert_eq!(app.store().nav_section, NavSection::Knowledge);
+    assert_eq!(app.store().daily.workbench_tab, WorkbenchTab::Realms);
+    let realms_txt = app.render(160, 40).plain_text();
+    assert!(
+        realms_txt.contains("Live transcript anchor message stays visible."),
+        "switching to Realms must never wipe out the live Transcript:\n{realms_txt}"
+    );
+    assert!(
+        realms_txt.contains("[+ Pin]"),
+        "Realms tab must render clickable [+ Pin] buttons:\n{realms_txt}"
+    );
+
+    // Clicking [+ Pin] pins a WarrantedFact into store.daily.pinned_warranted_facts.
+    let &(_, pin_rect) = app
+        .hit_map()
+        .realms_pin_hits
+        .first()
+        .expect("Realms tab must register clickable [+ Pin] rects");
     app.handle_mouse(
         MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: 5,
-            row: 7,
+            column: pin_rect.x + 1,
+            row: pin_rect.y,
             modifiers: KeyModifiers::NONE,
         },
         &mut sub,
     );
-    assert_eq!(
-        app.store().nav_section,
-        NavSection::Knowledge,
-        "clicking Knowledge row in Moiric Loom rail must switch nav_section"
+    assert!(
+        !app.store().pinned_warranted_facts().is_empty(),
+        "clicking [+ Pin] must pin a WarrantedFact"
     );
 
-    // Alt+7 switches to Help view and renders keybinding help text.
-    let alt7 = parse_input_events(b"\x1b7");
-    for ev in alt7 {
+    // Alt+6 switches Right Workbench to Settings with interactive toggles.
+    for ev in parse_input_events(b"\x1b6") {
+        app.handle_terminal_event(ev, &mut sub);
+    }
+    assert_eq!(app.store().nav_section, NavSection::Settings);
+    assert_eq!(app.store().daily.workbench_tab, WorkbenchTab::Settings);
+    let settings_txt = app.render(160, 40).plain_text();
+    assert!(
+        settings_txt.contains("Settings") && settings_txt.contains("Edit Mode:"),
+        "Settings tab must render interactive toggles:\n{settings_txt}"
+    );
+    assert!(
+        settings_txt.contains("Live transcript anchor message stays visible."),
+        "Settings tab must keep live Transcript visible"
+    );
+
+    // Alt+7 opens universal Command & Help Palette overlay with Keybindings.
+    for ev in parse_input_events(b"\x1b7") {
         app.handle_terminal_event(ev, &mut sub);
     }
     assert_eq!(app.store().nav_section, NavSection::Help);
     let help_txt = app.render(160, 40).plain_text();
     assert!(
-        help_txt.contains("Keybindings") || help_txt.contains("Shortcuts"),
-        "Help section must render dedicated help view, got:\n{help_txt}"
+        help_txt.contains("Command & Help Palette") && help_txt.contains("Keybindings"),
+        "Help section must open Command & Help Palette overlay:\n{help_txt}"
     );
 
-    // Alt+6 switches to Settings view.
-    for ev in parse_input_events(b"\x1b6") {
+    // Esc closes the palette cleanly.
+    app.handle_key(KeyEvent::from(KeyCode::Esc), &mut sub);
+    let after_esc = app.render(160, 40).plain_text();
+    assert!(
+        !after_esc.contains("Command & Help Palette"),
+        "Esc must close the Command & Help Palette"
+    );
+}
+
+#[test]
+fn ctrl_k_palette_rail_toggles_clamped_scroll_and_no_bars_warning_badge() {
+    let mut app = TuiApp::new(sample_cfg());
+    let mut sub = RecordingSubPort::new();
+    for i in 0..40 {
+        app.store_mut().push_card(TimelineCard::Message {
+            is_user: i % 2 == 0,
+            author_label: String::from(if i % 2 == 0 { "You" } else { "HexCore" }),
+            age_label: String::from("now"),
+            body: format!("Transcript line {i:02} for clamped scroll test."),
+            reasoning: None,
+            artifact_count: 0,
+            streaming: false,
+        });
+    }
+
+    // 1. Clamped 0..=100% scroll indicator (never > 100%).
+    let live_txt = app.render(160, 36).plain_text();
+    assert!(live_txt.contains("LIVE"), "pinned bottom must show LIVE");
+    app.scroll_by(-5_000);
+    let scrolled_txt = app.render(160, 36).plain_text();
+    assert!(
+        scrolled_txt.contains("Line ") && scrolled_txt.contains('%'),
+        "browsing history must show clamped Line X/Y · Z%:\n{scrolled_txt}"
+    );
+    assert!(
+        !scrolled_txt.contains("101%") && !scrolled_txt.contains("116%"),
+        "scroll percentage must never exceed 100%:\n{scrolled_txt}"
+    );
+
+    // 2. `[` and `]` keys toggle Left Sessions Rail and Right Workbench.
+    assert!(app.hit_map().nav_rail.is_some());
+    assert!(app.hit_map().inspector.is_none());
+    app.handle_key(KeyEvent::from(KeyCode::Char('[')), &mut sub);
+    let _ = app.render(160, 36);
+    assert!(app.hit_map().nav_rail.is_none(), "`[` must collapse Left Rail");
+    app.handle_key(KeyEvent::from(KeyCode::Char(']')), &mut sub);
+    let _ = app.render(160, 36);
+    assert!(
+        app.hit_map().inspector.is_some(),
+        "`]` must open Right Workbench in Chat mode"
+    );
+
+    // 3. Ctrl+K opens Command & Help Palette, clicking an entry executes it.
+    for ev in parse_input_events(&[0x0b]) {
         app.handle_terminal_event(ev, &mut sub);
     }
-    assert_eq!(app.store().nav_section, NavSection::Settings);
-    let settings_txt = app.render(160, 40).plain_text();
+    let pal_txt = app.render(160, 36).plain_text();
+    assert!(pal_txt.contains("Command & Help Palette"));
+    let &(_, first_item) = app
+        .hit_map()
+        .palette_item_hits
+        .first()
+        .expect("palette must register clickable items");
+    app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: first_item.x + 2,
+            row: first_item.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut sub,
+    );
+    let after_click = app.render(160, 36).plain_text();
+    assert!(!after_click.contains("Command & Help Palette"));
+
+    // 4. `/posture no-bars` requires confirmation, then arms high-contrast red ⚠ NO_BARS badge.
+    assert!(app.store_mut().try_handle_slash_command("/posture no-bars"));
+    assert!(app.store().daily.no_bars_warning_pending);
+    assert!(!app.store().is_no_bars());
     assert!(
-        settings_txt.contains("Settings"),
-        "Settings section must render dedicated settings view"
+        app.store_mut()
+            .try_handle_slash_command("/posture no-bars --confirm")
+    );
+    assert!(app.store().is_no_bars());
+    assert_eq!(app.store().daily.edit_posture, EditPosture::NoBars);
+    let nb_txt = app.render(160, 36).plain_text();
+    assert!(
+        nb_txt.contains("⚠ NO_BARS · FULL HOST"),
+        "top bar must render high-contrast ⚠ NO_BARS · FULL HOST badge:\n{nb_txt}"
     );
 }
 
