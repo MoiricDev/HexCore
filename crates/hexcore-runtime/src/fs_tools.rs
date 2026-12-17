@@ -141,7 +141,13 @@ pub(crate) fn exec_list_dir(
 fn exec_list_dir_host_nobars(abs_path: &str) -> (String, bool, bool) {
     let rd = match fs::read_dir(abs_path) {
         Ok(r) => r,
-        Err(e) => return (json_error(&format!("host read_dir failed: {e}")), false, false),
+        Err(e) => {
+            return (
+                json_error(&format!("host read_dir failed: {e}")),
+                false,
+                false,
+            );
+        }
     };
     let mut entries: Vec<(String, &'static str)> = Vec::new();
     for item in rd.take(256).flatten() {

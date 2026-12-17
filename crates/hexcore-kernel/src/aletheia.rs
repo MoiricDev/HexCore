@@ -248,13 +248,14 @@ pub const fn evaluate_voc_net_gate(input: &VocNetGateInput) -> VocNetGateOutcome
     };
     let net_voc_q16 = evoi_q16.saturating_sub(input.probe_cost_q16);
 
-    let decision =
-        if !input.network_permitted || net_voc_q16 == 0 || net_voc_q16 < input.min_voc_threshold_q16
-        {
-            VocNetGateDecision::AbstainLowVoc
-        } else {
-            VocNetGateDecision::ExternalProbeWarranted
-        };
+    let decision = if !input.network_permitted
+        || net_voc_q16 == 0
+        || net_voc_q16 < input.min_voc_threshold_q16
+    {
+        VocNetGateDecision::AbstainLowVoc
+    } else {
+        VocNetGateDecision::ExternalProbeWarranted
+    };
 
     VocNetGateOutcome {
         decision,
@@ -292,11 +293,7 @@ impl VerifiedClaimCandidate {
     /// Verifies `self.span_proof` against `doc_bytes` and `computed_sha256` (`O(1)` relative
     /// to `doc_bytes.len()`), returning `Some(self)` only on exact byte inclusion.
     #[must_use]
-    pub fn into_verified(
-        self,
-        doc_bytes: &[u8],
-        computed_sha256: [u8; 32],
-    ) -> Option<Self> {
+    pub fn into_verified(self, doc_bytes: &[u8], computed_sha256: [u8; 32]) -> Option<Self> {
         if verify_span_inclusion(
             doc_bytes,
             &self.verbatim_quote,
@@ -544,10 +541,7 @@ fn resolve_single_group(
 /// - Returns [`ResolutionOutcome::Indeterminate`] if active claims span multiple distinct
 ///   `(subject, predicate)` pairs (use [`resolve_claim_groups`] for multi-predicate batches).
 #[must_use]
-pub fn resolve_claims(
-    claims: &[VerifiedClaimCandidate],
-    now_epoch_s: u64,
-) -> ResolutionOutcome {
+pub fn resolve_claims(claims: &[VerifiedClaimCandidate], now_epoch_s: u64) -> ResolutionOutcome {
     if claims.is_empty() {
         return ResolutionOutcome::Indeterminate;
     }

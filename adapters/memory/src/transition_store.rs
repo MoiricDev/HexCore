@@ -177,8 +177,8 @@ pub fn encode_transition_jsonl(transition: &Transition) -> String {
 
 /// Decodes a single JSONL line into a canonical [`Transition`] (`O(B + K log K)`).
 pub fn decode_transition_jsonl(raw: &str, line: usize) -> Result<Transition, TransitionStoreError> {
-    let root = Json::parse(raw)
-        .map_err(|detail| TransitionStoreError::CorruptRecord { line, detail })?;
+    let root =
+        Json::parse(raw).map_err(|detail| TransitionStoreError::CorruptRecord { line, detail })?;
 
     let pre = req_str_array(&root, "pre", line)?;
     let class = req_str(&root, "class", line)?;
@@ -190,25 +190,25 @@ pub fn decode_transition_jsonl(raw: &str, line: usize) -> Result<Transition, Tra
             line,
             detail: String::from("missing or non-boolean `exited_ok`"),
         })?;
-    let cost_turns_u64 =
-        root.field("cost_turns")
-            .and_then(Json::as_u64)
-            .ok_or_else(|| TransitionStoreError::CorruptRecord {
-                line,
-                detail: String::from("missing or non-integer `cost_turns`"),
-            })?;
+    let cost_turns_u64 = root
+        .field("cost_turns")
+        .and_then(Json::as_u64)
+        .ok_or_else(|| TransitionStoreError::CorruptRecord {
+            line,
+            detail: String::from("missing or non-integer `cost_turns`"),
+        })?;
     let cost_turns =
         u32::try_from(cost_turns_u64).map_err(|_| TransitionStoreError::CorruptRecord {
             line,
             detail: String::from("`cost_turns` exceeds u32::MAX"),
         })?;
-    let observed_at =
-        root.field("observed_at")
-            .and_then(Json::as_u64)
-            .ok_or_else(|| TransitionStoreError::CorruptRecord {
-                line,
-                detail: String::from("missing or non-integer `observed_at`"),
-            })?;
+    let observed_at = root
+        .field("observed_at")
+        .and_then(Json::as_u64)
+        .ok_or_else(|| TransitionStoreError::CorruptRecord {
+            line,
+            detail: String::from("missing or non-integer `observed_at`"),
+        })?;
     let delta_obj = root
         .field("delta")
         .ok_or_else(|| TransitionStoreError::CorruptRecord {
@@ -251,13 +251,12 @@ fn req_str(obj: &Json, key: &str, line: usize) -> Result<String, TransitionStore
 }
 
 fn req_str_array(obj: &Json, key: &str, line: usize) -> Result<Vec<String>, TransitionStoreError> {
-    let items = obj
-        .field(key)
-        .and_then(Json::as_array)
-        .ok_or_else(|| TransitionStoreError::CorruptRecord {
+    let items = obj.field(key).and_then(Json::as_array).ok_or_else(|| {
+        TransitionStoreError::CorruptRecord {
             line,
             detail: format!("missing or non-array `{key}`"),
-        })?;
+        }
+    })?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let s = item

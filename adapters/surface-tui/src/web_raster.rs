@@ -13,9 +13,7 @@ use hexcore_ui::{MobileTab, StageTab, UiWorkspaceStore};
 
 use crate::chrome::render_composer;
 use crate::layout::{ellipsize, tok_color};
-use crate::panes::{
-    render_fenwick_transcript, render_sessions_rail, render_workbench_drawer,
-};
+use crate::panes::{render_fenwick_transcript, render_sessions_rail, render_workbench_drawer};
 use crate::png_raster::{PngRasterConfig, rasterize_framebuffer_png};
 use crate::render::{Constraint, FrameBuffer, Rect, Style, split_horizontal, split_vertical};
 

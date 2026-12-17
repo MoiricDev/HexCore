@@ -28,13 +28,11 @@ pub use extract::{
 pub use fake::{FakeResponse, FakeWebKnowledgeAdapter};
 pub use fetcher::UreqWebKnowledgeAdapter;
 pub use handlers::{PrimarySourceKind, classify_primary_source};
-pub use sanitize::{
-    contains_prompt_injection_directive, sanitize_html_to_text, sanitize_payload,
-};
+pub use sanitize::{contains_prompt_injection_directive, sanitize_html_to_text, sanitize_payload};
 pub use search::{build_discovery_urls, url_encode_query};
 pub use ssrf::{
-    ParsedHttpsUrl, is_public_routable_ip, parse_and_validate_https_url,
-    resolve_and_validate_host, resolve_redirect_url,
+    ParsedHttpsUrl, is_public_routable_ip, parse_and_validate_https_url, resolve_and_validate_host,
+    resolve_redirect_url,
 };
 
 pub use hexcore_ports::knowledge::{
@@ -76,7 +74,10 @@ mod tests {
         assert!(!hf_claims.is_empty());
         let hf_sha = sha256_bytes(&hf_chunk.sanitized_bytes);
         for c in &hf_claims {
-            assert!(c.verify_into_kernel(&hf_chunk.sanitized_bytes, hf_sha).is_ok());
+            assert!(
+                c.verify_into_kernel(&hf_chunk.sanitized_bytes, hf_sha)
+                    .is_ok()
+            );
         }
 
         let ax_chunk = fake
@@ -121,7 +122,15 @@ mod tests {
             ))
             .unwrap();
         let claims = fake.extract_claims(&chunk).unwrap();
-        assert!(claims.iter().all(|c| !c.triple.object.contains("shell_exec")));
-        assert!(claims.iter().any(|c| c.triple.predicate == "version" && c.triple.object == "1.100.1"));
+        assert!(
+            claims
+                .iter()
+                .all(|c| !c.triple.object.contains("shell_exec"))
+        );
+        assert!(
+            claims
+                .iter()
+                .any(|c| c.triple.predicate == "version" && c.triple.object == "1.100.1")
+        );
     }
 }

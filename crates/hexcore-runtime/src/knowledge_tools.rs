@@ -211,9 +211,17 @@ impl RealmsCanonRecord {
         })
     }
 
-    fn matches_query(&self, query: &str, subject_opt: Option<&str>, pred_opt: Option<&str>) -> bool {
+    fn matches_query(
+        &self,
+        query: &str,
+        subject_opt: Option<&str>,
+        pred_opt: Option<&str>,
+    ) -> bool {
         if let Some(s) = subject_opt
-            && !self.subject.to_ascii_lowercase().contains(&s.to_ascii_lowercase())
+            && !self
+                .subject
+                .to_ascii_lowercase()
+                .contains(&s.to_ascii_lowercase())
         {
             return false;
         }
@@ -461,8 +469,11 @@ fn parse_realms_cli_search_output(
             .field("object")
             .and_then(Json::as_str)
             .or_else(|| {
-                item.field("value")
-                    .and_then(|v| v.field("value").and_then(Json::as_str).or_else(|| v.as_str()))
+                item.field("value").and_then(|v| {
+                    v.field("value")
+                        .and_then(Json::as_str)
+                        .or_else(|| v.as_str())
+                })
             })
             .unwrap_or(trimmed);
         let ev0 = item
@@ -491,12 +502,7 @@ fn parse_realms_cli_search_output(
         let tier = item
             .field("tier")
             .and_then(Json::as_str)
-            .filter(|t| {
-                matches!(
-                    *t,
-                    "primary_authority" | "peer_reviewed" | "secondary_web"
-                )
-            })
+            .filter(|t| matches!(*t, "primary_authority" | "peer_reviewed" | "secondary_web"))
             .unwrap_or(SourceTier::SecondaryWeb.as_str());
         let id = item
             .field("id")
@@ -596,7 +602,10 @@ fn tier_rank(tier: SourceTier) -> u8 {
 
 fn is_higher_tier_url(url: &str) -> bool {
     let (_, tier) = classify_primary_source(url);
-    matches!(tier, SourceTier::PrimaryAuthority | SourceTier::PeerReviewed)
+    matches!(
+        tier,
+        SourceTier::PrimaryAuthority | SourceTier::PeerReviewed
+    )
 }
 
 fn has_unprobed_higher_tier(pool: &[String], probed: &BTreeSet<String>) -> bool {
@@ -683,7 +692,10 @@ pub fn exec_web_verify_fact_with_port<P: WebKnowledgePort>(
         .and_then(Json::as_str)
         .unwrap_or("")
         .trim();
-    let subject_opt = parsed.field("subject").and_then(Json::as_str).map(str::trim);
+    let subject_opt = parsed
+        .field("subject")
+        .and_then(Json::as_str)
+        .map(str::trim);
     let pred_opt = parsed
         .field("predicate")
         .and_then(Json::as_str)
@@ -961,7 +973,10 @@ pub fn exec_web_verify_fact_with_port<P: WebKnowledgePort>(
                                     let sl = s.to_ascii_lowercase();
                                     verified.triple.subject.to_ascii_lowercase().contains(&sl)
                                         || verified.triple.object.to_ascii_lowercase().contains(&sl)
-                                        || verified.verbatim_quote.to_ascii_lowercase().contains(&sl)
+                                        || verified
+                                            .verbatim_quote
+                                            .to_ascii_lowercase()
+                                            .contains(&sl)
                                 });
                                 if subj_loose && loose_batch.len() < 16 {
                                     loose_batch.push(verified);
@@ -975,8 +990,7 @@ pub fn exec_web_verify_fact_with_port<P: WebKnowledgePort>(
                 } else {
                     verified_candidates.extend(loose_batch);
                 }
-                let verified_count =
-                    verified_candidates.len().min(usize::from(u16::MAX)) as u16;
+                let verified_count = verified_candidates.len().min(usize::from(u16::MAX)) as u16;
                 action = fsm.step(SurfEvent::ClaimsExtracted { verified_count });
                 states_visited.push(fsm.state().as_str());
             }
@@ -1234,10 +1248,7 @@ mod tests {
 
     #[test]
     fn web_verify_fact_gates_egress_then_caches_in_realms_with_zero_second_turn_bytes() {
-        let tmp = env::temp_dir().join(format!(
-            "hx1-knowledge-unit-{}",
-            std::process::id()
-        ));
+        let tmp = env::temp_dir().join(format!("hx1-knowledge-unit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 

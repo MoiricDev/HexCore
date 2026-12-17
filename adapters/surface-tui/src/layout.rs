@@ -16,9 +16,7 @@ use crate::chrome::{
     render_approval_modal, render_autocomplete_popup, render_command_palette, render_composer,
     render_footer,
 };
-use crate::panes::{
-    render_fenwick_transcript, render_sessions_rail, render_workbench_drawer,
-};
+use crate::panes::{render_fenwick_transcript, render_sessions_rail, render_workbench_drawer};
 use crate::render::{
     Color, Constraint, FrameBuffer, Rect, Style, split_horizontal, split_vertical,
 };
@@ -460,13 +458,13 @@ pub fn render_workspace_frame_with_state(
     );
 
     // 2. Mode-Adaptive Compounded Split Workbench Breakpoints (68..165+ cols)
-    let want_left = view
-        .left_rail_open
-        .unwrap_or(body_rect.width >= 140);
-    let want_right = view.right_rail_open.unwrap_or(match store.operating_mode() {
-        OperatingMode::Chat => false,
-        OperatingMode::Research | OperatingMode::Engineer => body_rect.width >= 96,
-    });
+    let want_left = view.left_rail_open.unwrap_or(body_rect.width >= 140);
+    let want_right = view
+        .right_rail_open
+        .unwrap_or(match store.operating_mode() {
+            OperatingMode::Chat => false,
+            OperatingMode::Research | OperatingMode::Engineer => body_rect.width >= 96,
+        });
     let show_left = want_left && body_rect.width >= 76;
     let show_right = want_right && body_rect.width >= 88;
 
@@ -596,19 +594,19 @@ pub fn render_workspace_frame_with_state(
         view.composer_cursor,
         &mut hit_map,
     );
-    render_footer(
-        store,
-        fb,
-        footer_rect,
-        theme,
-        view.show_tools,
-        &mut hit_map,
-    );
+    render_footer(store, fb, footer_rect, theme, view.show_tools, &mut hit_map);
     if store.active_approval().is_some() {
         render_approval_modal(store, fb, stage_rect, theme, &mut hit_map);
         hit_map.cursor_pos = None;
     } else if view.palette_open {
-        render_command_palette(store, fb, body_rect, theme, view.palette_index, &mut hit_map);
+        render_command_palette(
+            store,
+            fb,
+            body_rect,
+            theme,
+            view.palette_index,
+            &mut hit_map,
+        );
         hit_map.cursor_pos = None;
     }
     hit_map

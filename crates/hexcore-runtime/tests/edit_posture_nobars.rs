@@ -77,7 +77,9 @@ fn nobars_executes_unconfined_host_shell_and_absolute_fs_tools() {
             },
         ],
     ));
-    fake.push_script(FakeTurnScript::text("All NO_BARS host operations verified."));
+    fake.push_script(FakeTurnScript::text(
+        "All NO_BARS host operations verified.",
+    ));
 
     let cfg = SessionConfig::new(
         "nobars-test",
@@ -100,7 +102,10 @@ fn nobars_executes_unconfined_host_shell_and_absolute_fs_tools() {
         "unexpected session error: {:?}",
         outcome.error
     );
-    assert_eq!(outcome.final_visible, "All NO_BARS host operations verified.");
+    assert_eq!(
+        outcome.final_visible,
+        "All NO_BARS host operations verified."
+    );
 
     // Verify shell_exec ran unconfined on host with confined:false receipt and secret redaction.
     let shell_trace = outcome.trajectory[0]
@@ -108,7 +113,11 @@ fn nobars_executes_unconfined_host_shell_and_absolute_fs_tools() {
         .iter()
         .find(|t| t.tool_name == "shell_exec")
         .expect("shell_exec trace");
-    assert!(shell_trace.ok, "shell_exec failed: {}", shell_trace.result_json);
+    assert!(
+        shell_trace.ok,
+        "shell_exec failed: {}",
+        shell_trace.result_json
+    );
     assert!(
         shell_trace.result_json.contains("\"confined\":false"),
         "expected confined:false in receipt: {}",
@@ -126,7 +135,9 @@ fn nobars_executes_unconfined_host_shell_and_absolute_fs_tools() {
     );
     assert!(
         shell_trace.result_json.contains("[REDACTED]")
-            && !shell_trace.result_json.contains("sk-secret1234567890abcdef"),
+            && !shell_trace
+                .result_json
+                .contains("sk-secret1234567890abcdef"),
         "expected secret redaction in NO_BARS shell output: {}",
         shell_trace.result_json
     );
@@ -137,7 +148,11 @@ fn nobars_executes_unconfined_host_shell_and_absolute_fs_tools() {
         .iter()
         .find(|t| t.tool_name == "read_file")
         .expect("read_file trace");
-    assert!(read_trace.ok, "read_file failed: {}", read_trace.result_json);
+    assert!(
+        read_trace.ok,
+        "read_file failed: {}",
+        read_trace.result_json
+    );
     assert!(read_trace.result_json.contains("new_val"));
     assert_eq!(
         fs::read_to_string(&host_file).expect("read host file"),

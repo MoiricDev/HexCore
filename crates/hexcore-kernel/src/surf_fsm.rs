@@ -392,7 +392,10 @@ mod tests {
                 state == SurfState::ExtractAndVerify
             );
         }
-        assert_eq!(SurfState::TriageUrls.capabilities(), SurfCapabilityMask::NONE);
+        assert_eq!(
+            SurfState::TriageUrls.capabilities(),
+            SurfCapabilityMask::NONE
+        );
         assert_eq!(
             SurfState::SynthesizeOrBacktrack.capabilities(),
             SurfCapabilityMask::NONE

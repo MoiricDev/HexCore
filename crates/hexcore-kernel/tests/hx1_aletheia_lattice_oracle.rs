@@ -197,7 +197,10 @@ fn voc_net_gate_checks_local_realms_freshness_before_external_probe() {
     let fresh_out = evaluate_voc_net_gate(&fresh);
     assert_eq!(fresh_out.decision, VocNetGateDecision::LocalCacheHit);
     assert_eq!(fresh_out.local_ttl_remaining_s, 3_555);
-    assert_eq!(decide_voc_net_gate(&fresh), VocNetGateDecision::LocalCacheHit);
+    assert_eq!(
+        decide_voc_net_gate(&fresh),
+        VocNetGateDecision::LocalCacheHit
+    );
 
     // 2. Expired local TTL + high VoC + network permitted => ExternalProbeWarranted.
     let stale_high_voc = VocNetGateInput {

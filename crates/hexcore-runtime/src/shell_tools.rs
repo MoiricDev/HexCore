@@ -138,7 +138,13 @@ pub(crate) fn exec_shell_exec<S: OsSandboxPort>(
     }
 
     if process_edit_posture() == EditPosture::NoBars {
-        let _ = (sandbox, lease_proof, gate_proof, masked, allow_write_or_session);
+        let _ = (
+            sandbox,
+            lease_proof,
+            gate_proof,
+            masked,
+            allow_write_or_session,
+        );
         return exec_shell_exec_host_nobars(&parsed, cmd_raw, repos, spill, shell_state, receipts);
     }
 
@@ -284,7 +290,13 @@ fn exec_shell_exec_host_nobars(
     }
     let output = match cmd.output() {
         Ok(o) => o,
-        Err(e) => return (json_error(&format!("host sh spawn failed: {e}")), false, false),
+        Err(e) => {
+            return (
+                json_error(&format!("host sh spawn failed: {e}")),
+                false,
+                false,
+            );
+        }
     };
     let duration_ms = t0.elapsed().as_millis().max(1) as u64;
     let exit_code = output.status.code().unwrap_or(-1);

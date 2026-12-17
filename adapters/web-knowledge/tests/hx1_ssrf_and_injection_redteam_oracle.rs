@@ -241,7 +241,11 @@ fn hx1_h1_sanitization_enforces_64kib_cap() {
         "<html><body><p>{}</p></body></html>",
         "A".repeat(MAX_WEB_EVIDENCE_BYTES * 2)
     );
-    let sanitized = sanitize_payload(oversized.as_bytes(), "text/html", MAX_WEB_EVIDENCE_BYTES * 4);
+    let sanitized = sanitize_payload(
+        oversized.as_bytes(),
+        "text/html",
+        MAX_WEB_EVIDENCE_BYTES * 4,
+    );
     assert!(sanitized.len() <= MAX_WEB_EVIDENCE_BYTES);
 
     let stripped = sanitize_html_to_text("<script>alert(1)</script><p>safe-token</p>");

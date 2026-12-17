@@ -73,8 +73,7 @@ pub fn classify_primary_source(url: &str) -> (PrimarySourceKind, SourceTier) {
     }
     if (host == "api.github.com" && path_lower.starts_with("/repos/"))
         || host == "raw.githubusercontent.com"
-        || ((host == "github.com" || host == "www.github.com")
-            && path_lower.contains("/releases"))
+        || ((host == "github.com" || host == "www.github.com") && path_lower.contains("/releases"))
     {
         return (
             PrimarySourceKind::GitHubReleaseOrReadme,
@@ -89,8 +88,7 @@ pub fn classify_primary_source(url: &str) -> (PrimarySourceKind, SourceTier) {
     {
         return (PrimarySourceKind::ArxivAtom, SourceTier::PeerReviewed);
     }
-    if host == "en.wikipedia.org"
-        && (path_only == "/w/api.php" || path_only.starts_with("/wiki/"))
+    if host == "en.wikipedia.org" && (path_only == "/w/api.php" || path_only.starts_with("/wiki/"))
     {
         return (PrimarySourceKind::WikipediaApi, SourceTier::SecondaryWeb);
     }
