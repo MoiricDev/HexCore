@@ -1,22 +1,23 @@
 #![forbid(unsafe_code)]
 
-//! Responsive 5-breakpoint TUI layout coordinator over [`UiWorkspaceStore`] and
-//! `O(log N)` [`hexcore_ui::FenwickViewport`] using `hexcore-ui` `v0.2` design tokens.
+//! Responsive Compounded Split Workbench TUI layout coordinator over
+//! [`UiWorkspaceStore`] and `O(log N)` [`hexcore_ui::FenwickViewport`] using
+//! `hexcore-ui` `v0.2` design tokens.
 //!
 //! Time complexity: `O(log N + V_rows * W)`. Space complexity: `O(V_rows)`.
 
 use std::collections::BTreeSet;
 
+use hexcore_ui::daily_driver::WorkbenchTab;
 use hexcore_ui::tokens::{HxTheme, HxToken, token_rgb};
 use hexcore_ui::{NavSection, OperatingMode, UiWorkspaceStore};
 
 use crate::chrome::{
-    render_approval_modal, render_autocomplete_popup, render_composer, render_footer,
+    render_approval_modal, render_autocomplete_popup, render_command_palette, render_composer,
+    render_footer,
 };
 use crate::panes::{
-    render_activity_stage, render_conversations_stage, render_fenwick_transcript,
-    render_help_stage, render_inspector_drawer, render_knowledge_stage, render_nav_rail,
-    render_settings_stage, render_workflows_stage,
+    render_fenwick_transcript, render_sessions_rail, render_workbench_drawer,
 };
 use crate::render::{
     Color, Constraint, FrameBuffer, Rect, Style, split_horizontal, split_vertical,
@@ -31,6 +32,15 @@ pub enum FocusPane {
     NavRail,
 }
 
+/// Interactive setting toggle actions inside the Right Workbench `Settings` tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsAction {
+    ToggleTheme,
+    CycleEditPosture,
+    ToggleThinking,
+    ToggleToolCards,
+}
+
 /// Interactive view state passed into [`render_workspace_frame_with_state`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TuiViewState {
@@ -40,6 +50,10 @@ pub struct TuiViewState {
     pub show_tools: bool,
     pub expanded_tool_groups: BTreeSet<usize>,
     pub toggled_think_cards: BTreeSet<usize>,
+    pub left_rail_open: Option<bool>,
+    pub right_rail_open: Option<bool>,
+    pub palette_open: bool,
+    pub palette_index: usize,
 }
 
 /// Clickable UI hit-target rectangles recorded during frame layout (`O(1)` lookup).
@@ -52,6 +66,17 @@ pub struct UiHitMap {
     pub inspector: Option<Rect>,
     pub tool_group_hits: Vec<(usize, Rect)>,
     pub think_card_hits: Vec<(usize, Rect)>,
+    pub btn_toggle_left_rail: Option<Rect>,
+    pub btn_toggle_right_rail: Option<Rect>,
+    pub btn_new_session: Option<Rect>,
+    pub session_hits: Vec<(String, Rect)>,
+    pub btn_custody_shield: Option<Rect>,
+    pub workbench_tabs: [(WorkbenchTab, Rect); 4],
+    pub realms_pin_hits: Vec<(String, Rect)>,
+    pub workflow_launch_hits: Vec<(String, Rect)>,
+    pub settings_toggle_hits: Vec<(SettingsAction, Rect)>,
+    pub btn_palette: Rect,
+    pub palette_item_hits: Vec<(usize, Rect)>,
     pub btn_send: Rect,
     pub btn_abort: Option<Rect>,
     pub btn_reasoning: Rect,
@@ -83,6 +108,22 @@ impl Default for UiHitMap {
             inspector: None,
             tool_group_hits: Vec::new(),
             think_card_hits: Vec::new(),
+            btn_toggle_left_rail: None,
+            btn_toggle_right_rail: None,
+            btn_new_session: None,
+            session_hits: Vec::new(),
+            btn_custody_shield: None,
+            workbench_tabs: [
+                (WorkbenchTab::Trace, Rect::default()),
+                (WorkbenchTab::Realms, Rect::default()),
+                (WorkbenchTab::Workflows, Rect::default()),
+                (WorkbenchTab::Settings, Rect::default()),
+            ],
+            realms_pin_hits: Vec::new(),
+            workflow_launch_hits: Vec::new(),
+            settings_toggle_hits: Vec::new(),
+            btn_palette: Rect::default(),
+            palette_item_hits: Vec::new(),
             btn_send: Rect::default(),
             btn_abort: None,
             btn_reasoning: Rect::default(),
@@ -186,7 +227,11 @@ pub(crate) fn draw_titled_box_focused(
     } else {
         HxToken::Text
     };
-    fb.draw_box(rect, None, Style::new().fg(tok_color(theme, border_tok)).bg(bg));
+    fb.draw_box(
+        rect,
+        None,
+        Style::new().fg(tok_color(theme, border_tok)).bg(bg),
+    );
     let avail = rect.width.saturating_sub(4) as usize;
     if avail > 2 {
         let clipped = ellipsize(title, avail);
@@ -211,12 +256,16 @@ pub fn render_workspace_frame(store: &UiWorkspaceStore, fb: &mut FrameBuffer) ->
             show_tools: false,
             expanded_tool_groups: BTreeSet::new(),
             toggled_think_cards: BTreeSet::new(),
+            left_rail_open: None,
+            right_rail_open: None,
+            palette_open: false,
+            palette_index: 0,
         },
         fb,
     )
 }
 
-/// Renders `store` onto `fb` with explicit focus, composer cursor, and line-scroll state (`O(log N + W*H)`).
+/// Renders `store` onto `fb` with explicit focus, composer cursor, rail toggles, and palette state (`O(log N + W*H)`).
 pub fn render_workspace_frame_with_state(
     store: &UiWorkspaceStore,
     view: TuiViewState,
@@ -233,6 +282,7 @@ pub fn render_workspace_frame_with_state(
     let fg_warn = tok_color(theme, HxToken::Warn);
     let fg_crit = tok_color(theme, HxToken::Crit);
     let fg_info = tok_color(theme, HxToken::Info);
+    let fg_on_primary = tok_color(theme, HxToken::OnPrimary);
 
     let area = fb.area();
     fb.fill_rect(area, Style::new().fg(fg_text).bg(bg_canvas));
@@ -259,6 +309,8 @@ pub fn render_workspace_frame_with_state(
     );
     let (header_rect, body_rect, activity_rect, composer_rect, footer_rect) =
         (rows[0], rows[1], rows[2], rows[3], rows[4]);
+
+    // 1. Top Header Bar (+ NO_BARS warning badge + clickable rail toggles)
     fb.fill_rect(header_rect, Style::new().fg(fg_text).bg(bg_surface));
     let (status_label, status_fg) = match store.turn_status {
         hexcore_ports::surface::TurnStatus::Idle | hexcore_ports::surface::TurnStatus::Sealed => {
@@ -268,52 +320,92 @@ pub fn render_workspace_frame_with_state(
         hexcore_ports::surface::TurnStatus::Parked => ("PARKED", fg_warn),
         hexcore_ports::surface::TurnStatus::Interrupted => ("INTERRUPTED", fg_crit),
     };
-    let spinner = if matches!(
-        store.turn_status,
-        hexcore_ports::surface::TurnStatus::Active
-    ) {
+    let spinner = if is_active {
         SPINNER_FRAMES[(store.tick_count as usize) % SPINNER_FRAMES.len()]
     } else {
         "•"
     };
-    let model_lbl = if header_rect.width < 90 {
-        ellipsize(&store.cfg.model_label, 14)
+    let no_bars = store.is_no_bars();
+    let model_max = if header_rect.width < 90 {
+        10
+    } else if no_bars && header_rect.width < 120 {
+        14
     } else {
-        store.cfg.model_label.clone()
+        28
     };
+    let model_lbl = ellipsize(&store.cfg.model_label, model_max);
+
+    let mut hdr_spans: Vec<(&str, Style)> = vec![
+        (
+            " HEXCORE ",
+            Style::new()
+                .fg(fg_on_primary)
+                .bg(tok_color(theme, HxToken::Primary))
+                .bold(),
+        ),
+        (" ", Style::new().bg(bg_surface)),
+        (spinner, Style::new().fg(status_fg).bg(bg_surface).bold()),
+        (" ", Style::new().bg(bg_surface)),
+        (
+            status_label,
+            Style::new().fg(status_fg).bg(bg_surface).bold(),
+        ),
+        (" │ ", Style::new().fg(fg_border).bg(bg_surface)),
+        (
+            store.operating_mode().badge(),
+            Style::new().fg(fg_primary).bg(bg_surface).bold(),
+        ),
+        (" │ ", Style::new().fg(fg_border).bg(bg_surface)),
+        (
+            store.cfg.provider_label.as_str(),
+            Style::new().fg(fg_text).bg(bg_surface),
+        ),
+        ("/", Style::new().fg(fg_muted).bg(bg_surface)),
+        (&model_lbl, Style::new().fg(fg_info).bg(bg_surface)),
+    ];
+    let no_bars_badge = if header_rect.width >= 96 {
+        " ⚠ NO_BARS · FULL HOST "
+    } else {
+        " ⚠ NO_BARS "
+    };
+    if no_bars {
+        hdr_spans.push((" ", Style::new().bg(bg_surface)));
+        hdr_spans.push((
+            no_bars_badge,
+            Style::new().fg(fg_on_primary).bg(fg_crit).bold(),
+        ));
+    }
+    let rail_toggles_w: u16 = if header_rect.width >= 96 { 22 } else { 0 };
     fb.draw_spans(
         header_rect.x,
         header_rect.y,
-        header_rect.width,
-        &[
-            (
-                " HEXCORE ",
-                Style::new()
-                    .fg(tok_color(theme, HxToken::OnPrimary))
-                    .bg(tok_color(theme, HxToken::Primary))
-                    .bold(),
-            ),
-            (" ", Style::new().bg(bg_surface)),
-            (spinner, Style::new().fg(status_fg).bg(bg_surface).bold()),
-            (" ", Style::new().bg(bg_surface)),
-            (
-                status_label,
-                Style::new().fg(status_fg).bg(bg_surface).bold(),
-            ),
-            (" │ ", Style::new().fg(fg_border).bg(bg_surface)),
-            (
-                store.operating_mode().badge(),
-                Style::new().fg(fg_primary).bg(bg_surface).bold(),
-            ),
-            (" │ ", Style::new().fg(fg_border).bg(bg_surface)),
-            (
-                store.cfg.provider_label.as_str(),
-                Style::new().fg(fg_text).bg(bg_surface),
-            ),
-            ("/", Style::new().fg(fg_muted).bg(bg_surface)),
-            (&model_lbl, Style::new().fg(fg_info).bg(bg_surface)),
-        ],
+        header_rect.width.saturating_sub(rail_toggles_w),
+        &hdr_spans,
     );
+
+    if rail_toggles_w > 0 {
+        let right_lbl = "[]] Bench";
+        let left_lbl = "[[] Rail";
+        let rx = (header_rect.x + header_rect.width).saturating_sub(right_lbl.len() as u16 + 1);
+        let lx = rx.saturating_sub(left_lbl.len() as u16 + 2);
+        fb.draw_text(
+            lx,
+            header_rect.y,
+            left_lbl.len() as u16,
+            left_lbl,
+            Style::new().fg(fg_muted).bg(bg_surface),
+        );
+        hit_map.btn_toggle_left_rail = Some(Rect::new(lx, header_rect.y, left_lbl.len() as u16, 1));
+        fb.draw_text(
+            rx,
+            header_rect.y,
+            right_lbl.len() as u16,
+            right_lbl,
+            Style::new().fg(fg_primary).bg(bg_surface),
+        );
+        hit_map.btn_toggle_right_rail =
+            Some(Rect::new(rx, header_rect.y, right_lbl.len() as u16, 1));
+    }
 
     let sub_text = if let Some(ref esc) = store.daily.moe_escalation {
         if header_rect.width < 92 {
@@ -337,15 +429,18 @@ pub fn render_workspace_frame_with_state(
         }
     } else {
         format!(
-            " Session: {} │ Zone 2: {}% │ Cards: {} │ Realms: {}",
+            " Session: {} │ Posture: {} │ Zone 2: {}% │ Cards: {} │ Realms: {}",
             store.daily.active_session_name,
+            store.daily.edit_posture.shield_badge(),
             store.daily.zone2_usage_pct,
             store.cards.len(),
             store.daily.realms_records.len()
         )
     };
     let sub_clipped = ellipsize(&sub_text, usize::from(header_rect.width.saturating_sub(1)));
-    let sub_fg = if store.daily.moe_escalation.is_some() {
+    let sub_fg = if no_bars {
+        fg_crit
+    } else if store.daily.moe_escalation.is_some() {
         fg_warn
     } else {
         fg_muted
@@ -358,65 +453,62 @@ pub fn render_workspace_frame_with_state(
         Style::new().fg(sub_fg).bg(bg_surface),
     );
 
-    // 2. Mode-Adaptive Responsive Body Breakpoints (68..165+ cols)
-    let (nav_opt, stage_rect, insp_opt) = match store.operating_mode() {
-        OperatingMode::Chat => {
-            if body_rect.width >= 140 {
-                let cols = split_horizontal(
-                    body_rect,
-                    &[Constraint::Length(20), Constraint::Min(60)],
-                );
-                (Some(cols[0]), cols[1], None)
-            } else {
-                (None, body_rect, None)
-            }
+    // 2. Mode-Adaptive Compounded Split Workbench Breakpoints (68..165+ cols)
+    let want_left = view
+        .left_rail_open
+        .unwrap_or(body_rect.width >= 140);
+    let want_right = view.right_rail_open.unwrap_or(match store.operating_mode() {
+        OperatingMode::Chat => false,
+        OperatingMode::Research | OperatingMode::Engineer => body_rect.width >= 96,
+    });
+    let show_left = want_left && body_rect.width >= 76;
+    let show_right = want_right && body_rect.width >= 88;
+
+    let (nav_opt, stage_rect, insp_opt) = match (show_left, show_right) {
+        (true, true) if body_rect.width >= 136 => {
+            let cols = split_horizontal(
+                body_rect,
+                &[
+                    Constraint::Length(22),
+                    Constraint::Min(56),
+                    Constraint::Length(40),
+                ],
+            );
+            (Some(cols[0]), cols[1], Some(cols[2]))
         }
-        OperatingMode::Research => {
-            if body_rect.width >= 165 {
-                let cols = split_horizontal(
-                    body_rect,
-                    &[
-                        Constraint::Length(20),
-                        Constraint::Min(60),
-                        Constraint::Length(36),
-                    ],
-                );
-                (Some(cols[0]), cols[1], Some(cols[2]))
-            } else if body_rect.width >= 96 {
-                let cols = split_horizontal(
-                    body_rect,
-                    &[Constraint::Length(20), Constraint::Min(60)],
-                );
-                (Some(cols[0]), cols[1], None)
-            } else {
-                (None, body_rect, None)
-            }
+        (true, true) if body_rect.width >= 100 => {
+            let cols = split_horizontal(
+                body_rect,
+                &[
+                    Constraint::Length(20),
+                    Constraint::Min(44),
+                    Constraint::Length(34),
+                ],
+            );
+            (Some(cols[0]), cols[1], Some(cols[2]))
         }
-        OperatingMode::Engineer => {
-            if body_rect.width >= 140 {
-                let cols = split_horizontal(
-                    body_rect,
-                    &[
-                        Constraint::Length(20),
-                        Constraint::Min(60),
-                        Constraint::Length(38),
-                    ],
-                );
-                (Some(cols[0]), cols[1], Some(cols[2]))
-            } else if body_rect.width >= 96 {
-                let cols = split_horizontal(
-                    body_rect,
-                    &[Constraint::Percentage(62), Constraint::Min(36)],
-                );
-                (None, cols[0], Some(cols[1]))
-            } else {
-                (None, body_rect, None)
-            }
+        (_, true) => {
+            let right_w = if body_rect.width >= 120 { 40 } else { 34 };
+            let cols = split_horizontal(
+                body_rect,
+                &[Constraint::Min(40), Constraint::Length(right_w)],
+            );
+            (None, cols[0], Some(cols[1]))
         }
+        (true, false) => {
+            let left_w = if body_rect.width >= 120 { 22 } else { 20 };
+            let cols = split_horizontal(
+                body_rect,
+                &[Constraint::Length(left_w), Constraint::Min(44)],
+            );
+            (Some(cols[0]), cols[1], None)
+        }
+        (false, false) => (None, body_rect, None),
     };
 
     let ac_candidates = store.active_autocomplete_candidates();
     let ac_open = store.active_approval().is_none()
+        && !view.palette_open
         && !ac_candidates.is_empty()
         && stage_rect.height >= 10
         && stage_rect.width >= 28;
@@ -430,7 +522,7 @@ pub fn render_workspace_frame_with_state(
 
     if let Some(nav_rect) = nav_opt {
         hit_map.nav_rail = Some(nav_rect);
-        render_nav_rail(
+        render_sessions_rail(
             store,
             fb,
             nav_rect,
@@ -439,48 +531,29 @@ pub fn render_workspace_frame_with_state(
             &mut hit_map,
         );
     }
+
+    // Center pane ALWAYS keeps the live Transcript visible (never wiped out!).
     hit_map.transcript = main_stage_rect;
     let stage_focused = view.focus == FocusPane::Transcript;
-    match store.nav_section {
-        NavSection::Overview => {
-            render_fenwick_transcript(
-                store,
-                fb,
-                main_stage_rect,
-                theme,
-                stage_focused,
-                view.scroll_from_bottom,
-                view.show_tools,
-                &view.expanded_tool_groups,
-                &view.toggled_think_cards,
-                &mut hit_map,
-            );
-        }
-        NavSection::Conversations => {
-            render_conversations_stage(store, fb, main_stage_rect, theme, stage_focused);
-        }
-        NavSection::Workflows => {
-            render_workflows_stage(store, fb, main_stage_rect, theme, stage_focused);
-        }
-        NavSection::Activity => {
-            render_activity_stage(store, fb, main_stage_rect, theme, stage_focused);
-        }
-        NavSection::Knowledge => {
-            render_knowledge_stage(store, fb, main_stage_rect, theme);
-        }
-        NavSection::Settings => {
-            render_settings_stage(store, fb, main_stage_rect, theme, stage_focused);
-        }
-        NavSection::Help => {
-            render_help_stage(store, fb, main_stage_rect, theme, stage_focused);
-        }
-    }
+    render_fenwick_transcript(
+        store,
+        fb,
+        main_stage_rect,
+        theme,
+        stage_focused,
+        view.scroll_from_bottom,
+        view.show_tools,
+        &view.expanded_tool_groups,
+        &view.toggled_think_cards,
+        &mut hit_map,
+    );
+
     if let Some(ac_rect) = ac_rect_opt {
         render_autocomplete_popup(store, fb, ac_rect, theme);
     }
     if let Some(insp_rect) = insp_opt {
         hit_map.inspector = Some(insp_rect);
-        render_inspector_drawer(store, fb, insp_rect, theme);
+        render_workbench_drawer(store, fb, insp_rect, theme, view.show_tools, &mut hit_map);
     }
 
     if activity_rect.height > 0 {
@@ -525,8 +598,11 @@ pub fn render_workspace_frame_with_state(
         view.show_tools,
         &mut hit_map,
     );
-    render_approval_modal(store, fb, stage_rect, theme, &mut hit_map);
     if store.active_approval().is_some() {
+        render_approval_modal(store, fb, stage_rect, theme, &mut hit_map);
+        hit_map.cursor_pos = None;
+    } else if view.palette_open {
+        render_command_palette(store, fb, body_rect, theme, view.palette_index, &mut hit_map);
         hit_map.cursor_pos = None;
     }
     hit_map

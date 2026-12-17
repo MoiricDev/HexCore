@@ -26,7 +26,8 @@ use crate::autocomplete::{
     active_at_query, apply_at_completion, build_improve_prompt, filter_at_candidates,
 };
 use crate::daily_driver::{
-    DailyDriverState, MoeEscalationBanner, OperatingMode, RealmsRecord, Zone2CompactionReport,
+    DailyDriverState, EditPosture, MoeEscalationBanner, OperatingMode, RealmsRecord, WorkbenchTab,
+    Zone2CompactionReport,
 };
 use crate::fenwick::FenwickViewport;
 use crate::tokens::{HxTheme, TerminalColorCap};
@@ -430,6 +431,11 @@ impl UiWorkspaceStore {
         };
         let show_reasoning = cfg.show_reasoning;
         let vram_label = cfg.vram_label.clone();
+        let initial_posture = EditPosture::from_posture_label(&cfg.posture_label);
+        let daily = DailyDriverState {
+            edit_posture: initial_posture,
+            ..DailyDriverState::default()
+        };
         let mut store = Self {
             cfg,
             prefs,
@@ -465,7 +471,7 @@ impl UiWorkspaceStore {
                 ..RuntimeStateSummary::default()
             },
             recent_events: VecDeque::new(),
-            daily: DailyDriverState::default(),
+            daily,
             dirty_generation: 1,
         };
         store.push_card(TimelineCard::SystemNotice {
@@ -489,11 +495,51 @@ impl UiWorkspaceStore {
         self.daily.mode
     }
 
-    /// Sets the active operating posture and marks the workspace dirty (`O(1)`).
+    /// Sets the active operating posture and mode-adaptive default workbench tab (`O(1)`).
     pub fn set_operating_mode(&mut self, mode: OperatingMode) {
         self.daily.mode = mode;
+        match mode {
+            OperatingMode::Research => self.daily.workbench_tab = WorkbenchTab::Realms,
+            OperatingMode::Engineer => self.daily.workbench_tab = WorkbenchTab::Trace,
+            OperatingMode::Chat => {}
+        }
         self.status_notice = Some(format!("Operating mode: {}", mode.badge()));
         self.bump_dirty();
+    }
+
+    /// Returns `true` when `NO_BARS` full-host posture is active (`O(L)`).
+    #[must_use]
+    pub fn is_no_bars(&self) -> bool {
+        let lower = self.cfg.posture_label.to_ascii_lowercase();
+        lower.contains("no_bars")
+            || lower.contains("no-bars")
+            || self.daily.edit_posture == EditPosture::NoBars
+    }
+
+    /// Applies an [`EditPosture`] directly and syncs `cfg.posture_label` (`O(1)`).
+    pub fn set_edit_posture(&mut self, posture: EditPosture) {
+        self.daily.edit_posture = posture;
+        self.daily.no_bars_warning_pending = false;
+        self.cfg.posture_label = posture.as_str().to_owned();
+        self.status_notice = Some(if posture == EditPosture::NoBars {
+            String::from("⚠ NO_BARS · FULL HOST armed (all custody gates bypassed)")
+        } else {
+            format!("Edit posture: {}", posture.shield_badge())
+        });
+        self.bump_dirty();
+    }
+
+    /// Requests `NO_BARS` full-host posture with a two-step warning confirmation gate (`O(1)`).
+    pub fn request_no_bars_posture(&mut self, confirmed: bool) {
+        if confirmed || self.daily.no_bars_warning_pending {
+            self.set_edit_posture(EditPosture::NoBars);
+        } else {
+            self.daily.no_bars_warning_pending = true;
+            self.status_notice = Some(String::from(
+                "⚠ Confirm NO_BARS: run `/posture no-bars --confirm` or click again",
+            ));
+            self.bump_dirty();
+        }
     }
 
     /// Updates the MoE `E_ext -> DeepSeek-1214` escalation banner (`O(1)`).
@@ -1229,6 +1275,35 @@ impl UiWorkspaceStore {
                 }
                 true
             }
+            "/posture" => {
+                if let Some(arg) = parts.next() {
+                    if let Some(posture) = EditPosture::parse(arg) {
+                        if posture == EditPosture::NoBars {
+                            let confirmed = parts.next().is_some_and(|flag| {
+                                matches!(
+                                    flag.to_ascii_lowercase().as_str(),
+                                    "--confirm" | "confirm" | "yes"
+                                )
+                            });
+                            self.request_no_bars_posture(confirmed);
+                        } else {
+                            self.set_edit_posture(posture);
+                        }
+                    } else {
+                        self.status_notice = Some(format!(
+                            "Unknown posture `{arg}` (expected: read-only, ask-edits, auto-workspace, no-bars)"
+                        ));
+                        self.bump_dirty();
+                    }
+                } else {
+                    self.status_notice = Some(format!(
+                        "Active posture: {} (options: read-only, ask-edits, auto-workspace, no-bars)",
+                        self.daily.edit_posture.shield_badge()
+                    ));
+                    self.bump_dirty();
+                }
+                true
+            }
             "/session" => {
                 let rest = trimmed.strip_prefix("/session").unwrap_or("").trim();
                 let msg = self.daily.handle_session_command(rest, self.cards.len());
@@ -1239,6 +1314,7 @@ impl UiWorkspaceStore {
             "/realms" => {
                 let rest = trimmed.strip_prefix("/realms").unwrap_or("").trim();
                 self.nav_section = NavSection::Knowledge;
+                self.daily.workbench_tab = WorkbenchTab::Realms;
                 let msg = self.daily.handle_realms_command(rest);
                 self.status_notice = Some(msg);
                 self.bump_dirty();

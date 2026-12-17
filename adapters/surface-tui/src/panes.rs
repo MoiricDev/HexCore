@@ -1,19 +1,23 @@
 #![forbid(unsafe_code)]
 
-//! Sub-pane renderers for [`crate::layout`]: Left Nav Rail, `O(log N)`
-//! `FenwickViewport` transcript (with clean word wrapping), `Realms` Knowledge
-//! stage (with row dividers), and Telemetry & Custody Inspector drawer.
+//! Sub-pane renderers for the Compounded Split Workbench ([`crate::layout`]):
+//! - Collapsible Left Sessions Rail (`[` toggle, `[+ New Session]`, Custody Shield)
+//! - `O(log N)` `FenwickViewport` Transcript with clamped `0..=100%` scroll indicator
+//! - Collapsible Right Workbench (`]` toggle) with 4 clickable tabs:
+//!   `Trace`, `Realms`, `Workflows`, `Settings`.
 //!
 //! Time complexity: `O(log N + V_rows * W)`. Space complexity: `O(V_rows)`.
 
 use std::collections::BTreeSet;
 
+use hexcore_ui::daily_driver::{EditPosture, WorkbenchTab};
 use hexcore_ui::tokens::{HxTheme, HxToken};
-use hexcore_ui::{NavSection, TimelineCard, UiWorkspaceStore};
+use hexcore_ui::{TimelineCard, UiWorkspaceStore};
 
 use crate::cards::append_card_rows;
 use crate::layout::{
-    UiHitMap, draw_titled_box, draw_titled_box_focused, ellipsize, tok_color, wrap_text_lines,
+    SettingsAction, UiHitMap, draw_titled_box, draw_titled_box_focused, ellipsize, tok_color,
+    wrap_text_lines,
 };
 use crate::markdown::StyledRow;
 use crate::render::{Color, FrameBuffer, Rect, Style};
@@ -29,7 +33,9 @@ fn draw_divider(fb: &mut FrameBuffer, inner: Rect, row: u16, border: Color, bg: 
     );
 }
 
-pub(crate) fn render_nav_rail(
+/// Renders the collapsible Left Sessions Rail (`[` toggle, `[+ New Session]`, session list,
+/// and plain-English Custody / Edit-Mode Shield).
+pub(crate) fn render_sessions_rail(
     store: &UiWorkspaceStore,
     fb: &mut FrameBuffer,
     rect: Rect,
@@ -42,47 +48,140 @@ pub(crate) fn render_nav_rail(
     let fg = tok_color(theme, HxToken::Text);
     let muted = tok_color(theme, HxToken::Muted);
     let primary = tok_color(theme, HxToken::PrimaryText);
+    let border = tok_color(theme, HxToken::BorderStrong);
+    let ok = tok_color(theme, HxToken::Ok);
+    let info = tok_color(theme, HxToken::Info);
+    let warn = tok_color(theme, HxToken::Warn);
+    let crit = tok_color(theme, HxToken::Crit);
+    let on_primary = tok_color(theme, HxToken::OnPrimary);
 
     fb.fill_rect(rect, Style::new().fg(fg).bg(bg));
-    draw_titled_box_focused(fb, rect, " Moiric Loom ", theme, bg, focused);
+    draw_titled_box_focused(fb, rect, " Sessions [[] ", theme, bg, focused);
     let inner = rect.inner(1);
-    for (i, sec) in NavSection::ALL.iter().enumerate() {
-        let row = inner.y.saturating_add(i as u16);
-        if row >= inner.y + inner.height {
+    if inner.width < 8 || inner.height < 4 {
+        return;
+    }
+
+    let mut row = inner.y;
+    let shield_h: u16 = if inner.height >= 8 { 4 } else { 2 };
+    let list_max_row = (inner.y + inner.height).saturating_sub(shield_h);
+
+    // Clickable [+ New Session] button
+    let new_lbl = "[+ New Session]";
+    let new_rect = Rect::new(inner.x, row, inner.width, 1);
+    fb.fill_rect(new_rect, Style::new().fg(primary).bg(soft));
+    fb.draw_text(
+        inner.x + 1,
+        row,
+        inner.width.saturating_sub(2),
+        &ellipsize(new_lbl, usize::from(inner.width.saturating_sub(2))),
+        Style::new().fg(primary).bg(soft).bold(),
+    );
+    hit_map.btn_new_session = Some(new_rect);
+    row += 2;
+
+    // Session list: always include active_session_name first if not already in sessions
+    let mut names: Vec<(String, usize)> = Vec::new();
+    let has_active = store
+        .daily
+        .sessions
+        .iter()
+        .any(|s| s.name == store.daily.active_session_name);
+    if !has_active {
+        names.push((store.daily.active_session_name.clone(), store.cards.len()));
+    }
+    for s in &store.daily.sessions {
+        let count = if s.name == store.daily.active_session_name {
+            store.cards.len()
+        } else {
+            s.card_count
+        };
+        names.push((s.name.clone(), count));
+    }
+
+    for (name, count) in names {
+        if row >= list_max_row {
             break;
         }
+        let active = name == store.daily.active_session_name;
         let row_rect = Rect::new(inner.x, row, inner.width, 1);
-        hit_map.nav_items[i] = (*sec, row_rect);
-        let active = *sec == store.nav_section;
         let row_bg = if active { soft } else { bg };
         fb.fill_rect(row_rect, Style::new().fg(fg).bg(row_bg));
         let marker = if active { "▸ " } else { "  " };
-        let num = format!("{} ", i + 1);
+        let label = format!("{name} ({count})");
+        let clipped = ellipsize(&label, usize::from(inner.width.saturating_sub(3)));
         let st = if active {
             Style::new().fg(primary).bg(row_bg).bold()
         } else {
             Style::new().fg(muted).bg(row_bg)
         };
-        let num_st = Style::new().fg(if active { primary } else { fg }).bg(row_bg);
-        fb.draw_spans(
-            inner.x,
-            row,
-            inner.width,
-            &[(marker, st), (&num, num_st), (sec.label(), st)],
-        );
+        fb.draw_spans(inner.x, row, inner.width, &[(marker, st), (&clipped, st)]);
+        hit_map.session_hits.push((name, row_rect));
+        row += 1;
     }
-    if inner.height > 9 {
-        let hint_row = inner.y + inner.height - 1;
+
+    // Bottom Custody / Edit-Mode Shield
+    let shield_top = (inner.y + inner.height).saturating_sub(shield_h);
+    if shield_top > inner.y {
+        draw_divider(fb, inner, shield_top, border, bg);
+    }
+    let shield_row = (shield_top + 1).min(inner.y + inner.height - 1);
+    let posture = if store.is_no_bars() {
+        EditPosture::NoBars
+    } else {
+        store.daily.edit_posture
+    };
+    let badge = posture.shield_badge();
+    let (badge_style, hint_text) = match posture {
+        EditPosture::ReadOnly => (
+            Style::new().fg(ok).bg(bg).bold(),
+            "Safe disk · read only",
+        ),
+        EditPosture::AskEdits => (
+            Style::new().fg(info).bg(bg).bold(),
+            "Prompts before edits",
+        ),
+        EditPosture::AutoWorkspace => (
+            Style::new().fg(warn).bg(bg).bold(),
+            "Workspace edits auto",
+        ),
+        EditPosture::NoBars => (
+            Style::new().fg(on_primary).bg(crit).bold(),
+            "FULL HOST UNGUARDED",
+        ),
+    };
+    let shield_rect = Rect::new(inner.x, shield_row, inner.width, 1);
+    if posture == EditPosture::NoBars {
+        fb.fill_rect(shield_rect, badge_style);
+    }
+    fb.draw_text(
+        inner.x + 1,
+        shield_row,
+        inner.width.saturating_sub(2),
+        &ellipsize(badge, usize::from(inner.width.saturating_sub(2))),
+        badge_style,
+    );
+    hit_map.btn_custody_shield = Some(shield_rect);
+
+    if shield_row + 1 < inner.y + inner.height {
         fb.draw_text(
             inner.x + 1,
-            hint_row,
+            shield_row + 1,
             inner.width.saturating_sub(2),
-            "Click or Alt+1..7",
-            Style::new().fg(muted).bg(bg),
+            &ellipsize(hint_text, usize::from(inner.width.saturating_sub(2))),
+            Style::new()
+                .fg(if posture == EditPosture::NoBars {
+                    crit
+                } else {
+                    muted
+                })
+                .bg(bg),
         );
     }
 }
 
+/// Renders the live `O(log N)` Fenwick transcript with a strictly clamped `0..=100%`
+/// line scroll indicator (`Line X/Y · Z%` when browsing history, `LIVE` at bottom).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_fenwick_transcript(
     store: &UiWorkspaceStore,
@@ -100,15 +199,10 @@ pub(crate) fn render_fenwick_transcript(
     let border = tok_color(theme, HxToken::Border);
     let primary = tok_color(theme, HxToken::PrimaryText);
 
-    let scroll_tag = if store.auto_scroll || scroll_from_bottom == 0 {
-        String::from("LIVE")
-    } else {
-        format!("↑{scroll_from_bottom} lines · End:Live")
-    };
-    let title = format!(" Transcript · {} cards · {scroll_tag} ", store.cards.len());
-    draw_titled_box_focused(fb, rect, &title, theme, bg, focused);
     let inner = rect.inner(1);
     if inner.width < 12 || inner.height == 0 {
+        let title = format!(" Transcript · {} cards · LIVE ", store.cards.len());
+        draw_titled_box_focused(fb, rect, &title, theme, bg, focused);
         return;
     }
 
@@ -152,7 +246,15 @@ pub(crate) fn render_fenwick_transcript(
             );
             if is_expanded {
                 for g in group_start..group_end {
-                    append_card_rows(store, &store.cards[g], g, false, body_w, theme, &mut group_rows);
+                    append_card_rows(
+                        store,
+                        &store.cards[g],
+                        g,
+                        false,
+                        body_w,
+                        theme,
+                        &mut group_rows,
+                    );
                 }
             }
             collected += group_rows.len();
@@ -162,7 +264,15 @@ pub(crate) fn render_fenwick_transcript(
         }
         let think_expanded = store.show_reasoning ^ toggled_think_cards.contains(&idx);
         let mut card_rows = Vec::new();
-        append_card_rows(store, card, idx, think_expanded, body_w, theme, &mut card_rows);
+        append_card_rows(
+            store,
+            card,
+            idx,
+            think_expanded,
+            body_w,
+            theme,
+            &mut card_rows,
+        );
         collected += card_rows.len();
         chunks.push(card_rows);
     }
@@ -177,9 +287,21 @@ pub(crate) fn render_fenwick_transcript(
         rendered_rows.pop();
     }
 
-    let max_scroll = rendered_rows.len().saturating_sub(max_rows);
+    let total_lines = rendered_rows.len();
+    let max_scroll = total_lines.saturating_sub(max_rows);
     let clamped_scroll = effective_scroll.min(max_scroll);
     let start_row = max_scroll.saturating_sub(clamped_scroll);
+
+    // Strictly clamped 0..=100% scroll indicator (never > 100%).
+    let scroll_tag = if store.auto_scroll || clamped_scroll == 0 || total_lines == 0 {
+        String::from("LIVE")
+    } else {
+        let current_line = (start_row + max_rows).min(total_lines);
+        let pct = ((current_line * 100) / total_lines).min(100);
+        format!("Line {current_line}/{total_lines} · {pct}% · End:LIVE")
+    };
+    let title = format!(" Transcript · {} cards · {scroll_tag} ", store.cards.len());
+    draw_titled_box_focused(fb, rect, &title, theme, bg, focused);
 
     for (i, srow) in rendered_rows
         .iter()
@@ -229,9 +351,9 @@ pub(crate) fn render_fenwick_transcript(
     }
 
     // Thin 1-column vertical scroll thumb on the right edge when scrollable.
-    if rendered_rows.len() > max_rows && inner.width >= 16 && inner.height >= 3 {
+    if total_lines > max_rows && inner.width >= 16 && inner.height >= 3 {
         let track_x = inner.x + inner.width - 1;
-        let thumb_h = ((max_rows * max_rows) / rendered_rows.len()).clamp(1, max_rows);
+        let thumb_h = ((max_rows * max_rows) / total_lines).clamp(1, max_rows);
         let thumb_top = (start_row * (max_rows - thumb_h))
             .checked_div(max_scroll)
             .unwrap_or(0);
@@ -367,306 +489,83 @@ fn render_tool_group_header<'a>(
     }
 }
 
-pub(crate) fn render_conversations_stage(
+/// Renders the collapsible Right Workbench drawer with 4 clickable tabs:
+/// `Trace` | `Realms` | `Workflows` | `Settings`.
+pub(crate) fn render_workbench_drawer(
     store: &UiWorkspaceStore,
     fb: &mut FrameBuffer,
     rect: Rect,
     theme: HxTheme,
-    focused: bool,
+    show_tools: bool,
+    hit_map: &mut UiHitMap,
 ) {
-    let bg = tok_color(theme, HxToken::Canvas);
-    let fg = tok_color(theme, HxToken::Text);
-    let muted = tok_color(theme, HxToken::Muted);
-    let primary = tok_color(theme, HxToken::PrimaryText);
-    let ok = tok_color(theme, HxToken::Ok);
-    draw_titled_box_focused(fb, rect, " Conversations · Active Session ", theme, bg, focused);
-    let inner = rect.inner(1);
-    let mut row = inner.y;
-    let max_row = inner.y + inner.height;
-    let w = inner.width.saturating_sub(2);
-    let user_turns = store
-        .cards
-        .iter()
-        .filter(|c| matches!(c, TimelineCard::Message { is_user: true, .. }))
-        .count();
-    let lines = [
-        (format!("Session: {}", store.daily.active_session_name), primary, true),
-        (format!("Mode: {} · Posture: {}", store.operating_mode().as_str(), store.cfg.posture_label), ok, false),
-        (format!("Turns: {user_turns} · Cards: {} · Zone 2: {}%", store.cards.len(), store.daily.zone2_usage_pct), fg, false),
-        (String::from("Use `/session new <name>` or `/mode chat|research|engineer` in Composer."), muted, false),
-    ];
-    for (txt, color, bold) in lines {
-        if row >= max_row {
-            break;
-        }
-        let st = if bold {
-            Style::new().fg(color).bg(bg).bold()
-        } else {
-            Style::new().fg(color).bg(bg)
-        };
-        fb.draw_text(inner.x + 1, row, w, &ellipsize(&txt, usize::from(w)), st);
-        row += 2;
-    }
-}
-
-pub(crate) fn render_workflows_stage(
-    store: &UiWorkspaceStore,
-    fb: &mut FrameBuffer,
-    rect: Rect,
-    theme: HxTheme,
-    focused: bool,
-) {
-    let bg = tok_color(theme, HxToken::Canvas);
-    let muted = tok_color(theme, HxToken::Muted);
-    let primary = tok_color(theme, HxToken::PrimaryText);
-    let ok = tok_color(theme, HxToken::Ok);
-    let crit = tok_color(theme, HxToken::Crit);
-    draw_titled_box_focused(fb, rect, " Workflows & Tool Receipts ", theme, bg, focused);
-    let inner = rect.inner(1);
-    let mut row = inner.y;
-    let max_row = inner.y + inner.height;
-    let w = inner.width.saturating_sub(2);
-    let mut found = false;
-    for card in &store.cards {
-        if row >= max_row {
-            break;
-        }
-        match card {
-            TimelineCard::WorkflowExecution { title, pct, status_line, .. } => {
-                found = true;
-                let txt = format!("[FLW {pct}%] {title} · {status_line}");
-                fb.draw_text(inner.x + 1, row, w, &ellipsize(&txt, usize::from(w)), Style::new().fg(primary).bg(bg).bold());
-                row += 1;
-            }
-            TimelineCard::ToolCall { tool_name, exit_code, duration_ms, stdout_sha256, .. } => {
-                found = true;
-                let code = exit_code.unwrap_or(0);
-                let st_fg = if code == 0 { ok } else { crit };
-                let dur = duration_ms.map_or(String::new(), |ms| format!("{ms}ms"));
-                let sha = stdout_sha256.as_deref().map_or("", |s| &s[..s.len().min(8)]);
-                let txt = format!("[exit:{code}] {tool_name} · {dur} {sha}");
-                fb.draw_text(inner.x + 1, row, w, &ellipsize(&txt, usize::from(w)), Style::new().fg(st_fg).bg(bg));
-                row += 1;
-            }
-            _ => {}
-        }
-    }
-    if !found && row < max_row {
-        fb.draw_text(
-            inner.x + 1,
-            row,
-            w,
-            "No workflows or tool calls yet. Try `/improve <plane>` or ask a workspace question.",
-            Style::new().fg(muted).bg(bg),
-        );
-    }
-}
-
-pub(crate) fn render_activity_stage(
-    store: &UiWorkspaceStore,
-    fb: &mut FrameBuffer,
-    rect: Rect,
-    theme: HxTheme,
-    focused: bool,
-) {
-    let bg = tok_color(theme, HxToken::Canvas);
-    let fg = tok_color(theme, HxToken::Text);
-    let muted = tok_color(theme, HxToken::Muted);
-    draw_titled_box_focused(fb, rect, " Activity · Recent Events ", theme, bg, focused);
-    let inner = rect.inner(1);
-    let max_row = inner.y + inner.height;
-    let w = inner.width.saturating_sub(2);
-    if store.recent_events.is_empty() {
-        fb.draw_text(inner.x + 1, inner.y, w, "No recent events recorded.", Style::new().fg(muted).bg(bg));
-        return;
-    }
-    for (row, ev) in (inner.y..max_row).zip(store.recent_events.iter().rev()) {
-        let line = format!("{} {} ({})", ev.tone.terminal_marker(), ev.text, ev.age_label);
-        fb.draw_text(inner.x + 1, row, w, &ellipsize(&line, usize::from(w)), Style::new().fg(fg).bg(bg));
-    }
-}
-
-pub(crate) fn render_settings_stage(
-    store: &UiWorkspaceStore,
-    fb: &mut FrameBuffer,
-    rect: Rect,
-    theme: HxTheme,
-    focused: bool,
-) {
-    let bg = tok_color(theme, HxToken::Canvas);
-    let fg = tok_color(theme, HxToken::Text);
-    let muted = tok_color(theme, HxToken::Muted);
-    let primary = tok_color(theme, HxToken::PrimaryText);
-    let ok = tok_color(theme, HxToken::Ok);
-    draw_titled_box_focused(fb, rect, " Settings & Legibility ", theme, bg, focused);
-    let inner = rect.inner(1);
-    let mut row = inner.y;
-    let max_row = inner.y + inner.height;
-    let w = inner.width.saturating_sub(2);
-    let items = [
-        ("Theme:     ", format!("{} (press Ctrl+T or click footer to toggle Light/Dark)", theme.as_str()), primary),
-        ("Thinking:  ", format!("{} (press Ctrl+R to collapse/expand THINK blocks)", if store.show_reasoning { "Expanded" } else { "Collapsed" }), ok),
-        ("Provider:  ", format!("{} / {}", store.cfg.provider_label, store.cfg.model_label), fg),
-        ("Posture:   ", store.cfg.posture_label.clone(), fg),
-        ("Mode:      ", store.operating_mode().as_str().to_owned(), ok),
-        ("Tip:       ", String::from("Light theme uses warm paper (#F4EFE8) to reduce dark-mode astigmatism halation."), muted),
-    ];
-    for (k, v, col) in items {
-        if row >= max_row {
-            break;
-        }
-        let clipped = ellipsize(&v, usize::from(w.saturating_sub(11)));
-        fb.draw_spans(
-            inner.x + 1,
-            row,
-            w,
-            &[(k, Style::new().fg(muted).bg(bg)), (&clipped, Style::new().fg(col).bg(bg).bold())],
-        );
-        row += 2;
-    }
-}
-
-pub(crate) fn render_help_stage(
-    _store: &UiWorkspaceStore,
-    fb: &mut FrameBuffer,
-    rect: Rect,
-    theme: HxTheme,
-    focused: bool,
-) {
-    let bg = tok_color(theme, HxToken::Canvas);
-    let fg = tok_color(theme, HxToken::Text);
-    let muted = tok_color(theme, HxToken::Muted);
-    let primary = tok_color(theme, HxToken::PrimaryText);
-    draw_titled_box_focused(fb, rect, " Help · Keybindings & Shortcuts ", theme, bg, focused);
-    let inner = rect.inner(1);
-    let mut row = inner.y;
-    let max_row = inner.y + inner.height;
-    let w = inner.width.saturating_sub(2);
-    let rows_data = [
-        ("Alt+1..Alt+7 / Click", "Switch Moiric Loom sections (1=Overview .. 7=Help)"),
-        ("Shift+Tab / Click", "Cycle or set focus (Composer / Moiric Loom / Transcript)"),
-        ("Ctrl+T", "Toggle Light / Dark theme (warm paper Light mode reduces glare)"),
-        ("Ctrl+O / Click [TOL]", "Expand or collapse tool-call groups in the transcript"),
-        ("Ctrl+R", "Collapse or expand model THINK blocks"),
-        ("Left / Right / Home / End", "Move cursor inside Composer (Ctrl+A/E/U/W supported)"),
-        ("Alt+Enter / Shift+Enter", "Insert newline in Composer; Enter sends"),
-        ("Mouse Wheel / PgUp / PgDn", "Scroll transcript smoothly; End jumps back to LIVE"),
-        ("Esc", "Abort active model turn"),
-        ("Ctrl+Q / Ctrl+C", "Quit HexCore cleanly"),
-    ];
-    for (key, desc) in rows_data {
-        if row >= max_row {
-            break;
-        }
-        let kpad = format!("{key:<27}");
-        let dclip = ellipsize(desc, usize::from(w.saturating_sub(27)));
-        fb.draw_spans(
-            inner.x + 1,
-            row,
-            w,
-            &[
-                (&kpad, Style::new().fg(primary).bg(bg).bold()),
-                (&dclip, Style::new().fg(fg).bg(bg)),
-            ],
-        );
-        row += 1;
-    }
-    if row + 1 < max_row {
-        fb.draw_text(
-            inner.x + 1,
-            row + 1,
-            w,
-            "Slash commands: /mode <chat|research|engineer> · /improve <plane> · /realms <q> · /session <name>",
-            Style::new().fg(muted).bg(bg),
-        );
-    }
-}
-
-pub(crate) fn render_knowledge_stage(
-    store: &UiWorkspaceStore,
-    fb: &mut FrameBuffer,
-    rect: Rect,
-    theme: HxTheme,
-) {
-    let bg = tok_color(theme, HxToken::Canvas);
+    let bg = tok_color(theme, HxToken::Surface);
+    let soft = tok_color(theme, HxToken::Soft);
     let fg = tok_color(theme, HxToken::Text);
     let muted = tok_color(theme, HxToken::Muted);
     let primary = tok_color(theme, HxToken::PrimaryText);
     let border = tok_color(theme, HxToken::BorderStrong);
-    let ok = tok_color(theme, HxToken::Ok);
-    let warn = tok_color(theme, HxToken::Warn);
 
-    draw_titled_box(
-        fb,
-        rect,
-        " Realms Knowledge Canon (/realms search|show|claim) ",
-        theme,
-        bg,
-    );
+    fb.fill_rect(rect, Style::new().fg(fg).bg(bg));
+    draw_titled_box(fb, rect, " Workbench []] ", theme, bg);
     let inner = rect.inner(1);
-    let mut row = inner.y;
-    let max_row = inner.y + inner.height.saturating_sub(1);
-    let records = store.daily.search_realms(&store.daily.realms_query);
-    let count = records.len();
-    for (idx, rec) in records.into_iter().enumerate() {
-        if row + 2 >= max_row {
+    if inner.width < 16 || inner.height < 4 {
+        return;
+    }
+
+    // 4-tab clickable strip on row 0
+    let tab_y = inner.y;
+    let mut tx = inner.x;
+    for (idx, tab) in WorkbenchTab::ALL.iter().enumerate() {
+        let active = *tab == store.daily.workbench_tab;
+        let lbl = if inner.width < 36 {
+            match tab {
+                WorkbenchTab::Trace => "Trc",
+                WorkbenchTab::Realms => "Rlm",
+                WorkbenchTab::Workflows => "Wfl",
+                WorkbenchTab::Settings => "Set",
+            }
+        } else {
+            tab.label()
+        };
+        let pill = format!(" {lbl} ");
+        let w = (pill.chars().count() as u16).min((inner.x + inner.width).saturating_sub(tx));
+        if w == 0 {
             break;
         }
-        let vis_fg = if rec.visibility == "PUBLIC" { ok } else { warn };
-        let title_clipped = ellipsize(&rec.title, usize::from(inner.width.saturating_sub(24)));
-        fb.draw_spans(
-            inner.x + 1,
-            row,
-            inner.width.saturating_sub(2),
-            &[
-                ("[", Style::new().fg(border).bg(bg)),
-                (
-                    rec.visibility.as_str(),
-                    Style::new().fg(vis_fg).bg(bg).bold(),
-                ),
-                ("] ", Style::new().fg(border).bg(bg)),
-                (rec.id.as_str(), Style::new().fg(primary).bg(bg).bold()),
-                (" · ", Style::new().fg(muted).bg(bg)),
-                (&title_clipped, Style::new().fg(fg).bg(bg).bold()),
-            ],
-        );
-        row += 1;
-        for line in wrap_text_lines(&rec.summary, usize::from(inner.width.saturating_sub(4)), 2) {
-            if row >= max_row {
-                break;
-            }
-            fb.draw_text(
-                inner.x + 3,
-                row,
-                inner.width.saturating_sub(4),
-                &line,
-                Style::new().fg(muted).bg(bg),
-            );
-            row += 1;
-        }
-        if idx + 1 < count && row < max_row {
-            draw_divider(fb, inner, row, border, bg);
-            row += 1;
+        let tab_rect = Rect::new(tx, tab_y, w, 1);
+        let st = if active {
+            Style::new().fg(primary).bg(soft).bold()
+        } else {
+            Style::new().fg(muted).bg(bg)
+        };
+        fb.fill_rect(tab_rect, st);
+        fb.draw_text(tx, tab_y, w, &pill, st);
+        hit_map.workbench_tabs[idx] = (*tab, tab_rect);
+        tx = tx.saturating_add(w + 1);
+    }
+
+    draw_divider(fb, inner, tab_y + 1, border, bg);
+    let content = Rect::new(
+        inner.x,
+        tab_y + 2,
+        inner.width,
+        inner.height.saturating_sub(2),
+    );
+    match store.daily.workbench_tab {
+        WorkbenchTab::Trace => render_trace_tab(store, fb, content, theme),
+        WorkbenchTab::Realms => render_realms_tab(store, fb, content, theme, hit_map),
+        WorkbenchTab::Workflows => render_workflows_tab(store, fb, content, theme, hit_map),
+        WorkbenchTab::Settings => {
+            render_settings_tab(store, fb, content, theme, show_tools, hit_map);
         }
     }
-    let summary = format!(
-        " Showing {count}/{} Realms records · Private Vault air-gapped · /realms search|show|claim ",
-        store.daily.realms_records.len()
-    );
-    let foot_row = (row + 1).min(max_row);
-    fb.draw_text(
-        inner.x + 1,
-        foot_row,
-        inner.width.saturating_sub(2),
-        &ellipsize(&summary, usize::from(inner.width.saturating_sub(2))),
-        Style::new().fg(fg).bg(bg),
-    );
 }
 
-pub(crate) fn render_inspector_drawer(
+fn render_trace_tab(
     store: &UiWorkspaceStore,
     fb: &mut FrameBuffer,
-    rect: Rect,
+    area: Rect,
     theme: HxTheme,
 ) {
     let bg = tok_color(theme, HxToken::Surface);
@@ -676,20 +575,18 @@ pub(crate) fn render_inspector_drawer(
     let border = tok_color(theme, HxToken::BorderStrong);
     let ok = tok_color(theme, HxToken::Ok);
     let warn = tok_color(theme, HxToken::Warn);
+    let crit = tok_color(theme, HxToken::Crit);
 
-    fb.fill_rect(rect, Style::new().fg(fg).bg(bg));
-    draw_titled_box(fb, rect, " Telemetry & Custody ", theme, bg);
-    let inner = rect.inner(1);
-    let mut row = inner.y;
-    let max_row = inner.y + inner.height;
-    let val_w = usize::from(inner.width.saturating_sub(13));
+    let mut row = area.y;
+    let max_row = area.y + area.height;
+    let val_w = usize::from(area.width.saturating_sub(12));
     let mut kv = |label: &str, val: &str, val_fg: Color| {
         if row < max_row {
             let clipped = ellipsize(val, val_w);
             fb.draw_spans(
-                inner.x + 1,
+                area.x + 1,
                 row,
-                inner.width.saturating_sub(2),
+                area.width.saturating_sub(2),
                 &[
                     (label, Style::new().fg(muted).bg(bg)),
                     (&clipped, Style::new().fg(val_fg).bg(bg).bold()),
@@ -698,74 +595,441 @@ pub(crate) fn render_inspector_drawer(
             row += 1;
         }
     };
-    kv("Posture:   ", store.cfg.posture_label.as_str(), primary);
-    kv("Mode:      ", store.operating_mode().as_str(), ok);
-    let is_local_provider = matches!(
+
+    // Zone 2 KV gauge
+    let z2_pct = store.daily.zone2_usage_pct.min(100);
+    let filled = usize::from(z2_pct) / 10;
+    let gauge = format!(
+        "{z2_pct}% [{}{}]",
+        "█".repeat(filled),
+        "░".repeat(10usize.saturating_sub(filled))
+    );
+    kv(
+        "Zone 2:   ",
+        &gauge,
+        if z2_pct >= 80 { warn } else { ok },
+    );
+
+    let is_local = matches!(
         store.cfg.provider_label.as_str(),
         "local" | "acumen" | "acumen-uds"
     );
-    if is_local_provider {
-        kv("VRAM:      ", store.cfg.vram_label.as_str(), ok);
+    if is_local {
+        kv("Compute:  ", store.cfg.vram_label.as_str(), ok);
     } else {
-        kv("Compute:   ", "cloud (remote)", muted);
+        kv("Compute:  ", "cloud (remote)", muted);
     }
-    let z2 = format!("{}% (auto 80->45%)", store.daily.zone2_usage_pct);
-    kv(
-        "Zone 2:    ",
-        &z2,
-        if store.daily.zone2_usage_pct >= 80 {
-            warn
-        } else {
-            fg
-        },
-    );
-    let wf = format!(
-        "{} WarrantedFacts",
-        store.daily.pinned_warranted_facts.len()
-    );
-    kv("Pinned:    ", &wf, ok);
     if let Some(ref esc) = store.daily.moe_escalation {
-        kv("MoE E_ext: ", esc.band.as_str(), warn);
-        let sc = format!("L{} ({} bps)", esc.layer, esc.score_bps);
-        kv("Router:    ", &sc, warn);
-        kv("Target:    ", esc.recommended_model.as_str(), primary);
-    } else if is_local_provider {
-        kv("MoE E_ext: ", "local g15-01", ok);
+        let route = format!("L{} {}bps -> {}", esc.layer, esc.score_bps, esc.recommended_model);
+        kv("Routing:  ", &route, warn);
+    } else if is_local {
+        kv("Routing:  ", "local g15-01", ok);
     } else {
-        kv("Routing:   ", "direct (cloud)", muted);
+        kv("Routing:  ", "direct", muted);
     }
+    let wf = format!("{} pinned facts", store.daily.pinned_warranted_facts.len());
+    kv("Custody:  ", &wf, primary);
     drop(kv);
 
-    if row + 2 < max_row && !store.daily.pinned_warranted_facts.is_empty() {
-        draw_divider(fb, inner, row, border, bg);
+    if row + 1 < max_row {
+        draw_divider(fb, area, row, border, bg);
         row += 1;
         fb.draw_text(
-            inner.x + 1,
+            area.x + 1,
             row,
-            inner.width.saturating_sub(2),
-            "Pinned WarrantedFacts",
+            area.width.saturating_sub(2),
+            "Live Tool Receipts ([TOL])",
             Style::new().fg(primary).bg(bg).bold(),
         );
         row += 1;
-        for fact in &store.daily.pinned_warranted_facts {
-            for (fi, wline) in wrap_text_lines(fact, usize::from(inner.width.saturating_sub(4)), 2)
-                .into_iter()
-                .enumerate()
+    }
+
+    let mut found_tool = false;
+    for card in store.cards.iter().rev() {
+        if row >= max_row {
+            break;
+        }
+        if let TimelineCard::ToolCall {
+            tool_name,
+            running,
+            exit_code,
+            duration_ms,
+            stdout_sha256,
+            ..
+        } = card
+        {
+            found_tool = true;
+            let status_fg = if *running {
+                warn
+            } else if exit_code.is_some_and(|c| c != 0) {
+                crit
+            } else {
+                ok
+            };
+            let code_txt = if *running {
+                String::from("RUN")
+            } else {
+                format!("exit:{}", exit_code.unwrap_or(0))
+            };
+            let dur = duration_ms.map_or(String::new(), |ms| format!(" {ms}ms"));
+            let sha = stdout_sha256
+                .as_deref()
+                .map_or(String::new(), |s| format!(" {}", &s[..s.len().min(8)]));
+            let line = format!("[TOL] {tool_name} {code_txt}{dur}{sha}");
+            fb.draw_text(
+                area.x + 1,
+                row,
+                area.width.saturating_sub(2),
+                &ellipsize(&line, usize::from(area.width.saturating_sub(2))),
+                Style::new().fg(status_fg).bg(bg),
+            );
+            row += 1;
+        }
+    }
+    if !found_tool && row < max_row {
+        fb.draw_text(
+            area.x + 1,
+            row,
+            area.width.saturating_sub(2),
+            &ellipsize(
+                "No tool calls yet in this session.",
+                usize::from(area.width.saturating_sub(2)),
+            ),
+            Style::new().fg(muted).bg(bg),
+        );
+        row += 1;
+    }
+
+    if row + 2 < max_row && !store.recent_events.is_empty() {
+        draw_divider(fb, area, row, border, bg);
+        row += 1;
+        fb.draw_text(
+            area.x + 1,
+            row,
+            area.width.saturating_sub(2),
+            "Activity",
+            Style::new().fg(primary).bg(bg).bold(),
+        );
+        row += 1;
+        for ev in store.recent_events.iter().take(4) {
+            if row >= max_row {
+                break;
+            }
+            let line = format!("{} {}", ev.tone.terminal_marker(), ev.text);
+            fb.draw_text(
+                area.x + 1,
+                row,
+                area.width.saturating_sub(2),
+                &ellipsize(&line, usize::from(area.width.saturating_sub(2))),
+                Style::new().fg(fg).bg(bg),
+            );
+            row += 1;
+        }
+    }
+}
+
+fn render_realms_tab(
+    store: &UiWorkspaceStore,
+    fb: &mut FrameBuffer,
+    area: Rect,
+    theme: HxTheme,
+    hit_map: &mut UiHitMap,
+) {
+    let bg = tok_color(theme, HxToken::Surface);
+    let soft = tok_color(theme, HxToken::Soft);
+    let fg = tok_color(theme, HxToken::Text);
+    let muted = tok_color(theme, HxToken::Muted);
+    let primary = tok_color(theme, HxToken::PrimaryText);
+    let border = tok_color(theme, HxToken::BorderStrong);
+    let ok = tok_color(theme, HxToken::Ok);
+    let warn = tok_color(theme, HxToken::Warn);
+
+    let mut row = area.y;
+    let max_row = area.y + area.height.saturating_sub(1);
+    let records = store.daily.search_realms(&store.daily.realms_query);
+    let count = records.len();
+
+    for (idx, rec) in records.into_iter().enumerate() {
+        if row + 1 >= max_row {
+            break;
+        }
+        let fact_str = format!("{}: {}", rec.id, rec.title);
+        let is_pinned = store
+            .daily
+            .pinned_warranted_facts
+            .iter()
+            .any(|f| f == &fact_str || f.starts_with(&rec.id));
+        let pin_lbl = if is_pinned { "[Pinned]" } else { "[+ Pin]" };
+        let pin_w = pin_lbl.len() as u16;
+        let vis_fg = if rec.visibility == "PUBLIC" { ok } else { warn };
+        let left_w = area.width.saturating_sub(pin_w + 3);
+        let hdr = format!("[{}] {}", rec.visibility, rec.id);
+        fb.draw_text(
+            area.x + 1,
+            row,
+            left_w,
+            &ellipsize(&hdr, usize::from(left_w)),
+            Style::new().fg(vis_fg).bg(bg).bold(),
+        );
+        let pin_x = (area.x + area.width).saturating_sub(pin_w + 1);
+        let pin_rect = Rect::new(pin_x, row, pin_w, 1);
+        let pin_st = if is_pinned {
+            Style::new().fg(ok).bg(soft).bold()
+        } else {
+            Style::new().fg(primary).bg(soft).bold()
+        };
+        fb.draw_text(pin_x, row, pin_w, pin_lbl, pin_st);
+        hit_map.realms_pin_hits.push((fact_str, pin_rect));
+        row += 1;
+
+        for line in wrap_text_lines(&rec.title, usize::from(area.width.saturating_sub(2)), 2) {
+            if row >= max_row {
+                break;
+            }
+            fb.draw_text(
+                area.x + 1,
+                row,
+                area.width.saturating_sub(2),
+                &line,
+                Style::new().fg(fg).bg(bg),
+            );
+            row += 1;
+        }
+        if idx + 1 < count && row < max_row {
+            draw_divider(fb, area, row, border, bg);
+            row += 1;
+        }
+    }
+
+    let summary = format!(
+        "Realms: {count} · Pinned: {} WarrantedFacts",
+        store.daily.pinned_warranted_facts.len()
+    );
+    fb.draw_text(
+        area.x + 1,
+        max_row,
+        area.width.saturating_sub(2),
+        &ellipsize(&summary, usize::from(area.width.saturating_sub(2))),
+        Style::new().fg(muted).bg(bg),
+    );
+}
+
+fn render_workflows_tab(
+    store: &UiWorkspaceStore,
+    fb: &mut FrameBuffer,
+    area: Rect,
+    theme: HxTheme,
+    hit_map: &mut UiHitMap,
+) {
+    let bg = tok_color(theme, HxToken::Surface);
+    let soft = tok_color(theme, HxToken::Soft);
+    let fg = tok_color(theme, HxToken::Text);
+    let muted = tok_color(theme, HxToken::Muted);
+    let primary = tok_color(theme, HxToken::PrimaryText);
+    let border = tok_color(theme, HxToken::BorderStrong);
+    let ok = tok_color(theme, HxToken::Ok);
+
+    let mut row = area.y;
+    let max_row = area.y + area.height;
+    fb.draw_text(
+        area.x + 1,
+        row,
+        area.width.saturating_sub(2),
+        "Playbook Launcher (click to run)",
+        Style::new().fg(primary).bg(bg).bold(),
+    );
+    row += 1;
+
+    const PLAYBOOKS: [(&str, &str, &str); 3] = [
+        (
+            "Improve Plane",
+            "/improve router-lookahead",
+            "Bounded RSI audit + benchmark probe",
+        ),
+        (
+            "Verify Patch",
+            "/verify --sandbox",
+            "Read-only cargo check & test oracle",
+        ),
+        (
+            "Claim Audit",
+            "/realms claim --audit",
+            "Cross-check claims against Realms",
+        ),
+    ];
+
+    for (title, cmd, desc) in PLAYBOOKS {
+        if row + 1 >= max_row {
+            break;
+        }
+        let launch_rect = Rect::new(area.x + 1, row, area.width.saturating_sub(2), 1);
+        fb.fill_rect(launch_rect, Style::new().fg(fg).bg(soft));
+        let lbl = format!("▸ [Run] {title}");
+        fb.draw_text(
+            area.x + 1,
+            row,
+            area.width.saturating_sub(2),
+            &ellipsize(&lbl, usize::from(area.width.saturating_sub(2))),
+            Style::new().fg(ok).bg(soft).bold(),
+        );
+        hit_map
+            .workflow_launch_hits
+            .push((cmd.to_owned(), launch_rect));
+        row += 1;
+        if row < max_row {
+            fb.draw_text(
+                area.x + 2,
+                row,
+                area.width.saturating_sub(3),
+                &ellipsize(desc, usize::from(area.width.saturating_sub(3))),
+                Style::new().fg(muted).bg(bg),
+            );
+            row += 1;
+        }
+    }
+
+    if row + 1 < max_row {
+        draw_divider(fb, area, row, border, bg);
+        row += 1;
+        for card in store.cards.iter().rev() {
+            if row >= max_row {
+                break;
+            }
+            if let TimelineCard::WorkflowExecution {
+                title,
+                pct,
+                status_line,
+                ..
+            } = card
             {
-                if row >= max_row {
-                    break;
-                }
-                let prefix = if fi == 0 { "• " } else { "  " };
-                let line = format!("{prefix}{wline}");
+                let txt = format!("[FLW {pct}%] {title} · {status_line}");
                 fb.draw_text(
-                    inner.x + 1,
+                    area.x + 1,
                     row,
-                    inner.width.saturating_sub(2),
-                    &line,
-                    Style::new().fg(fg).bg(bg),
+                    area.width.saturating_sub(2),
+                    &ellipsize(&txt, usize::from(area.width.saturating_sub(2))),
+                    Style::new().fg(primary).bg(bg),
                 );
                 row += 1;
             }
         }
+    }
+}
+
+fn render_settings_tab(
+    store: &UiWorkspaceStore,
+    fb: &mut FrameBuffer,
+    area: Rect,
+    theme: HxTheme,
+    show_tools: bool,
+    hit_map: &mut UiHitMap,
+) {
+    let bg = tok_color(theme, HxToken::Surface);
+    let soft = tok_color(theme, HxToken::Soft);
+    let fg = tok_color(theme, HxToken::Text);
+    let muted = tok_color(theme, HxToken::Muted);
+    let primary = tok_color(theme, HxToken::PrimaryText);
+    let ok = tok_color(theme, HxToken::Ok);
+    let warn = tok_color(theme, HxToken::Warn);
+    let crit = tok_color(theme, HxToken::Crit);
+    let on_primary = tok_color(theme, HxToken::OnPrimary);
+
+    let mut row = area.y;
+    let max_row = area.y + area.height;
+    fb.draw_text(
+        area.x + 1,
+        row,
+        area.width.saturating_sub(2),
+        "Settings (click to toggle)",
+        Style::new().fg(primary).bg(bg).bold(),
+    );
+    row += 2;
+
+    let theme_val = match theme {
+        HxTheme::Light => "[Warm Paper Light]",
+        HxTheme::Dark => "[Obsidian Dark]",
+    };
+    let posture = if store.is_no_bars() {
+        EditPosture::NoBars
+    } else {
+        store.daily.edit_posture
+    };
+    let posture_val = match posture {
+        EditPosture::ReadOnly => "[read-only]",
+        EditPosture::AskEdits => "[ask-edits]",
+        EditPosture::AutoWorkspace => "[auto-workspace]",
+        EditPosture::NoBars => "[NO_BARS ⚠]",
+    };
+    let posture_style = match posture {
+        EditPosture::NoBars => Style::new().fg(on_primary).bg(crit).bold(),
+        EditPosture::AutoWorkspace => Style::new().fg(warn).bg(soft).bold(),
+        _ => Style::new().fg(ok).bg(soft).bold(),
+    };
+    let think_val = if store.show_reasoning {
+        "[Show]"
+    } else {
+        "[Hide]"
+    };
+    let tools_val = if show_tools { "[Show]" } else { "[Hide]" };
+
+    let toggles: [(&str, &str, Style, SettingsAction); 4] = [
+        (
+            "Theme:    ",
+            theme_val,
+            Style::new().fg(primary).bg(soft).bold(),
+            SettingsAction::ToggleTheme,
+        ),
+        (
+            "Edit Mode:",
+            posture_val,
+            posture_style,
+            SettingsAction::CycleEditPosture,
+        ),
+        (
+            "Thinking: ",
+            think_val,
+            Style::new().fg(ok).bg(soft).bold(),
+            SettingsAction::ToggleThinking,
+        ),
+        (
+            "Tools:    ",
+            tools_val,
+            Style::new().fg(ok).bg(soft).bold(),
+            SettingsAction::ToggleToolCards,
+        ),
+    ];
+
+    for (label, val, val_style, action) in toggles {
+        if row >= max_row {
+            break;
+        }
+        let toggle_rect = Rect::new(area.x + 1, row, area.width.saturating_sub(2), 1);
+        let clipped_val = ellipsize(val, usize::from(area.width.saturating_sub(13)));
+        fb.draw_spans(
+            area.x + 1,
+            row,
+            area.width.saturating_sub(2),
+            &[
+                (label, Style::new().fg(muted).bg(bg)),
+                (" ", Style::new().bg(bg)),
+                (&clipped_val, val_style),
+            ],
+        );
+        hit_map.settings_toggle_hits.push((action, toggle_rect));
+        row += 2;
+    }
+
+    if row < max_row {
+        let meta = format!(
+            "Model: {}/{}",
+            store.cfg.provider_label, store.cfg.model_label
+        );
+        fb.draw_text(
+            area.x + 1,
+            row,
+            area.width.saturating_sub(2),
+            &ellipsize(&meta, usize::from(area.width.saturating_sub(2))),
+            Style::new().fg(fg).bg(bg),
+        );
     }
 }
