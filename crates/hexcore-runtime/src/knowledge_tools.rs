@@ -10,7 +10,7 @@
 //!    (`web_fetch_external` -> `[y] allow / [a] session` in interactive sessions,
 //!    or fail-closed `Deny` unless `--allow-net` / session approval is active).
 //! 3. Runs [`WebKnowledgePort::fetch`] + [`WebKnowledgePort::extract_claims`],
-//!    verifies every [`SpanInclusionProof`] via `verify_into_kernel`, resolves
+//!    verifies every [`hexcore_kernel::aletheia::SpanInclusionProof`] via `verify_into_kernel`, resolves
 //!    claims through [`hexcore_kernel::aletheia::resolve_claim_groups`], pins
 //!    promoted [`WarrantedFact`]s into [`EpistemicBlackboard`], and persists
 //!    verified facts into `Realms` (`realms claim assert` + confined fallback).
