@@ -147,10 +147,19 @@ pub(crate) fn exec_cargo_verify<S: OsSandboxPort>(
         return (json_error("sandbox attestation failed"), false, false);
     };
     let mut ro_binds = Vec::new();
-    let mut env_overrides = vec![(
-        String::from("CARGO_TARGET_DIR"),
-        String::from("/tmp/cargo-target"),
-    )];
+    let mut env_overrides = vec![
+        (
+            String::from("CARGO_TARGET_DIR"),
+            String::from("/tmp/cargo-target"),
+        ),
+        (String::from("CARGO_BUILD_RUSTC_WRAPPER"), String::new()),
+        (String::from("RUSTC_WRAPPER"), String::new()),
+        (
+            String::from("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"),
+            String::new(),
+        ),
+        (String::from("RUSTC_WORKSPACE_WRAPPER"), String::new()),
+    ];
     if let Ok(home) = env::var("HOME") {
         let cargo_dir = PathBuf::from(&home).join(".cargo");
         let rustup_dir = PathBuf::from(&home).join(".rustup");
