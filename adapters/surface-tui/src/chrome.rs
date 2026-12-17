@@ -126,6 +126,8 @@ pub(crate) fn render_footer(
     fb: &mut FrameBuffer,
     footer_rect: Rect,
     theme: HxTheme,
+    show_tools: bool,
+    zen_mode: bool,
     hit_map: &mut UiHitMap,
 ) {
     let bg_surface = tok_color(theme, HxToken::Surface);
@@ -163,6 +165,40 @@ pub(crate) fn render_footer(
     );
     hit_map.btn_reasoning = Rect::new(x, y, reas_lbl.len() as u16, 1);
     x = x.saturating_add(reas_lbl.len() as u16 + 2);
+
+    let tools_lbl = if show_tools {
+        "[Ctrl+O] Tools:ON"
+    } else {
+        "[Ctrl+O] Tools:OFF"
+    };
+    if x + (tools_lbl.len() as u16) < footer_rect.x + footer_rect.width {
+        fb.draw_text(
+            x,
+            y,
+            footer_rect.width.saturating_sub(x),
+            tools_lbl,
+            Style::new().fg(fg_info).bg(bg_surface),
+        );
+        hit_map.btn_tools = Rect::new(x, y, tools_lbl.len() as u16, 1);
+        x = x.saturating_add(tools_lbl.len() as u16 + 2);
+    }
+
+    let zen_lbl = if zen_mode {
+        "[Ctrl+B] Zen:ON"
+    } else {
+        "[Ctrl+B] Zen"
+    };
+    if x + (zen_lbl.len() as u16) < footer_rect.x + footer_rect.width {
+        fb.draw_text(
+            x,
+            y,
+            footer_rect.width.saturating_sub(x),
+            zen_lbl,
+            Style::new().fg(fg_primary).bg(bg_surface),
+        );
+        hit_map.btn_zen = Rect::new(x, y, zen_lbl.len() as u16, 1);
+        x = x.saturating_add(zen_lbl.len() as u16 + 2);
+    }
 
     let theme_lbl = match theme {
         HxTheme::Dark => "[Ctrl+T] Light",

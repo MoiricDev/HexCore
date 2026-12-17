@@ -35,6 +35,8 @@ pub struct TuiViewState {
     pub focus: FocusPane,
     pub composer_cursor: usize,
     pub scroll_from_bottom: usize,
+    pub show_tools: bool,
+    pub zen_mode: bool,
 }
 
 /// Clickable UI hit-target rectangles recorded during frame layout (`O(1)` lookup).
@@ -48,6 +50,8 @@ pub struct UiHitMap {
     pub btn_send: Rect,
     pub btn_abort: Option<Rect>,
     pub btn_reasoning: Rect,
+    pub btn_tools: Rect,
+    pub btn_zen: Rect,
     pub btn_theme: Rect,
     pub btn_quit: Rect,
     pub modal_approve: Option<Rect>,
@@ -76,6 +80,8 @@ impl Default for UiHitMap {
             btn_send: Rect::default(),
             btn_abort: None,
             btn_reasoning: Rect::default(),
+            btn_tools: Rect::default(),
+            btn_zen: Rect::default(),
             btn_theme: Rect::default(),
             btn_quit: Rect::default(),
             modal_approve: None,
@@ -197,6 +203,8 @@ pub fn render_workspace_frame(store: &UiWorkspaceStore, fb: &mut FrameBuffer) ->
             focus: FocusPane::Composer,
             composer_cursor: store.composer_input.len(),
             scroll_from_bottom: 0,
+            show_tools: false,
+            zen_mode: false,
         },
         fb,
     )
@@ -228,16 +236,23 @@ pub fn render_workspace_frame_with_state(
     }
 
     let composer_h: u16 = if area.height >= 28 { 5 } else { 4 };
+    let is_active = matches!(
+        store.turn_status,
+        hexcore_ports::surface::TurnStatus::Active
+    );
+    let activity_h: u16 = if is_active && area.height >= 14 { 1 } else { 0 };
     let rows = split_vertical(
         area,
         &[
             Constraint::Length(2),
             Constraint::Min(4),
+            Constraint::Length(activity_h),
             Constraint::Length(composer_h),
             Constraint::Length(1),
         ],
     );
-    let (header_rect, body_rect, composer_rect, footer_rect) = (rows[0], rows[1], rows[2], rows[3]);
+    let (header_rect, body_rect, activity_rect, composer_rect, footer_rect) =
+        (rows[0], rows[1], rows[2], rows[3], rows[4]);
     fb.fill_rect(header_rect, Style::new().fg(fg_text).bg(bg_surface));
     let (status_label, status_fg) = match store.turn_status {
         hexcore_ports::surface::TurnStatus::Idle | hexcore_ports::surface::TurnStatus::Sealed => {
@@ -337,8 +352,16 @@ pub fn render_workspace_frame_with_state(
         Style::new().fg(sub_fg).bg(bg_surface),
     );
 
-    // 2. Responsive Body Breakpoints (68..160 cols)
-    let (nav_opt, stage_rect, insp_opt) = if body_rect.width >= 150 {
+    // 2. Responsive Body Breakpoints (68..160 cols), or Zen centered reading lane (`Ctrl+B`)
+    let (nav_opt, stage_rect, insp_opt) = if view.zen_mode {
+        let lane_w = body_rect.width.min(96);
+        let pad_x = body_rect.width.saturating_sub(lane_w) / 2;
+        (
+            None,
+            Rect::new(body_rect.x + pad_x, body_rect.y, lane_w, body_rect.height),
+            None,
+        )
+    } else if body_rect.width >= 150 {
         let cols = split_horizontal(
             body_rect,
             &[
@@ -393,6 +416,7 @@ pub fn render_workspace_frame_with_state(
                 theme,
                 stage_focused,
                 view.scroll_from_bottom,
+                view.show_tools,
             );
         }
         NavSection::Conversations => {
@@ -422,6 +446,30 @@ pub fn render_workspace_frame_with_state(
         render_inspector_drawer(store, fb, insp_rect, theme);
     }
 
+    if activity_rect.height > 0 {
+        let bar_pos = ((store.tick_count / 2) as usize) % 10;
+        let mut shimmer = String::with_capacity(12);
+        for p in 0..10 {
+            shimmer.push(if p == bar_pos { '●' } else { '━' });
+        }
+        let phase = store
+            .status_notice
+            .as_deref()
+            .unwrap_or("Thinking & working…");
+        let clip_phase = ellipsize(phase, usize::from(activity_rect.width.saturating_sub(16)));
+        fb.fill_rect(activity_rect, Style::new().fg(fg_primary).bg(bg_canvas));
+        fb.draw_spans(
+            activity_rect.x + 2,
+            activity_rect.y,
+            activity_rect.width.saturating_sub(4),
+            &[
+                (&shimmer, Style::new().fg(fg_primary).bg(bg_canvas).bold()),
+                ("  ", Style::new().bg(bg_canvas)),
+                (&clip_phase, Style::new().fg(fg_muted).bg(bg_canvas)),
+            ],
+        );
+    }
+
     hit_map.composer = composer_rect;
     render_composer(
         store,
@@ -432,7 +480,15 @@ pub fn render_workspace_frame_with_state(
         view.composer_cursor,
         &mut hit_map,
     );
-    render_footer(store, fb, footer_rect, theme, &mut hit_map);
+    render_footer(
+        store,
+        fb,
+        footer_rect,
+        theme,
+        view.show_tools,
+        view.zen_mode,
+        &mut hit_map,
+    );
     render_approval_modal(store, fb, stage_rect, theme, &mut hit_map);
     if store.active_approval().is_some() {
         hit_map.cursor_pos = None;

@@ -88,9 +88,11 @@ pub(crate) fn render_fenwick_transcript(
     theme: HxTheme,
     focused: bool,
     scroll_from_bottom: usize,
+    show_tools: bool,
 ) {
     let bg = tok_color(theme, HxToken::Canvas);
     let border = tok_color(theme, HxToken::Border);
+    let primary = tok_color(theme, HxToken::PrimaryText);
 
     let scroll_tag = if store.auto_scroll || scroll_from_bottom == 0 {
         String::from("LIVE")
@@ -104,7 +106,7 @@ pub(crate) fn render_fenwick_transcript(
         return;
     }
 
-    let body_w = usize::from(inner.width.saturating_sub(9));
+    let body_w = usize::from(inner.width.saturating_sub(10));
     let max_rows = usize::from(inner.height);
     let effective_scroll = if store.auto_scroll {
         0
@@ -114,16 +116,39 @@ pub(crate) fn render_fenwick_transcript(
     let needed_rows = max_rows.saturating_add(effective_scroll).saturating_add(8);
 
     // Collect only enough tail cards to cover `max_rows + effective_scroll` (`O(V_rows)`).
+    // When `!show_tools`, collapse contiguous ToolCall (+ adjacent Evidence) runs into one summary pill.
     let mut chunks: Vec<Vec<StyledRow>> = Vec::new();
     let mut collected = 0usize;
-    for card in store.cards.iter().rev() {
+    let cards_len = store.cards.len();
+    let mut idx = cards_len;
+    while idx > 0 && collected < needed_rows {
+        idx -= 1;
+        let card = &store.cards[idx];
+        if !show_tools && matches!(card, TimelineCard::ToolCall { .. }) {
+            let group_end = idx + 1;
+            let mut group_start = idx;
+            while group_start > 0
+                && matches!(
+                    store.cards[group_start - 1],
+                    TimelineCard::ToolCall { .. }
+                )
+            {
+                group_start -= 1;
+            }
+            let summary_rows = render_collapsed_tool_group(
+                store.cards.range(group_start..group_end),
+                body_w,
+                theme,
+            );
+            collected += summary_rows.len();
+            chunks.push(summary_rows);
+            idx = group_start;
+            continue;
+        }
         let mut card_rows = Vec::new();
         append_card_rows(store, card, body_w, theme, &mut card_rows);
         collected += card_rows.len();
         chunks.push(card_rows);
-        if collected >= needed_rows {
-            break;
-        }
     }
     let mut rendered_rows: Vec<StyledRow> = Vec::with_capacity(collected);
     for chunk in chunks.into_iter().rev() {
@@ -159,13 +184,149 @@ pub(crate) fn render_fenwick_transcript(
             for (txt, st) in &srow.spans {
                 spans.push((txt.as_str(), *st));
             }
-            fb.draw_spans(inner.x + 1, row, inner.width.saturating_sub(2), &spans);
+            fb.draw_spans(inner.x + 1, row, inner.width.saturating_sub(3), &spans);
         } else {
             let spans: Vec<(&str, Style)> =
                 srow.spans.iter().map(|(t, s)| (t.as_str(), *s)).collect();
-            fb.draw_spans(inner.x + 7, row, inner.width.saturating_sub(8), &spans);
+            fb.draw_spans(inner.x + 7, row, inner.width.saturating_sub(9), &spans);
         }
     }
+
+    // Thin 1-column vertical scroll thumb on the right edge when scrollable.
+    if rendered_rows.len() > max_rows && inner.width >= 16 && inner.height >= 3 {
+        let track_x = inner.x + inner.width - 1;
+        let thumb_h = ((max_rows * max_rows) / rendered_rows.len()).clamp(1, max_rows);
+        let thumb_top = (start_row * (max_rows - thumb_h))
+            .checked_div(max_scroll)
+            .unwrap_or(0);
+        for r in 0..max_rows {
+            let ch = if r >= thumb_top && r < thumb_top + thumb_h {
+                '┃'
+            } else {
+                '│'
+            };
+            let st = if r >= thumb_top && r < thumb_top + thumb_h {
+                Style::new().fg(primary).bg(bg)
+            } else {
+                Style::new().fg(border).bg(bg)
+            };
+            fb.set_cell(track_x, inner.y + r as u16, ch, st);
+        }
+    }
+}
+
+fn render_collapsed_tool_group<'a>(
+    group: impl IntoIterator<Item = &'a TimelineCard>,
+    body_w: usize,
+    theme: HxTheme,
+) -> Vec<StyledRow> {
+    let bg = tok_color(theme, HxToken::Canvas);
+    let muted = tok_color(theme, HxToken::Muted);
+    let ok = tok_color(theme, HxToken::Ok);
+    let warn = tok_color(theme, HxToken::Warn);
+    let crit = tok_color(theme, HxToken::Crit);
+    let info = tok_color(theme, HxToken::Info);
+    let primary = tok_color(theme, HxToken::PrimaryText);
+
+    let mut total = 0usize;
+    let mut ok_cnt = 0usize;
+    let mut err_cnt = 0usize;
+    let mut running_cnt = 0usize;
+    let mut total_ms = 0u64;
+    let mut names: Vec<&str> = Vec::new();
+    let mut single_info: Option<(&str, Option<i32>, Option<u64>)> = None;
+
+    for card in group {
+        if let TimelineCard::ToolCall {
+            tool_name,
+            running,
+            exit_code,
+            duration_ms,
+            ..
+        } = card
+        {
+            total += 1;
+            if *running {
+                running_cnt += 1;
+            } else if *exit_code == Some(0) || exit_code.is_none() {
+                ok_cnt += 1;
+            } else {
+                err_cnt += 1;
+            }
+            total_ms = total_ms.saturating_add(duration_ms.unwrap_or(0));
+            if !names.contains(&tool_name.as_str()) && names.len() < 3 {
+                names.push(tool_name.as_str());
+            }
+            single_info = Some((tool_name.as_str(), *exit_code, *duration_ms));
+        }
+    }
+
+    let pill = if total == 1
+        && let Some((name, code, ms)) = single_info
+    {
+        let st = if running_cnt > 0 {
+            String::from("RUNNING")
+        } else if let Some(c) = code {
+            if c == 0 {
+                format!("OK exit:{c}")
+            } else {
+                format!("ERR exit:{c}")
+            }
+        } else {
+            String::from("OK")
+        };
+        let dur = ms.map_or(String::new(), |d| format!(" {d}ms"));
+        format!("▸ 1 tool · {name} [{st}]{dur} · Ctrl+O")
+    } else {
+        let dur_txt = if total_ms >= 1000 {
+            format!("{:.1}s", total_ms as f64 / 1000.0)
+        } else {
+            format!("{total_ms}ms")
+        };
+        let status_part = if running_cnt > 0 {
+            format!("{running_cnt} running · {ok_cnt} ok")
+        } else if err_cnt > 0 {
+            format!("{ok_cnt} ok · {err_cnt} err · {dur_txt}")
+        } else {
+            format!("{ok_cnt} ok · {dur_txt}")
+        };
+        let sample = names.join(", ");
+        format!("▸ {total} tools ({status_part}) · {sample} · Ctrl+O")
+    };
+
+    let pill_fg = if running_cnt > 0 {
+        warn
+    } else if err_cnt > 0 {
+        crit
+    } else {
+        ok
+    };
+
+    vec![
+        StyledRow {
+            badge: Some(("TLS", info)),
+            spans: vec![(
+                ellipsize(&pill, body_w),
+                Style::new()
+                    .fg(if total == 1 { primary } else { pill_fg })
+                    .bg(bg),
+            )],
+        },
+        StyledRow {
+            badge: None,
+            spans: Vec::new(),
+        },
+    ]
+    .into_iter()
+    .map(|mut r| {
+        if r.badge.is_some() && err_cnt == 0 && running_cnt == 0 && total > 1 {
+            for (_, st) in &mut r.spans {
+                st.fg = muted;
+            }
+        }
+        r
+    })
+    .collect()
 }
 
 pub(crate) fn render_conversations_stage(
@@ -347,6 +508,8 @@ pub(crate) fn render_help_stage(
         ("Alt+1..Alt+7 / Click", "Switch Moiric Loom sections (1=Overview .. 7=Help)"),
         ("Shift+Tab / Click", "Cycle or set focus (Composer / Moiric Loom / Transcript)"),
         ("Ctrl+T", "Toggle Light / Dark theme (warm paper Light mode reduces glare)"),
+        ("Ctrl+O", "Expand or collapse tool-call bursts in the transcript"),
+        ("Ctrl+B", "Toggle Zen focus mode (hides sidebars for centered reading lane)"),
         ("Ctrl+R", "Collapse or expand model THINK blocks"),
         ("Left / Right / Home / End", "Move cursor inside Composer (Ctrl+A/E/U/W supported)"),
         ("Alt+Enter / Shift+Enter", "Insert newline in Composer; Enter sends"),

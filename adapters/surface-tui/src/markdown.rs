@@ -1,15 +1,19 @@
 #![forbid(unsafe_code)]
 
-//! Markdown, Rust code, and unified `+`/`-` diff syntax-highlighting helpers
-//! for `adapters/surface-tui` [`crate::cards`].
+//! Streaming `O(B)` Markdown, GFM Table, Rust code, and unified `+`/`-` diff
+//! renderer for `adapters/surface-tui` [`crate::cards`].
 //!
-//! Time complexity: `O(B_visible)` over lines in visible cards.
-//! Space complexity: `O(V_rows)` styled spans.
+//! Lexes inline spans (`**bold**`, `` `code` ``, `[label](url)`) *before*
+//! word-wrapping so styles never leak across line breaks during real-time
+//! token streaming. Renders GFM pipe tables into aligned Unicode columns.
+//!
+//! Time complexity: `O(B_visible)` linear pass over visible card bytes.
+//! Space complexity: `O(V_rows)` styled span rows for the visible viewport.
 
 use hexcore_ui::tokens::{HxTheme, HxToken};
 
-use crate::layout::{ellipsize, tok_color, wrap_text_lines};
-use crate::render::{Color, Style};
+use crate::layout::{ellipsize, tok_color};
+use crate::render::{Color, Style, char_display_width};
 
 pub(crate) type StyledSpan = (String, Style);
 
@@ -52,6 +56,7 @@ pub(crate) fn style_diff_line(line: &str, body_w: usize, theme: HxTheme) -> Styl
     }
 }
 
+/// Renders Markdown `body` into `rows` using single-pass block + inline-first lexing (`O(B)`).
 pub(crate) fn append_markdown_rows(
     body: &str,
     body_w: usize,
@@ -62,22 +67,26 @@ pub(crate) fn append_markdown_rows(
 ) {
     let bg = tok_color(theme, HxToken::Canvas);
     let fg = tok_color(theme, HxToken::Text);
+    let muted = tok_color(theme, HxToken::Muted);
     let primary = tok_color(theme, HxToken::PrimaryText);
     let info = tok_color(theme, HxToken::Info);
-    let code_bg = tok_color(theme, HxToken::Soft);
+    let border = tok_color(theme, HxToken::Border);
 
+    let prose_w = body_w.clamp(16, 86);
+    let raw_lines: Vec<&str> = body.lines().collect();
+    let mut i = 0usize;
     let mut in_fence = false;
     let mut is_diff_fence = false;
     let mut line_budget = 0usize;
-    let prose_w = body_w.min(92);
-    for raw in body.lines() {
-        if line_budget >= 512 {
-            break;
-        }
+
+    while i < raw_lines.len() && line_budget < 512 {
+        let raw = raw_lines[i];
         let trimmed = raw.trim_start();
+
         if trimmed.starts_with("```") {
             in_fence = !in_fence;
             is_diff_fence = in_fence && trimmed.contains("diff");
+            i += 1;
             continue;
         }
         if in_fence {
@@ -91,59 +100,180 @@ pub(crate) fn append_markdown_rows(
                 badge: badge_opt.take(),
                 spans,
             });
+            i += 1;
             continue;
         }
+
+        // GFM pipe table block: header line + `|---|` separator + data rows.
+        if is_table_row(trimmed)
+            && i + 1 < raw_lines.len()
+            && is_table_separator(raw_lines[i + 1].trim_start())
+        {
+            let start = i;
+            i += 2;
+            while i < raw_lines.len() && is_table_row(raw_lines[i].trim_start()) {
+                i += 1;
+            }
+            let added = render_markdown_table(
+                &raw_lines[start..i],
+                body_w.min(96),
+                theme,
+                &mut badge_opt,
+                rows,
+            );
+            line_budget += added;
+            continue;
+        }
+
         if trimmed.is_empty() {
-            if !rows.is_empty() {
+            if rows
+                .last()
+                .is_some_and(|r| r.badge.is_some() || !r.spans.is_empty())
+            {
                 line_budget += 1;
                 rows.push(StyledRow {
                     badge: None,
                     spans: Vec::new(),
                 });
             }
+            i += 1;
             continue;
         }
+
+        if is_horizontal_rule(trimmed) {
+            line_budget += 1;
+            let rule = "─".repeat(prose_w.min(48));
+            rows.push(StyledRow {
+                badge: badge_opt.take(),
+                spans: vec![(rule, Style::new().fg(border).bg(bg))],
+            });
+            i += 1;
+            continue;
+        }
+
         if trimmed.starts_with('#') {
-            line_budget += 1;
-            let heading = trimmed.trim_start_matches('#').trim();
-            rows.push(StyledRow {
-                badge: badge_opt.take(),
-                spans: vec![(
-                    ellipsize(heading, prose_w),
-                    Style::new().fg(primary).bg(bg).bold(),
-                )],
-            });
+            let level = trimmed.chars().take_while(|&c| c == '#').count();
+            let heading = trimmed[level..].trim();
+            if !heading.is_empty() {
+                if rows
+                    .last()
+                    .is_some_and(|r| r.badge.is_some() || !r.spans.is_empty())
+                {
+                    rows.push(StyledRow {
+                        badge: None,
+                        spans: Vec::new(),
+                    });
+                    line_budget += 1;
+                }
+                let h_fg = if level <= 2 { primary } else { info };
+                let clean = strip_inline_markers(heading);
+                rows.push(StyledRow {
+                    badge: badge_opt.take(),
+                    spans: vec![(
+                        ellipsize(&clean, prose_w),
+                        Style::new().fg(h_fg).bg(bg).bold(),
+                    )],
+                });
+                line_budget += 1;
+                i += 1;
+                continue;
+            }
+        }
+
+        if let Some(quote) = trimmed.strip_prefix("> ") {
+            let tokens = lex_inline_markdown(quote, muted, info, primary, bg);
+            for wspans in wrap_styled_tokens(&tokens, prose_w.saturating_sub(2)) {
+                if line_budget >= 512 {
+                    break;
+                }
+                let mut line_spans = vec![("│ ".to_owned(), Style::new().fg(info).bg(bg))];
+                line_spans.extend(wspans);
+                rows.push(StyledRow {
+                    badge: badge_opt.take(),
+                    spans: line_spans,
+                });
+                line_budget += 1;
+            }
+            i += 1;
             continue;
         }
-        for w in wrap_text_lines(raw, prose_w, 64) {
-            if line_budget >= 512 {
-                break;
+
+        if let Some((prefix, rest)) = split_list_item(trimmed) {
+            let p_w = display_width(&prefix);
+            let indent = " ".repeat(p_w);
+            let tokens = lex_inline_markdown(rest, fg, info, primary, bg);
+            let wrapped = wrap_styled_tokens(&tokens, prose_w.saturating_sub(p_w).max(10));
+            for (li, wspans) in wrapped.into_iter().enumerate() {
+                if line_budget >= 512 {
+                    break;
+                }
+                let mut line_spans = if li == 0 {
+                    vec![(prefix.clone(), Style::new().fg(primary).bg(bg).bold())]
+                } else {
+                    vec![(indent.clone(), Style::new().fg(fg).bg(bg))]
+                };
+                line_spans.extend(wspans);
+                rows.push(StyledRow {
+                    badge: badge_opt.take(),
+                    spans: line_spans,
+                });
+                line_budget += 1;
             }
-            line_budget += 1;
-            let spans = if let Some(rest) = w.strip_prefix("- ").or_else(|| w.strip_prefix("* ")) {
-                let mut s = vec![("• ".to_owned(), Style::new().fg(primary).bg(bg).bold())];
-                s.extend(highlight_inline_markdown(rest, fg, info, bg, code_bg));
-                s
-            } else {
-                highlight_inline_markdown(&w, fg, info, bg, code_bg)
-            };
-            rows.push(StyledRow {
-                badge: badge_opt.take(),
-                spans,
-            });
+            i += 1;
+            continue;
         }
+
+        // Handle rare mid-stream heading concatenation (e.g. `reporting.## Heading`).
+        let mut segments: Vec<(&str, bool)> = Vec::new();
+        if let Some(hpos) = raw.find(".## ") {
+            segments.push((&raw[..=hpos], false));
+            segments.push((raw[hpos + 1..].trim_start_matches('#').trim(), true));
+        } else {
+            segments.push((raw, false));
+        }
+
+        for (seg, is_hdr) in segments {
+            if is_hdr {
+                rows.push(StyledRow {
+                    badge: None,
+                    spans: Vec::new(),
+                });
+                rows.push(StyledRow {
+                    badge: badge_opt.take(),
+                    spans: vec![(
+                        ellipsize(&strip_inline_markers(seg), prose_w),
+                        Style::new().fg(primary).bg(bg).bold(),
+                    )],
+                });
+                line_budget += 2;
+                continue;
+            }
+            let tokens = lex_inline_markdown(seg, fg, info, primary, bg);
+            for wspans in wrap_styled_tokens(&tokens, prose_w) {
+                if line_budget >= 512 {
+                    break;
+                }
+                rows.push(StyledRow {
+                    badge: badge_opt.take(),
+                    spans: wspans,
+                });
+                line_budget += 1;
+            }
+        }
+        i += 1;
     }
+
     if badge_opt.is_some() || streaming {
         if let Some(last) = rows.last_mut()
             && streaming
         {
             last.spans
-                .push((" ▌".to_owned(), Style::new().fg(primary).bg(bg).bold()));
+                .push((" ▍".to_owned(), Style::new().fg(primary).bg(bg).bold()));
         } else if let Some(b) = badge_opt {
             rows.push(StyledRow {
                 badge: Some(b),
                 spans: vec![(
-                    if streaming { "▌" } else { "" }.to_owned(),
+                    if streaming { "▍" } else { "" }.to_owned(),
                     Style::new().fg(primary).bg(bg),
                 )],
             });
@@ -151,39 +281,331 @@ pub(crate) fn append_markdown_rows(
     }
 }
 
-fn highlight_inline_markdown(
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    let clean: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    clean.len() >= 3
+        && (clean.chars().all(|c| c == '-')
+            || clean.chars().all(|c| c == '*')
+            || clean.chars().all(|c| c == '_'))
+}
+
+fn is_table_row(trimmed: &str) -> bool {
+    trimmed.starts_with('|') && trimmed.matches('|').count() >= 2
+}
+
+fn is_table_separator(trimmed: &str) -> bool {
+    if !is_table_row(trimmed) {
+        return false;
+    }
+    let inner = trimmed.trim_matches('|');
+    !inner.is_empty()
+        && inner
+            .chars()
+            .all(|c| matches!(c, '-' | ':' | '|' | ' ' | '\t'))
+        && inner.contains('-')
+}
+
+fn parse_table_cells(line: &str) -> Vec<String> {
+    let trimmed = line.trim().trim_matches('|');
+    trimmed
+        .split('|')
+        .map(|cell| strip_inline_markers(cell.trim()))
+        .collect()
+}
+
+fn render_markdown_table(
+    lines: &[&str],
+    max_w: usize,
+    theme: HxTheme,
+    badge_opt: &mut Option<(&'static str, Color)>,
+    rows: &mut Vec<StyledRow>,
+) -> usize {
+    let bg = tok_color(theme, HxToken::Canvas);
+    let fg = tok_color(theme, HxToken::Text);
+    let primary = tok_color(theme, HxToken::PrimaryText);
+    let border = tok_color(theme, HxToken::Border);
+
+    let header = parse_table_cells(lines[0]);
+    let data: Vec<Vec<String>> = lines[2..].iter().map(|l| parse_table_cells(l)).collect();
+    let ncols = header
+        .len()
+        .max(data.iter().map(Vec::len).max().unwrap_or(0));
+    if ncols == 0 {
+        return 0;
+    }
+
+    let mut widths = vec![3usize; ncols];
+    for (c, cell) in header.iter().enumerate() {
+        widths[c] = widths[c].max(display_width(cell));
+    }
+    for row in &data {
+        for (c, cell) in row.iter().enumerate() {
+            widths[c] = widths[c].max(display_width(cell));
+        }
+    }
+
+    // Proportionally fit column widths inside `max_w` (accounting for ` │ ` dividers).
+    let sep_total = ncols.saturating_sub(1) * 3;
+    let avail = max_w.saturating_sub(sep_total).max(ncols * 4);
+    let sum: usize = widths.iter().sum();
+    if sum > avail {
+        let mut remaining = avail;
+        for w in &mut widths {
+            let scaled = ((*w * avail) / sum).max(4).min(remaining);
+            *w = scaled;
+            remaining = remaining.saturating_sub(scaled);
+        }
+        if let Some(last) = widths.last_mut() {
+            *last = last.saturating_add(remaining);
+        }
+    }
+
+    let mut emitted = 0usize;
+    // Header row
+    rows.push(StyledRow {
+        badge: badge_opt.take(),
+        spans: format_table_row_spans(
+            &header,
+            &widths,
+            Style::new().fg(primary).bg(bg).bold(),
+            Style::new().fg(border).bg(bg),
+        ),
+    });
+    emitted += 1;
+
+    // Hairline divider row
+    let mut div = String::new();
+    for (idx, &w) in widths.iter().enumerate() {
+        if idx > 0 {
+            div.push_str("─┼─");
+        }
+        for _ in 0..w {
+            div.push('─');
+        }
+    }
+    rows.push(StyledRow {
+        badge: None,
+        spans: vec![(div, Style::new().fg(border).bg(bg))],
+    });
+    emitted += 1;
+
+    // Data rows
+    for r in &data {
+        rows.push(StyledRow {
+            badge: None,
+            spans: format_table_row_spans(
+                r,
+                &widths,
+                Style::new().fg(fg).bg(bg),
+                Style::new().fg(border).bg(bg),
+            ),
+        });
+        emitted += 1;
+    }
+    emitted
+}
+
+fn format_table_row_spans(
+    cells: &[String],
+    widths: &[usize],
+    cell_style: Style,
+    div_style: Style,
+) -> Vec<StyledSpan> {
+    let mut spans = Vec::with_capacity(widths.len() * 2);
+    for (c, &w) in widths.iter().enumerate() {
+        if c > 0 {
+            spans.push((" │ ".to_owned(), div_style));
+        }
+        let raw = cells.get(c).map(String::as_str).unwrap_or("");
+        let clipped = ellipsize(raw, w);
+        let pad = w.saturating_sub(display_width(&clipped));
+        let mut padded = clipped;
+        for _ in 0..pad {
+            padded.push(' ');
+        }
+        spans.push((padded, cell_style));
+    }
+    spans
+}
+
+fn split_list_item(trimmed: &str) -> Option<(String, &str)> {
+    if let Some(rest) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
+    {
+        return Some((String::from("• "), rest));
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0
+        && digits <= 3
+        && let Some(rest) = trimmed[digits..].strip_prefix(". ")
+    {
+        return Some((format!("{}. ", &trimmed[..digits]), rest));
+    }
+    None
+}
+
+fn strip_inline_markers(text: &str) -> String {
+    text.replace("**", "").replace('`', "")
+}
+
+fn display_width(text: &str) -> usize {
+    text.chars()
+        .map(|c| usize::from(char_display_width(c)))
+        .sum()
+}
+
+/// Single-pass `O(L)` inline Markdown lexer (`**bold**`, `` `code` ``, `[label](url)`).
+/// Unclosed delimiters mid-stream degrade cleanly to plain text without style leaks.
+fn lex_inline_markdown(
     line: &str,
     fg: Color,
     info: Color,
+    primary: Color,
     bg: Color,
-    _code_bg: Color,
 ) -> Vec<StyledSpan> {
-    let mut out = Vec::new();
-    for (idx, part) in line.split('`').enumerate() {
-        if part.is_empty() {
+    let plain = Style::new().fg(fg).bg(bg);
+    let bold = Style::new().fg(fg).bg(bg).bold();
+    let code = Style::new().fg(info).bg(bg).bold();
+    let link = Style::new().fg(primary).bg(bg).bold();
+
+    let mut out: Vec<StyledSpan> = Vec::new();
+    let mut cur = String::new();
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+
+    let flush = |cur: &mut String, out: &mut Vec<StyledSpan>, st: Style| {
+        if !cur.is_empty() {
+            out.push((core::mem::take(cur), st));
+        }
+    };
+
+    while i < bytes.len() {
+        let rest = &line[i..];
+        if rest.starts_with('`')
+            && let Some(end) = rest[1..].find('`')
+        {
+            flush(&mut cur, &mut out, plain);
+            let inner = &rest[1..1 + end];
+            if !inner.is_empty() {
+                out.push((inner.to_owned(), code));
+            }
+            i += 2 + end;
             continue;
         }
-        if idx % 2 == 1 {
-            out.push((part.to_owned(), Style::new().fg(info).bg(bg).bold()));
-        } else if part.contains("**") {
-            for (bidx, seg) in part.split("**").enumerate() {
-                if seg.is_empty() {
-                    continue;
-                }
-                if bidx % 2 == 1 {
-                    out.push((seg.to_owned(), Style::new().fg(fg).bg(bg).bold()));
-                } else {
-                    out.push((seg.to_owned(), Style::new().fg(fg).bg(bg)));
-                }
+        if rest.starts_with("**")
+            && let Some(end) = rest[2..].find("**")
+        {
+            flush(&mut cur, &mut out, plain);
+            let inner = &rest[2..2 + end];
+            if !inner.is_empty() {
+                out.push((inner.to_owned(), bold));
             }
+            i += 4 + end;
+            continue;
+        }
+        if rest.starts_with('[')
+            && let Some(mid) = rest[1..].find("](")
+            && let Some(close) = rest[1 + mid + 2..].find(')')
+        {
+            flush(&mut cur, &mut out, plain);
+            let label = &rest[1..1 + mid];
+            if !label.is_empty() {
+                out.push((label.to_owned(), link));
+            }
+            i += 1 + mid + 2 + close + 1;
+            continue;
+        }
+        if let Some(ch) = rest.chars().next() {
+            cur.push(ch);
+            i += ch.len_utf8();
         } else {
-            out.push((part.to_owned(), Style::new().fg(fg).bg(bg)));
+            break;
         }
     }
+    flush(&mut cur, &mut out, plain);
     if out.is_empty() {
-        out.push((String::new(), Style::new().fg(fg).bg(bg)));
+        out.push((String::new(), plain));
     }
     out
+}
+
+/// Word-wraps an already-lexed styled token stream to `max_w` columns (`O(L)`).
+fn wrap_styled_tokens(tokens: &[StyledSpan], max_w: usize) -> Vec<Vec<StyledSpan>> {
+    if max_w == 0 {
+        return Vec::new();
+    }
+    let mut lines: Vec<Vec<StyledSpan>> = Vec::new();
+    let mut cur_line: Vec<StyledSpan> = Vec::new();
+    let mut cur_w = 0usize;
+
+    let push_span = |line: &mut Vec<StyledSpan>, text: &str, style: Style| {
+        if let Some((last_t, last_s)) = line.last_mut()
+            && *last_s == style
+        {
+            last_t.push_str(text);
+        } else {
+            line.push((text.to_owned(), style));
+        }
+    };
+
+    for (text, style) in tokens {
+        let mut idx = 0usize;
+        while idx < text.len() {
+            let rest = &text[idx..];
+            let is_ws = rest.chars().next().is_some_and(char::is_whitespace);
+            let chunk_len = if is_ws {
+                rest.find(|c: char| !c.is_whitespace()).unwrap_or(rest.len())
+            } else {
+                rest.find(char::is_whitespace).unwrap_or(rest.len())
+            };
+            let chunk = &rest[..chunk_len];
+            idx += chunk_len;
+
+            if is_ws {
+                if cur_w > 0 && cur_w < max_w {
+                    push_span(&mut cur_line, " ", *style);
+                    cur_w += 1;
+                }
+                continue;
+            }
+
+            let cw = display_width(chunk);
+            if cur_w > 0 && cur_w + cw > max_w {
+                lines.push(core::mem::take(&mut cur_line));
+                cur_w = 0;
+            }
+            if cw <= max_w {
+                push_span(&mut cur_line, chunk, *style);
+                cur_w += cw;
+            } else {
+                // Hard-split oversized single token (e.g. long file path or hash).
+                let mut part = String::new();
+                let mut pw = 0usize;
+                for ch in chunk.chars() {
+                    let w = usize::from(char_display_width(ch).max(1));
+                    if pw + w > max_w && !part.is_empty() {
+                        push_span(&mut cur_line, &part, *style);
+                        lines.push(core::mem::take(&mut cur_line));
+                        part.clear();
+                        pw = 0;
+                        cur_w = 0;
+                    }
+                    part.push(ch);
+                    pw += w;
+                }
+                if !part.is_empty() {
+                    push_span(&mut cur_line, &part, *style);
+                    cur_w += pw;
+                }
+            }
+        }
+    }
+    if !cur_line.is_empty() || lines.is_empty() {
+        lines.push(cur_line);
+    }
+    lines
 }
 
 fn highlight_code_line(line: &str, body_w: usize, theme: HxTheme) -> Vec<StyledSpan> {
