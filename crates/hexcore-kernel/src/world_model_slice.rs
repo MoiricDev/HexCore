@@ -258,8 +258,8 @@ impl WorldSliceState {
         if self.predictions_total == 0 {
             return 0;
         }
-        let bps = (u128::from(self.predictions_unknown) * 10_000)
-            / u128::from(self.predictions_total);
+        let bps =
+            (u128::from(self.predictions_unknown) * 10_000) / u128::from(self.predictions_total);
         u16::try_from(bps).unwrap_or(10_000)
     }
 
@@ -366,11 +366,7 @@ pub fn simulate(
         Confidence::Weak
     };
 
-    let justification = bucket
-        .iter()
-        .take(max_justification)
-        .copied()
-        .collect();
+    let justification = bucket.iter().take(max_justification).copied().collect();
 
     Prediction {
         confidence,

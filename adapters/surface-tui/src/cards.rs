@@ -345,8 +345,8 @@ fn summarize_tool_output(raw: &str) -> String {
         }
         return format!("{count} file(s)");
     }
-    if let Some(path) = extract_json_str(trimmed, "rel_path")
-        .or_else(|| extract_json_str(trimmed, "path"))
+    if let Some(path) =
+        extract_json_str(trimmed, "rel_path").or_else(|| extract_json_str(trimmed, "path"))
     {
         return format!("verified · {path}");
     }

@@ -113,7 +113,13 @@ where
         .unwrap_or(true);
 
     if process_edit_posture() == EditPosture::NoBars && Path::new(rel).is_absolute() {
-        let _ = (step_arena, lease_proof, gate_proof, &mut mint_manifest_gate, shell_state);
+        let _ = (
+            step_arena,
+            lease_proof,
+            gate_proof,
+            &mut mint_manifest_gate,
+            shell_state,
+        );
         return exec_write_file_host_nobars(rel, content, overwrite);
     }
 

@@ -148,9 +148,7 @@ fn contiguous_tool_calls_collapse_by_default_and_toggle_via_click_and_ctrl_o() {
             duration_ms: Some(150),
             stdout_sha256: Some(String::from("e3b0c44298fc1c14")),
             diff_preview: None,
-            output_preview: String::from(
-                r#""exit_code":0,"stdout_sha256":"e3b0c44298fc1c14""#,
-            ),
+            output_preview: String::from(r#""exit_code":0,"stdout_sha256":"e3b0c44298fc1c14""#),
         });
     }
 
@@ -299,7 +297,10 @@ fn mode_adaptive_layout_adapts_drawers_per_mode_with_zero_collisions() {
             let fb = app.render(w, h);
             let audit = fb.audit_geometry();
             assert_eq!(audit.cell_collisions, 0, "collision in {mode:?} at {w}x{h}");
-            assert_eq!(audit.wide_utf8_shifts, 0, "utf8 shift in {mode:?} at {w}x{h}");
+            assert_eq!(
+                audit.wide_utf8_shifts, 0,
+                "utf8 shift in {mode:?} at {w}x{h}"
+            );
             assert_eq!(
                 audit.orphan_ansi_escapes, 0,
                 "orphan ansi in {mode:?} at {w}x{h}"

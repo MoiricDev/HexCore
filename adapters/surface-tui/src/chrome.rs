@@ -9,9 +9,7 @@
 use hexcore_ui::UiWorkspaceStore;
 use hexcore_ui::tokens::{HxTheme, HxToken};
 
-use crate::layout::{
-    UiHitMap, draw_titled_box, draw_titled_box_focused, ellipsize, tok_color,
-};
+use crate::layout::{UiHitMap, draw_titled_box, draw_titled_box_focused, ellipsize, tok_color};
 use crate::render::{FrameBuffer, Rect, Style};
 
 /// Action executed when a [`PaletteEntry`] is clicked or activated with `Enter`.
@@ -139,7 +137,11 @@ pub(crate) fn render_composer(
     let fg_on_primary = tok_color(theme, HxToken::OnPrimary);
 
     fb.fill_rect(composer_rect, Style::new().fg(fg_text).bg(bg_elev));
-    let focus_tag = if focused { "● INPUT" } else { "○ click to type" };
+    let focus_tag = if focused {
+        "● INPUT"
+    } else {
+        "○ click to type"
+    };
     let comp_title = if composer_rect.width < 92 {
         format!(
             " {focus_tag} ({}) · Enter:Send · Tab:@file ",
@@ -181,10 +183,7 @@ pub(crate) fn render_composer(
         let clamped_cursor = cursor_byte.min(store.composer_input.len());
         let before = &store.composer_input[..clamped_cursor];
         let cursor_line_idx = before.bytes().filter(|&b| b == b'\n').count();
-        let cursor_col_chars = before
-            .rsplit('\n')
-            .next()
-            .map_or(0, |s| s.chars().count());
+        let cursor_col_chars = before.rsplit('\n').next().map_or(0, |s| s.chars().count());
 
         let lines: Vec<&str> = store.composer_input.split('\n').collect();
         let max_h = usize::from(comp_inner.height);
@@ -216,7 +215,10 @@ pub(crate) fn render_composer(
             );
             if focused && line_idx == cursor_line_idx {
                 let rel_col = cursor_col_chars.saturating_sub(h_scroll).min(text_w);
-                let cx = comp_inner.x.saturating_add(3).saturating_add(rel_col as u16);
+                let cx = comp_inner
+                    .x
+                    .saturating_add(3)
+                    .saturating_add(rel_col as u16);
                 hit_map.cursor_pos = Some((cx, row));
                 let caret_ch = chars.get(cursor_col_chars).copied().unwrap_or(' ');
                 fb.set_cell(

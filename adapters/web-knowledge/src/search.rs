@@ -82,8 +82,7 @@ pub fn build_discovery_urls(query: &str) -> Vec<String> {
     );
     let hf = format!("https://huggingface.co/api/models?search={enc}&limit=3");
     let arxiv = format!("https://export.arxiv.org/api/query?search_query=all:{enc}&max_results=3");
-    let ddg =
-        format!("https://api.duckduckgo.com/?q={enc}&format=json&no_html=1&skip_disambig=1");
+    let ddg = format!("https://api.duckduckgo.com/?q={enc}&format=json&no_html=1&skip_disambig=1");
 
     if is_model_related_query(trimmed) {
         vec![wiki, hf, arxiv, ddg]
@@ -125,7 +124,10 @@ mod tests {
         assert!(model_urls[2].starts_with("https://export.arxiv.org/api/query?"));
         assert!(model_urls[3].starts_with("https://api.duckduckgo.com/?q="));
         for url in &model_urls {
-            assert!(parse_and_validate_https_url(url).is_ok(), "invalid url: {url}");
+            assert!(
+                parse_and_validate_https_url(url).is_ok(),
+                "invalid url: {url}"
+            );
         }
 
         let general_urls = build_discovery_urls("Rust programming language");

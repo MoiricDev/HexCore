@@ -221,7 +221,10 @@ fn ctrl_k_palette_rail_toggles_clamped_scroll_and_no_bars_warning_badge() {
     assert!(app.hit_map().inspector.is_none());
     app.handle_key(KeyEvent::from(KeyCode::Char('[')), &mut sub);
     let _ = app.render(160, 36);
-    assert!(app.hit_map().nav_rail.is_none(), "`[` must collapse Left Rail");
+    assert!(
+        app.hit_map().nav_rail.is_none(),
+        "`[` must collapse Left Rail"
+    );
     app.handle_key(KeyEvent::from(KeyCode::Char(']')), &mut sub);
     let _ = app.render(160, 36);
     assert!(

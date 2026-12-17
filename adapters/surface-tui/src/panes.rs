@@ -220,10 +220,7 @@ pub(crate) fn render_fenwick_transcript(
             let group_end = idx + 1;
             let mut group_start = idx;
             while group_start > 0
-                && matches!(
-                    store.cards[group_start - 1],
-                    TimelineCard::ToolCall { .. }
-                )
+                && matches!(store.cards[group_start - 1], TimelineCard::ToolCall { .. })
             {
                 group_start -= 1;
             }
@@ -553,12 +550,7 @@ pub(crate) fn render_workbench_drawer(
     }
 }
 
-fn render_trace_tab(
-    store: &UiWorkspaceStore,
-    fb: &mut FrameBuffer,
-    area: Rect,
-    theme: HxTheme,
-) {
+fn render_trace_tab(store: &UiWorkspaceStore, fb: &mut FrameBuffer, area: Rect, theme: HxTheme) {
     let bg = tok_color(theme, HxToken::Surface);
     let fg = tok_color(theme, HxToken::Text);
     let muted = tok_color(theme, HxToken::Muted);
@@ -595,11 +587,7 @@ fn render_trace_tab(
         "█".repeat(filled),
         "░".repeat(10usize.saturating_sub(filled))
     );
-    kv(
-        "Zone 2:   ",
-        &gauge,
-        if z2_pct >= 80 { warn } else { ok },
-    );
+    kv("Zone 2:   ", &gauge, if z2_pct >= 80 { warn } else { ok });
 
     let is_local = matches!(
         store.cfg.provider_label.as_str(),
@@ -611,7 +599,10 @@ fn render_trace_tab(
         kv("Compute:  ", "cloud (remote)", muted);
     }
     if let Some(ref esc) = store.daily.moe_escalation {
-        let route = format!("L{} {}bps -> {}", esc.layer, esc.score_bps, esc.recommended_model);
+        let route = format!(
+            "L{} {}bps -> {}",
+            esc.layer, esc.score_bps, esc.recommended_model
+        );
         kv("Routing:  ", &route, warn);
     } else if is_local {
         kv("Routing:  ", "local g15-01", ok);

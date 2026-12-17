@@ -2066,9 +2066,12 @@ mod tests {
             })))
         );
 
-        let nobars_shorthand =
-            parse_args(["--no-bars", "run full host check"].into_iter().map(str::to_owned))
-                .expect("parse shorthand --no-bars");
+        let nobars_shorthand = parse_args(
+            ["--no-bars", "run full host check"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .expect("parse shorthand --no-bars");
         match nobars_shorthand {
             CliAction::Execute(CliMode::Run(opts)) => {
                 assert_eq!(opts.edit_mode, Some(EditPosture::NoBars));

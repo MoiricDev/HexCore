@@ -154,7 +154,10 @@ impl TuiApp {
             self.composer_cursor = len;
         }
         while self.composer_cursor > 0
-            && !self.store.composer_input.is_char_boundary(self.composer_cursor)
+            && !self
+                .store
+                .composer_input
+                .is_char_boundary(self.composer_cursor)
         {
             self.composer_cursor -= 1;
         }
@@ -321,7 +324,9 @@ impl TuiApp {
             TerminalEvent::Paste(text) => {
                 self.focus = FocusPane::Composer;
                 self.clamp_cursor();
-                self.store.composer_input.insert_str(self.composer_cursor, &text);
+                self.store
+                    .composer_input
+                    .insert_str(self.composer_cursor, &text);
                 self.composer_cursor += text.len();
                 self.store.status_notice = Some(format!("Pasted {} bytes", text.len()));
                 TuiAction::Continue
@@ -340,7 +345,8 @@ impl TuiApp {
             self.palette_open = !self.palette_open;
             if self.palette_open {
                 self.palette_index = 0;
-                self.store.status_notice = Some(String::from("Command & Help Palette (Esc closes)"));
+                self.store.status_notice =
+                    Some(String::from("Command & Help Palette (Esc closes)"));
             }
             return TuiAction::Continue;
         }

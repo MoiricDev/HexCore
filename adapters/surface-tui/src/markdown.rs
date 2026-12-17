@@ -574,7 +574,10 @@ fn strip_inline_markers(text: &str) -> String {
     while i < bytes.len() {
         let rest = &cleaned[i..];
         if rest.starts_with('*')
-            && rest[1..].chars().next().is_some_and(|c| !c.is_whitespace() && c != '*')
+            && rest[1..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_whitespace() && c != '*')
             && let Some(end) = find_single_asterisk_close(&rest[1..])
         {
             let inner = &rest[1..1 + end];
@@ -667,7 +670,10 @@ fn lex_inline_markdown(
         }
         if rest.starts_with('*')
             && !rest.starts_with("**")
-            && rest[1..].chars().next().is_some_and(|c| !c.is_whitespace() && c != '*')
+            && rest[1..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_whitespace() && c != '*')
             && let Some(end) = find_single_asterisk_close(&rest[1..])
         {
             let inner = &rest[1..1 + end];
@@ -729,7 +735,8 @@ fn wrap_styled_tokens(tokens: &[StyledSpan], max_w: usize) -> Vec<Vec<StyledSpan
             let rest = &text[idx..];
             let is_ws = rest.chars().next().is_some_and(char::is_whitespace);
             let chunk_len = if is_ws {
-                rest.find(|c: char| !c.is_whitespace()).unwrap_or(rest.len())
+                rest.find(|c: char| !c.is_whitespace())
+                    .unwrap_or(rest.len())
             } else {
                 rest.find(char::is_whitespace).unwrap_or(rest.len())
             };

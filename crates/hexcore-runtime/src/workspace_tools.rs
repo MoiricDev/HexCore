@@ -58,15 +58,7 @@ pub fn process_edit_posture() -> EditPosture {
 /// Redacts common credential token shapes in unconfined host output (`O(|text|)`).
 #[must_use]
 pub(crate) fn redact_host_secrets(text: &str) -> String {
-    const PREFIXES: &[&str] = &[
-        "sk-",
-        "fw_",
-        "ghp_",
-        "gho_",
-        "github_pat_",
-        "AKIA",
-        "AIza",
-    ];
+    const PREFIXES: &[&str] = &["sk-", "fw_", "ghp_", "gho_", "github_pat_", "AKIA", "AIza"];
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
@@ -76,8 +68,7 @@ pub(crate) fn redact_host_secrets(text: &str) -> String {
         if let Some(&prefix) = matched {
             let mut end = i + prefix.len();
             while end < bytes.len()
-                && (bytes[end].is_ascii_alphanumeric()
-                    || matches!(bytes[end], b'_' | b'-' | b'.'))
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-' | b'.'))
             {
                 end += 1;
             }
@@ -646,8 +637,7 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
                 if let Some(urls) = parsed.field("urls").and_then(Json::as_array) {
                     for item in urls {
                         if let Some(u) = item.as_str()
-                            && let Err(err) =
-                                hexcore_web_knowledge::parse_and_validate_https_url(u)
+                            && let Err(err) = hexcore_web_knowledge::parse_and_validate_https_url(u)
                         {
                             return Self::deny(err.to_string());
                         }
@@ -2680,9 +2670,18 @@ mod tests {
             None,
             Some(EditPosture::ReadOnly),
         );
-        assert!(matches!(ro.evaluate(write_req()), GateDecision::Denied { .. }));
-        assert!(matches!(ro.evaluate(shell_req()), GateDecision::Denied { .. }));
-        assert!(matches!(ro.evaluate(net_req()), GateDecision::Denied { .. }));
+        assert!(matches!(
+            ro.evaluate(write_req()),
+            GateDecision::Denied { .. }
+        ));
+        assert!(matches!(
+            ro.evaluate(shell_req()),
+            GateDecision::Denied { .. }
+        ));
+        assert!(matches!(
+            ro.evaluate(net_req()),
+            GateDecision::Denied { .. }
+        ));
 
         // 2. AskEdits prompts via ConfirmPending when interactive_confirm=true.
         let mut ask = build_workspace_policy_gate_with_posture(

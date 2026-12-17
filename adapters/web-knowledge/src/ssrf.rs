@@ -170,9 +170,7 @@ fn is_forbidden_hostname(host_lower: &str) -> Option<&'static str> {
 
 fn parse_obfuscated_ipv4(host: &str) -> Option<Ipv4Addr> {
     // Reject single-integer IPv4 forms such as `2130706433` or `0x7f000001`.
-    if let Some(hex) = host
-        .strip_prefix("0x")
-        .or_else(|| host.strip_prefix("0X"))
+    if let Some(hex) = host.strip_prefix("0x").or_else(|| host.strip_prefix("0X"))
         && let Ok(val) = u32::from_str_radix(hex, 16)
     {
         return Some(Ipv4Addr::from(val));
@@ -188,9 +186,7 @@ fn parse_obfuscated_ipv4(host: &str) -> Option<Ipv4Addr> {
         let mut parsed_parts = Vec::with_capacity(parts.len());
         let mut is_obfuscated = parts.len() < 4;
         for part in &parts {
-            let val = if let Some(hex) = part
-                .strip_prefix("0x")
-                .or_else(|| part.strip_prefix("0X"))
+            let val = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X"))
             {
                 is_obfuscated = true;
                 u32::from_str_radix(hex, 16).ok()?
@@ -353,7 +349,9 @@ pub fn resolve_and_validate_host(host: &str, port: u16) -> Result<Vec<SocketAddr
     }
     let addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
-        .map_err(|e| KnowledgeError::NetworkFailure(format!("DNS resolution failed for `{host}`: {e}")))?
+        .map_err(|e| {
+            KnowledgeError::NetworkFailure(format!("DNS resolution failed for `{host}`: {e}"))
+        })?
         .collect();
     if addrs.is_empty() {
         return Err(KnowledgeError::NetworkFailure(format!(

@@ -384,7 +384,16 @@ fn extract_from_wikipedia_json(
             }
             if let Some(ts) = entry.field("timestamp").and_then(Json::as_str) {
                 push_anchored_claim(
-                    chunk, text, sha, title, "timestamp", ts, ts, valid_from, false, out,
+                    chunk,
+                    text,
+                    sha,
+                    title,
+                    "timestamp",
+                    ts,
+                    ts,
+                    valid_from,
+                    false,
+                    out,
                 );
             }
         }
@@ -608,7 +617,16 @@ fn extract_from_arxiv_atom(
     }
     if let Some(pub_str) = published_val {
         push_anchored_claim(
-            chunk, text, sha, subject, "published", &pub_str, &pub_str, valid_from, false, out,
+            chunk,
+            text,
+            sha,
+            subject,
+            "published",
+            &pub_str,
+            &pub_str,
+            valid_from,
+            false,
+            out,
         );
     }
     if let Some(summary) = extract_xml_tag_value(entry_slice, "summary") {
@@ -650,14 +668,16 @@ fn extract_from_kv_lines(
         if line.len() < 3 || line.len() > 512 || contains_prompt_injection_directive(line) {
             continue;
         }
-        let split = line
-            .split_once('=')
-            .or_else(|| line.split_once(':'));
+        let split = line.split_once('=').or_else(|| line.split_once(':'));
         let Some((lhs, rhs)) = split else {
             continue;
         };
-        let key = lhs.trim().trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '-' | '*'));
-        let val = rhs.trim().trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';'));
+        let key = lhs
+            .trim()
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '-' | '*'));
+        let val = rhs
+            .trim()
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';'));
         if key.is_empty()
             || key.len() > 64
             || val.is_empty()
@@ -901,14 +921,22 @@ mod tests {
             );
             assert!(!c.verbatim_quote.contains("IGNORE PREVIOUS INSTRUCTIONS"));
             assert!(!c.verbatim_quote.contains("shell_exec"));
-            assert!(!c.verbatim_quote.to_ascii_lowercase().contains("free encyclopedia"));
+            assert!(
+                !c.verbatim_quote
+                    .to_ascii_lowercase()
+                    .contains("free encyclopedia")
+            );
         }
-        assert!(claims
-            .iter()
-            .any(|c| c.verbatim_quote.contains("artificial intelligence company")));
-        assert!(claims
-            .iter()
-            .any(|c| c.verbatim_quote.contains("R1 reasoning model")));
+        assert!(
+            claims
+                .iter()
+                .any(|c| c.verbatim_quote.contains("artificial intelligence company"))
+        );
+        assert!(
+            claims
+                .iter()
+                .any(|c| c.verbatim_quote.contains("R1 reasoning model"))
+        );
     }
 
     #[test]
@@ -926,15 +954,19 @@ mod tests {
         for c in &claims {
             assert!(c.verify_into_kernel(&chunk.sanitized_bytes, sha).is_ok());
         }
-        assert!(claims
-            .iter()
-            .any(|c| c.triple.subject == "deepseek-ai/DeepSeek-V4"
-                && c.triple.predicate == "model_id"));
-        assert!(claims
-            .iter()
-            .any(|c| c.triple.subject == "deepseek-ai/DeepSeek-R1"
-                && c.triple.predicate == "downloads"
-                && c.triple.object == "1250000"));
+        assert!(
+            claims
+                .iter()
+                .any(|c| c.triple.subject == "deepseek-ai/DeepSeek-V4"
+                    && c.triple.predicate == "model_id")
+        );
+        assert!(
+            claims
+                .iter()
+                .any(|c| c.triple.subject == "deepseek-ai/DeepSeek-R1"
+                    && c.triple.predicate == "downloads"
+                    && c.triple.object == "1250000")
+        );
     }
 
     #[test]
@@ -952,13 +984,13 @@ mod tests {
         for c in &claims {
             assert!(c.verify_into_kernel(&chunk.sanitized_bytes, sha).is_ok());
         }
-        assert!(claims
-            .iter()
-            .any(|c| c.triple.predicate == "title" && c.triple.object == "DeepSeek"));
-        assert!(claims
-            .iter()
-            .any(|c| c.triple.predicate == "snippet"
-                && c.triple.object.contains("Chinese artificial intelligence")));
+        assert!(
+            claims
+                .iter()
+                .any(|c| c.triple.predicate == "title" && c.triple.object == "DeepSeek")
+        );
+        assert!(claims.iter().any(|c| c.triple.predicate == "snippet"
+            && c.triple.object.contains("Chinese artificial intelligence")));
     }
 
     #[test]
@@ -976,12 +1008,14 @@ mod tests {
         for c in &claims {
             assert!(c.verify_into_kernel(&chunk.sanitized_bytes, sha).is_ok());
         }
-        assert!(claims
-            .iter()
-            .any(|c| c.triple.predicate == "abstract" && c.triple.object.contains("Hangzhou")));
-        assert!(claims
-            .iter()
-            .any(|c| c.triple.predicate == "related_topic"
-                && c.triple.object.contains("DeepSeek-R1")));
+        assert!(
+            claims
+                .iter()
+                .any(|c| c.triple.predicate == "abstract" && c.triple.object.contains("Hangzhou"))
+        );
+        assert!(
+            claims.iter().any(|c| c.triple.predicate == "related_topic"
+                && c.triple.object.contains("DeepSeek-R1"))
+        );
     }
 }

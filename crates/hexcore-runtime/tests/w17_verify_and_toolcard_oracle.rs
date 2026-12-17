@@ -151,7 +151,11 @@ fn cargo_verify_places_package_flag_before_clippy_separator_and_avoids_fmt_all_c
     );
     assert_eq!(outcome.status, "ok", "turn error: {:?}", outcome.error);
 
-    assert_eq!(sandbox.specs.len(), 2, "expected 2 cargo_verify invocations");
+    assert_eq!(
+        sandbox.specs.len(),
+        2,
+        "expected 2 cargo_verify invocations"
+    );
 
     let clippy_args = &sandbox.specs[0].command.args;
     let dash_dash_idx = clippy_args
@@ -188,7 +192,11 @@ fn cargo_verify_places_package_flag_before_clippy_separator_and_avoids_fmt_all_c
 #[test]
 fn multi_round_tool_calls_emit_distinct_tool_card_ids_without_overwriting() {
     let dir = temp_dir("multi-round-call-ids");
-    fs::write(dir.join("hello.rs"), "pub fn alpha() {}\npub fn beta() {}\n").expect("write file");
+    fs::write(
+        dir.join("hello.rs"),
+        "pub fn alpha() {}\npub fn beta() {}\n",
+    )
+    .expect("write file");
     let mut repos = BTreeMap::new();
     repos.insert(String::from("demo"), dir.clone());
 
@@ -228,11 +236,7 @@ fn multi_round_tool_calls_emit_distinct_tool_card_ids_without_overwriting() {
             fake.push_script(FakeTurnScript::reasoning_with_tools(
                 "Round 1",
                 None,
-                vec![tc(
-                    "r1_c0",
-                    "list_dir",
-                    r#"{"repo":"demo","rel_path":"."}"#,
-                )],
+                vec![tc("r1_c0", "list_dir", r#"{"repo":"demo","rel_path":"."}"#)],
             ));
             fake.push_script(FakeTurnScript::reasoning_with_tools(
                 "Round 2",

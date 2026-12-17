@@ -109,7 +109,9 @@ impl FakeWebKnowledgeAdapter {
 
 impl WebKnowledgePort for FakeWebKnowledgeAdapter {
     fn fetch(&self, request: &WebFetchRequest) -> Result<UntrustedEvidenceChunk, KnowledgeError> {
-        let cap = request.effective_max_bytes().clamp(1, MAX_WEB_EVIDENCE_BYTES);
+        let cap = request
+            .effective_max_bytes()
+            .clamp(1, MAX_WEB_EVIDENCE_BYTES);
         let max_hops = request.max_redirects.min(5);
         let mut parsed = parse_and_validate_https_url(&request.url)?;
 
@@ -128,13 +130,12 @@ impl WebKnowledgePort for FakeWebKnowledgeAdapter {
                         reason: format!("exceeded maximum redirect hops ({max_hops})"),
                     });
                 }
-                let loc = fixture
-                    .redirect_location
-                    .as_deref()
-                    .ok_or_else(|| KnowledgeError::RedirectBlocked {
+                let loc = fixture.redirect_location.as_deref().ok_or_else(|| {
+                    KnowledgeError::RedirectBlocked {
                         location: String::new(),
                         reason: String::from("redirect missing Location"),
-                    })?;
+                    }
+                })?;
                 parsed = resolve_redirect_url(&parsed, loc)?;
                 continue;
             }

@@ -105,21 +105,24 @@ impl UreqWebKnowledgeAdapter {
 
 impl WebKnowledgePort for UreqWebKnowledgeAdapter {
     fn fetch(&self, request: &WebFetchRequest) -> Result<UntrustedEvidenceChunk, KnowledgeError> {
-        let cap = request.effective_max_bytes().clamp(1, MAX_WEB_EVIDENCE_BYTES);
+        let cap = request
+            .effective_max_bytes()
+            .clamp(1, MAX_WEB_EVIDENCE_BYTES);
         let max_hops = request.max_redirects.min(5);
 
         let mut parsed = parse_and_validate_https_url(&request.url)?;
         for hop in 0..=max_hops {
-            let pinned_addrs = resolve_and_validate_host(&parsed.host, parsed.port).map_err(|err| {
-                if hop == 0 {
-                    err
-                } else {
-                    KnowledgeError::RedirectBlocked {
-                        location: parsed.raw.clone(),
-                        reason: err.to_string(),
+            let pinned_addrs =
+                resolve_and_validate_host(&parsed.host, parsed.port).map_err(|err| {
+                    if hop == 0 {
+                        err
+                    } else {
+                        KnowledgeError::RedirectBlocked {
+                            location: parsed.raw.clone(),
+                            reason: err.to_string(),
+                        }
                     }
-                }
-            })?;
+                })?;
             let agent = self.build_agent(request.timeout_ms, pinned_addrs);
 
             let resp = agent
