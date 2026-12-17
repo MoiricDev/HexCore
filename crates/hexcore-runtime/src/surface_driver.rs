@@ -416,9 +416,24 @@ impl InteractiveSurfaceDriver {
         while let Some(sub) = channel.wait_next_submission(Duration::from_millis(50)) {
             match sub.kind {
                 SubmissionKind::NewTurn { text, workflow } => {
-                    if let Some(wf) = workflow {
-                        active_workflow = wf;
-                    }
+                    let prev_workflow = active_workflow;
+                    active_workflow = workflow.unwrap_or(WorkflowKind::Generalist);
+                    let effective_text = if active_workflow != prev_workflow {
+                        let cue = match active_workflow {
+                            WorkflowKind::Generalist => {
+                                "[Mode switched to CHAT: respond naturally to unstructured input; only use tools if needed, and ask 1-2 brief clarifying questions if intent is ambiguous.]\n"
+                            }
+                            WorkflowKind::Research | WorkflowKind::Planning => {
+                                "[Mode switched to RESEARCH: ground empirical claims via realms_query/web_verify_fact/workspace tools; prompt the user briefly if scope or source is ambiguous.]\n"
+                            }
+                            WorkflowKind::BoundedRsi | WorkflowKind::Engineering => {
+                                "[Mode switched to ENGINEER: before editing or building on an underspecified request, prompt the user for missing target repo/crate/file, expected behavior, or constraints; then verify edits with cargo_verify.]\n"
+                            }
+                        };
+                        format!("{cue}{text}")
+                    } else {
+                        text
+                    };
                     Self::execute_prompt_loop(
                         channel,
                         &mut session,
@@ -427,7 +442,7 @@ impl InteractiveSurfaceDriver {
                         telemetry,
                         sandbox,
                         &mut turn_counter,
-                        text,
+                        effective_text,
                         active_workflow,
                     );
                 }
