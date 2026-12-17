@@ -127,6 +127,7 @@ pub fn render_web_desktop_png(store: &UiWorkspaceStore) -> Vec<u8> {
         0,
         false,
         &empty_groups,
+        &empty_groups,
         &mut hit_map,
     );
     render_inspector_drawer(store, &mut fb, cols[2], theme);
@@ -231,6 +232,7 @@ pub fn render_web_mobile_png(store: &UiWorkspaceStore) -> Vec<u8> {
         false,
         0,
         false,
+        &empty_groups,
         &empty_groups,
         &mut hit_map,
     );

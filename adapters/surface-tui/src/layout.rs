@@ -39,6 +39,7 @@ pub struct TuiViewState {
     pub scroll_from_bottom: usize,
     pub show_tools: bool,
     pub expanded_tool_groups: BTreeSet<usize>,
+    pub toggled_think_cards: BTreeSet<usize>,
 }
 
 /// Clickable UI hit-target rectangles recorded during frame layout (`O(1)` lookup).
@@ -50,6 +51,7 @@ pub struct UiHitMap {
     pub composer: Rect,
     pub inspector: Option<Rect>,
     pub tool_group_hits: Vec<(usize, Rect)>,
+    pub think_card_hits: Vec<(usize, Rect)>,
     pub btn_send: Rect,
     pub btn_abort: Option<Rect>,
     pub btn_reasoning: Rect,
@@ -80,6 +82,7 @@ impl Default for UiHitMap {
             composer: Rect::default(),
             inspector: None,
             tool_group_hits: Vec::new(),
+            think_card_hits: Vec::new(),
             btn_send: Rect::default(),
             btn_abort: None,
             btn_reasoning: Rect::default(),
@@ -207,6 +210,7 @@ pub fn render_workspace_frame(store: &UiWorkspaceStore, fb: &mut FrameBuffer) ->
             scroll_from_bottom: 0,
             show_tools: false,
             expanded_tool_groups: BTreeSet::new(),
+            toggled_think_cards: BTreeSet::new(),
         },
         fb,
     )
@@ -448,6 +452,7 @@ pub fn render_workspace_frame_with_state(
                 view.scroll_from_bottom,
                 view.show_tools,
                 &view.expanded_tool_groups,
+                &view.toggled_think_cards,
                 &mut hit_map,
             );
         }

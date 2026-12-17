@@ -93,6 +93,7 @@ pub(crate) fn render_fenwick_transcript(
     scroll_from_bottom: usize,
     show_tools: bool,
     expanded_tool_groups: &BTreeSet<usize>,
+    toggled_think_cards: &BTreeSet<usize>,
     hit_map: &mut UiHitMap,
 ) {
     let bg = tok_color(theme, HxToken::Canvas);
@@ -151,7 +152,7 @@ pub(crate) fn render_fenwick_transcript(
             );
             if is_expanded {
                 for g in group_start..group_end {
-                    append_card_rows(store, &store.cards[g], body_w, theme, &mut group_rows);
+                    append_card_rows(store, &store.cards[g], g, false, body_w, theme, &mut group_rows);
                 }
             }
             collected += group_rows.len();
@@ -159,8 +160,9 @@ pub(crate) fn render_fenwick_transcript(
             idx = group_start;
             continue;
         }
+        let think_expanded = store.show_reasoning ^ toggled_think_cards.contains(&idx);
         let mut card_rows = Vec::new();
-        append_card_rows(store, card, body_w, theme, &mut card_rows);
+        append_card_rows(store, card, idx, think_expanded, body_w, theme, &mut card_rows);
         collected += card_rows.len();
         chunks.push(card_rows);
     }
@@ -190,6 +192,11 @@ pub(crate) fn render_fenwick_transcript(
             hit_map
                 .tool_group_hits
                 .push((group_start, Rect::new(inner.x, row, inner.width, 1)));
+        }
+        if let Some(card_idx) = srow.think_card_idx {
+            hit_map
+                .think_card_hits
+                .push((card_idx, Rect::new(inner.x, row, inner.width, 1)));
         }
         if srow.badge.is_none() && srow.spans.is_empty() {
             continue;
@@ -348,6 +355,7 @@ fn render_tool_group_header<'a>(
         badge: Some(("TOL", info)),
         spans: vec![(ellipsize(&pill, body_w), Style::new().fg(pill_fg).bg(bg))],
         tool_group_start: Some(group_start),
+        think_card_idx: None,
     };
     if expanded {
         for (_, st) in &mut header_row.spans {
