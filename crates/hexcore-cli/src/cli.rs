@@ -1,5 +1,6 @@
 //! CLI argument parsing and environment allowlist filtering for `hexcore`.
 
+use hexcore_ports::containment::EditPosture;
 use hexcore_ports::provider::{ProviderPreset, ServiceTier, SpotFallback};
 use hexcore_runtime::OperatingPosture;
 
@@ -117,6 +118,7 @@ pub struct RunOptions {
     pub max_turns: usize,
     pub allow_write: bool,
     pub allow_net: bool,
+    pub edit_mode: Option<EditPosture>,
     pub budget_usd: f64,
     pub fabric_socket: Option<String>,
     pub acumen_socket: Option<String>,
@@ -148,6 +150,7 @@ pub struct TuiOptions {
     pub max_turns: usize,
     pub allow_write: bool,
     pub allow_net: bool,
+    pub edit_mode: Option<EditPosture>,
     pub budget_usd: f64,
     pub fabric_socket: Option<String>,
     pub acumen_socket: Option<String>,
@@ -179,6 +182,7 @@ impl Default for TuiOptions {
             max_turns: 8,
             allow_write: false,
             allow_net: false,
+            edit_mode: None,
             budget_usd: 1.00,
             fabric_socket: None,
             acumen_socket: None,
@@ -351,6 +355,8 @@ fn is_shorthand_run_flag(flag: &str) -> bool {
             | "--spot-fallback"
             | "--allow-write"
             | "--allow-net"
+            | "--edit-mode"
+            | "--no-bars"
             | "--budget-usd"
             | "--mode"
             | "--improve"
@@ -1229,6 +1235,7 @@ where
         max_turns: run.max_turns,
         allow_write: run.allow_write,
         allow_net: run.allow_net,
+        edit_mode: run.edit_mode,
         budget_usd: run.budget_usd,
         fabric_socket: run.fabric_socket,
         acumen_socket: run.acumen_socket,
@@ -1262,6 +1269,7 @@ where
     let mut max_turns: Option<usize> = None;
     let mut allow_write = false;
     let mut allow_net = false;
+    let mut edit_mode = None;
     let mut budget_usd: Option<f64> = None;
     let mut fabric_socket = None;
     let mut acumen_socket = None;
@@ -1282,6 +1290,16 @@ where
             "--no-reasoning" => set_once_opt(&mut show_reasoning, false, "--no-reasoning")?,
             "--allow-write" => set_bool_flag_once(&mut allow_write, "--allow-write")?,
             "--allow-net" => set_bool_flag_once(&mut allow_net, "--allow-net")?,
+            "--edit-mode" => {
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--edit-mode",
+                    "--edit-mode requires `read-only`, `ask-edits`, `auto-workspace`, or `no-bars`",
+                )?;
+                let parsed = EditPosture::parse(&raw)?;
+                set_once_opt(&mut edit_mode, parsed, "--edit-mode")?;
+            }
+            "--no-bars" => set_once_opt(&mut edit_mode, EditPosture::NoBars, "--no-bars")?,
             "--no-fabric" => set_bool_flag_once(&mut no_fabric, "--no-fabric")?,
             "--no-hierarchy" => set_bool_flag_once(&mut no_hierarchy, "--no-hierarchy")?,
             "--context-dir" => {
@@ -1472,6 +1490,7 @@ where
         max_turns: max_turns.unwrap_or(8),
         allow_write,
         allow_net,
+        edit_mode,
         budget_usd: budget_usd.unwrap_or(1.00),
         fabric_socket,
         acumen_socket,
@@ -1685,6 +1704,7 @@ pub const fn usage_text() -> &'static str {
         "              [--model <id>] [--service-tier standard|spot|priority]\n",
         "              [--spot-fallback none|standard] [--max-retries <n>]\n",
         "              [--repo <alias>=<dir>]... [--max-turns <n>] [--allow-write]\n",
+        "              [--edit-mode read-only|ask-edits|auto-workspace|no-bars] [--no-bars]\n",
         "              [--context-dir <dir> | --no-hierarchy]\n",
         "              [--budget-usd <usd>] [--fabric-socket <sock> | --no-fabric]\n",
         "              [--acumen-socket <sock>] [--allow-ephemeral-dev]\n",
@@ -1698,6 +1718,7 @@ pub const fn usage_text() -> &'static str {
         "  hexcore ci [--llm-fake] <work_item>\n",
         "  hexcore tui [--llm-fake] [--profile <name>] [--provider fireworks|local|acumen] [--model <id>]\n",
         "              [--repo <alias>=<dir>]... [--max-turns <n>] [--allow-write]\n",
+        "              [--edit-mode read-only|ask-edits|auto-workspace|no-bars] [--no-bars]\n",
         "              [--context-dir <dir> | --no-hierarchy] [--budget-usd <usd>]\n",
         "              [--show-reasoning | --no-reasoning]\n",
         "  hexcore daemon [--bind <ip:port>] [--socket <path>] [--llm-fake | --profile <name> | --provider ...]\n",
@@ -1767,6 +1788,7 @@ mod tests {
                 max_turns: 8,
                 allow_write: false,
                 allow_net: false,
+                edit_mode: None,
                 budget_usd: 1.00,
                 fabric_socket: None,
                 acumen_socket: None,
@@ -1817,6 +1839,7 @@ mod tests {
                 max_turns: 12,
                 allow_write: true,
                 allow_net: false,
+                edit_mode: None,
                 budget_usd: 0.25,
                 fabric_socket: None,
                 acumen_socket: None,
@@ -2005,6 +2028,70 @@ mod tests {
                 (String::from("PATH"), String::from("/usr/bin")),
                 (String::from("TERM"), String::from("xterm-256color")),
             ]
+        );
+    }
+
+    #[test]
+    fn parses_edit_mode_and_no_bars_flags() {
+        use hexcore_ports::containment::EditPosture;
+
+        for (flag_val, expected) in [
+            ("read-only", EditPosture::ReadOnly),
+            ("ask-edits", EditPosture::AskEdits),
+            ("auto-workspace", EditPosture::AutoWorkspace),
+            ("no-bars", EditPosture::NoBars),
+        ] {
+            let parsed = parse_args(
+                ["tui", "--edit-mode", flag_val]
+                    .into_iter()
+                    .map(str::to_owned),
+            )
+            .expect("parse --edit-mode");
+            assert_eq!(
+                parsed,
+                CliAction::Execute(CliMode::Tui(Box::new(TuiOptions {
+                    edit_mode: Some(expected),
+                    ..TuiOptions::default()
+                })))
+            );
+        }
+
+        let nobars_tui = parse_args(["tui", "--no-bars"].into_iter().map(str::to_owned))
+            .expect("parse tui --no-bars");
+        assert_eq!(
+            nobars_tui,
+            CliAction::Execute(CliMode::Tui(Box::new(TuiOptions {
+                edit_mode: Some(EditPosture::NoBars),
+                ..TuiOptions::default()
+            })))
+        );
+
+        let nobars_shorthand =
+            parse_args(["--no-bars", "run full host check"].into_iter().map(str::to_owned))
+                .expect("parse shorthand --no-bars");
+        match nobars_shorthand {
+            CliAction::Execute(CliMode::Run(opts)) => {
+                assert_eq!(opts.edit_mode, Some(EditPosture::NoBars));
+                assert_eq!(opts.prompt, "run full host check");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        assert!(
+            parse_args(
+                ["tui", "--edit-mode", "bogus"]
+                    .into_iter()
+                    .map(str::to_owned)
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args(
+                ["tui", "--edit-mode", "read-only", "--no-bars"]
+                    .into_iter()
+                    .map(str::to_owned)
+            )
+            .is_err()
         );
     }
 }

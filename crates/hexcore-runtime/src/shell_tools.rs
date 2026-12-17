@@ -9,21 +9,23 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Instant;
 
 use hexcore_arena::SessionSpillStore;
 use hexcore_kernel::json::{Json, push_json_escaped};
 use hexcore_kernel::lease::ActiveLeaseProof;
 use hexcore_ports::containment::{
-    ConfinedCommand, ConfinedShellSpec, OsSandboxPort, RuntimeGatedProof, SandboxConfinedProof,
-    attest_sandbox_confined,
+    ConfinedCommand, ConfinedShellSpec, EditPosture, OsSandboxPort, RuntimeGatedProof,
+    SandboxConfinedProof, attest_sandbox_confined,
 };
 use hexcore_workspace::exec::{self, MAX_INLINE_SUMMARY_BYTES};
 use hexcore_workspace::sha256;
 
 use crate::agent_home::is_forbidden_operator_path;
 use crate::workspace_tools::{
-    ArenaSpillBridge, hex_encode, is_safe_rel_path, json_error, resolve_repo_entry,
+    ArenaSpillBridge, hex_encode, is_safe_rel_path, json_error, process_edit_posture,
+    redact_host_secrets, resolve_repo_entry,
 };
 
 /// Cryptographic execution receipt emitted by `shell_exec` and `cargo_verify` (`W16-H2`).
@@ -124,10 +126,6 @@ pub(crate) fn exec_shell_exec<S: OsSandboxPort>(
     let Ok(parsed) = Json::parse(args_json) else {
         return (json_error("invalid arguments JSON"), false, true);
     };
-    let (alias, root) = match resolve_repo_entry(&parsed, repos) {
-        Ok(pair) => pair,
-        Err(err) => return err,
-    };
     let Some(cmd_raw) = parsed
         .field("cmd")
         .or_else(|| parsed.field("program"))
@@ -138,6 +136,16 @@ pub(crate) fn exec_shell_exec<S: OsSandboxPort>(
     if cmd_raw.trim().is_empty() {
         return (json_error("`cmd` must be non-empty"), false, true);
     }
+
+    if process_edit_posture() == EditPosture::NoBars {
+        let _ = (sandbox, lease_proof, gate_proof, masked, allow_write_or_session);
+        return exec_shell_exec_host_nobars(&parsed, cmd_raw, repos, spill, shell_state, receipts);
+    }
+
+    let (alias, root) = match resolve_repo_entry(&parsed, repos) {
+        Ok(pair) => pair,
+        Err(err) => return err,
+    };
     if is_forbidden_operator_path(Path::new(cmd_raw))
         || cmd_raw.contains("/home/kmosoti/.ssh")
         || cmd_raw.contains("credentials.env")
@@ -223,24 +231,115 @@ pub(crate) fn run_and_emit_receipt<S: OsSandboxPort>(
         Err(e) => return (json_error(&format!("{e:?}")), false, false),
     };
     let duration_ms = t0.elapsed().as_millis().max(1) as u64;
-    let combined = if out.stderr_preview.is_empty() {
-        out.stdout_preview.clone()
-    } else if out.stdout_preview.is_empty() {
-        format!("[stderr]\n{}", out.stderr_preview)
-    } else {
-        format!("{}\n[stderr]\n{}", out.stdout_preview, out.stderr_preview)
+    finalize_shell_receipt(
+        alias,
+        cmd_str,
+        out.exit_code,
+        &out.stdout_preview,
+        &out.stderr_preview,
+        duration_ms,
+        true,
+        writable,
+        &cwd_rel,
+        spill,
+        shell_state,
+        receipts,
+    )
+}
+
+/// Executes an unconfined host shell command ONLY when [`EditPosture::NoBars`] is explicitly armed.
+///
+/// Retains output secret redaction and emits a full [`ExecutionReceipt`] with `confined: false`.
+fn exec_shell_exec_host_nobars(
+    parsed: &Json,
+    cmd_raw: &str,
+    repos: &BTreeMap<String, PathBuf>,
+    spill: &mut SessionSpillStore,
+    shell_state: &mut PersistentShellState,
+    receipts: &mut Vec<ExecutionReceipt>,
+) -> (String, bool, bool) {
+    let fallback_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let (alias, root): (&str, &Path) = match resolve_repo_entry(parsed, repos) {
+        Ok((a, r)) => (a, r.as_path()),
+        Err(_) => ("host", fallback_dir.as_path()),
     };
-    let stdout_sha256 = hex_encode(&sha256(out.stdout_preview.as_bytes()));
+    update_persistent_shell_prefix(cmd_raw, root, shell_state);
+    let cwd_rel = shell_state.cwd_rel.clone();
+    let work_dir = if cwd_rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        let joined = root.join(&cwd_rel);
+        if joined.is_dir() {
+            joined
+        } else {
+            root.to_path_buf()
+        }
+    };
+
+    let t0 = Instant::now();
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(cmd_raw).current_dir(&work_dir);
+    for (k, v) in &shell_state.env {
+        cmd.env(k, v);
+    }
+    let output = match cmd.output() {
+        Ok(o) => o,
+        Err(e) => return (json_error(&format!("host sh spawn failed: {e}")), false, false),
+    };
+    let duration_ms = t0.elapsed().as_millis().max(1) as u64;
+    let exit_code = output.status.code().unwrap_or(-1);
+    let stdout = redact_host_secrets(&String::from_utf8_lossy(&output.stdout));
+    let stderr = redact_host_secrets(&String::from_utf8_lossy(&output.stderr));
+    let redacted_cmd = redact_host_secrets(cmd_raw);
+    finalize_shell_receipt(
+        alias,
+        &redacted_cmd,
+        exit_code,
+        &stdout,
+        &stderr,
+        duration_ms,
+        false,
+        true,
+        &cwd_rel,
+        spill,
+        shell_state,
+        receipts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_shell_receipt(
+    alias: &str,
+    cmd_str: &str,
+    exit_code: i32,
+    stdout: &str,
+    stderr: &str,
+    duration_ms: u64,
+    confined: bool,
+    writable: bool,
+    cwd_rel: &str,
+    spill: &mut SessionSpillStore,
+    shell_state: &mut PersistentShellState,
+    receipts: &mut Vec<ExecutionReceipt>,
+) -> (String, bool, bool) {
+    let combined = if stderr.is_empty() {
+        stdout.to_owned()
+    } else if stdout.is_empty() {
+        format!("[stderr]\n{stderr}")
+    } else {
+        format!("{stdout}\n[stderr]\n{stderr}")
+    };
+    let stdout_sha256 = hex_encode(&sha256(stdout.as_bytes()));
     let trace_id = shell_state.alloc_trace_id();
     receipts.push(ExecutionReceipt {
         cmd: cmd_str.to_owned(),
-        exit_code: out.exit_code,
+        exit_code,
         stdout_sha256: stdout_sha256.clone(),
         duration_ms,
         trace_id,
-        confined: true,
+        confined,
         writable,
-        cwd_rel: cwd_rel.clone(),
+        cwd_rel: cwd_rel.to_owned(),
     });
 
     let mut bridge = ArenaSpillBridge(spill);
@@ -257,16 +356,15 @@ pub(crate) fn run_and_emit_receipt<S: OsSandboxPort>(
     };
 
     let mut json = String::from("{\"ok\":");
-    json.push_str(if out.exit_code == 0 { "true" } else { "false" });
+    json.push_str(if exit_code == 0 { "true" } else { "false" });
     json.push_str(",\"repo\":");
     push_json_escaped(&mut json, alias);
     json.push_str(",\"execution_receipt\":{\"cmd\":");
     push_json_escaped(&mut json, cmd_str);
     json.push_str(&format!(
-        ",\"exit_code\":{},\"stdout_sha256\":\"{}\",\"duration_ms\":{},\"trace_id\":{},\"confined\":true,\"writable\":{},\"cwd_rel\":",
-        out.exit_code, stdout_sha256, duration_ms, trace_id, writable
+        ",\"exit_code\":{exit_code},\"stdout_sha256\":\"{stdout_sha256}\",\"duration_ms\":{duration_ms},\"trace_id\":{trace_id},\"confined\":{confined},\"writable\":{writable},\"cwd_rel\":",
     ));
-    push_json_escaped(&mut json, &cwd_rel);
+    push_json_escaped(&mut json, cwd_rel);
     json.push('}');
     if let Some(h) = spilled_handle {
         json.push_str(&format!(",\"handle\":{h}"));
@@ -274,5 +372,5 @@ pub(crate) fn run_and_emit_receipt<S: OsSandboxPort>(
     json.push_str(",\"output\":");
     push_json_escaped(&mut json, &summary);
     json.push('}');
-    (json, out.exit_code == 0, false)
+    (json, exit_code == 0, false)
 }
