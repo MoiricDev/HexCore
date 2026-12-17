@@ -300,3 +300,29 @@ Default zero-dependency sovereign builds of `hexcore` connect directly to local 
 - `adapters/surface-tui` ships a zero-external-dependency pure-Rust `FrameBuffer -> Truecolor PNG` rasterizer using `hexcore-ui` `v0.2` `#RRGGBB` tokens (`44/44` WCAG 2.2 AA contrast pairs).
 - `hexcore ui walkthrough` renders deterministic TUI frames across `80x24`, `120x36`, and `160x45` (plus `68x20` and `100x32` geometry checks), audits Pass-1 and Pass-2 PNGs live against `accounts/fireworks/models/deepseek-v4p1-flash-1214` (`<= $0.50` cap, zero key logging), and emits a schema-valid `w15_verify_emergence hexcore-ui` receipt with `0` remaining Pass-2 high/medium visual defects.
 
+## Wave 16 Confined `hexagent` Home, Sovereign Shell Toolbelt, Platonic Reasoning, and Craft TUI (`W16-H2`)
+
+### Confined `hexagent` Home Fallback (`--repo` Omitted)
+
+- **Zero-strip Zone 1 invariant:** `PersistentSession::open` never strips workspace tools when `--repo` is omitted (only `NeurosymbolicArm::GROUNDED_TRANSDUCER` suppresses Zone 1 tools).
+- **Automatic confined home binding:** When no `--repo` is supplied, `hexcore` resolves and bootstraps the Confined Agent Home at `/home/hexagent` (falling back deterministically to `$XDG_DATA_HOME/hexagent` or `$HOME/.local/share/hexagent` when unprivileged, or explicit `HEXCORE_AGENT_HOME` when non-operator) pre-populated with `workspace/`, `playbooks/`, `tools/` (Self-Tooling Forge), and `vault/` (`0700`).
+- **Hard operator secret isolation:** `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`, `bwrap --unshare-all --clearenv --seccomp`, and Tier 0 `WorkspacePolicyEvaluator` enforce `0` read bytes and fail-closed `Denied` / `ENOENT` on `/home/kmosoti/.ssh`, GNOME keyrings, `credentials.env`, `/etc/shadow`, and cloud metadata endpoints.
+- **Declarative bootstrap:** `hexcore home {init,status,bootstrap-spec}` and `assets/nix/hexagent-home.nix` provide pure-Rust and NixOS/`systemd-tmpfiles` provisioning without `.sh` or `.py` scripts.
+
+### Sovereign Agent Shell and 16-Tool Grounding Toolbelt
+
+- **Canonical 16 default tools:** Every default session registers `list_dir`, `find_files`, `read_file`, `read_batch`, `grep_search`, `ast_outline`, `edit_file`, `write_file`, `diff_status`, `shell_exec`, `cargo_verify`, `realms_query`, `hephaestus_status`, `fabric_signals`, `acumen_status`, and `moirai_route` (while preserving backward-compatible aliases such as `read_slice` and `patch_apply`).
+- **Confined persistent `shell_exec` and `ExecutionReceipt`s:** `OsSandboxPort::spawn_confined_shell` maintains per-session `cwd_rel` and sanitized non-secret environment overrides inside `bwrap` namespace + `seccomp` + POSIX `setrlimit` bounds (`RLIMIT_CPU`, `RLIMIT_AS`, `RLIMIT_NOFILE`, `RLIMIT_NPROC`), defaulting to read-only `--ro-bind` mounts unless `--allow-write` or interactive approval grants writable execution. Every `shell_exec` and `cargo_verify` invocation emits a cryptographic `ExecutionReceipt { cmd, exit_code, stdout_sha256, duration_ms, trace_id }` wired into `EpistemicBlackboard` `WarrantedFact`s.
+- **Interactive write/exec approval gate:** In interactive TUI sessions without `--allow-write`, mutating tools (`edit_file`, `write_file`, writable `shell_exec`) park with `ConfirmPending` and present an inline `[y] allow / [a] session / [n] deny` modal; selecting `[a] session` grants session-scoped write/exec authorization.
+
+### Mode-Aware Grounded Prompts, Platonic Reasoning (`arXiv:2611.41696`), and `/improve`
+
+- **Grounded mode prompts:** `/mode chat`, `/mode research`, and `/mode engineer` select mode-aware grounded system prompts (replacing the 10-word placeholder).
+- **Platonic Reasoning (`arXiv:2611.41696`) & Warrant Abstention:** `/mode research` and `moirai_route` separate invariant formal constraints, metrics, and `ExecutionReceipt`s from surface model dialect for lossless `Clotho` <-> `Lachesis` <-> `Atropos` (`deepseek-v4p1-flash-1214`) handoffs, enforcing an orthogonal-residual warrant abstention gate (`residual_ratio > tau_warrant` -> `Indeterminate` fallback to full-text handoff).
+- **Recursive self-improvement (`/improve <plane|repo>`):** Switches to `OperatingMode::Engineer` + `WorkflowKind::BoundedRsi` and dispatches a grounded plan-edit-verify-receipt loop.
+
+### Craft-Grade Streaming TUI and 2-Pass Multimodal `DeepSeek-1214` Audit
+
+- **Rich conversation & tool rendering:** `adapters/surface-tui` renders collapsible thinking blocks (`Ctrl+R`), syntax-highlighted Markdown and unified `+`/`-` diffs, live `TimelineCard::ToolCall` cards with exit-code badges and SHA-256 digests, `@file` autocomplete (`Tab`), and `Up`/`Down` composer prompt history while maintaining `< 2.0 ms` `FenwickViewport` `p99` dirty-cell ANSI diffing.
+- **2-pass multimodal `DeepSeek-1214` visual audit:** `hexcore ui walkthrough` renders `>= 4` populated TUI frames (active conversation + thinking/Markdown, live tool-call card + diff, `[y]/[a]/[n]` approval modal, `/mode research` Platonic + `Realms` stage) and verifies `0` Pass-2 high/medium defects against `accounts/fireworks/models/deepseek-v4p1-flash-1214`.
+
