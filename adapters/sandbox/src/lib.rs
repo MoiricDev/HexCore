@@ -3,7 +3,7 @@
 //! Provides kernel-enforced beneath-root read opening (`openat2(RESOLVE_BENEATH |
 //! RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`), pre-main core-dump and ptrace
 //! hardening, fail-closed in-process confinement (Landlock LSM + seccomp-BPF
-//! including `io_uring` and `socket`/`socketpair` lockdown + verified environment
+//! including `io_uring` and `socket` lockdown + verified environment
 //! scrubbing), and isolated child execution via `bubblewrap --seccomp` (`OsSandboxPort`).
 //!
 //! Time complexity:
@@ -113,7 +113,6 @@ mod imp {
     #[cfg(target_arch = "x86_64")]
     const BLOCKED_SYSCALLS: &[u32] = &[
         41,  // socket
-        53,  // socketpair
         101, // ptrace
         155, // pivot_root
         165, // mount
@@ -136,7 +135,6 @@ mod imp {
     #[cfg(target_arch = "aarch64")]
     const BLOCKED_SYSCALLS: &[u32] = &[
         198, // socket
-        199, // socketpair
         117, // ptrace
         41,  // pivot_root
         40,  // mount

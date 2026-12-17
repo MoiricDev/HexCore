@@ -195,7 +195,7 @@ pub(crate) fn exec_cargo_verify<S: OsSandboxPort>(
         cwd_rel: String::new(),
         writable_workspace: false,
         env_overrides,
-        max_memory_bytes: 2 * 1024 * 1024 * 1024,
+        max_memory_bytes: 8 * 1024 * 1024 * 1024,
         max_cpu_secs: 120,
         extra_ro_binds: ro_binds,
     };
