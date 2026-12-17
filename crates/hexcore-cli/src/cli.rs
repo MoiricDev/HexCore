@@ -2,6 +2,8 @@
 
 use hexcore_ports::provider::{ProviderPreset, ServiceTier, SpotFallback};
 
+use crate::config::validate_profile_name;
+
 /// Parsed CLI command action.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliAction {
@@ -16,6 +18,35 @@ pub enum AuthCommand {
     Set { provider: ProviderPreset },
     Status,
     Clear { provider: ProviderPreset },
+}
+
+/// Named profile subcommands (`hexcore config profile <list|show|use|set|remove>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileCommand {
+    List {
+        format: Option<String>,
+    },
+    Show {
+        name: Option<String>,
+        format: Option<String>,
+    },
+    Use {
+        name: String,
+    },
+    Set {
+        name: String,
+        provider: Option<ProviderPreset>,
+        model: Option<String>,
+        base_url: Option<String>,
+        service_tier: Option<ServiceTier>,
+        spot_fallback: Option<SpotFallback>,
+        max_tokens: Option<u32>,
+        max_retries: Option<u32>,
+        show_reasoning: Option<bool>,
+    },
+    Remove {
+        name: String,
+    },
 }
 
 /// Persistent default config subcommands (`hexcore config ...`).
@@ -33,6 +64,7 @@ pub enum ConfigCommand {
         max_retries: Option<u32>,
         show_reasoning: Option<bool>,
     },
+    Profile(ProfileCommand),
 }
 
 /// Model discovery options (`hexcore models ...`).
@@ -60,6 +92,7 @@ pub enum ContextCommand {
 pub struct RunOptions {
     pub prompt: String,
     pub llm_fake: bool,
+    pub profile: Option<String>,
     pub provider: Option<ProviderPreset>,
     pub base_url: Option<String>,
     pub model: Option<String>,
@@ -87,6 +120,7 @@ pub struct RunOptions {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TuiOptions {
     pub llm_fake: bool,
+    pub profile: Option<String>,
     pub provider: Option<ProviderPreset>,
     pub base_url: Option<String>,
     pub model: Option<String>,
@@ -114,6 +148,7 @@ impl Default for TuiOptions {
     fn default() -> Self {
         Self {
             llm_fake: false,
+            profile: None,
             provider: None,
             base_url: None,
             model: None,
@@ -181,6 +216,10 @@ pub enum CliMode {
     Tui(Box<TuiOptions>),
     AttachTui {
         socket: Option<String>,
+        profile: Option<String>,
+        verify: bool,
+        base_url: Option<String>,
+        format: Option<String>,
     },
     Daemon(Box<DaemonOptions>),
     Pair {
@@ -375,7 +414,7 @@ fn parse_canonical_positive_f64(raw: &str, flag: &str) -> Result<f64, String> {
     let parsed = raw
         .parse::<f64>()
         .map_err(|_| format!("invalid {flag} `{raw}`"))?;
-    if !parsed.is_finite() || parsed <= 0.0 {
+    if !parsed.is_finite() || !(parsed as f32).is_finite() || parsed <= 0.0 {
         return Err(format!("{flag} must be a positive finite number"));
     }
     Ok(parsed)
@@ -418,7 +457,7 @@ where
                         let raw = next_flag_value(
                             &mut iter,
                             "--provider",
-                            "--provider requires `fireworks` or `local`",
+                            "--provider requires `fireworks`, `local`, or `acumen`",
                         )?;
                         set_once_opt(&mut provider, ProviderPreset::parse(&raw)?, "--provider")?;
                         any_set = true;
@@ -524,8 +563,259 @@ where
                 show_reasoning,
             })))
         }
+        "profile" => parse_config_profile(iter),
         other => Err(format!(
-            "unknown config subcommand `{other}`; expected `show`, `set`, or `clear`"
+            "unknown config subcommand `{other}`; expected `show`, `set`, `clear`, or `profile`"
+        )),
+    }
+}
+
+fn parse_text_or_json_format(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "json" => Ok(String::from("json")),
+        "text" => Ok(String::from("text")),
+        other => Err(format!(
+            "invalid --format `{other}`; expected `json` or `text`"
+        )),
+    }
+}
+
+fn parse_config_profile<I>(mut iter: I) -> Result<CliAction, String>
+where
+    I: Iterator<Item = String>,
+{
+    let Some(sub) = iter.next() else {
+        return Err(String::from(
+            "missing `config profile` subcommand; expected `list`, `show`, `use`, `set`, or `remove`",
+        ));
+    };
+    match sub.as_str() {
+        "list" => {
+            let mut format = None;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--format" => {
+                        let raw = next_flag_value(
+                            &mut iter,
+                            "--format",
+                            "--format requires `json` or `text`",
+                        )?;
+                        set_once_opt(&mut format, parse_text_or_json_format(&raw)?, "--format")?;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown argument for `config profile list`: `{other}`"
+                        ));
+                    }
+                }
+            }
+            Ok(CliAction::Execute(CliMode::Config(ConfigCommand::Profile(
+                ProfileCommand::List { format },
+            ))))
+        }
+        "show" => {
+            let mut name = None;
+            let mut format = None;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--format" => {
+                        let raw = next_flag_value(
+                            &mut iter,
+                            "--format",
+                            "--format requires `json` or `text`",
+                        )?;
+                        set_once_opt(&mut format, parse_text_or_json_format(&raw)?, "--format")?;
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unknown flag for `config profile show`: `{flag}`"));
+                    }
+                    positional => {
+                        validate_profile_name(positional)?;
+                        set_once_opt(&mut name, positional.to_owned(), "<profile>")?;
+                    }
+                }
+            }
+            Ok(CliAction::Execute(CliMode::Config(ConfigCommand::Profile(
+                ProfileCommand::Show { name, format },
+            ))))
+        }
+        "use" => {
+            let Some(name) = iter.next() else {
+                return Err(String::from("`config profile use` requires <name>"));
+            };
+            if name.starts_with('-') {
+                return Err(format!(
+                    "invalid profile name `{name}` for `config profile use`"
+                ));
+            }
+            validate_profile_name(&name)?;
+            if let Some(extra) = iter.next() {
+                return Err(format!(
+                    "unexpected argument `{extra}` for `config profile use`"
+                ));
+            }
+            Ok(CliAction::Execute(CliMode::Config(ConfigCommand::Profile(
+                ProfileCommand::Use { name },
+            ))))
+        }
+        "remove" | "delete" => {
+            let Some(name) = iter.next() else {
+                return Err(String::from("`config profile remove` requires <name>"));
+            };
+            if name.starts_with('-') {
+                return Err(format!(
+                    "invalid profile name `{name}` for `config profile remove`"
+                ));
+            }
+            validate_profile_name(&name)?;
+            if let Some(extra) = iter.next() {
+                return Err(format!(
+                    "unexpected argument `{extra}` for `config profile remove`"
+                ));
+            }
+            Ok(CliAction::Execute(CliMode::Config(ConfigCommand::Profile(
+                ProfileCommand::Remove { name },
+            ))))
+        }
+        "set" => {
+            let Some(name) = iter.next() else {
+                return Err(String::from("`config profile set` requires <name>"));
+            };
+            if name.starts_with('-') {
+                return Err(format!(
+                    "invalid profile name `{name}` for `config profile set`"
+                ));
+            }
+            validate_profile_name(&name)?;
+            let mut provider = None;
+            let mut model = None;
+            let mut base_url = None;
+            let mut service_tier = None;
+            let mut spot_fallback = None;
+            let mut max_tokens = None;
+            let mut max_retries = None;
+            let mut show_reasoning = None;
+            let mut any_set = false;
+
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--provider" => {
+                        let raw = next_flag_value(
+                            &mut iter,
+                            "--provider",
+                            "--provider requires `fireworks`, `local`, or `acumen`",
+                        )?;
+                        set_once_opt(&mut provider, ProviderPreset::parse(&raw)?, "--provider")?;
+                        any_set = true;
+                    }
+                    "--model" => {
+                        let raw = next_flag_value(
+                            &mut iter,
+                            "--model",
+                            "--model requires a model identifier",
+                        )?;
+                        set_once_opt(&mut model, raw, "--model")?;
+                        any_set = true;
+                    }
+                    "--base-url" => {
+                        let raw =
+                            next_flag_value(&mut iter, "--base-url", "--base-url requires a URL")?;
+                        set_once_opt(&mut base_url, raw, "--base-url")?;
+                        any_set = true;
+                    }
+                    "--service-tier" => {
+                        let raw = next_flag_value(
+                            &mut iter,
+                            "--service-tier",
+                            "--service-tier requires `standard`, `spot`, or `priority`",
+                        )?;
+                        set_once_opt(
+                            &mut service_tier,
+                            ServiceTier::parse(&raw)?,
+                            "--service-tier",
+                        )?;
+                        any_set = true;
+                    }
+                    "--spot-fallback" => {
+                        let raw = next_flag_value(
+                            &mut iter,
+                            "--spot-fallback",
+                            "--spot-fallback requires `none` or `standard`",
+                        )?;
+                        set_once_opt(
+                            &mut spot_fallback,
+                            SpotFallback::parse(&raw)?,
+                            "--spot-fallback",
+                        )?;
+                        any_set = true;
+                    }
+                    "--max-tokens" => {
+                        let raw = next_flag_value(
+                            &mut iter,
+                            "--max-tokens",
+                            "--max-tokens requires a positive integer",
+                        )?;
+                        let n = parse_canonical_u32(&raw, "--max-tokens")?;
+                        if n == 0 {
+                            return Err(String::from("--max-tokens must be >= 1"));
+                        }
+                        set_once_opt(&mut max_tokens, n, "--max-tokens")?;
+                        any_set = true;
+                    }
+                    "--max-retries" => {
+                        let raw = next_flag_value(
+                            &mut iter,
+                            "--max-retries",
+                            "--max-retries requires an integer",
+                        )?;
+                        let n = parse_canonical_u32(&raw, "--max-retries")?;
+                        set_once_opt(&mut max_retries, n, "--max-retries")?;
+                        any_set = true;
+                    }
+                    "--show-reasoning" => {
+                        let raw = next_flag_value(
+                            &mut iter,
+                            "--show-reasoning",
+                            "--show-reasoning requires `true` or `false`",
+                        )?;
+                        let val = match raw.trim().to_ascii_lowercase().as_str() {
+                            "true" | "1" | "yes" => true,
+                            "false" | "0" | "no" => false,
+                            other => {
+                                return Err(format!(
+                                    "invalid --show-reasoning value `{other}`; expected `true` or `false`"
+                                ));
+                            }
+                        };
+                        set_once_opt(&mut show_reasoning, val, "--show-reasoning")?;
+                        any_set = true;
+                    }
+                    other => {
+                        return Err(format!("unknown flag for `config profile set`: `{other}`"));
+                    }
+                }
+            }
+            if !any_set {
+                return Err(String::from(
+                    "`config profile set <name>` requires at least one option (--provider, --model, --base-url, --service-tier, --spot-fallback, --max-tokens, --max-retries, --show-reasoning)",
+                ));
+            }
+            Ok(CliAction::Execute(CliMode::Config(ConfigCommand::Profile(
+                ProfileCommand::Set {
+                    name,
+                    provider,
+                    model,
+                    base_url,
+                    service_tier,
+                    spot_fallback,
+                    max_tokens,
+                    max_retries,
+                    show_reasoning,
+                },
+            ))))
+        }
+        other => Err(format!(
+            "unknown `config profile` subcommand `{other}`; expected `list`, `show`, `use`, `set`, or `remove`"
         )),
     }
 }
@@ -544,7 +834,7 @@ where
                 let raw = next_flag_value(
                     &mut iter,
                     "--provider",
-                    "--provider requires `fireworks` or `local`",
+                    "--provider requires `fireworks`, `local`, or `acumen`",
                 )?;
                 set_once_opt(&mut provider, ProviderPreset::parse(&raw)?, "--provider")?;
             }
@@ -640,16 +930,54 @@ where
     I: Iterator<Item = String>,
 {
     let mut socket = None;
+    let mut profile = None;
+    let mut verify = false;
+    let mut base_url = None;
+    let mut format = None;
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--socket" => {
                 let raw = next_flag_value(&mut iter, "--socket", "--socket requires a path")?;
                 set_once_opt(&mut socket, raw, "--socket")?;
             }
+            "--profile" => {
+                let raw =
+                    next_flag_value(&mut iter, "--profile", "--profile requires a profile name")?;
+                validate_profile_name(&raw)?;
+                set_once_opt(&mut profile, raw, "--profile")?;
+            }
+            "--verify" => {
+                set_bool_flag_once(&mut verify, "--verify")?;
+            }
+            "--base-url" => {
+                let raw = next_flag_value(&mut iter, "--base-url", "--base-url requires a URL")?;
+                set_once_opt(&mut base_url, raw, "--base-url")?;
+            }
+            "--format" => {
+                let raw =
+                    next_flag_value(&mut iter, "--format", "--format requires `json` or `text`")?;
+                set_once_opt(&mut format, parse_text_or_json_format(&raw)?, "--format")?;
+            }
             other => return Err(format!("unknown flag for `attach`: `{other}`")),
         }
     }
-    Ok(CliAction::Execute(CliMode::AttachTui { socket }))
+    if verify && socket.is_some() {
+        return Err(String::from(
+            "`attach --verify` cannot be combined with `--socket`",
+        ));
+    }
+    if !verify && (format.is_some() || base_url.is_some()) {
+        return Err(String::from(
+            "`--format` and `--base-url` on `attach` require `--verify`",
+        ));
+    }
+    Ok(CliAction::Execute(CliMode::AttachTui {
+        socket,
+        profile,
+        verify,
+        base_url,
+        format,
+    }))
 }
 
 fn parse_pair<I>(mut iter: I) -> Result<CliAction, String>
@@ -754,6 +1082,7 @@ where
     }
     Ok(CliAction::Execute(CliMode::Tui(Box::new(TuiOptions {
         llm_fake: run.llm_fake,
+        profile: run.profile,
         provider: run.provider,
         base_url: run.base_url,
         model: run.model,
@@ -783,6 +1112,7 @@ where
     I: Iterator<Item = String>,
 {
     let mut llm_fake = false;
+    let mut profile = None;
     let mut provider = None;
     let mut base_url = None;
     let mut model = None;
@@ -824,11 +1154,17 @@ where
                 )?;
                 set_once_opt(&mut context_dir, raw, "--context-dir")?;
             }
+            "--profile" => {
+                let raw =
+                    next_flag_value(&mut iter, "--profile", "--profile requires a profile name")?;
+                validate_profile_name(&raw)?;
+                set_once_opt(&mut profile, raw, "--profile")?;
+            }
             "--provider" => {
                 let raw = next_flag_value(
                     &mut iter,
                     "--provider",
-                    "--provider requires `fireworks` or `local`",
+                    "--provider requires `fireworks`, `local`, or `acumen`",
                 )?;
                 set_once_opt(&mut provider, ProviderPreset::parse(&raw)?, "--provider")?;
             }
@@ -965,6 +1301,7 @@ where
     Ok(CliAction::Execute(CliMode::Run(Box::new(RunOptions {
         prompt,
         llm_fake,
+        profile,
         provider,
         base_url,
         model,
@@ -1180,11 +1517,12 @@ pub const fn usage_text() -> &'static str {
     concat!(
         "Usage:\n",
         "  hexcore \"<prompt>\"                                  # shorthand using saved defaults\n",
-        "  hexcore auth <set [fireworks|local] | status | clear [fireworks|local]>\n",
-        "  hexcore models [--provider fireworks|local] [--base-url <url>] [--filter <substr>]\n",
+        "  hexcore auth <set [fireworks|local|acumen] | status | clear [fireworks|local|acumen]>\n",
+        "  hexcore models [--provider fireworks|local|acumen] [--base-url <url>] [--filter <substr>]\n",
         "  hexcore config <show | set [--provider ...] [--model ...] [--service-tier ...] ... | clear>\n",
+        "  hexcore config profile <list | show [name] | use <name> | set <name> [...] | remove <name>>\n",
         "  hexcore context <init [--dir <path>] [--initiative <slug>] | status [--dir <path>]>\n",
-        "  hexcore run [--llm-fake] [--provider fireworks|local] [--base-url <url>]\n",
+        "  hexcore run [--llm-fake] [--profile <name>] [--provider fireworks|local|acumen] [--base-url <url>]\n",
         "              [--model <id>] [--service-tier standard|spot|priority]\n",
         "              [--spot-fallback none|standard] [--max-retries <n>]\n",
         "              [--repo <alias>=<dir>]... [--max-turns <n>] [--allow-write]\n",
@@ -1198,12 +1536,13 @@ pub const fn usage_text() -> &'static str {
         "                     [--model <id>] [--base-sha256 <hex>] [--tier-sha256 <hex>]\n",
         "                     [--max-cases <n>] [--allow-ephemeral-dev]\n",
         "  hexcore ci [--llm-fake] <work_item>\n",
-        "  hexcore tui [--llm-fake] [--provider fireworks|local] [--model <id>]\n",
+        "  hexcore tui [--llm-fake] [--profile <name>] [--provider fireworks|local|acumen] [--model <id>]\n",
         "              [--repo <alias>=<dir>]... [--max-turns <n>] [--allow-write]\n",
         "              [--context-dir <dir> | --no-hierarchy] [--budget-usd <usd>]\n",
         "              [--show-reasoning | --no-reasoning]\n",
-        "  hexcore daemon [--bind <ip:port>] [--socket <path>] [--llm-fake | --provider ...]\n",
-        "  hexcore attach [--socket <path>]                    # attach 3-col TUI to resident daemon\n",
+        "  hexcore daemon [--bind <ip:port>] [--socket <path>] [--llm-fake | --profile <name> | --provider ...]\n",
+        "  hexcore attach [--socket <path>] [--profile <name>] # attach 3-col TUI to resident daemon\n",
+        "  hexcore attach --verify [--profile <name>] [--base-url <url>] [--format json|text]\n",
         "  hexcore pair [--socket <path>] [--url <lan-url>]    # mint one-time mobile PWA pairing code\n",
         "  hexcore desktop [--install] [--url <url>]           # Linux XDG desktop launcher & window\n",
         "  hexcore capabilities [--format json|ndjson|text] [--output <path|->]\n",
@@ -1252,6 +1591,7 @@ mod tests {
             Ok(CliAction::Execute(CliMode::Run(Box::new(RunOptions {
                 prompt: String::from("Explain HexCore"),
                 llm_fake: false,
+                profile: None,
                 provider: None,
                 base_url: None,
                 model: None,
@@ -1298,6 +1638,7 @@ mod tests {
             Ok(CliAction::Execute(CliMode::Run(Box::new(RunOptions {
                 prompt: String::from("audit repo"),
                 llm_fake: true,
+                profile: None,
                 provider: None,
                 base_url: None,
                 model: None,

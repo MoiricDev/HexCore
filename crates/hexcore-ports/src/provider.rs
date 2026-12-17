@@ -29,6 +29,12 @@ pub const LOCAL_BASE_URL: &str = "http://127.0.0.1:8000/v1";
 /// Default local model identifier.
 pub const LOCAL_DEFAULT_MODEL: &str = "local-model";
 
+/// Default sovereign Acumen HTTP base URL (loopback or private mesh endpoint).
+pub const ACUMEN_DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080/v1";
+
+/// Default sovereign Acumen model identifier.
+pub const ACUMEN_DEFAULT_MODEL: &str = "acumen-sovereign";
+
 /// Fireworks / OpenAI-compatible serverless execution tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ServiceTier {
@@ -145,11 +151,12 @@ impl RetryPolicy {
     }
 }
 
-/// Well-known OpenAI-compatible provider presets.
+/// Well-known OpenAI-compatible and sovereign provider presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderPreset {
     Fireworks,
     Local,
+    Acumen,
 }
 
 impl ProviderPreset {
@@ -158,6 +165,7 @@ impl ProviderPreset {
         match self {
             Self::Fireworks => "fireworks",
             Self::Local => "local",
+            Self::Acumen => "acumen",
         }
     }
 
@@ -166,6 +174,7 @@ impl ProviderPreset {
         match self {
             Self::Fireworks => FIREWORKS_BASE_URL,
             Self::Local => LOCAL_BASE_URL,
+            Self::Acumen => ACUMEN_DEFAULT_BASE_URL,
         }
     }
 
@@ -174,6 +183,7 @@ impl ProviderPreset {
         match self {
             Self::Fireworks => FIREWORKS_DEFAULT_MODEL,
             Self::Local => LOCAL_DEFAULT_MODEL,
+            Self::Acumen => ACUMEN_DEFAULT_MODEL,
         }
     }
 
@@ -182,20 +192,22 @@ impl ProviderPreset {
         match self {
             Self::Fireworks => "FIREWORKS_API_KEY",
             Self::Local => "OPENAI_API_KEY",
+            Self::Acumen => "ACUMEN_API_KEY",
         }
     }
 
     #[must_use]
     pub const fn requires_api_key(self) -> bool {
-        matches!(self, Self::Fireworks)
+        matches!(self, Self::Fireworks | Self::Acumen)
     }
 
     pub fn parse(name: &str) -> Result<Self, String> {
         match name.trim().to_ascii_lowercase().as_str() {
             "fireworks" => Ok(Self::Fireworks),
             "local" => Ok(Self::Local),
+            "acumen" => Ok(Self::Acumen),
             other => Err(format!(
-                "unsupported provider `{other}`; expected `fireworks` or `local`"
+                "unsupported provider `{other}`; expected `fireworks`, `local`, or `acumen`"
             )),
         }
     }

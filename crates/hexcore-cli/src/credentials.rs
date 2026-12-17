@@ -12,21 +12,17 @@
 
 use std::io::{self, BufRead, IsTerminal, Write};
 
-#[cfg(feature = "cloud-openai")]
 use hexcore_ports::containment::SecretLeaseMaterial;
-#[cfg(feature = "cloud-openai")]
 use hexcore_ports::provider::{ProviderPreset, bearer_secret};
-#[cfg(feature = "cloud-openai")]
-use hexcore_runtime::credentials::resolve_api_key_noninteractive;
 pub use hexcore_runtime::credentials::{
-    ZeroizingString, clear_provider_key, default_store_path, load_store, store_provider_key,
+    ZeroizingString, clear_provider_key, default_store_path, load_store,
+    resolve_api_key_noninteractive, store_provider_key,
 };
 
 /// Resolves an API key for `preset` in precedence order:
 /// 1. Explicit interactive prompt (`ask_key == true`)
 /// 2. Non-interactive env var / `0600` store (`resolve_api_key_noninteractive`)
 /// 3. Interactive TTY prompt when `preset.requires_api_key()` is true
-#[cfg(feature = "cloud-openai")]
 pub fn resolve_api_key(
     preset: ProviderPreset,
     ask_key: bool,
@@ -122,7 +118,6 @@ pub fn prompt_secret(prompt: &str) -> Result<ZeroizingString, String> {
 }
 
 /// Prompts a yes/no confirmation on `stderr` and reads a single line from `stdin`.
-#[cfg(feature = "cloud-openai")]
 pub fn prompt_yes_no(prompt: &str) -> Result<bool, String> {
     let mut stderr = io::stderr().lock();
     write!(stderr, "{prompt}").map_err(|e| format!("failed to write prompt: {e}"))?;

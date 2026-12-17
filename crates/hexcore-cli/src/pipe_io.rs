@@ -112,16 +112,65 @@ pub(crate) fn parse_canonical_u64(raw: &str, flag: &str) -> Result<u64, PipeErro
         .map_err(|_| PipeError::Usage(format!("u64 overflow for `{flag}`: `{raw}`")))
 }
 
+/// Maximum CLI stdin/file input payload size (`4 MiB`, `ulimit -v 524288` safe).
+pub(crate) const MAX_CLI_INPUT_BYTES: usize = 4 * 1024 * 1024;
+
 pub(crate) fn read_input_bytes(path: Option<&str>) -> Result<Vec<u8>, PipeError> {
+    let limit = MAX_CLI_INPUT_BYTES;
     match path {
         None | Some("-") => {
             let mut buf = Vec::new();
             io::stdin()
+                .lock()
+                .take((limit + 1) as u64)
                 .read_to_end(&mut buf)
                 .map_err(|e| PipeError::Io(format!("failed to read stdin: {e}")))?;
+            if buf.len() > limit {
+                return Err(PipeError::Usage(format!(
+                    "stdin input exceeds maximum size ({limit} bytes)"
+                )));
+            }
             Ok(buf)
         }
-        Some(p) => fs::read(p).map_err(|e| PipeError::Io(format!("failed to read `{p}`: {e}"))),
+        Some(p) => {
+            let pre_meta =
+                fs::metadata(p).map_err(|e| PipeError::Io(format!("failed to stat `{p}`: {e}")))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                let ft = pre_meta.file_type();
+                if ft.is_fifo() || ft.is_socket() {
+                    return Err(PipeError::Io(format!(
+                        "refusing non-regular FIFO/socket input `{p}`"
+                    )));
+                }
+            }
+            if pre_meta.is_file() && pre_meta.len() > limit as u64 {
+                return Err(PipeError::Usage(format!(
+                    "input `{p}` exceeds maximum size ({limit} bytes)"
+                )));
+            }
+            let file = fs::File::open(p)
+                .map_err(|e| PipeError::Io(format!("failed to open `{p}`: {e}")))?;
+            let meta = file
+                .metadata()
+                .map_err(|e| PipeError::Io(format!("failed to stat `{p}`: {e}")))?;
+            if meta.is_file() && meta.len() > limit as u64 {
+                return Err(PipeError::Usage(format!(
+                    "input `{p}` exceeds maximum size ({limit} bytes)"
+                )));
+            }
+            let mut buf = Vec::new();
+            file.take((limit + 1) as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| PipeError::Io(format!("failed to read `{p}`: {e}")))?;
+            if buf.len() > limit {
+                return Err(PipeError::Usage(format!(
+                    "input `{p}` exceeds maximum size ({limit} bytes)"
+                )));
+            }
+            Ok(buf)
+        }
     }
 }
 
@@ -190,11 +239,12 @@ pub(crate) fn validate_strict_json_ast(val: &Json, path: &str) -> Result<(), Pip
         ))),
         Json::Float(f) => {
             if !f.is_finite()
+                || !(*f as f32).is_finite()
                 || (*f == 0.0 && f.is_sign_negative())
                 || (*f < 0.0 && (*f as f32) == 0.0)
             {
                 return Err(PipeError::Usage(format!(
-                    "strict JSON forbids non-finite or negative-zero/underflow float at `{path}`"
+                    "strict JSON forbids non-finite, f32-overflow, or negative-zero/underflow float at `{path}`"
                 )));
             }
             Ok(())
