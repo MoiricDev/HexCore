@@ -32,7 +32,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Status {
     Passed,
     Failed,
@@ -54,6 +54,7 @@ impl Status {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct CheckResult {
     pub(crate) name: &'static str,
     pub(crate) status: Status,
@@ -293,7 +294,8 @@ fn run_bench_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String> 
 
 fn run_policy_cmd() -> Result<(), String> {
     let root = repo_root()?;
-    let results = collect_policy_checks(&root)?;
+    let require_workflow_linters = env::var_os("CI").is_some();
+    let results = collect_policy_checks(&root, require_workflow_linters)?;
     report_results("HexCore Repository Policy Receipt", &results)
 }
 
@@ -311,7 +313,10 @@ fn run_tests_cmd() -> Result<(), String> {
     report_results("HexCore Workspace Tests Receipt", &results)
 }
 
-fn collect_policy_checks(root: &Path) -> Result<Vec<CheckResult>, String> {
+fn collect_policy_checks(
+    root: &Path,
+    require_workflow_linters: bool,
+) -> Result<Vec<CheckResult>, String> {
     let mut results = Vec::new();
 
     run_cargo(root, &["fmt", "--all", "--check"])?;
@@ -330,6 +335,7 @@ fn collect_policy_checks(root: &Path) -> Result<Vec<CheckResult>, String> {
         scope: format!("0 .py/.sh files across {scanned} repository files"),
     });
 
+    results.extend(run_workflow_audits(root, require_workflow_linters)?);
     results.push(check_pr_complexity_gate()?);
 
     Ok(results)
@@ -369,7 +375,7 @@ fn collect_test_checks(root: &Path, locked: bool) -> Result<Vec<CheckResult>, St
 fn run_ci() -> Result<(), String> {
     let root = repo_root()?;
     let locked = env::var_os("CI").is_some();
-    let mut results = collect_policy_checks(&root)?;
+    let mut results = collect_policy_checks(&root, locked)?;
 
     let arch_scope = arch::run_arch(&root)?;
     results.push(CheckResult {
@@ -474,32 +480,68 @@ fn run_verify() -> Result<(), String> {
         });
     }
 
-    if tool_available("zizmor") {
-        let output = Command::new("zizmor")
-            .current_dir(&root)
-            .arg(".github/workflows")
-            .output()
-            .map_err(|e| format!("failed to run zizmor: {e}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "zizmor workflow audit failed:\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-        results.push(CheckResult {
-            name: "zizmor",
-            status: Status::Passed,
-            scope: "zizmor .github/workflows".into(),
-        });
-    } else {
-        results.push(CheckResult {
-            name: "zizmor",
-            status: Status::NotRun,
-            scope: "zizmor not installed in environment".into(),
-        });
-    }
+    results.extend(run_workflow_audits(&root, locked)?);
 
     report_results("HexCore Slow-Lane Verify Receipt", &results)
+}
+
+fn run_workflow_audits(root: &Path, require_installed: bool) -> Result<Vec<CheckResult>, String> {
+    Ok(vec![
+        run_optional_workflow_tool(
+            root,
+            "zizmor",
+            &["--offline", ".github/workflows"],
+            require_installed,
+        )?,
+        run_optional_workflow_tool(root, "actionlint", &[], require_installed)?,
+    ])
+}
+
+fn missing_workflow_tool_result(
+    tool: &'static str,
+    require_installed: bool,
+) -> Result<CheckResult, String> {
+    if require_installed {
+        return Err(format!(
+            "required workflow auditor `{tool}` is not installed in CI environment"
+        ));
+    }
+    Ok(CheckResult {
+        name: tool,
+        status: Status::NotRun,
+        scope: format!("{tool} not installed in environment"),
+    })
+}
+
+fn run_optional_workflow_tool(
+    root: &Path,
+    tool: &'static str,
+    args: &[&str],
+    require_installed: bool,
+) -> Result<CheckResult, String> {
+    if !tool_available(tool) {
+        return missing_workflow_tool_result(tool, require_installed);
+    }
+    let output = Command::new(tool)
+        .current_dir(root)
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to run `{tool}`: {e}"))?;
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("`{tool}` workflow audit failed:\n{stdout}{stderr}"));
+    }
+    let scope = if args.is_empty() {
+        tool.to_string()
+    } else {
+        format!("{tool} {}", args.join(" "))
+    };
+    Ok(CheckResult {
+        name: tool,
+        status: Status::Passed,
+        scope,
+    })
 }
 
 fn run_governance(root: &Path) -> Result<Vec<CheckResult>, String> {
@@ -960,5 +1002,17 @@ mod tests {
             build_test_invocations(&["--workspace"], true, false),
             vec![vec!["test", "--workspace", "--locked"]]
         );
+    }
+
+    #[test]
+    fn missing_workflow_tool_fails_closed_in_ci_and_reports_not_run_locally() {
+        let local = missing_workflow_tool_result("zizmor", false)
+            .expect("local run should mark missing workflow linter not_run");
+        assert_eq!(local.name, "zizmor");
+        assert_eq!(local.status, Status::NotRun);
+
+        let ci_err = missing_workflow_tool_result("actionlint", true)
+            .expect_err("CI run must fail closed when workflow linter is missing");
+        assert!(ci_err.contains("actionlint"), "{ci_err}");
     }
 }
