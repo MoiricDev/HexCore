@@ -31,6 +31,7 @@ use hexcore_workspace::search::{self, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_HITS, 
 use hexcore_workspace::{SpillHandle, SpillLineWindow, SpillStore, WorkspaceError, WorkspaceTools};
 
 use crate::agent_home::is_forbidden_operator_path;
+use crate::cloud_tools::{cloud_tool_specs, exec_cloud_tool};
 use crate::fs_tools::exec_w16_fs_tool;
 use crate::hierarchy::{ContextHierarchy, HierarchyPolicyEvaluator};
 use crate::knowledge_tools::{exec_web_verify_fact_runtime, process_allow_net};
@@ -390,6 +391,7 @@ pub fn workspace_tool_specs(allow_write: bool) -> Vec<ToolSpec> {
         });
         specs.push(profile_probe_tool_spec());
     }
+    specs.extend(cloud_tool_specs());
     specs
 }
 
@@ -409,6 +411,9 @@ const WORKSPACE_TOOL_NAMES: &[&str] = &[
     "fabric_signals",
     "acumen_status",
     "moirai_route",
+    "cloud_budget_status",
+    "cloud_lease_audit",
+    "cloud_offload_plan",
     "web_verify_fact",
     "web_fetch_external",
     "read_slice",
@@ -626,8 +631,14 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
                     );
                 }
             }
-            "realms_query" | "hephaestus_status" | "fabric_signals" | "acumen_status"
-            | "moirai_route" => {}
+            "realms_query"
+            | "hephaestus_status"
+            | "fabric_signals"
+            | "acumen_status"
+            | "moirai_route"
+            | "cloud_budget_status"
+            | "cloud_lease_audit"
+            | "cloud_offload_plan" => {}
             "web_verify_fact" | "web_fetch_external" => {
                 if let Some(u) = parsed.field("url").and_then(Json::as_str)
                     && let Err(err) = hexcore_web_knowledge::parse_and_validate_https_url(u)
@@ -1124,6 +1135,9 @@ where
     G: FnMut() -> Result<RuntimeGatedProof, String>,
 {
     if let Some(res) = exec_w16_plane_tool(name, args_json, repos) {
+        return res;
+    }
+    if let Some(res) = exec_cloud_tool(name, args_json) {
         return res;
     }
     if name == "web_verify_fact" {

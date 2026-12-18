@@ -5,6 +5,7 @@
 //! Time: `O(S)` sessions, `O(R)` Realms, `O(1)` mode/compaction. Space: `O(S + R + F)`.
 
 use crate::autocomplete::ComposerHistory;
+pub use hexcore_kernel::cloud_policy::{BudgetSnapshot, DEFAULT_DAILY_CAP_UUSD, format_usd_cents};
 
 /// Interactive tabs inside the collapsible Right Workbench drawer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -212,6 +213,16 @@ pub struct DailyDriverState {
     pub workspace_files: Vec<String>,
     pub autocomplete_index: usize,
     pub history: ComposerHistory,
+    /// Cumulative session LLM/tool spend in micro-USD (updated on `TurnFinished`, never polled per frame).
+    pub session_spend_uusd: u64,
+    /// Today's cloud Spot spend in micro-USD (event-driven snapshot from startup / `TurnFinished`).
+    pub cloud_today_uusd: Option<u64>,
+    /// Daily cloud Spot reference cap in micro-USD (default `$1.33/day` = `1_330_000 uusd`).
+    pub cloud_daily_cap_uusd: u64,
+    /// Remaining monthly cloud Spot headroom in micro-USD.
+    pub cloud_month_remaining_uusd: Option<u64>,
+    /// Count of suspect unreaped cloud Spot leases (`> 0` triggers fail-closed red warning).
+    pub cloud_suspect_orphans: u32,
 }
 
 impl Default for DailyDriverState {
@@ -257,11 +268,29 @@ impl Default for DailyDriverState {
             workspace_files: Vec::new(),
             autocomplete_index: 0,
             history: ComposerHistory::default(),
+            session_spend_uusd: 0,
+            cloud_today_uusd: None,
+            cloud_daily_cap_uusd: DEFAULT_DAILY_CAP_UUSD,
+            cloud_month_remaining_uusd: None,
+            cloud_suspect_orphans: 0,
         }
     }
 }
 
 impl DailyDriverState {
+    /// Accumulates event-driven session spend in micro-USD (`O(1)`).
+    pub fn record_session_spend_uusd(&mut self, delta_uusd: u64) {
+        self.session_spend_uusd = self.session_spend_uusd.saturating_add(delta_uusd);
+    }
+
+    /// Applies an event-driven [`BudgetSnapshot`] from startup or `TurnFinished` (`O(1)`).
+    pub fn apply_cloud_budget_snapshot(&mut self, snapshot: &BudgetSnapshot, daily_cap_uusd: u64) {
+        self.cloud_today_uusd = Some(snapshot.today_spend_uusd);
+        self.cloud_daily_cap_uusd = daily_cap_uusd;
+        self.cloud_month_remaining_uusd = Some(snapshot.remaining_headroom_uusd);
+        self.cloud_suspect_orphans = snapshot.suspect_unreaped_count;
+    }
+
     /// Pins a verified `WarrantedFact` so `Zone 2` compaction never evicts it (`O(F)`).
     pub fn pin_warranted_fact(&mut self, fact: impl Into<String>) {
         let fact = fact.into();
