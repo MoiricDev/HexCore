@@ -4,7 +4,10 @@
 //!
 //! Commands:
 //! - `cargo xtask arch`: Verify 5 hexagonal dependency rules + negative ambient-effect probe.
-//! - `cargo xtask ci`: Fast lane (`fmt`, `clippy`, `arch`, workspace tests, governance, `zero_scripts`, PR gate).
+//! - `cargo xtask policy`: Run formatting, governance, `zero_scripts`, and PR complexity checks.
+//! - `cargo xtask lint-doc`: Run workspace `clippy -D warnings` and `rustdoc -D warnings`.
+//! - `cargo xtask tests`: Run workspace tests (`nextest` + `--doc` doctests, or `cargo test`).
+//! - `cargo xtask ci`: Fast lane (`policy`, `arch`, `lint-doc`, `tests`).
 //! - `cargo xtask verify`: Slow lane (`wasm32` `no_std` check, workspace tests, `arch`, optional `cargo-deny`/`zizmor`).
 //! - `cargo xtask preflight-tag <tag>`: Validate SemVer release tag channel (`alpha`/`beta`/`rc`/`stable`) and version parity.
 //! - `cargo xtask package <tag> [--out <dir>]`: Build stripped release binary, scan for host-path leaks, emit `SHA256SUMS` and `RELEASE-MANIFEST.json`.
@@ -76,24 +79,90 @@ const REQUIRED_DOCS: &[&str] = &[
     "docs/architecture/diagrams.md",
 ];
 
+const AVAILABLE_COMMANDS: &[&str] = &[
+    "arch",
+    "capabilities",
+    "policy",
+    "lint-doc",
+    "tests",
+    "ci",
+    "verify",
+    "build-web",
+    "prove",
+    "profile",
+    "bench",
+    "eval",
+    "preflight-tag",
+    "package",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Subcommand {
+    Arch,
+    Capabilities,
+    Policy,
+    LintDoc,
+    Tests,
+    Ci,
+    Verify,
+    BuildWeb,
+    Prove,
+    Profile,
+    Bench,
+    Eval,
+    PreflightTag,
+    Package,
+}
+
+impl Subcommand {
+    fn parse(raw: Option<&str>) -> Option<Self> {
+        match raw {
+            Some("arch") => Some(Self::Arch),
+            Some("capabilities") => Some(Self::Capabilities),
+            Some("policy") => Some(Self::Policy),
+            Some("lint-doc") => Some(Self::LintDoc),
+            Some("tests") => Some(Self::Tests),
+            Some("ci") => Some(Self::Ci),
+            Some("verify") => Some(Self::Verify),
+            Some("build-web") => Some(Self::BuildWeb),
+            Some("prove") => Some(Self::Prove),
+            Some("profile") => Some(Self::Profile),
+            Some("bench") => Some(Self::Bench),
+            Some("eval") => Some(Self::Eval),
+            Some("preflight-tag") => Some(Self::PreflightTag),
+            Some("package") => Some(Self::Package),
+            _ => None,
+        }
+    }
+}
+
+fn unknown_command_message(other: Option<&str>) -> String {
+    format!(
+        "xtask: unknown command {other:?}. Available commands: {}",
+        AVAILABLE_COMMANDS.join(", ")
+    )
+}
+
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
-    let result = match args.next().as_deref() {
-        Some("arch") => run_arch_cmd(),
-        Some("capabilities") => run_capabilities_cmd(&mut args),
-        Some("ci") => run_ci(),
-        Some("verify") => run_verify(),
-        Some("preflight-tag") => run_preflight_tag_cmd(&mut args),
-        Some("package") => run_package_cmd(&mut args),
-        Some("bench") => run_bench_cmd(&mut args),
-        Some("prove") => run_prove_cmd(&mut args),
-        Some("profile") => run_profile_cmd(&mut args),
-        Some("eval") => run_eval_cmd(&mut args),
-        Some("build-web") => run_build_web(),
-        other => {
-            eprintln!(
-                "xtask: unknown command {other:?}. Available commands: arch, capabilities, ci, verify, build-web, prove, profile, bench, eval, preflight-tag, package"
-            );
+    let raw_cmd = args.next();
+    let result = match Subcommand::parse(raw_cmd.as_deref()) {
+        Some(Subcommand::Arch) => run_arch_cmd(),
+        Some(Subcommand::Capabilities) => run_capabilities_cmd(&mut args),
+        Some(Subcommand::Policy) => run_policy_cmd(),
+        Some(Subcommand::LintDoc) => run_lint_doc_cmd(),
+        Some(Subcommand::Tests) => run_tests_cmd(),
+        Some(Subcommand::Ci) => run_ci(),
+        Some(Subcommand::Verify) => run_verify(),
+        Some(Subcommand::PreflightTag) => run_preflight_tag_cmd(&mut args),
+        Some(Subcommand::Package) => run_package_cmd(&mut args),
+        Some(Subcommand::Bench) => run_bench_cmd(&mut args),
+        Some(Subcommand::Prove) => run_prove_cmd(&mut args),
+        Some(Subcommand::Profile) => run_profile_cmd(&mut args),
+        Some(Subcommand::Eval) => run_eval_cmd(&mut args),
+        Some(Subcommand::BuildWeb) => run_build_web(),
+        None => {
+            eprintln!("{}", unknown_command_message(raw_cmd.as_deref()));
             return ExitCode::FAILURE;
         }
     };
@@ -222,29 +291,85 @@ fn run_bench_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String> 
     )
 }
 
-fn run_ci() -> Result<(), String> {
+fn run_policy_cmd() -> Result<(), String> {
+    let root = repo_root()?;
+    let results = collect_policy_checks(&root)?;
+    report_results("HexCore Repository Policy Receipt", &results)
+}
+
+fn run_lint_doc_cmd() -> Result<(), String> {
     let root = repo_root()?;
     let locked = env::var_os("CI").is_some();
+    let results = collect_lint_doc_checks(&root, locked)?;
+    report_results("HexCore Clippy & Rustdoc Receipt", &results)
+}
+
+fn run_tests_cmd() -> Result<(), String> {
+    let root = repo_root()?;
+    let locked = env::var_os("CI").is_some();
+    let results = collect_test_checks(&root, locked)?;
+    report_results("HexCore Workspace Tests Receipt", &results)
+}
+
+fn collect_policy_checks(root: &Path) -> Result<Vec<CheckResult>, String> {
     let mut results = Vec::new();
 
-    run_cargo(&root, &["fmt", "--all", "--check"])?;
+    run_cargo(root, &["fmt", "--all", "--check"])?;
     results.push(CheckResult {
         name: "fmt",
         status: Status::Passed,
         scope: "cargo fmt --all --check".into(),
     });
 
-    let mut clippy_args = vec!["clippy", "--workspace", "--all-targets"];
-    if locked {
-        clippy_args.push("--locked");
-    }
-    clippy_args.extend(["--", "-D", "warnings"]);
-    run_cargo(&root, &clippy_args)?;
+    results.extend(run_governance(root)?);
+
+    let scanned = check_zero_scripts(root)?;
+    results.push(CheckResult {
+        name: "zero_scripts",
+        status: Status::Passed,
+        scope: format!("0 .py/.sh files across {scanned} repository files"),
+    });
+
+    results.push(check_pr_complexity_gate()?);
+
+    Ok(results)
+}
+
+fn collect_lint_doc_checks(root: &Path, locked: bool) -> Result<Vec<CheckResult>, String> {
+    let mut results = Vec::new();
+
+    let clippy_args = build_clippy_args(locked);
+    run_cargo(root, &clippy_args)?;
     results.push(CheckResult {
         name: "clippy",
         status: Status::Passed,
-        scope: "cargo clippy --workspace --all-targets -- -D warnings".into(),
+        scope: format!("cargo {}", clippy_args.join(" ")),
     });
+
+    let rustdoc_args = build_rustdoc_args(locked);
+    run_rustdoc_check(root, &rustdoc_args)?;
+    results.push(CheckResult {
+        name: "rustdoc",
+        status: Status::Passed,
+        scope: format!("RUSTDOCFLAGS=-D warnings cargo {}", rustdoc_args.join(" ")),
+    });
+
+    Ok(results)
+}
+
+fn collect_test_checks(root: &Path, locked: bool) -> Result<Vec<CheckResult>, String> {
+    let test_scope = run_tests(root, &["--workspace"], locked)?;
+    Ok(vec![CheckResult {
+        name: "workspace_tests",
+        status: Status::Passed,
+        scope: test_scope,
+    }])
+}
+
+fn run_ci() -> Result<(), String> {
+    let root = repo_root()?;
+    let locked = env::var_os("CI").is_some();
+    let mut results = collect_policy_checks(&root)?;
 
     let arch_scope = arch::run_arch(&root)?;
     results.push(CheckResult {
@@ -253,30 +378,8 @@ fn run_ci() -> Result<(), String> {
         scope: arch_scope,
     });
 
-    run_rustdoc_check(&root, locked)?;
-    results.push(CheckResult {
-        name: "rustdoc",
-        status: Status::Passed,
-        scope: "RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps".into(),
-    });
-
-    let test_scope = run_tests(&root, &["--workspace"], locked)?;
-    results.push(CheckResult {
-        name: "workspace_tests",
-        status: Status::Passed,
-        scope: test_scope,
-    });
-
-    results.extend(run_governance(&root)?);
-
-    let scanned = check_zero_scripts(&root)?;
-    results.push(CheckResult {
-        name: "zero_scripts",
-        status: Status::Passed,
-        scope: format!("0 .py/.sh files across {scanned} repository files"),
-    });
-
-    results.push(check_pr_complexity_gate()?);
+    results.extend(collect_lint_doc_checks(&root, locked)?);
+    results.extend(collect_test_checks(&root, locked)?);
 
     report_results("HexCore Fast-Lane CI Receipt", &results)
 }
@@ -491,35 +594,67 @@ fn check_pr_complexity_gate() -> Result<CheckResult, String> {
     }
 }
 
-fn run_tests(root: &Path, targets: &[&str], locked: bool) -> Result<String, String> {
-    let use_nextest = tool_available("cargo-nextest");
-    let mut args = if use_nextest {
-        vec!["nextest", "run"]
-    } else {
-        vec!["test"]
-    };
-    args.extend_from_slice(targets);
+fn build_clippy_args(locked: bool) -> Vec<&'static str> {
+    let mut args = vec!["clippy", "--workspace", "--all-targets"];
     if locked {
         args.push("--locked");
     }
-    run_cargo(root, &args)?;
-    let runner = if use_nextest {
-        "cargo nextest run"
-    } else {
-        "cargo test"
-    };
-    Ok(format!("{runner} {}", targets.join(" ")))
+    args.extend(["--", "-D", "warnings"]);
+    args
 }
 
-fn run_rustdoc_check(root: &Path, locked: bool) -> Result<(), String> {
+fn build_rustdoc_args(locked: bool) -> Vec<&'static str> {
     let mut args = vec!["doc", "--workspace", "--no-deps"];
     if locked {
         args.push("--locked");
     }
+    args
+}
+
+fn build_test_invocations<'a>(
+    targets: &[&'a str],
+    locked: bool,
+    use_nextest: bool,
+) -> Vec<Vec<&'a str>> {
+    if use_nextest {
+        let mut nextest_args = vec!["nextest", "run"];
+        nextest_args.extend_from_slice(targets);
+        if locked {
+            nextest_args.push("--locked");
+        }
+        let mut doctest_args = vec!["test"];
+        doctest_args.extend_from_slice(targets);
+        doctest_args.push("--doc");
+        if locked {
+            doctest_args.push("--locked");
+        }
+        vec![nextest_args, doctest_args]
+    } else {
+        let mut test_args = vec!["test"];
+        test_args.extend_from_slice(targets);
+        if locked {
+            test_args.push("--locked");
+        }
+        vec![test_args]
+    }
+}
+
+fn run_tests(root: &Path, targets: &[&str], locked: bool) -> Result<String, String> {
+    let use_nextest = tool_available("cargo-nextest");
+    let invocations = build_test_invocations(targets, locked, use_nextest);
+    let mut scopes = Vec::with_capacity(invocations.len());
+    for args in &invocations {
+        run_cargo(root, args)?;
+        scopes.push(format!("cargo {}", args.join(" ")));
+    }
+    Ok(scopes.join(" && "))
+}
+
+fn run_rustdoc_check(root: &Path, args: &[&str]) -> Result<(), String> {
     let status = Command::new("cargo")
         .current_dir(root)
         .env("RUSTDOCFLAGS", "-D warnings")
-        .args(&args)
+        .args(args)
         .status()
         .map_err(|e| format!("failed to run `cargo {}`: {e}", args.join(" ")))?;
     if !status.success() {
@@ -739,6 +874,91 @@ mod tests {
         assert_eq!(
             resolve_repo_root(None, &stale_manifest_dir).expect("fallback when cwd missing"),
             stale_manifest_dir.parent().expect("parent")
+        );
+    }
+
+    #[test]
+    fn subcommand_parser_matches_available_commands_and_unknown_help() {
+        for &name in AVAILABLE_COMMANDS {
+            assert!(
+                Subcommand::parse(Some(name)).is_some(),
+                "AVAILABLE_COMMANDS entry `{name}` must parse in Subcommand::parse"
+            );
+        }
+        assert_eq!(Subcommand::parse(Some("policy")), Some(Subcommand::Policy));
+        assert_eq!(
+            Subcommand::parse(Some("lint-doc")),
+            Some(Subcommand::LintDoc)
+        );
+        assert_eq!(Subcommand::parse(Some("tests")), Some(Subcommand::Tests));
+        assert_eq!(Subcommand::parse(Some("nonexistent")), None);
+        assert_eq!(Subcommand::parse(None), None);
+
+        let help = unknown_command_message(Some("bogus"));
+        for required in ["arch", "policy", "lint-doc", "tests", "ci", "verify"] {
+            assert!(
+                help.contains(required),
+                "unknown command message must list `{required}`: {help}"
+            );
+        }
+    }
+
+    #[test]
+    fn lint_doc_and_test_command_builders_respect_locked_and_nextest_doctests() {
+        assert_eq!(
+            build_clippy_args(false),
+            vec![
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ]
+        );
+        assert_eq!(
+            build_clippy_args(true),
+            vec![
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--locked",
+                "--",
+                "-D",
+                "warnings",
+            ]
+        );
+
+        assert_eq!(
+            build_rustdoc_args(false),
+            vec!["doc", "--workspace", "--no-deps"]
+        );
+        assert_eq!(
+            build_rustdoc_args(true),
+            vec!["doc", "--workspace", "--no-deps", "--locked"]
+        );
+
+        assert_eq!(
+            build_test_invocations(&["--workspace"], false, true),
+            vec![
+                vec!["nextest", "run", "--workspace"],
+                vec!["test", "--workspace", "--doc"],
+            ]
+        );
+        assert_eq!(
+            build_test_invocations(&["--workspace"], true, true),
+            vec![
+                vec!["nextest", "run", "--workspace", "--locked"],
+                vec!["test", "--workspace", "--doc", "--locked"],
+            ]
+        );
+        assert_eq!(
+            build_test_invocations(&["--workspace"], false, false),
+            vec![vec!["test", "--workspace"]]
+        );
+        assert_eq!(
+            build_test_invocations(&["--workspace"], true, false),
+            vec![vec!["test", "--workspace", "--locked"]]
         );
     }
 }
