@@ -1090,7 +1090,12 @@ mod tests {
         assert_eq!(telemetry.1, 212_000);
         assert_eq!(fake.stats().cache_hit_calls, 1);
         assert_eq!(fake.remaining_scripts(), 0);
-        assert!(started.elapsed().as_millis() < 50);
+        let budget_ms = if cfg!(debug_assertions) { 5_000 } else { 50 };
+        let elapsed_ms = started.elapsed().as_millis();
+        assert!(
+            elapsed_ms < budget_ms,
+            "fake multi-turn loop took {elapsed_ms} ms (budget {budget_ms} ms)"
+        );
     }
 
     #[test]

@@ -1093,7 +1093,7 @@ pub fn forbidden_clock_and_fs() -> bool {
     )
     .map_err(|e| format!("failed to write negative probe src/lib.rs: {e}"))?;
 
-    let target_dir = env::temp_dir().join("hexcore-xtask-probe-target");
+    let target_dir = probe_dir.join("target");
     let output = Command::new("cargo")
         .current_dir(probe_dir)
         .arg("clippy")

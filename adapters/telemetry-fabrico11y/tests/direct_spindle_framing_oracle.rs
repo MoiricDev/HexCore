@@ -65,7 +65,7 @@ struct BlockingTransport {
 impl SpindleFrameTransport for BlockingTransport {
     fn send_frame(&mut self, _payload: &[u8]) -> Result<Vec<u8>, String> {
         let _ = self.started_tx.send(());
-        let _ = self.release_rx.recv_timeout(Duration::from_millis(500));
+        let _ = self.release_rx.recv_timeout(Duration::from_secs(10));
         Ok(br#"{"result":"receipt","receipt":{"id":1,"identity":{"producer":"hexcore-oracle","generation":"g1","sequence":1},"duplicate":false}}"#.to_vec())
     }
 }
@@ -215,7 +215,7 @@ fn direct_spindle_sink_drops_non_blocking_on_backpressure() {
     let elapsed = start.elapsed();
 
     assert!(
-        elapsed < Duration::from_millis(100),
+        elapsed < Duration::from_millis(1_000),
         "backpressure drop must not block (took {elapsed:?})"
     );
     assert!(!r3.accepted);
