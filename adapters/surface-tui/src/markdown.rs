@@ -11,6 +11,7 @@
 //! Space complexity: `O(V_rows)` styled span rows for the visible viewport.
 
 use hexcore_ui::tokens::{HxTheme, HxToken};
+use hexcore_ui::visual_catalog::{FlowGraphSpec, clip_to_display_width, render_flow_graph_unicode};
 
 use crate::layout::{ellipsize, tok_color};
 use crate::render::{Color, Style, char_display_width};
@@ -99,6 +100,8 @@ pub(crate) fn append_markdown_rows(
     let mut i = 0usize;
     let mut in_fence = false;
     let mut is_diff_fence = false;
+    let mut is_graph_fence = false;
+    let mut graph_buf: Vec<&str> = Vec::new();
     let mut line_budget = 0usize;
 
     while i < raw_lines.len() && line_budget < 512 {
@@ -106,12 +109,38 @@ pub(crate) fn append_markdown_rows(
         let trimmed = raw.trim_start();
 
         if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-            is_diff_fence = in_fence && trimmed.contains("diff");
+            if !in_fence {
+                let lang = trimmed.trim_start_matches('`').trim();
+                in_fence = true;
+                is_diff_fence = lang.contains("diff");
+                is_graph_fence = lang.eq_ignore_ascii_case("hexcore-graph");
+                graph_buf.clear();
+            } else {
+                if is_graph_fence {
+                    let added = render_fenced_flow_graph(
+                        &graph_buf,
+                        prose_w,
+                        body_w,
+                        theme,
+                        &mut badge_opt,
+                        rows,
+                    );
+                    line_budget += added;
+                }
+                in_fence = false;
+                is_diff_fence = false;
+                is_graph_fence = false;
+                graph_buf.clear();
+            }
             i += 1;
             continue;
         }
         if in_fence {
+            if is_graph_fence {
+                graph_buf.push(raw);
+                i += 1;
+                continue;
+            }
             line_budget += 1;
             let spans = if is_diff_fence || raw.starts_with('+') || raw.starts_with('-') {
                 vec![style_diff_line(raw, body_w, theme)]
@@ -262,6 +291,10 @@ pub(crate) fn append_markdown_rows(
             }
         }
         i += 1;
+    }
+
+    if is_graph_fence && !graph_buf.is_empty() && line_budget < 512 {
+        render_fenced_flow_graph(&graph_buf, prose_w, body_w, theme, &mut badge_opt, rows);
     }
 
     if badge_opt.is_some() || streaming {
@@ -823,6 +856,82 @@ fn highlight_code_line(line: &str, body_w: usize, theme: HxTheme) -> Vec<StyledS
             Style::new().fg(fg).bg(bg)
         };
         spans.push((cur, st));
+    }
+    if spans.is_empty() {
+        spans.push((String::new(), Style::new().fg(fg).bg(bg)));
+    }
+    spans
+}
+
+fn render_fenced_flow_graph(
+    graph_lines: &[&str],
+    prose_w: usize,
+    body_w: usize,
+    theme: HxTheme,
+    badge_opt: &mut Option<(&'static str, Color)>,
+    rows: &mut Vec<StyledRow>,
+) -> usize {
+    let joined = graph_lines.join("\n");
+    if let Ok(spec) = FlowGraphSpec::from_json_str(&joined) {
+        let rendered = render_flow_graph_unicode(&spec, prose_w);
+        let mut count = 0usize;
+        for (idx, line) in rendered.into_iter().take(64).enumerate() {
+            let clipped = clip_to_display_width(&line, prose_w);
+            rows.push(StyledRow::new(
+                badge_opt.take(),
+                style_flow_graph_line(&clipped, theme, idx == 0),
+            ));
+            count += 1;
+        }
+        return count;
+    }
+    let mut count = 0usize;
+    for raw in graph_lines.iter().take(32) {
+        rows.push(StyledRow::new(
+            badge_opt.take(),
+            highlight_code_line(raw, body_w, theme),
+        ));
+        count += 1;
+    }
+    count
+}
+
+/// Styles a single rendered Unicode [`FlowGraphSpec`] line with semantic
+/// token colors for title, box borders, arrows, and `●`/`○`/`✕` indicators (`O(L)`).
+pub(crate) fn style_flow_graph_line(line: &str, theme: HxTheme, is_title: bool) -> Vec<StyledSpan> {
+    let bg = tok_color(theme, HxToken::Canvas);
+    let fg = tok_color(theme, HxToken::Text);
+    let primary = tok_color(theme, HxToken::PrimaryText);
+    let border = tok_color(theme, HxToken::BorderStrong);
+    let info = tok_color(theme, HxToken::Info);
+    let ok = tok_color(theme, HxToken::Ok);
+    let warn = tok_color(theme, HxToken::Warn);
+    let crit = tok_color(theme, HxToken::Crit);
+
+    if is_title {
+        return vec![(line.to_owned(), Style::new().fg(primary).bg(bg).bold())];
+    }
+
+    let mut spans: Vec<StyledSpan> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_style = Style::new().fg(fg).bg(bg);
+    for ch in line.chars() {
+        let st = match ch {
+            '●' => Style::new().fg(ok).bg(bg).bold(),
+            '○' => Style::new().fg(warn).bg(bg).bold(),
+            '✕' => Style::new().fg(crit).bg(bg).bold(),
+            '▶' | '▼' => Style::new().fg(info).bg(bg).bold(),
+            '┌' | '─' | '┐' | '│' | '└' | '┘' => Style::new().fg(border).bg(bg),
+            _ => Style::new().fg(fg).bg(bg),
+        };
+        if !cur.is_empty() && st != cur_style {
+            spans.push((core::mem::take(&mut cur), cur_style));
+        }
+        cur_style = st;
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        spans.push((cur, cur_style));
     }
     if spans.is_empty() {
         spans.push((String::new(), Style::new().fg(fg).bg(bg)));

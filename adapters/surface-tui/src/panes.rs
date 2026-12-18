@@ -12,9 +12,10 @@ use std::collections::BTreeSet;
 
 use hexcore_ui::daily_driver::{EditPosture, WorkbenchTab, format_usd_cents};
 use hexcore_ui::tokens::{HxTheme, HxToken};
+use hexcore_ui::visual_catalog::{clip_to_display_width, render_budget_gauge_lines};
 use hexcore_ui::{TimelineCard, UiWorkspaceStore};
 
-use crate::cards::append_card_rows;
+use crate::cards::{append_card_rows, append_visual_tool_output_rows};
 use crate::layout::{
     SettingsAction, UiHitMap, draw_titled_box, draw_titled_box_focused, ellipsize, tok_color,
     wrap_text_lines,
@@ -243,6 +244,28 @@ pub(crate) fn render_fenwick_transcript(
                         theme,
                         &mut group_rows,
                     );
+                }
+            } else {
+                let mut rendered_visual = false;
+                for card in store.cards.range(group_start..group_end) {
+                    if let TimelineCard::ToolCall {
+                        tool_name,
+                        output_preview,
+                        ..
+                    } = card
+                        && tool_name == "emit_visual_graph"
+                        && append_visual_tool_output_rows(
+                            output_preview,
+                            body_w,
+                            theme,
+                            &mut group_rows,
+                        )
+                    {
+                        rendered_visual = true;
+                    }
+                }
+                if rendered_visual {
+                    group_rows.push(StyledRow::blank());
                 }
             }
             collected += group_rows.len();
@@ -614,7 +637,7 @@ fn render_trace_tab(store: &UiWorkspaceStore, fb: &mut FrameBuffer, area: Rect, 
     kv("Custody:  ", &wf, primary);
     drop(kv);
 
-    if row + 5 < max_row {
+    if row + 6 < max_row {
         draw_divider(fb, area, row, border, bg);
         row += 1;
         fb.draw_text(
@@ -625,6 +648,49 @@ fn render_trace_tab(store: &UiWorkspaceStore, fb: &mut FrameBuffer, area: Rect, 
             Style::new().fg(primary).bg(bg).bold(),
         );
         row += 1;
+
+        let gauge_w = usize::from(area.width.saturating_sub(2));
+        let gauge_spec = store.daily.budget_gauge_spec();
+        let gauge_lines = render_budget_gauge_lines(&gauge_spec, gauge_w);
+        let gauge_fg = if gauge_spec.suspect_orphans > 0 {
+            crit
+        } else if gauge_spec.daily_cap_uusd > 0
+            && gauge_spec.today_uusd.saturating_mul(10)
+                >= gauge_spec.daily_cap_uusd.saturating_mul(8)
+        {
+            warn
+        } else {
+            ok
+        };
+        for (gi, gline) in gauge_lines.into_iter().take(3).enumerate() {
+            if row >= max_row {
+                break;
+            }
+            let clipped = clip_to_display_width(&gline, gauge_w);
+            if gi == 0
+                && let Some(end_bracket) = clipped.find(']')
+            {
+                let bar_part = &clipped[..=end_bracket];
+                let rest_part = &clipped[end_bracket + 1..];
+                fb.draw_spans(
+                    area.x + 1,
+                    row,
+                    area.width.saturating_sub(2),
+                    &[
+                        (bar_part, Style::new().fg(gauge_fg).bg(bg).bold()),
+                        (rest_part, Style::new().fg(fg).bg(bg)),
+                    ],
+                );
+            } else {
+                let st = if clipped.starts_with('⚠') {
+                    Style::new().fg(gauge_fg).bg(bg).bold()
+                } else {
+                    Style::new().fg(muted).bg(bg)
+                };
+                fb.draw_text(area.x + 1, row, area.width.saturating_sub(2), &clipped, st);
+            }
+            row += 1;
+        }
 
         let mut ckv = |label: &str, val: &str, val_fg: Color| {
             if row < max_row {

@@ -27,6 +27,7 @@ pub mod shell_tools;
 pub mod surface_driver;
 pub mod transducer;
 pub mod verify_tools;
+pub mod visual_tools;
 pub mod warrant_gate;
 pub mod workspace_tools;
 mod write_tools;
@@ -79,6 +80,7 @@ pub use transducer::{
     MAX_CEGIS_REPORT_REPAIR_STEPS, QueryPlan, TransducerIntent, detect_output_integrity_fault,
     resolve_observed_symbol_matches, synthesize_grounded_report_with_cegis_repair,
 };
+pub use visual_tools::{default_diagrams_dir, exec_emit_visual_graph_in_dir, visual_tool_specs};
 pub use warrant_gate::{
     CegisSlotRepairOutcome, MAX_CEGIS_SLOT_REPAIR_STEPS, ToolSlotEnforcement,
     build_tool_slot_repair_schema, enforce_and_repair_tool_slot_warrants,

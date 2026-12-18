@@ -43,6 +43,7 @@ use crate::probes::{
 };
 use crate::shell_tools::{ExecutionReceipt, PersistentShellState, exec_shell_exec};
 use crate::verify_tools::{exec_cargo_verify, exec_diff_status};
+use crate::visual_tools::{exec_visual_tool, visual_tool_specs};
 
 /// Process-wide [`EditPosture`] (defaults to [`EditPosture::AskEdits`]; mutated safely via atomics).
 static PROCESS_EDIT_POSTURE: AtomicU8 = AtomicU8::new(EditPosture::AskEdits.to_u8());
@@ -395,6 +396,7 @@ pub fn workspace_tool_specs(allow_write: bool) -> Vec<ToolSpec> {
         specs.push(profile_probe_tool_spec());
     }
     specs.extend(cloud_tool_specs());
+    specs.extend(visual_tool_specs());
     specs
 }
 
@@ -417,6 +419,7 @@ const WORKSPACE_TOOL_NAMES: &[&str] = &[
     "cloud_budget_status",
     "cloud_lease_audit",
     "cloud_offload_plan",
+    "emit_visual_graph",
     "web_verify_fact",
     "web_fetch_external",
     "read_slice",
@@ -650,6 +653,7 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
             | "cloud_budget_status"
             | "cloud_lease_audit"
             | "cloud_offload_plan"
+            | "emit_visual_graph"
             | "gh_issue_list"
             | "gh_pr_status"
             | "gh_pr_checks"
@@ -1162,6 +1166,9 @@ where
         return res;
     }
     if let Some(res) = exec_cloud_tool(name, args_json) {
+        return res;
+    }
+    if let Some(res) = exec_visual_tool(name, args_json) {
         return res;
     }
     if let Some(res) = exec_github_tool(name, args_json) {

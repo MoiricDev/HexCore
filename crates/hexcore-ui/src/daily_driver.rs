@@ -5,7 +5,9 @@
 //! Time: `O(S)` sessions, `O(R)` Realms, `O(1)` mode/compaction. Space: `O(S + R + F)`.
 
 use crate::autocomplete::ComposerHistory;
-pub use hexcore_kernel::cloud_policy::{BudgetSnapshot, DEFAULT_DAILY_CAP_UUSD, format_usd_cents};
+pub use hexcore_kernel::cloud_policy::{
+    BudgetSnapshot, DEFAULT_DAILY_CAP_UUSD, DEFAULT_MONTHLY_CAP_UUSD, format_usd_cents,
+};
 
 /// Interactive tabs inside the collapsible Right Workbench drawer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -219,6 +221,10 @@ pub struct DailyDriverState {
     pub cloud_today_uusd: Option<u64>,
     /// Daily cloud Spot reference cap in micro-USD (default `$1.33/day` = `1_330_000 uusd`).
     pub cloud_daily_cap_uusd: u64,
+    /// Month-to-date cloud Spot spend in micro-USD.
+    pub cloud_month_spot_uusd: Option<u64>,
+    /// Monthly cloud Spot credit cap in micro-USD (default `$40.00/mo` = `40_000_000 uusd`).
+    pub cloud_monthly_cap_uusd: u64,
     /// Remaining monthly cloud Spot headroom in micro-USD.
     pub cloud_month_remaining_uusd: Option<u64>,
     /// Count of suspect unreaped cloud Spot leases (`> 0` triggers fail-closed red warning).
@@ -271,6 +277,8 @@ impl Default for DailyDriverState {
             session_spend_uusd: 0,
             cloud_today_uusd: None,
             cloud_daily_cap_uusd: DEFAULT_DAILY_CAP_UUSD,
+            cloud_month_spot_uusd: None,
+            cloud_monthly_cap_uusd: DEFAULT_MONTHLY_CAP_UUSD,
             cloud_month_remaining_uusd: None,
             cloud_suspect_orphans: 0,
         }
@@ -287,8 +295,22 @@ impl DailyDriverState {
     pub fn apply_cloud_budget_snapshot(&mut self, snapshot: &BudgetSnapshot, daily_cap_uusd: u64) {
         self.cloud_today_uusd = Some(snapshot.today_spend_uusd);
         self.cloud_daily_cap_uusd = daily_cap_uusd;
+        self.cloud_month_spot_uusd = Some(snapshot.month_spot_spend_uusd);
         self.cloud_month_remaining_uusd = Some(snapshot.remaining_headroom_uusd);
         self.cloud_suspect_orphans = snapshot.suspect_unreaped_count;
+    }
+
+    /// Builds a [`crate::visual_catalog::BudgetGaugeSpec`] from the latest cloud budget state (`O(1)`).
+    #[must_use]
+    pub fn budget_gauge_spec(&self) -> crate::visual_catalog::BudgetGaugeSpec {
+        crate::visual_catalog::BudgetGaugeSpec {
+            today_uusd: self.cloud_today_uusd.unwrap_or(0),
+            daily_cap_uusd: self.cloud_daily_cap_uusd,
+            month_spot_uusd: self.cloud_month_spot_uusd.unwrap_or(0),
+            monthly_cap_uusd: self.cloud_monthly_cap_uusd,
+            job_worst_case_uusd: 0,
+            suspect_orphans: self.cloud_suspect_orphans,
+        }
     }
 
     /// Pins a verified `WarrantedFact` so `Zone 2` compaction never evicts it (`O(F)`).
