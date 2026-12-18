@@ -42,18 +42,19 @@ GitHub Actions executes this staged verification in `.github/workflows/formal-ve
 
 Bounded model checking cannot prove properties universally quantified over arbitrary collection sizes `N`. Tier 2 targets three unbounded invariants where gaming or drift would silently weaken epistemic integrity:
 
-1. **Cloud budget monotonicity (`formal/verus/cloud_policy_verus.rs`).** Proves over unbounded mathematical integers (`int`) that `evaluate_cloud_offload` matches `eval_cloud_offload_spec`, that unreaped orphans always deny, that daily-cap, monthly-trajectory, and headroom violations never allow launch, and that higher job cost or higher prior spend can never flip a non-`Allow` verdict into `Allow`.
-2. **Aletheia lattice algebraic closure (planned `formal/verus/aletheia_verus.rs`).** Proves over arbitrary `Seq<VerifiedClaimCandidate>` of length `N` that `resolve_claims` is commutative under any permutation, associative across incremental batch merges, and idempotent under duplicate insertions, with higher `SourceTier` claims dominating lower tiers regardless of arrival order.
-3. **World model replay idempotence and falsifier non-gaming (planned `formal/verus/world_model_slice_verus.rs`).** Proves over arbitrary transition sequences of length `N` that `ingest_replay` is idempotent on repeated fingerprints (`I2`), every `Prediction::justification` resolves to a stored transition (`I3`), and adversarial outcome streams cannot defeat `f1_tripped` (`N >= 50` and `unknown_rate_bps > 8000`) or `f2_tripped` (`strong_accuracy_bps < base_ok_rate_bps`) through integer truncation or saturating-counter gaming.
+1. **Cloud budget monotonicity (`formal/verus/cloud_policy_verus.rs`, 25 verified obligations).** Proves over unbounded mathematical integers (`int`) that `evaluate_cloud_offload` matches `eval_cloud_offload_spec`, that unreaped orphans always deny, that daily-cap, monthly-trajectory, and headroom violations never allow launch, and that higher job cost or higher prior spend can never flip a non-`Allow` verdict into `Allow`.
+2. **Aletheia lattice & `Q0.16` VoC gate (`formal/verus/aletheia_lattice_verus.rs`, 26 verified obligations).** Proves commutativity, idempotence, strict partial order of `SourceTier`, equal-tier contradiction preservation (`Contested` can never be silently overwritten to `Warranted`), and `Q0.16` VoC fail-closed monotonicity with zero arithmetic overflow across all `u16`/`u64` inputs.
+3. **World model falsifier non-gaming (`formal/verus/world_model_falsifier_verus.rs`, 17 verified obligations).** Proves exact `0..=10_000` integer basis-point bounds with zero overflow for all `num <= den <= u64::MAX`, cold-store honesty (`N < 50`), abstention-evasion detection (`F1` always catches `unknown_rate_bps > 8000` once `N >= 50`), below-base-rate strong-claim detection (`F2`), and monotonicity in `strong_predictions_ok`.
 
 ### Workspace Isolation and Exact Verus Invocation
 
 All Verus files live under `formal/verus/` outside `Cargo.toml` workspace members. Keeping them outside the Cargo workspace guarantees that `cargo check`, `cargo test`, `cargo clippy`, `cargo doc`, and `cargo xtask arch` stay completely offline and free of external `vstd` dependencies when the `verus` binary is not installed.
 
-When `verus` is installed on the host or a dedicated verification runner, invoke it directly:
+Run all Verus specs via `xtask` (also executed automatically in `.github/workflows/formal-verification.yml` alongside Kani):
 
 ```text
-verus formal/verus/cloud_policy_verus.rs
+cargo xtask prove --only-verus
+verus --crate-type=lib formal/verus/cloud_policy_verus.rs
 ```
 
 ## Anti-Gaming Safeguards and Five-State Reporting

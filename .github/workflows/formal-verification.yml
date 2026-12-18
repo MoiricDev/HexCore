@@ -73,3 +73,62 @@ jobs:
 
       - name: Run staged Kani bounded proofs on hexcore-kernel and hexcore-ports
         run: cargo run --package xtask --locked -- prove --only-kani
+
+  verus:
+    name: verus
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      VERUS_RELEASE: "0.2026.12.13.c2ee748"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust 1.100.1 toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Configure Signet read-only deploy key
+        env:
+          SIGNET_DEPLOY_KEY: ${{ secrets.SIGNET_DEPLOY_KEY }}
+        run: |
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$SIGNET_DEPLOY_KEY" > "$HOME/.ssh/signet_ro"
+          chmod 600 "$HOME/.ssh/signet_ro"
+          ssh-keyscan -t ed25519 github.com >> "$HOME/.ssh/known_hosts"
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
+          echo "GIT_SSH_COMMAND=ssh -i $HOME/.ssh/signet_ro -o IdentitiesOnly=yes" >> "$GITHUB_ENV"
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: formal-verus
+
+      - name: Cache Verus release binary
+        id: verus-cache
+        uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4.2.0
+        with:
+          path: ~/.local/opt/verus
+          key: ${{ runner.os }}-verus-${{ env.VERUS_RELEASE }}
+
+      - name: Download Verus Linux x86_64 release
+        if: steps.verus-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.local/opt" /tmp/verus-dl
+          curl -fsSL -o /tmp/verus-dl/verus.zip \
+            "https://github.com/verus-lang/verus/releases/download/release/${VERUS_RELEASE}/verus-${VERUS_RELEASE}-x86-linux.zip"
+          unzip -q -o /tmp/verus-dl/verus.zip -d /tmp/verus-dl/extracted
+          rm -rf "$HOME/.local/opt/verus"
+          mv /tmp/verus-dl/extracted/verus-x86-linux "$HOME/.local/opt/verus"
+          chmod +x "$HOME/.local/opt/verus/verus" "$HOME/.local/opt/verus/z3" "$HOME/.local/opt/verus/rust_verify"
+          rm -rf /tmp/verus-dl
+
+      - name: Expose Verus on PATH
+        run: echo "$HOME/.local/opt/verus" >> "$GITHUB_PATH"
+
+      - name: Run Verus unbounded SMT proofs via xtask
+        run: cargo run --package xtask --locked -- prove --only-verus
