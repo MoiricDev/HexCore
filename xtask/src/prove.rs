@@ -1,7 +1,9 @@
-//! Property-based (`proptest`) and bounded model-checking (`Kani`) verification (`cargo xtask prove`).
+//! Property-based (`proptest`), bounded model-checking (`Kani`), and unbounded SMT (`Verus`)
+//! verification (`cargo xtask prove`).
 //!
-//! Time complexity: `O(C_prop + C_kani)` where `C_prop` runs property tests and `C_kani`
-//! verifies staged inner crates (`hexcore-kernel`, `hexcore-ports`) inside an ephemeral temp tree.
+//! Time complexity: `O(C_prop + C_kani + C_verus)` where `C_prop` runs property tests, `C_kani`
+//! verifies staged inner crates (`hexcore-kernel`, `hexcore-ports`) inside an ephemeral temp tree,
+//! and `C_verus` verifies standalone specs under `formal/verus/*_verus.rs`.
 //! Space complexity: `O(B_inner_src)` temporary staged copy removed automatically on `Drop`.
 
 use std::fs;
@@ -13,18 +15,22 @@ use hexcore_kernel::json::Json;
 use crate::arch::TempDirGuard;
 use crate::{CheckResult, Status, report_results, run_cargo, tool_available};
 
-/// Executes `proptest` suites and `Kani` bounded model-checking harnesses.
+/// Executes `proptest` suites, `Kani` bounded model-checking harnesses, and `Verus` SMT specs.
 pub(crate) fn run_prove(
     root: &Path,
     args: &mut impl Iterator<Item = String>,
 ) -> Result<(), String> {
     let mut skip_kani = false;
     let mut only_kani = false;
+    let mut skip_verus = false;
+    let mut only_verus = false;
     let mut harnesses: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--skip-kani" => skip_kani = true,
             "--only-kani" => only_kani = true,
+            "--skip-verus" => skip_verus = true,
+            "--only-verus" => only_verus = true,
             "--harness" => {
                 let name = args
                     .next()
@@ -33,7 +39,7 @@ pub(crate) fn run_prove(
             }
             other => {
                 return Err(format!(
-                    "unknown argument for prove: `{other}` (expected `--skip-kani`, `--only-kani`, or `--harness <name>`)"
+                    "unknown argument for prove: `{other}` (expected `--skip-kani`, `--only-kani`, `--skip-verus`, `--only-verus`, or `--harness <name>`)"
                 ));
             }
         }
@@ -43,13 +49,27 @@ pub(crate) fn run_prove(
             "cannot pass both `--skip-kani` and `--only-kani`",
         ));
     }
+    if skip_verus && only_verus {
+        return Err(String::from(
+            "cannot pass both `--skip-verus` and `--only-verus`",
+        ));
+    }
+    if only_kani && only_verus {
+        return Err(String::from(
+            "cannot pass both `--only-kani` and `--only-verus`",
+        ));
+    }
 
     let mut results = Vec::new();
-    if only_kani {
+    if only_kani || only_verus {
         results.push(CheckResult {
             name: "proptest_suites",
             status: Status::Skipped,
-            scope: String::from("skipped via --only-kani"),
+            scope: String::from(if only_kani {
+                "skipped via --only-kani"
+            } else {
+                "skipped via --only-verus"
+            }),
         });
     } else {
         for (name, pkg, target) in [
@@ -70,11 +90,15 @@ pub(crate) fn run_prove(
         }
     }
 
-    if skip_kani {
+    if skip_kani || only_verus {
         results.push(CheckResult {
             name: "kani_bounded_proofs",
             status: Status::Skipped,
-            scope: String::from("skipped via --skip-kani"),
+            scope: String::from(if only_verus {
+                "skipped via --only-verus"
+            } else {
+                "skipped via --skip-kani"
+            }),
         });
     } else if !tool_available("cargo-kani") {
         results.push(CheckResult {
@@ -91,7 +115,83 @@ pub(crate) fn run_prove(
         });
     }
 
+    if skip_verus || only_kani {
+        results.push(CheckResult {
+            name: "verus_smt_proofs",
+            status: Status::Skipped,
+            scope: String::from(if only_kani {
+                "skipped via --only-kani"
+            } else {
+                "skipped via --skip-verus"
+            }),
+        });
+    } else if !tool_available("verus") {
+        results.push(CheckResult {
+            name: "verus_smt_proofs",
+            status: Status::NotRun,
+            scope: String::from("verus not installed in environment"),
+        });
+    } else {
+        let verus_scope = run_verus_suite(root)?;
+        results.push(CheckResult {
+            name: "verus_smt_proofs",
+            status: Status::Passed,
+            scope: verus_scope,
+        });
+    }
+
     report_results("HexCore Formal & Property Verification Receipt", &results)
+}
+
+fn run_verus_suite(root: &Path) -> Result<String, String> {
+    let dir = root.join("formal").join("verus");
+    let entries = fs::read_dir(&dir)
+        .map_err(|e| format!("failed to read Verus spec directory {}: {e}", dir.display()))?;
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with("_verus.rs"))
+        {
+            files.push(path);
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        return Err(format!("no *_verus.rs specs found in {}", dir.display()));
+    }
+
+    let mut summaries = Vec::with_capacity(files.len());
+    for file in &files {
+        let rel = file.strip_prefix(root).unwrap_or(file);
+        let output = Command::new("verus")
+            .current_dir(root)
+            .args(["--crate-type=lib"])
+            .arg(rel)
+            .output()
+            .map_err(|e| format!("failed to execute `verus` on {}: {e}", rel.display()))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() {
+            return Err(format!(
+                "verus failed on {} ({}):\n{}\n{}",
+                rel.display(),
+                output.status,
+                stdout,
+                stderr
+            ));
+        }
+        let res_line = stdout
+            .lines()
+            .find(|l| l.contains("verification results::"))
+            .map(str::trim)
+            .unwrap_or("verified");
+        summaries.push(format!("{}: {res_line}", rel.display()));
+    }
+    Ok(summaries.join("; "))
 }
 
 fn resolve_signet_kernel_src(root: &Path) -> Result<PathBuf, String> {

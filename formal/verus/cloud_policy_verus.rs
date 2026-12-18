@@ -158,6 +158,13 @@ pub fn evaluate_cloud_offload(
         let spot_scaled: u128 =
             ((snapshot.month_spot_spend_uusd as u128) + (job_worst_case_uusd as u128)) * 30u128;
         let rem_cap: u128 = (envelope.monthly_cap_uusd - envelope.fixed_overhead_uusd) as u128;
+        proof {
+            assert((rem_cap as int) * (day as int) <= u128::MAX as int) by (nonlinear_arith)
+                requires
+                    0 <= rem_cap <= u64::MAX as u128,
+                    1 <= day <= u32::MAX as u128,
+            ;
+        }
         let allowed_spot: u128 = rem_cap * day;
         proof {
             lemma_div_ge_iff_mul_ge(spot_scaled as int, rem_cap as int, day as int);
