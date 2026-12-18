@@ -59,6 +59,7 @@ fn resolve_grounded_system_prompt(
     mode: Option<OperatingPosture>,
     repos: &BTreeMap<String, std::path::PathBuf>,
     improve: Option<&str>,
+    max_turns: usize,
 ) -> String {
     if let Some(s) = explicit {
         return s.to_owned();
@@ -68,8 +69,30 @@ fn resolve_grounded_system_prompt(
     } else {
         OperatingPosture::Engineer
     });
-    let extra = improve.map(build_improve_prompt);
-    mode_system_prompt(posture, extra.as_deref())
+    let tool_rounds = max_turns.saturating_sub(1);
+    let budget_note = format!(
+        "Tool-call budget per human prompt: {tool_rounds} tool rounds (plus 1 final synthesis turn). You know this budget ahead of time—plan your inspections, edits, and verification steps accordingly."
+    );
+    let extra = match improve.map(build_improve_prompt) {
+        Some(imp) => format!("{imp}\n{budget_note}"),
+        None => budget_note,
+    };
+    mode_system_prompt(posture, Some(&extra))
+}
+
+fn resolve_initial_tui_mode(
+    mode: Option<OperatingPosture>,
+    repos: &BTreeMap<String, std::path::PathBuf>,
+) -> hexcore_surface_tui::OperatingMode {
+    match mode.unwrap_or(if repos.is_empty() {
+        OperatingPosture::Chat
+    } else {
+        OperatingPosture::Engineer
+    }) {
+        OperatingPosture::Chat => hexcore_surface_tui::OperatingMode::Chat,
+        OperatingPosture::Research => hexcore_surface_tui::OperatingMode::Research,
+        OperatingPosture::Engineer => hexcore_surface_tui::OperatingMode::Engineer,
+    }
 }
 
 /// Builds the composition-root [`DialectRegistry`] registering outer model-dialect
@@ -1021,6 +1044,7 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         opts.mode,
         &repos,
         opts.improve.as_deref(),
+        opts.max_turns,
     );
     let effective_prompt = match &opts.improve {
         Some(target) => format!("{}\n\n{}", build_improve_prompt(target), opts.prompt),
@@ -1427,7 +1451,9 @@ fn dispatch_interactive_surface(
         opts.mode,
         &repos,
         opts.improve.as_deref(),
+        opts.max_turns,
     );
+    let initial_ui_mode = resolve_initial_tui_mode(opts.mode, &repos);
     let workspace_files = collect_autocomplete_files_for_surface(&repos);
     let limit_nusd = if opts.budget_usd.is_finite() && opts.budget_usd > 0.0 {
         (opts.budget_usd * 1_000_000_000.0) as u64
@@ -1488,6 +1514,7 @@ fn dispatch_interactive_surface(
             run_tui_with_worker(
                 &channel,
                 tui_cfg,
+                initial_ui_mode,
                 workspace_files,
                 &session_cfg,
                 &spent_nusd,
@@ -1539,6 +1566,7 @@ fn dispatch_interactive_surface(
         let res = run_tui_with_worker(
             &channel,
             tui_cfg,
+            initial_ui_mode,
             workspace_files,
             &session_cfg,
             &spent_nusd,
@@ -1622,6 +1650,7 @@ fn dispatch_interactive_surface(
             run_tui_with_worker(
                 &channel,
                 tui_cfg,
+                initial_ui_mode,
                 workspace_files,
                 &session_cfg,
                 &spent_nusd,
@@ -1707,6 +1736,7 @@ fn dispatch_interactive_surface(
             run_tui_with_worker(
                 &channel,
                 tui_cfg,
+                initial_ui_mode,
                 workspace_files,
                 &session_cfg,
                 &spent_nusd,
@@ -1726,9 +1756,11 @@ fn dispatch_interactive_surface(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_tui_with_worker<M>(
     channel: &SurfaceChannel,
     tui_cfg: TuiConfig,
+    initial_mode: hexcore_surface_tui::OperatingMode,
     workspace_files: Vec<String>,
     session_cfg: &SessionConfig,
     spent_nusd: &AtomicU64,
@@ -1758,6 +1790,7 @@ where
         ui_result = hexcore_surface_tui::run_tui_with_files_and_posture_hook(
             tui_cfg,
             workspace_files,
+            initial_mode,
             Some(hexcore_runtime::workspace_tools::set_process_edit_posture),
             &mut sub_handle,
             &mut evt_handle,
