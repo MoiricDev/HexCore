@@ -294,6 +294,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hexcore-cloud-compute"
+version = "0.1.0"
+dependencies = [
+ "hexcore-kernel",
+ "hexcore-ports",
+]
+
+[[package]]
 name = "hexcore-dialect-lfm"
 version = "0.1.0"
 dependencies = [
@@ -338,6 +346,7 @@ dependencies = [
  "dhat",
  "hexcore-app",
  "hexcore-arena",
+ "hexcore-cloud-compute",
  "hexcore-kernel",
  "hexcore-memory",
  "hexcore-ports",

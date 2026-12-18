@@ -13,6 +13,7 @@ extern crate alloc;
 
 pub mod agenda;
 pub mod aletheia;
+pub mod cloud_policy;
 pub mod context;
 pub mod council;
 pub mod cows;

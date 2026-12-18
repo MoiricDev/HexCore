@@ -7,6 +7,7 @@
 
 pub mod agent_home;
 pub mod catalog;
+pub mod cloud_tools;
 pub mod composite;
 pub mod config;
 pub mod credentials;

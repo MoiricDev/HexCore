@@ -15,6 +15,7 @@ members = [
     "adapters/llm-openai-compat",
     "adapters/telemetry-fabrico11y",
     "adapters/arena",
+    "adapters/cloud-compute",
     "adapters/memory",
     "adapters/sandbox",
     "adapters/surface-http",
@@ -38,6 +39,7 @@ default-members = [
     "adapters/dialect-qwen4",
     "adapters/telemetry-fabrico11y",
     "adapters/arena",
+    "adapters/cloud-compute",
     "adapters/memory",
     "adapters/sandbox",
     "adapters/surface-tui",
@@ -70,6 +72,7 @@ hexcore-dialect-qwen4 = { path = "adapters/dialect-qwen4" }
 llm-openai-compat = { path = "adapters/llm-openai-compat" }
 telemetry-fabrico11y = { path = "adapters/telemetry-fabrico11y" }
 hexcore-arena = { path = "adapters/arena" }
+hexcore-cloud-compute = { path = "adapters/cloud-compute" }
 hexcore-memory = { path = "adapters/memory" }
 hexcore-sandbox = { path = "adapters/sandbox" }
 hexcore-surface-http = { path = "adapters/surface-http" }

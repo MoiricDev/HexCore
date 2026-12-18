@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 
-use hexcore_ui::daily_driver::{EditPosture, WorkbenchTab};
+use hexcore_ui::daily_driver::{EditPosture, WorkbenchTab, format_usd_cents};
 use hexcore_ui::tokens::{HxTheme, HxToken};
 use hexcore_ui::{TimelineCard, UiWorkspaceStore};
 
@@ -613,6 +613,69 @@ fn render_trace_tab(store: &UiWorkspaceStore, fb: &mut FrameBuffer, area: Rect, 
     let wf = format!("{} pinned facts", store.daily.pinned_warranted_facts.len());
     kv("Custody:  ", &wf, primary);
     drop(kv);
+
+    if row + 5 < max_row {
+        draw_divider(fb, area, row, border, bg);
+        row += 1;
+        fb.draw_text(
+            area.x + 1,
+            row,
+            area.width.saturating_sub(2),
+            "Cost & Cloud Availability",
+            Style::new().fg(primary).bg(bg).bold(),
+        );
+        row += 1;
+
+        let mut ckv = |label: &str, val: &str, val_fg: Color| {
+            if row < max_row {
+                let clipped = ellipsize(val, val_w);
+                fb.draw_spans(
+                    area.x + 1,
+                    row,
+                    area.width.saturating_sub(2),
+                    &[
+                        (label, Style::new().fg(muted).bg(bg)),
+                        (&clipped, Style::new().fg(val_fg).bg(bg).bold()),
+                    ],
+                );
+                row += 1;
+            }
+        };
+        let session_usd = format_usd_cents(store.daily.session_spend_uusd);
+        ckv("Session:  ", &session_usd, fg);
+
+        let cap_usd = format_usd_cents(store.daily.cloud_daily_cap_uusd);
+        let (today_txt, today_fg) = match store.daily.cloud_today_uusd {
+            Some(today) => {
+                let cap = store.daily.cloud_daily_cap_uusd.max(1);
+                let near = today.saturating_mul(10) >= cap.saturating_mul(8);
+                let color = if today > cap || near { warn } else { ok };
+                (format!("{} / {cap_usd}", format_usd_cents(today)), color)
+            }
+            None => (format!("cap {cap_usd}/d OK"), ok),
+        };
+        ckv("Cloud/d:  ", &today_txt, today_fg);
+
+        let (rem_txt, rem_fg) = match store.daily.cloud_month_remaining_uusd {
+            Some(rem) => (
+                format!("{} left", format_usd_cents(rem)),
+                if rem < 2_000_000 { warn } else { ok },
+            ),
+            None => (String::from("unpolled (startup)"), muted),
+        };
+        ckv("Headroom: ", &rem_txt, rem_fg);
+
+        let (orphan_txt, orphan_fg) = if store.daily.cloud_suspect_orphans > 0 {
+            (
+                format!("{} SUSPECT ORPHAN(S)", store.daily.cloud_suspect_orphans),
+                crit,
+            )
+        } else {
+            (String::from("0 clean"), ok)
+        };
+        ckv("Orphans:  ", &orphan_txt, orphan_fg);
+        drop(ckv);
+    }
 
     if row + 1 < max_row {
         draw_divider(fb, area, row, border, bg);

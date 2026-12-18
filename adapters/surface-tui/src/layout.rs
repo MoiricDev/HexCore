@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use hexcore_ui::daily_driver::WorkbenchTab;
+use hexcore_ui::daily_driver::{WorkbenchTab, format_usd_cents};
 use hexcore_ui::tokens::{HxTheme, HxToken, token_rgb};
 use hexcore_ui::{NavSection, OperatingMode, UiWorkspaceStore};
 
@@ -419,37 +419,67 @@ pub fn render_workspace_frame_with_state(
         hit_map.btn_toggle_right_rail = Some(right_rect);
     }
 
-    let sub_text = if let Some(ref esc) = store.daily.moe_escalation {
+    let spend_lbl = format_usd_cents(store.daily.session_spend_uusd);
+    let cap_lbl = format_usd_cents(store.daily.cloud_daily_cap_uusd);
+    let (cloud_lbl, cloud_fg, cloud_bold) = if store.daily.cloud_suspect_orphans > 0 {
+        (
+            format!("Cloud: ORPHAN({})", store.daily.cloud_suspect_orphans),
+            fg_crit,
+            true,
+        )
+    } else if let Some(today) = store.daily.cloud_today_uusd {
+        let cap = store.daily.cloud_daily_cap_uusd.max(1);
+        let near_cap = today.saturating_mul(10) >= cap.saturating_mul(8);
+        if today > cap {
+            (
+                format!("Cloud: {}/{cap_lbl}/d CAP", format_usd_cents(today)),
+                fg_warn,
+                true,
+            )
+        } else if near_cap {
+            (
+                format!("Cloud: {}/{cap_lbl}/d NEAR", format_usd_cents(today)),
+                fg_warn,
+                true,
+            )
+        } else {
+            (format!("Cloud: {cap_lbl}/d OK"), fg_muted, false)
+        }
+    } else {
+        (format!("Cloud: {cap_lbl}/d OK"), fg_muted, false)
+    };
+
+    let sub_prefix = if let Some(ref esc) = store.daily.moe_escalation {
         if header_rect.width < 92 {
             format!(
-                " E_ext L{} {}bps -> 1214 │ Zone2 {}% │ {} cards",
-                esc.layer,
-                esc.score_bps,
-                store.daily.zone2_usage_pct,
-                store.cards.len()
+                " E_ext L{} {}bps -> 1214 │ Z2 {}% │ Spend: {spend_lbl} │ ",
+                esc.layer, esc.score_bps, store.daily.zone2_usage_pct
             )
         } else {
             format!(
-                " E_ext L{} {}bps [{}] -> {} │ Zone 2: {}% │ Cards: {}",
+                " E_ext L{} {}bps [{}] -> {} │ Zone 2: {}% │ Spend: {spend_lbl} │ ",
                 esc.layer,
                 esc.score_bps,
                 esc.posture,
                 esc.recommended_model,
-                store.daily.zone2_usage_pct,
-                store.cards.len()
+                store.daily.zone2_usage_pct
             )
         }
-    } else {
+    } else if header_rect.width < 110 {
         format!(
-            " Session: {} │ Posture: {} │ Zone 2: {}% │ Cards: {} │ Realms: {}",
+            " {} │ {} │ Z2 {}% │ Spend: {spend_lbl} │ ",
             store.daily.active_session_name,
             store.daily.edit_posture.shield_badge(),
-            store.daily.zone2_usage_pct,
-            store.cards.len(),
-            store.daily.realms_records.len()
+            store.daily.zone2_usage_pct
+        )
+    } else {
+        format!(
+            " Session: {} │ Posture: {} │ Zone 2: {}% │ Spend: {spend_lbl} │ ",
+            store.daily.active_session_name,
+            store.daily.edit_posture.shield_badge(),
+            store.daily.zone2_usage_pct
         )
     };
-    let sub_clipped = ellipsize(&sub_text, usize::from(header_rect.width.saturating_sub(1)));
     let sub_fg = if no_bars {
         fg_crit
     } else if store.daily.moe_escalation.is_some() {
@@ -457,12 +487,23 @@ pub fn render_workspace_frame_with_state(
     } else {
         fg_muted
     };
-    fb.draw_text(
+    let cloud_style = if cloud_bold {
+        Style::new().fg(cloud_fg).bg(bg_surface).bold()
+    } else {
+        Style::new().fg(sub_fg).bg(bg_surface)
+    };
+    let max_sub_cols = usize::from(header_rect.width.saturating_sub(1));
+    let cloud_cols = cloud_lbl.chars().count();
+    let prefix_budget = max_sub_cols.saturating_sub(cloud_cols);
+    let prefix_clipped = ellipsize(&sub_prefix, prefix_budget);
+    fb.draw_spans(
         header_rect.x,
         header_rect.y + 1,
         header_rect.width,
-        &sub_clipped,
-        Style::new().fg(sub_fg).bg(bg_surface),
+        &[
+            (&prefix_clipped, Style::new().fg(sub_fg).bg(bg_surface)),
+            (&cloud_lbl, cloud_style),
+        ],
     );
 
     // 2. Mode-Adaptive Compounded Split Workbench Breakpoints (68..165+ cols)

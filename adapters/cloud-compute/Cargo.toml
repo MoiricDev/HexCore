@@ -1,0 +1,14 @@
+[package]
+name = "hexcore-cloud-compute"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+description = "Driven CloudComputePort adapter over nomos-ctl Spot offload admission/budget/audit plus deterministic offline fake."
+
+[lints]
+workspace = true
+
+[dependencies]
+hexcore-kernel.workspace = true
+hexcore-ports.workspace = true
