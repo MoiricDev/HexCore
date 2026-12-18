@@ -2,7 +2,7 @@
 
 use hexcore_ports::containment::EditPosture;
 use hexcore_ports::provider::{ProviderPreset, ServiceTier, SpotFallback};
-use hexcore_runtime::OperatingPosture;
+use hexcore_runtime::{EngineeringPhase, OperatingPosture};
 
 use crate::config::validate_profile_name;
 
@@ -119,6 +119,7 @@ pub struct RunOptions {
     pub allow_write: bool,
     pub allow_net: bool,
     pub edit_mode: Option<EditPosture>,
+    pub phase: Option<EngineeringPhase>,
     pub budget_usd: f64,
     pub fabric_socket: Option<String>,
     pub acumen_socket: Option<String>,
@@ -151,6 +152,7 @@ pub struct TuiOptions {
     pub allow_write: bool,
     pub allow_net: bool,
     pub edit_mode: Option<EditPosture>,
+    pub phase: Option<EngineeringPhase>,
     pub budget_usd: f64,
     pub fabric_socket: Option<String>,
     pub acumen_socket: Option<String>,
@@ -183,6 +185,7 @@ impl Default for TuiOptions {
             allow_write: false,
             allow_net: false,
             edit_mode: None,
+            phase: None,
             budget_usd: 1.00,
             fabric_socket: None,
             acumen_socket: None,
@@ -357,6 +360,7 @@ fn is_shorthand_run_flag(flag: &str) -> bool {
             | "--allow-net"
             | "--edit-mode"
             | "--no-bars"
+            | "--phase"
             | "--budget-usd"
             | "--mode"
             | "--improve"
@@ -1236,6 +1240,7 @@ where
         allow_write: run.allow_write,
         allow_net: run.allow_net,
         edit_mode: run.edit_mode,
+        phase: run.phase,
         budget_usd: run.budget_usd,
         fabric_socket: run.fabric_socket,
         acumen_socket: run.acumen_socket,
@@ -1270,6 +1275,7 @@ where
     let mut allow_write = false;
     let mut allow_net = false;
     let mut edit_mode = None;
+    let mut phase = None;
     let mut budget_usd: Option<f64> = None;
     let mut fabric_socket = None;
     let mut acumen_socket = None;
@@ -1300,6 +1306,15 @@ where
                 set_once_opt(&mut edit_mode, parsed, "--edit-mode")?;
             }
             "--no-bars" => set_once_opt(&mut edit_mode, EditPosture::NoBars, "--no-bars")?,
+            "--phase" => {
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--phase",
+                    "--phase requires `open`, `spec-lock`, or `synthesize`",
+                )?;
+                let parsed = EngineeringPhase::parse(&raw)?;
+                set_once_opt(&mut phase, parsed, "--phase")?;
+            }
             "--no-fabric" => set_bool_flag_once(&mut no_fabric, "--no-fabric")?,
             "--no-hierarchy" => set_bool_flag_once(&mut no_hierarchy, "--no-hierarchy")?,
             "--context-dir" => {
@@ -1495,6 +1510,7 @@ where
         allow_write,
         allow_net,
         edit_mode,
+        phase,
         budget_usd: budget_usd.unwrap_or(1.00),
         fabric_socket,
         acumen_socket,
@@ -1709,6 +1725,7 @@ pub const fn usage_text() -> &'static str {
         "              [--spot-fallback none|standard] [--max-retries <n>]\n",
         "              [--repo <alias>=<dir>]... [--max-turns <n>] [--allow-write]\n",
         "              [--edit-mode read-only|ask-edits|auto-workspace|no-bars] [--no-bars]\n",
+        "              [--phase open|spec-lock|synthesize]\n",
         "              [--context-dir <dir> | --no-hierarchy]\n",
         "              [--budget-usd <usd>] [--fabric-socket <sock> | --no-fabric]\n",
         "              [--acumen-socket <sock>] [--allow-ephemeral-dev]\n",
@@ -1723,6 +1740,7 @@ pub const fn usage_text() -> &'static str {
         "  hexcore tui [--llm-fake] [--profile <name>] [--provider fireworks|local|acumen] [--model <id>]\n",
         "              [--repo <alias>=<dir>]... [--max-turns <n>] [--allow-write]\n",
         "              [--edit-mode read-only|ask-edits|auto-workspace|no-bars] [--no-bars]\n",
+        "              [--phase open|spec-lock|synthesize]\n",
         "              [--context-dir <dir> | --no-hierarchy] [--budget-usd <usd>]\n",
         "              [--show-reasoning | --no-reasoning]\n",
         "  hexcore daemon [--bind <ip:port>] [--socket <path>] [--llm-fake | --profile <name> | --provider ...]\n",
@@ -1793,6 +1811,7 @@ mod tests {
                 allow_write: false,
                 allow_net: false,
                 edit_mode: None,
+                phase: None,
                 budget_usd: 1.00,
                 fabric_socket: None,
                 acumen_socket: None,
@@ -1844,6 +1863,7 @@ mod tests {
                 allow_write: true,
                 allow_net: false,
                 edit_mode: None,
+                phase: None,
                 budget_usd: 0.25,
                 fabric_socket: None,
                 acumen_socket: None,
@@ -2100,5 +2120,30 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_engineering_phase_flags() {
+        use super::{EngineeringPhase, OperatingPosture};
+        for (raw, expected) in [
+            ("open", EngineeringPhase::Open),
+            ("spec-lock", EngineeringPhase::SpecLock),
+            ("synthesize", EngineeringPhase::Synthesize),
+        ] {
+            let parsed = parse_args(
+                ["tui", "--mode", "engineer", "--phase", raw]
+                    .into_iter()
+                    .map(str::to_owned),
+            )
+            .expect("parse --phase");
+            match parsed {
+                CliAction::Execute(CliMode::Tui(opts)) => {
+                    assert_eq!(opts.phase, Some(expected));
+                    assert_eq!(opts.mode, Some(OperatingPosture::Engineer));
+                }
+                other => panic!("unexpected action: {other:?}"),
+            }
+        }
+        assert!(parse_args(["tui", "--phase", "bogus"].into_iter().map(str::to_owned)).is_err());
     }
 }

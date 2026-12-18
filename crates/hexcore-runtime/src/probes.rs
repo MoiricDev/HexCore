@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use hexcore_arena::{SessionSpillStore, StepArena};
+use hexcore_arena::{ArenaHandle, SessionSpillStore, StepArena};
 use hexcore_kernel::epistemic::{ObligationId, OracleWarrantProof};
 use hexcore_kernel::json::{Json, push_json_escaped};
 use hexcore_kernel::lease::ActiveLeaseProof;
@@ -26,7 +26,7 @@ use hexcore_ports::model::ToolSpec;
 use hexcore_ports::verification::{CheckStatus, GateRejection, TerminalReceipt, sha256_bytes};
 use hexcore_sandbox::LinuxConfinedFs;
 use hexcore_verification::{
-    audit_candidate_diff_escapes, extract_counterexample_witness,
+    audit_candidate_diff_escapes, audit_locked_spec_diff, extract_counterexample_witness,
     verify_differential_falsifiability,
 };
 use hexcore_workspace::WorkspaceTools;
@@ -34,7 +34,10 @@ use hexcore_workspace::exec::{self, MAX_INLINE_SUMMARY_BYTES};
 use hexcore_workspace::patch::{self, PatchHunk};
 
 use crate::hierarchy::ContextHierarchy;
-use crate::workspace_tools::{ArenaSpillBridge, is_safe_rel_path, json_error, resolve_repo_entry};
+use crate::workspace_tools::{
+    ArenaSpillBridge, EngineeringPhase, is_safe_rel_path, json_error, process_engineering_phase,
+    resolve_repo_entry,
+};
 
 const MAX_STAGED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STAGED_FILES: usize = 2_048;
@@ -396,10 +399,17 @@ where
             "differential falsifiability requires at least one candidate hunk",
         ));
     }
+    let enforce_spec_lock = process_engineering_phase() == EngineeringPhase::Synthesize;
     for (rel, bytes) in &staged_candidates {
         let src = String::from_utf8_lossy(bytes);
         if let Err(reason) = audit_candidate_diff_escapes(rel, &src) {
             return Err(make_err("ANTI_ESCAPE_REJECTED", &reason));
+        }
+        if enforce_spec_lock
+            && let Ok(baseline) = fs::read_to_string(root.join(rel))
+            && let Err(reason) = audit_locked_spec_diff(rel, &baseline, &src)
+        {
+            return Err(make_err("SPEC_LOCK_REJECTED", &reason));
         }
     }
 
@@ -511,10 +521,14 @@ fn run_staged_probe_once<S: OsSandboxPort>(
     gate_proof: RuntimeGatedProof,
     confined_proof: &SandboxConfinedProof,
 ) -> Result<(VerifyProbeReport, TerminalReceipt, String), String> {
-    // Pre-solver O(B) anti-escape gate over all staged candidate hunks before launching any checker.
+    // Pre-solver O(B) anti-escape and intra-file Spec-Lock diff gates before launching any checker.
+    let enforce_spec_lock = process_engineering_phase() == EngineeringPhase::Synthesize;
     for (rel, bytes) in staged_candidates {
         let src = String::from_utf8_lossy(bytes);
         audit_candidate_diff_escapes(rel, &src).map_err(|reason| json_error(&reason))?;
+        if enforce_spec_lock && let Ok(baseline) = fs::read_to_string(root.join(rel)) {
+            audit_locked_spec_diff(rel, &baseline, &src).map_err(|reason| json_error(&reason))?;
+        }
     }
 
     let (exec_root, staged_ephemerally, staged_file_count, guard_holder) =
@@ -597,10 +611,16 @@ fn run_staged_probe_once<S: OsSandboxPort>(
         },
     };
     let counterexample_witness = if outcome.exit_code != 0 {
+        // Read full un-truncated spilled bytes when available so large Verus `--output-json`
+        // payloads never clip trailing `[stderr]` failure diagnostics before witness extraction.
+        let full_diag_bytes: &[u8] = outcome
+            .spilled_handle
+            .and_then(|h| spill.get(ArenaHandle(h.0)))
+            .unwrap_or(outcome.summary.as_bytes());
         Some(extract_counterexample_witness(
             oracle_kind_for_mode(mode),
             b"",
-            outcome.summary.as_bytes(),
+            full_diag_bytes,
             None,
             false,
         ))
@@ -939,7 +959,11 @@ fn select_checker_command(
         }
         return Ok((
             String::from("verus"),
-            vec![String::from("--crate-type=lib"), t.to_owned()],
+            vec![
+                String::from("--crate-type=lib"),
+                String::from("--output-json"),
+                t.to_owned(),
+            ],
         ));
     }
 
@@ -1031,7 +1055,14 @@ fn select_checker_command(
                 }
                 Ok((String::from("cargo"), args))
             }
-            "kani" => Ok((String::from("cargo"), vec![String::from("kani")])),
+            "kani" => {
+                let mut args = vec![String::from("kani"), String::from("--output-format=terse")];
+                if let Some(t) = target {
+                    args.push(String::from("--harness"));
+                    args.push(t.to_owned());
+                }
+                Ok((String::from("cargo"), args))
+            }
             _ => Err(format!("unsupported mode `{mode}`")),
         };
     }
@@ -1080,7 +1111,19 @@ mod tests {
         assert_eq!(prog, "verus");
         assert_eq!(
             args,
-            vec!["--crate-type=lib", "formal/verus/sample_verus.rs"]
+            vec![
+                "--crate-type=lib",
+                "--output-json",
+                "formal/verus/sample_verus.rs"
+            ]
+        );
+
+        fs::write(dir.join("Cargo.toml"), "[package]\nname=\"t\"\n").unwrap();
+        let (kprog, kargs) = select_checker_command(&dir, "kani", Some("prove_bounds")).unwrap();
+        assert_eq!(kprog, "cargo");
+        assert_eq!(
+            kargs,
+            vec!["kani", "--output-format=terse", "--harness", "prove_bounds"]
         );
 
         assert!(select_checker_command(&dir, "verus", None).is_err());

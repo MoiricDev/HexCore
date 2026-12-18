@@ -69,6 +69,21 @@ pub(crate) const PALETTE_ENTRIES: &[PaletteEntry] = &[
         action: PaletteAction::Slash("/posture no-bars"),
     },
     PaletteEntry {
+        label: "/phase spec-lock",
+        desc: "Lock writes to tests/ and formal/verus/ specs only",
+        action: PaletteAction::Slash("/phase spec-lock"),
+    },
+    PaletteEntry {
+        label: "/phase synthesize",
+        desc: "Lock verification specs read-only; synthesize src/ only",
+        action: PaletteAction::Slash("/phase synthesize"),
+    },
+    PaletteEntry {
+        label: "/phase open",
+        desc: "Unlock Engineer phase restriction (standard posture)",
+        action: PaletteAction::Slash("/phase open"),
+    },
+    PaletteEntry {
         label: "/improve HexCore",
         desc: "Launch Bounded RSI improvement workflow",
         action: PaletteAction::Slash("/improve HexCore"),

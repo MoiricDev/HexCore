@@ -23,8 +23,8 @@ use hexcore_workspace::{WorkspaceTools, sha256};
 use crate::agent_home::is_forbidden_operator_path;
 use crate::shell_tools::PersistentShellState;
 use crate::workspace_tools::{
-    hex_encode, is_safe_rel_path, json_error, open_tools_for_repo, process_edit_posture,
-    resolve_repo_entry,
+    EngineeringPhase, hex_encode, is_safe_rel_path, json_error, open_tools_for_repo,
+    process_edit_posture, process_engineering_phase, resolve_repo_entry,
 };
 
 fn ensure_confined_parents_no_symlinks(root: &Path, rel: &str) -> Result<(), String> {
@@ -151,6 +151,16 @@ where
             false,
             false,
         );
+    }
+    if process_engineering_phase() == EngineeringPhase::Synthesize {
+        if let Err(reason) = hexcore_verification::audit_candidate_diff_escapes(rel, content) {
+            return (json_error(&reason), false, false);
+        }
+        if let Some(base) = existing.as_deref()
+            && let Err(reason) = hexcore_verification::audit_locked_spec_diff(rel, base, content)
+        {
+            return (json_error(&reason), false, false);
+        }
     }
     let post = if matches!(existing.as_deref(), Some("")) {
         match tools.fs_mut().atomic_swap_beneath(

@@ -1304,6 +1304,31 @@ impl UiWorkspaceStore {
                 }
                 true
             }
+            "/phase" => {
+                if let Some(arg) = parts.next() {
+                    let norm = match arg.trim().to_ascii_lowercase().as_str() {
+                        "open" => Some("open"),
+                        "spec-lock" | "speclock" | "spec" => Some("spec-lock"),
+                        "synthesize" | "impl" | "implementation" => Some("synthesize"),
+                        _ => None,
+                    };
+                    if let Some(phase) = norm {
+                        self.daily.engineering_phase = String::from(phase);
+                        self.status_notice = Some(format!("Engineering phase: {phase}"));
+                    } else {
+                        self.status_notice = Some(format!(
+                            "Unknown phase `{arg}` (expected: open, spec-lock, synthesize)"
+                        ));
+                    }
+                } else {
+                    self.status_notice = Some(format!(
+                        "Active engineering phase: {} (options: open, spec-lock, synthesize)",
+                        self.daily.engineering_phase
+                    ));
+                }
+                self.bump_dirty();
+                true
+            }
             "/session" => {
                 let rest = trimmed.strip_prefix("/session").unwrap_or("").trim();
                 let msg = self.daily.handle_session_command(rest, self.cards.len());

@@ -17,6 +17,11 @@ use std::alloc::{alloc_zeroed, dealloc};
 use std::collections::VecDeque;
 use std::fmt;
 
+pub mod counting_alloc;
+pub use counting_alloc::{
+    AllocDelta, AllocSnapshot, CountingAlloc, ScalingBudget, check_alloc_scaling,
+};
+
 /// Required base alignment (`64 B`, cache-line boundary) for the backing slab.
 pub const SLAB_ALIGNMENT: usize = 64;
 
