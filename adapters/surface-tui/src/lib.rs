@@ -38,6 +38,8 @@ use self::layout::{
 use self::render::FrameBuffer;
 use self::tty::{PollReadResult, TerminalGuard};
 
+pub use hexcore_ui::daily_driver::OperatingMode;
+
 /// Maximum retained transcript cards (`>= 2,000` for `W15-H5b`).
 pub const MAX_UI_ENTRIES: usize = hexcore_ui::store::MAX_TIMELINE_CARDS;
 
@@ -117,6 +119,17 @@ impl TuiApp {
             hover_pos: None,
             on_posture_change: None,
         }
+    }
+
+    /// Sets the initial [`OperatingMode`] and mode-aligned workbench tab (`O(1)`).
+    pub fn set_initial_mode(&mut self, mode: hexcore_ui::daily_driver::OperatingMode) {
+        self.store.daily.mode = mode;
+        self.store.daily.workbench_tab = match mode {
+            hexcore_ui::daily_driver::OperatingMode::Research => WorkbenchTab::Realms,
+            hexcore_ui::daily_driver::OperatingMode::Chat
+            | hexcore_ui::daily_driver::OperatingMode::Engineer => WorkbenchTab::Trace,
+        };
+        self.right_rail_open = None;
     }
 
     /// Installs a host callback notified whenever the user changes [`EditPosture`] live (`O(1)`).
@@ -947,14 +960,22 @@ where
     S: SubmissionPort,
     E: EventStreamPort,
 {
-    run_tui_with_files_and_posture_hook(cfg, workspace_files, None, sub, stream)
+    run_tui_with_files_and_posture_hook(
+        cfg,
+        workspace_files,
+        hexcore_ui::daily_driver::OperatingMode::Chat,
+        None,
+        sub,
+        stream,
+    )
 }
 
-/// Runs the interactive raw-TTY TUI loop with `@file` autocomplete paths and a live
-/// [`hexcore_ports::containment::EditPosture`] synchronization callback (`O(1)` per change).
+/// Runs the interactive raw-TTY TUI loop with `@file` autocomplete paths, initial operating mode,
+/// and a live [`hexcore_ports::containment::EditPosture`] synchronization callback (`O(1)` per change).
 pub fn run_tui_with_files_and_posture_hook<S, E>(
     cfg: TuiConfig,
     workspace_files: Vec<String>,
+    initial_mode: hexcore_ui::daily_driver::OperatingMode,
     posture_hook: Option<fn(hexcore_ports::containment::EditPosture)>,
     sub: &mut S,
     stream: &mut E,
@@ -964,12 +985,21 @@ where
     E: EventStreamPort,
 {
     let mut guard = TerminalGuard::enter()?;
-    run_tui_loop_with(cfg, workspace_files, posture_hook, sub, stream, &mut guard)
+    run_tui_loop_with(
+        cfg,
+        workspace_files,
+        initial_mode,
+        posture_hook,
+        sub,
+        stream,
+        &mut guard,
+    )
 }
 
 fn run_tui_loop_with<S, E, B>(
     cfg: TuiConfig,
     workspace_files: Vec<String>,
+    initial_mode: hexcore_ui::daily_driver::OperatingMode,
     posture_hook: Option<fn(hexcore_ports::containment::EditPosture)>,
     sub: &mut S,
     stream: &mut E,
@@ -981,6 +1011,7 @@ where
     B: TuiBackend,
 {
     let mut app = TuiApp::new(cfg);
+    app.set_initial_mode(initial_mode);
     if let Some(hook) = posture_hook {
         app.set_posture_hook(hook);
     }

@@ -1487,7 +1487,11 @@ where
         save_key,
         show_reasoning,
         repos,
-        max_turns: max_turns.unwrap_or(8),
+        max_turns: max_turns.unwrap_or(if mode == Some(OperatingPosture::Engineer) {
+            51
+        } else {
+            8
+        }),
         allow_write,
         allow_net,
         edit_mode,
