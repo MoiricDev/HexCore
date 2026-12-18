@@ -1,15 +1,113 @@
 //! Pure-Rust `GlobalAlloc` wrapper and differential allocation scaling ratchet.
 //!
 //! Replaces heavyweight external heap profilers on deterministic verification lanes:
-//! tracks total allocations, bytes allocated, live bytes, and peak live bytes using
-//! lock-free atomics over [`std::alloc::System`].
+//! tracks process-global cumulative/live/peak bytes via lock-free atomics over
+//! [`std::alloc::System`] and per-thread counters in static ELF TLS so
+//! [`CountingAlloc::measure`] is immune to concurrent allocations on other threads
+//! (such as `libtest` runner threads).
 //!
-//! Time complexity: `O(1)` per allocation/deallocation and per ratchet check.
-//! Space complexity: `O(1)` (four `AtomicUsize` counters, zero heap overhead).
+//! Time complexity: `O(1)` per allocation/deallocation and per `measure`/ratchet check.
+//! Space complexity: `O(1)` process-global (four `AtomicUsize` counters) plus `O(1)`
+//! per thread (four static TLS `Cell<usize>` counters, zero heap overhead, no `Drop`).
 
 use core::alloc::{GlobalAlloc, Layout};
+use core::cell::Cell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::alloc::System;
+
+struct ThreadAllocState {
+    allocs: Cell<usize>,
+    bytes: Cell<usize>,
+    live_bytes: Cell<usize>,
+    peak_live_bytes: Cell<usize>,
+}
+
+impl ThreadAllocState {
+    const fn new() -> Self {
+        Self {
+            allocs: Cell::new(0),
+            bytes: Cell::new(0),
+            live_bytes: Cell::new(0),
+            peak_live_bytes: Cell::new(0),
+        }
+    }
+
+    #[inline]
+    fn record_alloc(&self, size: usize) {
+        self.allocs.set(self.allocs.get().saturating_add(1));
+        self.bytes.set(self.bytes.get().saturating_add(size));
+        let now_live = self.live_bytes.get().saturating_add(size);
+        self.live_bytes.set(now_live);
+        if now_live > self.peak_live_bytes.get() {
+            self.peak_live_bytes.set(now_live);
+        }
+    }
+
+    #[inline]
+    fn record_dealloc(&self, size: usize) {
+        self.live_bytes
+            .set(self.live_bytes.get().saturating_sub(size));
+    }
+}
+
+std::thread_local! {
+    /// Static `const`-initialized TLS counters with no `Drop` impl so first access and
+    /// thread teardown perform zero heap allocation, zero destructor registration, and
+    /// zero recursion into `GlobalAlloc` on Linux x86_64.
+    static THREAD_ALLOC: ThreadAllocState = const { ThreadAllocState::new() };
+}
+
+struct PeakGuard {
+    prev_peak: usize,
+    live_before: usize,
+    before_allocs: usize,
+    before_bytes: usize,
+}
+
+impl PeakGuard {
+    fn enter() -> Self {
+        THREAD_ALLOC
+            .try_with(|s| {
+                let live_before = s.live_bytes.get();
+                let prev_peak = s.peak_live_bytes.get();
+                s.peak_live_bytes.set(live_before);
+                Self {
+                    prev_peak,
+                    live_before,
+                    before_allocs: s.allocs.get(),
+                    before_bytes: s.bytes.get(),
+                }
+            })
+            .unwrap_or(Self {
+                prev_peak: 0,
+                live_before: 0,
+                before_allocs: 0,
+                before_bytes: 0,
+            })
+    }
+
+    fn snapshot_delta(&self) -> AllocDelta {
+        THREAD_ALLOC
+            .try_with(|s| {
+                let peak_during = s.peak_live_bytes.get();
+                AllocDelta {
+                    allocs: s.allocs.get().saturating_sub(self.before_allocs),
+                    bytes: s.bytes.get().saturating_sub(self.before_bytes),
+                    peak_live_bytes: peak_during.saturating_sub(self.live_before),
+                }
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for PeakGuard {
+    fn drop(&mut self) {
+        let _ = THREAD_ALLOC.try_with(|s| {
+            let peak_during = s.peak_live_bytes.get();
+            s.peak_live_bytes.set(self.prev_peak.max(peak_during));
+        });
+    }
+}
 
 /// Cumulative and live heap allocation snapshot captured from [`CountingAlloc`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -73,7 +171,8 @@ impl CountingAlloc {
         }
     }
 
-    /// Resets cumulative counters and re-baselines `peak_live_bytes` to current `live_bytes` (`O(1)`).
+    /// Resets process-global cumulative counters and re-baselines `peak_live_bytes` to current
+    /// `live_bytes` (`O(1)`). Does not affect thread-local deltas inside [`Self::measure`].
     pub fn reset(&self) {
         self.allocs.store(0, Ordering::Relaxed);
         self.bytes.store(0, Ordering::Relaxed);
@@ -81,18 +180,19 @@ impl CountingAlloc {
         self.peak_live_bytes.store(live, Ordering::Relaxed);
     }
 
-    /// Executes `f` and returns its result alongside the exact [`AllocDelta`] incurred (`O(1)` overhead).
+    /// Executes `f` and returns its result alongside the exact thread-local [`AllocDelta`]
+    /// incurred on the calling thread (`O(1)` overhead).
+    ///
+    /// Concurrent allocations on other threads do not affect the returned delta, and nested
+    /// or unwinding calls preserve the enclosing call's peak via a stack drop guard.
+    /// Cross-thread frees saturate on the freeing thread and leave the allocating thread's
+    /// `live_bytes` elevated, which remains accurate for relative deltas because
+    /// `peak_live_bytes` is re-baselined to `live_before` on entry.
     pub fn measure<R>(&self, f: impl FnOnce() -> R) -> (R, AllocDelta) {
-        let live_before = self.live_bytes.load(Ordering::Relaxed);
-        self.peak_live_bytes.store(live_before, Ordering::Relaxed);
-        let before = self.snapshot();
+        let guard = PeakGuard::enter();
         let res = f();
-        let after = self.snapshot();
-        let delta = AllocDelta {
-            allocs: after.allocs.saturating_sub(before.allocs),
-            bytes: after.bytes.saturating_sub(before.bytes),
-            peak_live_bytes: after.peak_live_bytes.saturating_sub(live_before),
-        };
+        let delta = guard.snapshot_delta();
+        drop(guard);
         (res, delta)
     }
 
@@ -100,8 +200,12 @@ impl CountingAlloc {
     fn record_alloc(&self, size: usize) {
         self.allocs.fetch_add(1, Ordering::Relaxed);
         self.bytes.fetch_add(size, Ordering::Relaxed);
-        let now_live = self.live_bytes.fetch_add(size, Ordering::Relaxed) + size;
+        let now_live = self
+            .live_bytes
+            .fetch_add(size, Ordering::Relaxed)
+            .saturating_add(size);
         let _ = self.peak_live_bytes.fetch_max(now_live, Ordering::Relaxed);
+        let _ = THREAD_ALLOC.try_with(|s| s.record_alloc(size));
     }
 
     #[inline]
@@ -111,6 +215,7 @@ impl CountingAlloc {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 Some(cur.saturating_sub(size))
             });
+        let _ = THREAD_ALLOC.try_with(|s| s.record_dealloc(size));
     }
 }
 
