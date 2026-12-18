@@ -303,7 +303,9 @@ fn summarize_tool_args(tool_name: &str, raw: &str) -> String {
             }
         }
         _ => {
-            for key in ["command", "rel_path", "pattern", "query", "mode", "program"] {
+            for key in [
+                "title", "command", "rel_path", "pattern", "query", "mode", "program",
+            ] {
                 if let Some(v) = extract_json_str(trimmed, key) {
                     parts.push(v.to_owned());
                     break;
@@ -386,17 +388,23 @@ pub(crate) fn append_visual_tool_output_rows(
     }
     let bg = tok_color(theme, HxToken::Canvas);
     let muted = tok_color(theme, HxToken::Muted);
+    let info = tok_color(theme, HxToken::Info);
     for (idx, item) in lines.iter().take(48).enumerate() {
         if let Some(line) = item.as_str() {
             let clipped = clip_to_display_width(line, body_w);
             rows.push(StyledRow::new(
-                None,
+                (idx == 0).then_some(("VIS", info)),
                 style_flow_graph_line(&clipped, theme, idx == 0),
             ));
         }
     }
     if let Some(svg_path) = parsed.field("svg_path").and_then(Json::as_str) {
-        let note = clip_to_display_width(&format!("svg: {svg_path}"), body_w);
+        let link = if svg_path.starts_with('/') {
+            format!("svg: file://{svg_path}")
+        } else {
+            format!("svg: {svg_path}")
+        };
+        let note = clip_to_display_width(&link, body_w);
         rows.push(StyledRow::new(
             None,
             vec![(note, Style::new().fg(muted).bg(bg))],
