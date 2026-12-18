@@ -1,24 +1,33 @@
 #![forbid(unsafe_code)]
 
-//! Read-only artifact tool (`emit_visual_graph`) generating clean standalone SVGs
-//! and inline Unicode diagrams from declarative [`FlowGraphSpec`] JSON.
+//! Read-only artifact tool (`emit_visual_graph`) generating clean standalone SVGs,
+//! optional out-of-tree PNG rasterizations, and inline Unicode diagrams from
+//! declarative [`FlowGraphSpec`] JSON, governed by [`VisualRenderFsm`].
 //!
 //! Time complexity: `O(V * (V + E) + B_svg)` for bounded graphs (`V <= 16, E <= 32`).
 //! Space complexity: `O(V + E + B_svg)`.
 
 use std::env;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use hexcore_kernel::json::push_json_escaped;
 use hexcore_ports::model::ToolSpec;
 use hexcore_ports::visual::{
-    FlowGraphSpec, SvgThemePalette, render_flow_graph_svg_with_palette, render_flow_graph_unicode,
+    FlowGraphSpec, PresentationMode, RasterBackend, SvgThemePalette, TerminalGraphicsProtocol,
+    VectorBackend, VisualRejectReason, VisualRenderEvent, VisualRenderFsm, VisualRenderPhase,
+    flow_layer_count, render_flow_graph_dot, render_flow_graph_svg_with_palette,
+    render_flow_graph_unicode,
 };
 
 use crate::workspace_tools::json_error;
 
 const DEFAULT_UNICODE_PREVIEW_WIDTH: usize = 76;
+const MAX_DOT_SVG_BYTES: usize = 512 * 1024;
+const MAX_RASTER_PNG_BYTES: usize = 2 * 1024 * 1024;
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 /// Returns `ToolSpec` declarations for visual diagram tools (`O(1)`).
 #[must_use]
@@ -55,25 +64,56 @@ pub(crate) fn exec_visual_tool(name: &str, args_json: &str) -> Option<(String, b
     Some(exec_emit_visual_graph_in_dir(args_json, &dir))
 }
 
-/// Validates `{ title, direction, nodes, edges }`, saves an adaptive SVG into
-/// `diagrams_dir`, and returns `{ ok, svg_path, unicode_lines, node_count, edge_count }` (`O(V*(V+E)+B_svg)`).
+/// Validates `{ title, direction, nodes, edges }`, drives [`VisualRenderFsm`]
+/// through out-of-tree Graphviz `dot` / pure-Rust SVG + optional PNG
+/// rasterization, writes artifacts into `diagrams_dir`, and returns compact
+/// JSON without raw SVG bytes (`O(V*(V+E)+B_svg)`).
 pub fn exec_emit_visual_graph_in_dir(args_json: &str, diagrams_dir: &Path) -> (String, bool, bool) {
     let spec = match FlowGraphSpec::from_json_str(args_json) {
         Ok(s) => s,
         Err(e) => return (json_error(&e), false, true),
     };
 
-    let svg = render_flow_graph_svg_with_palette(
-        &spec,
-        &SvgThemePalette::WARM_PAPER,
-        Some(&SvgThemePalette::OBSIDIAN_DARK),
-    );
-    let unicode_lines = render_flow_graph_unicode(&spec, DEFAULT_UNICODE_PREVIEW_WIDTH);
+    let mut fsm = VisualRenderFsm::new();
+    let layer_count = flow_layer_count(&spec);
+    let validated = fsm.step(VisualRenderEvent::ValidateSpec {
+        requested_direction: spec.direction,
+        layer_count,
+        node_count: spec.nodes.len(),
+        edge_count: spec.edges.len(),
+    });
+    if matches!(validated, VisualRenderPhase::Rejected { .. }) {
+        return (json_error("visual spec rejected by FSM"), false, true);
+    }
 
+    let dot_src = render_flow_graph_dot(&spec, &SvgThemePalette::WARM_PAPER);
+    let (backend, svg) = if let Some(dot_svg) = try_dot_svg(&dot_src) {
+        fsm.step(VisualRenderEvent::VectorSucceeded {
+            backend: VectorBackend::GraphvizDot,
+            svg_bytes: dot_svg.len(),
+        });
+        (VectorBackend::GraphvizDot, dot_svg)
+    } else {
+        let rust_svg = render_flow_graph_svg_with_palette(
+            &spec,
+            &SvgThemePalette::WARM_PAPER,
+            Some(&SvgThemePalette::OBSIDIAN_DARK),
+        );
+        fsm.step(VisualRenderEvent::VectorFallback {
+            svg_bytes: rust_svg.len(),
+        });
+        (VectorBackend::PureRustSvg, rust_svg)
+    };
+
+    let unicode_lines = render_flow_graph_unicode(&spec, DEFAULT_UNICODE_PREVIEW_WIDTH);
     let slug = sanitize_title(&spec.title);
     let hash = fnv1a_64(svg.as_bytes());
-    let file_name = format!("{slug}_{hash:016x}.svg");
+    let svg_name = format!("{slug}_{hash:016x}.svg");
+    let png_name = format!("{slug}_{hash:016x}.png");
     if let Err(e) = fs::create_dir_all(diagrams_dir) {
+        fsm.step(VisualRenderEvent::Reject {
+            reason: VisualRejectReason::WriteFailed,
+        });
         return (
             json_error(&format!(
                 "failed to create diagrams directory {}: {e}",
@@ -83,8 +123,11 @@ pub fn exec_emit_visual_graph_in_dir(args_json: &str, diagrams_dir: &Path) -> (S
             false,
         );
     }
-    let svg_path = diagrams_dir.join(file_name);
+    let svg_path = diagrams_dir.join(svg_name);
     if let Err(e) = fs::write(&svg_path, svg.as_bytes()) {
+        fsm.step(VisualRenderEvent::Reject {
+            reason: VisualRejectReason::WriteFailed,
+        });
         return (
             json_error(&format!("failed to write SVG {}: {e}", svg_path.display())),
             false,
@@ -92,8 +135,44 @@ pub fn exec_emit_visual_graph_in_dir(args_json: &str, diagrams_dir: &Path) -> (S
         );
     }
 
-    let mut out = String::from("{\"ok\":true,\"svg_path\":");
+    let png_path_candidate = diagrams_dir.join(png_name);
+    let png_result = rasterize_diagram_png(backend, &dot_src, &svg_path, &png_path_candidate);
+    let png_path_opt = if let Some((rasterizer, png_bytes)) = png_result {
+        fsm.step(VisualRenderEvent::RasterSucceeded {
+            rasterizer,
+            png_bytes,
+        });
+        Some(png_path_candidate)
+    } else {
+        let _ = fs::remove_file(&png_path_candidate);
+        fsm.step(VisualRenderEvent::RasterSkippedOrFailed);
+        None
+    };
+
+    let protocol = detect_terminal_graphics_protocol();
+    let final_phase = fsm.step(VisualRenderEvent::Present {
+        protocol,
+        is_web_surface: false,
+    });
+    let presentation_mode = match final_phase {
+        VisualRenderPhase::Presented { mode, .. } => mode,
+        _ => PresentationMode::InlineUnicodeSpine,
+    };
+
+    let mut out = String::from("{\"ok\":true,\"backend\":");
+    push_json_escaped(&mut out, backend.as_str());
+    out.push_str(",\"fsm_phase\":");
+    push_json_escaped(&mut out, final_phase.as_str());
+    out.push_str(",\"presentation_mode\":");
+    push_json_escaped(&mut out, presentation_mode.as_str());
+    out.push_str(",\"svg_path\":");
     push_json_escaped(&mut out, &svg_path.to_string_lossy());
+    out.push_str(",\"png_path\":");
+    if let Some(png_path) = &png_path_opt {
+        push_json_escaped(&mut out, &png_path.to_string_lossy());
+    } else {
+        out.push_str("null");
+    }
     out.push_str(",\"unicode_lines\":[");
     for (idx, line) in unicode_lines.iter().enumerate() {
         if idx > 0 {
@@ -107,6 +186,176 @@ pub fn exec_emit_visual_graph_in_dir(args_json: &str, diagrams_dir: &Path) -> (S
     out.push_str(&spec.edges.len().to_string());
     out.push('}');
     (out, true, false)
+}
+
+fn detect_terminal_graphics_protocol() -> TerminalGraphicsProtocol {
+    if let Ok(raw) = env::var("HEXCORE_TUI_GRAPHICS") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "kitty" => return TerminalGraphicsProtocol::Kitty,
+            "sixel" => return TerminalGraphicsProtocol::Sixel,
+            "none" | "plain" | "off" => return TerminalGraphicsProtocol::Plain,
+            _ => {}
+        }
+    }
+    for key in [
+        "KITTY_WINDOW_ID",
+        "GHOSTTY_RESOURCES_DIR",
+        "WEZTERM_EXECUTABLE",
+        "KONSOLE_VERSION",
+    ] {
+        if env::var_os(key).is_some_and(|v| !v.is_empty()) {
+            return TerminalGraphicsProtocol::Kitty;
+        }
+    }
+    if let Ok(term) = env::var("TERM") {
+        let low = term.to_ascii_lowercase();
+        if low.contains("kitty") || low.contains("ghostty") {
+            return TerminalGraphicsProtocol::Kitty;
+        }
+        if low.contains("sixel") || low.contains("mlterm") || low.contains("foot") {
+            return TerminalGraphicsProtocol::Sixel;
+        }
+    }
+    TerminalGraphicsProtocol::Plain
+}
+
+fn run_dot_piped(dot_src: &str, args: &[&str], max_bytes: usize) -> Option<Vec<u8>> {
+    let mut child = Command::new("dot")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    if let Some(mut stdin) = child.stdin.take()
+        && stdin.write_all(dot_src.as_bytes()).is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+
+    let mut buf = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        let mut bounded = stdout.take((max_bytes + 1) as u64);
+        if bounded.read_to_end(&mut buf).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    }
+    if buf.len() > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+
+    let status = child.wait().ok()?;
+    if !status.success() || buf.is_empty() {
+        return None;
+    }
+    Some(buf)
+}
+
+fn try_dot_svg(dot_src: &str) -> Option<String> {
+    let bytes = run_dot_piped(dot_src, &["-Tsvg"], MAX_DOT_SVG_BYTES)?;
+    let svg = String::from_utf8(bytes).ok()?;
+    let trimmed = svg.trim();
+    if trimmed.contains("<svg") && trimmed.ends_with("</svg>") {
+        Some(svg)
+    } else {
+        None
+    }
+}
+
+fn verify_png_file(png_path: &Path) -> Option<usize> {
+    let meta = fs::metadata(png_path).ok()?;
+    if !meta.is_file() || meta.len() < PNG_MAGIC.len() as u64 || meta.len() > MAX_RASTER_PNG_BYTES as u64 {
+        return None;
+    }
+    let bytes = fs::read(png_path).ok()?;
+    if bytes.len() <= MAX_RASTER_PNG_BYTES && bytes.starts_with(PNG_MAGIC) {
+        Some(bytes.len())
+    } else {
+        None
+    }
+}
+
+fn try_raster_command(
+    program: &str,
+    configure: impl FnOnce(&mut Command),
+    png_path: &Path,
+) -> Option<usize> {
+    let _ = fs::remove_file(png_path);
+    let mut cmd = Command::new(program);
+    configure(&mut cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let status = cmd.status().ok()?;
+    if !status.success() {
+        let _ = fs::remove_file(png_path);
+        return None;
+    }
+    if let Some(len) = verify_png_file(png_path) {
+        Some(len)
+    } else {
+        let _ = fs::remove_file(png_path);
+        None
+    }
+}
+
+fn rasterize_diagram_png(
+    backend: VectorBackend,
+    dot_src: &str,
+    svg_path: &Path,
+    png_path: &Path,
+) -> Option<(RasterBackend, usize)> {
+    if backend == VectorBackend::GraphvizDot
+        && let Some(bytes) = run_dot_piped(dot_src, &["-Tpng", "-Gdpi=144"], MAX_RASTER_PNG_BYTES)
+        && bytes.starts_with(PNG_MAGIC)
+        && fs::write(png_path, &bytes).is_ok()
+    {
+        return Some((RasterBackend::GraphvizPng, bytes.len()));
+    }
+
+    if let Some(len) = try_raster_command(
+        "rsvg-convert",
+        |cmd| {
+            cmd.arg("-z").arg("2").arg("-o").arg(png_path).arg(svg_path);
+        },
+        png_path,
+    ) {
+        return Some((RasterBackend::RsvgConvert, len));
+    }
+
+    if let Some(len) = try_raster_command(
+        "resvg",
+        |cmd| {
+            cmd.arg("--zoom").arg("2").arg(svg_path).arg(png_path);
+        },
+        png_path,
+    ) {
+        return Some((RasterBackend::Resvg, len));
+    }
+
+    if let Some(len) = try_raster_command(
+        "magick",
+        |cmd| {
+            cmd.arg("-background")
+                .arg("none")
+                .arg("-density")
+                .arg("144")
+                .arg(svg_path)
+                .arg(png_path);
+        },
+        png_path,
+    ) {
+        return Some((RasterBackend::ImageMagick, len));
+    }
+
+    None
 }
 
 fn sanitize_title(title: &str) -> String {
@@ -181,6 +430,17 @@ mod tests {
 
         let parsed = Json::parse(&out_json).expect("valid JSON output");
         assert_eq!(parsed.field("ok").and_then(Json::as_bool), Some(true));
+        assert_eq!(
+            parsed.field("fsm_phase").and_then(Json::as_str),
+            Some("presented")
+        );
+        let backend = parsed
+            .field("backend")
+            .and_then(Json::as_str)
+            .expect("backend");
+        assert!(backend == "graphviz-dot" || backend == "pure-rust-svg");
+        assert!(parsed.field("presentation_mode").and_then(Json::as_str).is_some());
+        assert!(!out_json.contains("<svg "));
         assert_eq!(parsed.field("node_count").and_then(Json::as_u64), Some(3));
         assert_eq!(parsed.field("edge_count").and_then(Json::as_u64), Some(2));
         let svg_path = parsed
@@ -192,6 +452,15 @@ mod tests {
         assert!(svg_body.starts_with("<svg ") && svg_body.ends_with("</svg>"));
         assert!(svg_body.contains("HexCore Turn Pipeline"));
         assert!(svg_body.contains("prefers-color-scheme: dark"));
+
+        if let Some(png_path) = parsed.field("png_path").and_then(Json::as_str) {
+            assert!(png_path.ends_with(".png"));
+            let png_bytes = fs::read(png_path).expect("read generated png");
+            assert!(png_bytes.starts_with(PNG_MAGIC));
+            assert!(png_bytes.len() <= MAX_RASTER_PNG_BYTES);
+        } else if Command::new("magick").arg("--version").output().is_ok() {
+            panic!("magick is installed on host so png_path must be generated: {out_json}");
+        }
 
         let lines = parsed
             .field("unicode_lines")
