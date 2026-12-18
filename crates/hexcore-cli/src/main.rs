@@ -999,6 +999,7 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         EditPosture::AskEdits | EditPosture::AutoWorkspace => opts.allow_net,
     };
     hexcore_runtime::workspace_tools::set_process_edit_posture(edit_posture);
+    hexcore_runtime::workspace_tools::set_process_engineering_phase(opts.phase.unwrap_or_default());
     hexcore_runtime::knowledge_tools::set_process_allow_net(effective_allow_net);
     emit_edit_posture_warning(edit_posture);
     let saved = load_user_config_fail_closed(opts.profile.is_some())?;
@@ -1408,6 +1409,7 @@ fn dispatch_interactive_surface(
         EditPosture::AskEdits | EditPosture::AutoWorkspace => opts.allow_net,
     };
     hexcore_runtime::workspace_tools::set_process_edit_posture(edit_posture);
+    hexcore_runtime::workspace_tools::set_process_engineering_phase(opts.phase.unwrap_or_default());
     hexcore_runtime::knowledge_tools::set_process_allow_net(effective_allow_net);
     emit_edit_posture_warning(edit_posture);
     let saved = load_user_config_fail_closed(opts.profile.is_some())?;
@@ -1787,11 +1789,18 @@ where
 
         let mut sub_handle = channel.clone();
         let mut evt_handle = channel.clone();
-        ui_result = hexcore_surface_tui::run_tui_with_files_and_posture_hook(
+        let initial_phase = hexcore_runtime::workspace_tools::process_engineering_phase().as_str();
+        ui_result = hexcore_surface_tui::run_tui_with_hooks(
             tui_cfg,
             workspace_files,
             initial_mode,
+            initial_phase,
             Some(hexcore_runtime::workspace_tools::set_process_edit_posture),
+            Some(|raw| {
+                if let Ok(p) = hexcore_runtime::EngineeringPhase::parse(raw) {
+                    hexcore_runtime::workspace_tools::set_process_engineering_phase(p);
+                }
+            }),
             &mut sub_handle,
             &mut evt_handle,
         )
@@ -1849,6 +1858,7 @@ mod tests {
                 allow_write: false,
                 allow_net: false,
                 edit_mode: None,
+                phase: None,
                 budget_usd: 1.00,
                 fabric_socket: None,
                 acumen_socket: None,
@@ -1888,6 +1898,7 @@ mod tests {
                 allow_write: false,
                 allow_net: false,
                 edit_mode: None,
+                phase: None,
                 budget_usd: 1.00,
                 fabric_socket: None,
                 acumen_socket: None,
@@ -1932,6 +1943,7 @@ mod tests {
                 allow_write: false,
                 allow_net: false,
                 edit_mode: None,
+                phase: None,
                 budget_usd: 1.00,
                 fabric_socket: None,
                 acumen_socket: None,

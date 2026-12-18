@@ -77,6 +77,7 @@ pub struct TuiApp {
     palette_index: usize,
     hover_pos: Option<(u16, u16)>,
     on_posture_change: Option<fn(hexcore_ports::containment::EditPosture)>,
+    on_phase_change: Option<fn(&str)>,
 }
 
 impl std::fmt::Debug for TuiApp {
@@ -118,6 +119,7 @@ impl TuiApp {
             palette_index: 0,
             hover_pos: None,
             on_posture_change: None,
+            on_phase_change: None,
         }
     }
 
@@ -132,9 +134,25 @@ impl TuiApp {
         self.right_rail_open = None;
     }
 
+    /// Sets the initial Engineer CEGIS phase label (`"open" | "spec-lock" | "synthesize"`) (`O(1)`).
+    pub fn set_initial_phase(&mut self, phase: &str) {
+        self.store.daily.engineering_phase = phase.to_owned();
+    }
+
     /// Installs a host callback notified whenever the user changes [`EditPosture`] live (`O(1)`).
     pub fn set_posture_hook(&mut self, hook: fn(hexcore_ports::containment::EditPosture)) {
         self.on_posture_change = Some(hook);
+    }
+
+    /// Installs a host callback notified whenever the user changes `/phase` live (`O(1)`).
+    pub fn set_phase_hook(&mut self, hook: fn(&str)) {
+        self.on_phase_change = Some(hook);
+    }
+
+    fn notify_phase_hook(&self) {
+        if let Some(hook) = self.on_phase_change {
+            hook(&self.store.daily.engineering_phase);
+        }
     }
 
     fn notify_posture_hook(&self) {
@@ -329,6 +347,8 @@ impl TuiApp {
             self.store.daily.workbench_tab = WorkbenchTab::Realms;
         } else if trimmed.starts_with("/posture") {
             self.notify_posture_hook();
+        } else if trimmed.starts_with("/phase") {
+            self.notify_phase_hook();
         }
     }
 
@@ -984,23 +1004,56 @@ where
     S: SubmissionPort,
     E: EventStreamPort,
 {
+    run_tui_with_hooks(
+        cfg,
+        workspace_files,
+        initial_mode,
+        "open",
+        posture_hook,
+        None,
+        sub,
+        stream,
+    )
+}
+
+/// Runs the interactive raw-TTY TUI loop with live `EditPosture` and `/phase` callbacks (`O(1)`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_tui_with_hooks<S, E>(
+    cfg: TuiConfig,
+    workspace_files: Vec<String>,
+    initial_mode: hexcore_ui::daily_driver::OperatingMode,
+    initial_phase: &str,
+    posture_hook: Option<fn(hexcore_ports::containment::EditPosture)>,
+    phase_hook: Option<fn(&str)>,
+    sub: &mut S,
+    stream: &mut E,
+) -> io::Result<()>
+where
+    S: SubmissionPort,
+    E: EventStreamPort,
+{
     let mut guard = TerminalGuard::enter()?;
     run_tui_loop_with(
         cfg,
         workspace_files,
         initial_mode,
+        initial_phase,
         posture_hook,
+        phase_hook,
         sub,
         stream,
         &mut guard,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_tui_loop_with<S, E, B>(
     cfg: TuiConfig,
     workspace_files: Vec<String>,
     initial_mode: hexcore_ui::daily_driver::OperatingMode,
+    initial_phase: &str,
     posture_hook: Option<fn(hexcore_ports::containment::EditPosture)>,
+    phase_hook: Option<fn(&str)>,
     sub: &mut S,
     stream: &mut E,
     backend: &mut B,
@@ -1012,8 +1065,12 @@ where
 {
     let mut app = TuiApp::new(cfg);
     app.set_initial_mode(initial_mode);
+    app.set_initial_phase(initial_phase);
     if let Some(hook) = posture_hook {
         app.set_posture_hook(hook);
+    }
+    if let Some(hook) = phase_hook {
+        app.set_phase_hook(hook);
     }
     if !workspace_files.is_empty() {
         app.store_mut().set_workspace_files(workspace_files);

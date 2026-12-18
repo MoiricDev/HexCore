@@ -2213,6 +2213,18 @@ pub(crate) fn exec_patch_apply(
         Ok(v) => v,
         Err(err) => return (json_error(&err.to_string()), false, false),
     };
+    if process_engineering_phase() == EngineeringPhase::Synthesize {
+        let cand_str = String::from_utf8_lossy(&validated.candidate_bytes);
+        if let Err(reason) = hexcore_verification::audit_candidate_diff_escapes(rel, &cand_str) {
+            return (json_error(&reason), false, false);
+        }
+        if let Ok(baseline) = fs::read_to_string(root.join(rel))
+            && let Err(reason) =
+                hexcore_verification::audit_locked_spec_diff(rel, &baseline, &cand_str)
+        {
+            return (json_error(&reason), false, false);
+        }
+    }
     if let Some(expected) = expected_pre
         && validated.receipt.pre_image_digest != expected
     {

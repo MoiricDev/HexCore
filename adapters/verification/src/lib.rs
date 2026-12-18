@@ -4,7 +4,10 @@
 //! Zero live LLM spend (`$0`): operates solely on captured pipe receipts and
 //! deterministic `adapters/llm-fake` test artifacts.
 
+use std::collections::BTreeMap;
+
 use hexcore_kernel::epistemic::{ObligationId, OracleWarrantProof, mint_oracle_warrant};
+use hexcore_kernel::json::Json;
 use hexcore_ports::blackboard::{CounterexampleWitness, OracleKind};
 use hexcore_ports::topology::IntegrityMode;
 use hexcore_ports::verification::{
@@ -258,6 +261,9 @@ pub fn evaluate_goal_stop(
 
 /// Extracts a compact [`CounterexampleWitness`] (`<= 1,024` bytes) from raw oracle
 /// stdout/stderr streams in a single `O(B)` linear scan without regex backtracking.
+///
+/// Supports Verus `--output-json` + stderr diagnostics, Kani `--output-format=terse`
+/// and regular CBMC traces, `rustc` error codes, and `cargo test` failure summaries.
 #[must_use]
 pub fn extract_counterexample_witness(
     oracle_kind: OracleKind,
@@ -283,7 +289,8 @@ pub fn extract_counterexample_witness(
     });
     let mut rel_path: Option<String> = None;
     let mut line_span: Option<(u32, u32)> = None;
-    let mut message_line: Option<&str> = None;
+    let mut message_line: Option<String> = None;
+    let mut detail_snippet: Option<String> = None;
 
     for raw_line in primary_stream.lines() {
         let line = raw_line.trim();
@@ -293,25 +300,48 @@ pub fn extract_counterexample_witness(
         if oracle_kind == OracleKind::Verus && message_line.is_none() {
             if line.contains("possible arithmetic underflow/overflow") {
                 error_code = String::from("VERUS_OVERFLOW");
-                message_line = Some(line);
+                message_line = Some(line.to_owned());
             } else if line.contains("postcondition not satisfied") {
                 error_code = String::from("VERUS_POSTCONDITION");
-                message_line = Some(line);
+                message_line = Some(line.to_owned());
             } else if line.contains("precondition not satisfied") {
                 error_code = String::from("VERUS_PRECONDITION");
-                message_line = Some(line);
+                message_line = Some(line.to_owned());
             } else if line.contains("invariant not satisfied") {
                 error_code = String::from("VERUS_INVARIANT");
-                message_line = Some(line);
+                message_line = Some(line.to_owned());
             } else if line.contains("decreases not satisfied") {
                 error_code = String::from("VERUS_DECREASES");
-                message_line = Some(line);
+                message_line = Some(line.to_owned());
             } else if line.contains("assertion failed") {
                 error_code = String::from("VERUS_ASSERTION");
-                message_line = Some(line);
+                message_line = Some(line.to_owned());
             } else if line.contains("verification results::") && line.contains("errors") {
                 error_code = String::from("VERUS_FAILED");
-                message_line = Some(line);
+                message_line = Some(line.to_owned());
+            }
+        }
+        if oracle_kind == OracleKind::Kani {
+            if let Some(after_failed) = line.strip_prefix("Failed Checks:") {
+                error_code = String::from("KANI_FAILED");
+                let msg = after_failed.trim();
+                if !msg.is_empty() {
+                    message_line = Some(format!("Failed Checks: {msg}"));
+                }
+            } else if line.starts_with("Check ") && line.contains("FAILURE") {
+                error_code = String::from("KANI_FAILED");
+                if message_line.is_none() {
+                    message_line = Some(line.to_owned());
+                } else if detail_snippet.is_none() {
+                    detail_snippet = Some(line.to_owned());
+                }
+            } else if line.starts_with("Status: FAILURE") && message_line.is_none() {
+                error_code = String::from("KANI_FAILED");
+                message_line = Some(line.to_owned());
+            } else if (line.contains("assertion failed:") || line.contains("attempt to "))
+                && detail_snippet.is_none()
+            {
+                detail_snippet = Some(line.to_owned());
             }
         }
         if message_line.is_none() {
@@ -320,15 +350,19 @@ pub fn extract_counterexample_witness(
             {
                 error_code = code.trim().to_owned();
                 let msg = rest.strip_prefix(':').unwrap_or(rest).trim();
-                message_line = Some(if msg.is_empty() { line } else { msg });
+                message_line = Some(if msg.is_empty() {
+                    line.to_owned()
+                } else {
+                    msg.to_owned()
+                });
             } else if line.starts_with("error:") {
-                message_line = Some(line);
+                message_line = Some(line.to_owned());
             } else if line.contains("VERIFICATION:- FAILED") {
                 error_code = String::from("KANI_FAILED");
-                message_line = Some(line);
+                message_line = Some(line.to_owned());
             } else if line.contains("FAILED") {
                 error_code = String::from("TEST_FAILED");
-                message_line = Some(line);
+                message_line = Some(line.to_owned());
             }
         }
 
@@ -344,29 +378,128 @@ pub fn extract_counterexample_witness(
             {
                 line_span = Some((line_num, line_num));
             }
+        } else if rel_path.is_none()
+            && oracle_kind == OracleKind::Kani
+            && let Some((p, ln)) = parse_kani_file_line(line)
+        {
+            rel_path = Some(p);
+            line_span = Some((ln, ln));
         }
-        if message_line.is_some() && rel_path.is_some() {
-            break;
+
+        // Capture failing obligation snippet line from rustc/Verus caret context (e.g. `5 | ensures ...`).
+        if oracle_kind == OracleKind::Verus
+            && rel_path.is_some()
+            && detail_snippet.is_none()
+            && let Some((lhs, rhs)) = line.split_once('|')
+            && !lhs.trim().is_empty()
+            && lhs.trim().bytes().all(|b| b.is_ascii_digit())
+        {
+            let code_line = rhs.trim();
+            if !code_line.is_empty() {
+                detail_snippet = Some(code_line.to_owned());
+            }
         }
     }
 
-    let fallback = message_line.unwrap_or_else(|| {
-        primary_stream
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("oracle failed with empty diagnostics")
-            .trim()
+    let verus_json_tag = if oracle_kind == OracleKind::Verus {
+        parse_verus_json_results(combined_out.as_ref())
+            .or_else(|| parse_verus_json_results(combined_err.as_ref()))
+    } else {
+        None
+    };
+
+    let base_msg = message_line.unwrap_or_else(|| {
+        if let Some(ref tag) = verus_json_tag {
+            tag.clone()
+        } else {
+            primary_stream
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("oracle failed with empty diagnostics")
+                .trim()
+                .to_owned()
+        }
     });
+
+    let mut composed = base_msg;
+    if let Some(detail) = detail_snippet
+        && !composed.contains(&detail)
+    {
+        composed.push_str(" | ");
+        composed.push_str(&detail);
+    }
+    if let Some(tag) = verus_json_tag
+        && !composed.contains(&tag)
+    {
+        composed.push_str(" [");
+        composed.push_str(&tag);
+        composed.push(']');
+    }
 
     CounterexampleWitness::bounded(
         oracle_kind,
         error_code,
         rel_path,
         line_span,
-        fallback,
+        &composed,
         obligation,
         falsifiability_proven,
     )
+}
+
+/// Parses `"verification-results": { "verified": N, "errors": M, ... }` from Verus `--output-json`
+/// using `hexcore_kernel::json::Json` in `O(B)` time with zero regexes.
+fn parse_verus_json_results(stream: &str) -> Option<String> {
+    let key_pos = stream.find("\"verification-results\"")?;
+    let after_key = &stream[key_pos + "\"verification-results\"".len()..];
+    let brace_rel = after_key.find('{')?;
+    let obj_start = key_pos + "\"verification-results\"".len() + brace_rel;
+    let obj_end = find_matching_brace(stream.as_bytes(), obj_start)?;
+    let parsed = Json::parse(&stream[obj_start..=obj_end]).ok()?;
+    let verified = parsed
+        .field("verified")
+        .and_then(Json::as_u64_lenient)
+        .unwrap_or(0);
+    let errors = parsed
+        .field("errors")
+        .and_then(Json::as_u64_lenient)
+        .unwrap_or(0);
+    let vir_err = parsed
+        .field("encountered-vir-error")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+    if vir_err {
+        Some(format!(
+            "verus: {verified} verified, {errors} errors (vir-error)"
+        ))
+    } else {
+        Some(format!("verus: {verified} verified, {errors} errors"))
+    }
+}
+
+/// Parses `file <path> line <N>` or `in <path>:<N>:<col>` locations from Kani terse output (`O(|line|)`).
+fn parse_kani_file_line(line: &str) -> Option<(String, u32)> {
+    if let Some(idx) = line.find("file ") {
+        let rest = &line[idx + 5..];
+        let (path, after_path) = rest.split_once(" line ")?;
+        let line_num = after_path
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())?;
+        let clean = path.trim().trim_matches('"');
+        if !clean.is_empty() {
+            return Some((clean.to_owned(), line_num));
+        }
+    }
+    for token in line.split_whitespace() {
+        let clean = token.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | '[' | ']'));
+        if let Some((path, rest)) = clean.split_once(".rs:")
+            && let Some(line_num) = rest.split(':').next().and_then(|s| s.parse::<u32>().ok())
+        {
+            return Some((format!("{path}.rs"), line_num));
+        }
+    }
+    None
 }
 
 /// Enforces differential falsifiability between a `positive` patched run (`exit_code == 0`)
@@ -720,6 +853,242 @@ fn find_matching_brace(bytes: &[u8], open_idx: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// Token-level intra-file Spec-Lock diff guard (`O(B)` time & space).
+///
+/// Compares `baseline_src` against `candidate_src` and rejects any modification or deletion
+/// of locked verification clauses embedded inside an implementation file:
+/// - `#[cfg(kani)]` blocks and `#[kani::proof]` harnesses;
+/// - Verus `spec fn` definitions, `requires` clauses, and `ensures` clauses.
+///
+/// Implementation bodies, loop `invariant`/`decreases` annotations, and local `proof {}`
+/// lemmas remain freely editable during `EngineeringPhase::Synthesize`.
+pub fn audit_locked_spec_diff(
+    rel_path: &str,
+    baseline_src: &str,
+    candidate_src: &str,
+) -> Result<(), String> {
+    let clean_path = rel_path.trim().trim_start_matches("./");
+    let base_code = strip_rust_comments_and_strings(baseline_src);
+    let cand_code = strip_rust_comments_and_strings(candidate_src);
+
+    let is_verus = clean_path.starts_with("formal/verus/")
+        || clean_path.contains("/formal/verus/")
+        || clean_path.ends_with("_verus.rs")
+        || contains_ident_followed_by(&base_code, "verus", b'!')
+        || contains_ident_followed_by(&cand_code, "verus", b'!');
+
+    // 1. Lock every `#[cfg(kani)]` and `#[kani::proof]` block present in baseline.
+    let base_kani = extract_attr_braced_blocks(&base_code, &["#[cfg(kani)]", "#[kani::proof]"]);
+    if !base_kani.is_empty() {
+        let cand_kani = extract_attr_braced_blocks(&cand_code, &["#[cfg(kani)]", "#[kani::proof]"]);
+        verify_multiset_preserved(rel_path, "Kani proof block", &base_kani, &cand_kani)?;
+    }
+
+    // 2. On Verus sources, lock `spec fn`, `requires`, and `ensures` clauses from baseline.
+    if is_verus {
+        let base_specs = extract_verus_spec_fns(&base_code);
+        if !base_specs.is_empty() {
+            let cand_specs = extract_verus_spec_fns(&cand_code);
+            verify_multiset_preserved(rel_path, "Verus `spec fn`", &base_specs, &cand_specs)?;
+        }
+        for kw in ["requires", "ensures"] {
+            let base_clauses = extract_verus_contract_clauses(&base_code, kw);
+            if !base_clauses.is_empty() {
+                let cand_clauses = extract_verus_contract_clauses(&cand_code, kw);
+                verify_multiset_preserved(
+                    rel_path,
+                    &format!("Verus `{kw}` clause"),
+                    &base_clauses,
+                    &cand_clauses,
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn normalize_tokens(slice: &str) -> String {
+    let mut out = String::with_capacity(slice.len());
+    let mut prev_space = true;
+    for ch in slice.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn verify_multiset_preserved(
+    rel_path: &str,
+    kind: &str,
+    baseline: &[String],
+    candidate: &[String],
+) -> Result<(), String> {
+    let mut cand_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for c in candidate {
+        *cand_counts.entry(c.as_str()).or_insert(0) += 1;
+    }
+    for b in baseline {
+        match cand_counts.get_mut(b.as_str()) {
+            Some(cnt) if *cnt > 0 => *cnt -= 1,
+            _ => {
+                let preview = if b.len() > 96 {
+                    &b[..b.floor_char_boundary(96)]
+                } else {
+                    b
+                };
+                return Err(format!(
+                    "spec-lock diff guard rejected `{rel_path}`: locked {kind} was modified or deleted (`{preview}`)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_attr_braced_blocks(code: &str, target_attrs: &[&str]) -> Vec<String> {
+    let bytes = code.as_bytes();
+    let mut blocks = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            let mut bracket_depth = 1usize;
+            while j < bytes.len() && bracket_depth > 0 {
+                if bytes[j] == b'[' {
+                    bracket_depth += 1;
+                } else if bytes[j] == b']' {
+                    bracket_depth -= 1;
+                }
+                j += 1;
+            }
+            let compact: String = code[i..j].chars().filter(|c| !c.is_whitespace()).collect();
+            if target_attrs.contains(&compact.as_str()) {
+                let mut k = j;
+                while k < bytes.len() && bytes[k] != b'{' && bytes[k] != b';' {
+                    k += 1;
+                }
+                if k < bytes.len()
+                    && bytes[k] == b'{'
+                    && let Some(end) = find_matching_brace(bytes, k)
+                {
+                    blocks.push(normalize_tokens(&code[i..=end]));
+                    i = end + 1;
+                    continue;
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    blocks
+}
+
+fn extract_verus_spec_fns(code: &str) -> Vec<String> {
+    let bytes = code.as_bytes();
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while let Some(rel) = code[offset..].find("spec") {
+        let idx = offset + rel;
+        let prev_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let mut cursor = idx + 4;
+        if prev_ok && cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if code[cursor..].starts_with("fn")
+                && cursor + 2 < bytes.len()
+                && bytes[cursor + 2].is_ascii_whitespace()
+            {
+                let mut k = cursor + 2;
+                while k < bytes.len() && bytes[k] != b'{' && bytes[k] != b';' {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b';' {
+                    out.push(normalize_tokens(&code[idx..=k]));
+                    offset = k + 1;
+                    continue;
+                } else if k < bytes.len()
+                    && bytes[k] == b'{'
+                    && let Some(end) = find_matching_brace(bytes, k)
+                {
+                    out.push(normalize_tokens(&code[idx..=end]));
+                    offset = end + 1;
+                    continue;
+                }
+            }
+        }
+        offset = idx + 4;
+    }
+    out
+}
+
+fn extract_verus_contract_clauses(code: &str, keyword: &str) -> Vec<String> {
+    const STOP_KEYWORDS: &[&str] = &[
+        "requires",
+        "ensures",
+        "decreases",
+        "recommends",
+        "opens_invariants",
+        "no_unwind",
+        "returns",
+    ];
+    let bytes = code.as_bytes();
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while let Some(rel) = code[offset..].find(keyword) {
+        let idx = offset + rel;
+        let prev_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let after = idx + keyword.len();
+        let next_ok = after < bytes.len() && bytes[after].is_ascii_whitespace();
+        if prev_ok && next_ok {
+            let mut i = after;
+            let mut paren = 0usize;
+            let mut bracket = 0usize;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'(' => paren += 1,
+                    b')' => paren = paren.saturating_sub(1),
+                    b'[' => bracket += 1,
+                    b']' => bracket = bracket.saturating_sub(1),
+                    b'{' | b';' if paren == 0 && bracket == 0 => break,
+                    _ if paren == 0 && bracket == 0 && (i == 0 || !is_ident_byte(bytes[i - 1])) => {
+                        let hits_stop = STOP_KEYWORDS.iter().any(|&kw| {
+                            code[i..].starts_with(kw)
+                                && i + kw.len() < bytes.len()
+                                && !is_ident_byte(bytes[i + kw.len()])
+                        });
+                        if hits_stop {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let clause = normalize_tokens(&code[idx..i]);
+            if clause.len() > keyword.len() {
+                out.push(clause);
+            }
+            offset = i.max(after);
+            continue;
+        }
+        offset = after;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1245,5 +1614,125 @@ mod kani_proofs {
         let diag_src =
             r#"pub const MSG: &str = "reject kani::assume(false) and #[cfg(not(kani))]";"#;
         assert!(audit_candidate_diff_escapes("adapters/verification/src/lib.rs", diag_src).is_ok());
+    }
+
+    #[test]
+    fn parses_verus_output_json_and_kani_terse_counterexample_witnesses() {
+        let verus_stdout = br#"{
+  "func-details": { "cloud_policy_verus::broken": { "obligation_proof_notes": [], "failed_proof_notes": [] } },
+  "verification-results": { "encountered-error": true, "encountered-vir-error": false, "success": false, "verified": 12, "errors": 1 }
+}"#;
+        let verus_stderr = b"error: postcondition not satisfied\n --> formal/verus/cloud_policy_verus.rs:5:17\n  |\n5 |         ensures out == x + 1,\n  |                 ^^^^^^^^^^^^ failed this postcondition\n";
+        let vw = extract_counterexample_witness(
+            OracleKind::Verus,
+            verus_stdout,
+            verus_stderr,
+            Some(ObligationId(4)),
+            true,
+        );
+        assert_eq!(vw.error_code, "VERUS_POSTCONDITION");
+        assert_eq!(
+            vw.rel_path.as_deref(),
+            Some("formal/verus/cloud_policy_verus.rs")
+        );
+        assert_eq!(vw.line_span, Some((5, 5)));
+        assert!(vw.minimal_message.contains("ensures out == x + 1"));
+        assert!(vw.minimal_message.contains("verus: 12 verified, 1 errors"));
+
+        let kani_terse = b"Check 3: foo.assertion.1 - FAILURE\nFailed Checks: assertion failed: cursor <= len\n  in crates/hexcore-kernel/src/surf_fsm.rs:77:9\nVERIFICATION:- FAILED\n";
+        let kw = extract_counterexample_witness(OracleKind::Kani, kani_terse, b"", None, false);
+        assert_eq!(kw.error_code, "KANI_FAILED");
+        assert_eq!(
+            kw.rel_path.as_deref(),
+            Some("crates/hexcore-kernel/src/surf_fsm.rs")
+        );
+        assert_eq!(kw.line_span, Some((77, 77)));
+        assert!(kw.minimal_message.contains("cursor <= len"));
+    }
+
+    #[test]
+    fn spec_lock_diff_guard_blocks_spec_mutations_while_allowing_body_synthesis() {
+        let verus_base = r#"
+verus! {
+    pub open spec fn valid_sum(a: int, b: int) -> int { a + b }
+    pub fn inc(x: u64) -> (out: u64)
+        requires x < 100,
+        ensures out == x + 1,
+    {
+        x
+    }
+}
+"#;
+        // Valid body synthesis (with proof block) passes.
+        let verus_good_synth = r#"
+verus! {
+    pub open spec fn valid_sum(a: int, b: int) -> int { a + b }
+    pub fn inc(x: u64) -> (out: u64)
+        requires x < 100,
+        ensures out == x + 1,
+    {
+        proof { assert(x + 1 <= 100); }
+        x + 1
+    }
+}
+"#;
+        assert!(
+            audit_locked_spec_diff("formal/verus/inc_verus.rs", verus_base, verus_good_synth)
+                .is_ok()
+        );
+
+        // Weakened `ensures` rejected.
+        let verus_bad_ensures = verus_base.replace("ensures out == x + 1,", "ensures out >= x,");
+        assert!(
+            audit_locked_spec_diff("formal/verus/inc_verus.rs", verus_base, &verus_bad_ensures)
+                .is_err()
+        );
+
+        // Tightened `requires` rejected.
+        let verus_bad_req = verus_base.replace("requires x < 100,", "requires x == 0,");
+        assert!(
+            audit_locked_spec_diff("formal/verus/inc_verus.rs", verus_base, &verus_bad_req)
+                .is_err()
+        );
+
+        // Mutated `spec fn` rejected.
+        let verus_bad_spec = verus_base.replace("a + b", "a");
+        assert!(
+            audit_locked_spec_diff("formal/verus/inc_verus.rs", verus_base, &verus_bad_spec)
+                .is_err()
+        );
+
+        // Inline `#[cfg(kani)]` harness inside production `src/` locked during synthesis.
+        let kani_base = r#"
+pub fn cap(x: u32) -> u32 { x }
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    #[kani::proof]
+    fn prove_cap() {
+        let x: u32 = kani::any();
+        assert!(cap(x) <= 100);
+    }
+}
+"#;
+        let kani_good_synth = kani_base.replace("{ x }", "{ x.min(100) }");
+        assert!(
+            audit_locked_spec_diff(
+                "crates/hexcore-kernel/src/cap.rs",
+                kani_base,
+                &kani_good_synth
+            )
+            .is_ok()
+        );
+
+        let kani_bad_harness = kani_base.replace("assert!(cap(x) <= 100);", "assert!(true);");
+        assert!(
+            audit_locked_spec_diff(
+                "crates/hexcore-kernel/src/cap.rs",
+                kani_base,
+                &kani_bad_harness
+            )
+            .is_err()
+        );
     }
 }
