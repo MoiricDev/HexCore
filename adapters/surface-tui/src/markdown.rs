@@ -13,6 +13,7 @@
 use hexcore_ui::tokens::{HxTheme, HxToken};
 use hexcore_ui::visual_catalog::{FlowGraphSpec, clip_to_display_width, render_flow_graph_unicode};
 
+use crate::graphics::TerminalGraphicsCap;
 use crate::layout::{ellipsize, tok_color};
 use crate::render::{Color, Style, char_display_width};
 
@@ -23,8 +24,8 @@ pub(crate) struct StyledRow {
     pub spans: Vec<StyledSpan>,
     pub tool_group_start: Option<usize>,
     pub think_card_idx: Option<usize>,
-    pub image_slot: Option<(u32, String)>,
-    pub diagram_open_path: Option<String>,
+    pub image_slot: Option<(u32, TerminalGraphicsCap, String, Option<u16>)>,
+    pub diagram_open_btn: Option<(u16, u16, String)>,
 }
 
 impl StyledRow {
@@ -35,7 +36,7 @@ impl StyledRow {
             tool_group_start: None,
             think_card_idx: None,
             image_slot: None,
-            diagram_open_path: None,
+            diagram_open_btn: None,
         }
     }
 
@@ -46,7 +47,7 @@ impl StyledRow {
             tool_group_start: None,
             think_card_idx: None,
             image_slot: None,
-            diagram_open_path: None,
+            diagram_open_btn: None,
         }
     }
 }
@@ -881,7 +882,7 @@ fn render_fenced_flow_graph(
     if let Ok(spec) = FlowGraphSpec::from_json_str(&joined) {
         let rendered = render_flow_graph_unicode(&spec, prose_w);
         let mut count = 0usize;
-        for (idx, line) in rendered.into_iter().take(64).enumerate() {
+        for (idx, line) in rendered.into_iter().take(160).enumerate() {
             let clipped = clip_to_display_width(&line, prose_w);
             rows.push(StyledRow::new(
                 badge_opt.take(),
@@ -902,11 +903,14 @@ fn render_fenced_flow_graph(
     count
 }
 
-/// Styles a single rendered Unicode [`FlowGraphSpec`] line with semantic
-/// token colors for title, box borders, arrows, and `●`/`○`/`✕` indicators (`O(L)`).
+/// Styles a single rendered 2D spatial [`FlowGraphSpec`] canvas line with Truecolor
+/// card backgrounds (`HxToken::Surface`), semantic status tints (`●`/`○`/`✕`),
+/// subtle orthogonal connectors, and crisp arrowheads (`O(L)`).
 pub(crate) fn style_flow_graph_line(line: &str, theme: HxTheme, is_title: bool) -> Vec<StyledSpan> {
     let bg = tok_color(theme, HxToken::Canvas);
+    let card_bg = tok_color(theme, HxToken::Surface);
     let fg = tok_color(theme, HxToken::Text);
+    let muted = tok_color(theme, HxToken::Muted);
     let primary = tok_color(theme, HxToken::PrimaryText);
     let border = tok_color(theme, HxToken::BorderStrong);
     let info = tok_color(theme, HxToken::Info);
@@ -918,17 +922,101 @@ pub(crate) fn style_flow_graph_line(line: &str, theme: HxTheme, is_title: bool) 
         return vec![(line.to_owned(), Style::new().fg(primary).bg(bg).bold())];
     }
 
+    let chars: Vec<char> = line.chars().collect();
+    let n = chars.len();
+    // Classify per-char card membership (`0` = canvas, `1` = Built/neutral card, `2` = Planned, `3` = Blocked).
+    let mut card_kind = vec![0u8; n];
+    let mut i = 0usize;
+    while i < n {
+        let ch = chars[i];
+        if ch == '╭' || ch == '┌' || ch == '╰' || ch == '└' {
+            let close = match ch {
+                '╭' => '╮',
+                '┌' => '┐',
+                '╰' => '╯',
+                _ => '┘',
+            };
+            // Only mark as a card border if there is a matching close corner with only ─ / ┬ between.
+            let mut j = i + 1;
+            let mut valid = false;
+            while j < n {
+                if chars[j] == close {
+                    valid = j > i + 2;
+                    break;
+                }
+                if chars[j] != '─' && chars[j] != '┬' {
+                    break;
+                }
+                j += 1;
+            }
+            if valid {
+                for slot in &mut card_kind[i..=j] {
+                    *slot = 1;
+                }
+                i = j + 1;
+                continue;
+            }
+        } else if ch == '│' && i + 4 < n && chars[i + 1] == ' ' {
+            let kind = match chars[i + 2] {
+                '●' => 1u8,
+                '○' => 2u8,
+                '✕' => 3u8,
+                _ => 0u8,
+            };
+            if kind != 0 {
+                // Find closing box wall (`│` or `├`).
+                let mut j = i + 3;
+                while j < n && chars[j] != '│' && chars[j] != '├' {
+                    j += 1;
+                }
+                if j < n {
+                    for slot in &mut card_kind[i..=j] {
+                        *slot = kind;
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
     let mut spans: Vec<StyledSpan> = Vec::new();
     let mut cur = String::new();
     let mut cur_style = Style::new().fg(fg).bg(bg);
-    for ch in line.chars() {
-        let st = match ch {
-            '●' => Style::new().fg(ok).bg(bg).bold(),
-            '○' => Style::new().fg(warn).bg(bg).bold(),
-            '✕' => Style::new().fg(crit).bg(bg).bold(),
-            '▶' | '▼' => Style::new().fg(info).bg(bg).bold(),
-            '┌' | '─' | '┐' | '│' | '└' | '┘' => Style::new().fg(border).bg(bg),
-            _ => Style::new().fg(fg).bg(bg),
+    for (idx, &ch) in chars.iter().enumerate() {
+        let ck = card_kind[idx];
+        let st = if ck != 0 {
+            let bdr_fg = match ck {
+                2 => warn,
+                3 => crit,
+                _ => border,
+            };
+            match ch {
+                '●' => Style::new().fg(ok).bg(card_bg).bold(),
+                '○' => Style::new().fg(warn).bg(card_bg).bold(),
+                '✕' => Style::new().fg(crit).bg(card_bg).bold(),
+                '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘' | '─' | '│' | '┬' | '├' => {
+                    Style::new().fg(bdr_fg).bg(card_bg)
+                }
+                _ => {
+                    let txt_fg = if ck == 3 { crit } else { fg };
+                    Style::new().fg(txt_fg).bg(card_bg).bold()
+                }
+            }
+        } else {
+            match ch {
+                '●' => Style::new().fg(ok).bg(bg).bold(),
+                '○' => Style::new().fg(warn).bg(bg).bold(),
+                '✕' => Style::new().fg(crit).bg(bg).bold(),
+                '▶' | '▼' | '◄' | '▲' | '↺' | '↳' => {
+                    Style::new().fg(info).bg(bg).bold()
+                }
+                '┌' | '─' | '┐' | '│' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' => {
+                    Style::new().fg(border).bg(bg)
+                }
+                _ => Style::new().fg(muted).bg(bg),
+            }
         };
         if !cur.is_empty() && st != cur_style {
             spans.push((core::mem::take(&mut cur), cur_style));

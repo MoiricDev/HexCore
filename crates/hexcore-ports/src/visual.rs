@@ -1793,9 +1793,9 @@ fn render_node_box(node: &FlowNode, inner_w: usize) -> [String; 3] {
     let lbl_w = display_width(&lbl);
     let pad = inner_w.saturating_sub(lbl_w + 4);
     let horiz = "─".repeat(inner_w);
-    let top = format!("┌{horiz}┐");
+    let top = format!("╭{horiz}╮");
     let mid = format!("│ {glyph} {lbl}{} │", " ".repeat(pad));
-    let bot = format!("└{horiz}┘");
+    let bot = format!("╰{horiz}╯");
     [top, mid, bot]
 }
 
@@ -1944,31 +1944,706 @@ pub fn render_flow_graph_unicode(spec: &FlowGraphSpec, max_width: usize) -> Vec<
             append_wrapped_line(&mut lines, &summary, max_width);
         }
     } else {
-        // Scannable vertical state-flow spine for TopDown, >3 layers, or narrow widths.
-        for layer in &layout.layers {
-            for &u in layer {
-                let node = &spec.nodes[u];
-                let node_line = format!("{} {}", node.status.unicode_glyph(), node.label.trim());
-                lines.push(clip_to_display_width(&node_line, max_width));
-                for &(eu, ev, ref lbl_opt) in &layout.edges_idx {
-                    if eu != u {
-                        continue;
+        // True 2D spatial layered box-and-arrow canvas with orthogonal connectors,
+        // non-overlapping branch labels, and sorted right-hand skip/back-edge channels.
+        render_spatial_2d_flow_canvas(spec, &layout, max_width, &mut lines);
+    }
+
+    lines
+}
+
+const CONN_N: u8 = 1;
+const CONN_E: u8 = 2;
+const CONN_S: u8 = 4;
+const CONN_W: u8 = 8;
+
+fn conn_mask_to_char(mask: u8) -> char {
+    match mask {
+        CONN_N | CONN_S | 5 => '│',
+        CONN_E | CONN_W | 10 => '─',
+        6 => '┌',  // S | E
+        12 => '┐', // S | W
+        3 => '└',  // N | E
+        9 => '┘',  // N | W
+        7 => '├',  // N | S | E
+        13 => '┤', // N | S | W
+        14 => '┬', // E | W | S
+        11 => '┴', // E | W | N
+        15 => '┼', // N | E | S | W
+        _ => ' ',
+    }
+}
+
+struct SpatialGrid {
+    width: usize,
+    height: usize,
+    cells: Vec<char>,
+    box_mask: Vec<bool>,
+    conn: Vec<u8>,
+}
+
+impl SpatialGrid {
+    fn new(width: usize, height: usize) -> Self {
+        let len = width.saturating_mul(height);
+        Self {
+            width,
+            height,
+            cells: vec![' '; len],
+            box_mask: vec![false; len],
+            conn: vec![0u8; len],
+        }
+    }
+
+    fn idx(&self, col: usize, row: usize) -> Option<usize> {
+        (col < self.width && row < self.height).then_some(row * self.width + col)
+    }
+
+    fn put_box_text(&mut self, col: usize, row: usize, text: &str) {
+        let mut x = col;
+        for ch in text.chars() {
+            let cw = char_display_width(ch);
+            if cw == 0 {
+                continue;
+            }
+            if x + cw > self.width {
+                break;
+            }
+            if let Some(i) = self.idx(x, row) {
+                self.cells[i] = ch;
+                self.box_mask[i] = true;
+            }
+            if cw == 2
+                && let Some(i2) = self.idx(x + 1, row)
+            {
+                self.cells[i2] = '\0';
+                self.box_mask[i2] = true;
+            }
+            x += cw;
+        }
+    }
+
+    fn draw_node_box(&mut self, x: usize, y: usize, w: usize, node: &FlowNode) {
+        let inner_w = w.saturating_sub(2).max(4);
+        let b = render_node_box(node, inner_w);
+        self.put_box_text(x, y, &b[0]);
+        self.put_box_text(x, y + 1, &b[1]);
+        self.put_box_text(x, y + 2, &b[2]);
+    }
+
+    fn add_conn(&mut self, col: usize, row: usize, bits: u8) {
+        if let Some(i) = self.idx(col, row)
+            && !self.box_mask[i]
+        {
+            self.conn[i] |= bits;
+        }
+    }
+
+    fn draw_vline(&mut self, col: usize, y0: usize, y1: usize) {
+        let lo = y0.min(y1);
+        let hi = y0.max(y1);
+        for r in lo..=hi {
+            let mut bits = 0u8;
+            if r > lo {
+                bits |= CONN_N;
+            }
+            if r < hi {
+                bits |= CONN_S;
+            }
+            if lo == hi {
+                bits = CONN_N | CONN_S;
+            }
+            self.add_conn(col, r, bits);
+        }
+    }
+
+    fn draw_hline(&mut self, x0: usize, x1: usize, row: usize) {
+        let lo = x0.min(x1);
+        let hi = x0.max(x1);
+        for c in lo..=hi {
+            let mut bits = 0u8;
+            if c > lo {
+                bits |= CONN_W;
+            }
+            if c < hi {
+                bits |= CONN_E;
+            }
+            if lo == hi {
+                bits = CONN_E | CONN_W;
+            }
+            self.add_conn(c, row, bits);
+        }
+    }
+
+    fn can_place_label(&self, start_col: usize, row: usize, w: usize) -> bool {
+        if w == 0 || row >= self.height || start_col + w > self.width {
+            return false;
+        }
+        for c in start_col..start_col + w {
+            let i = row * self.width + c;
+            if self.box_mask[i] || self.conn[i] != 0 || self.cells[i] != ' ' {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn put_label(&mut self, start_col: usize, row: usize, text: &str) -> bool {
+        let w = display_width(text);
+        if !self.can_place_label(start_col, row, w) {
+            return false;
+        }
+        let mut x = start_col;
+        for ch in text.chars() {
+            let cw = char_display_width(ch);
+            if cw == 0 {
+                continue;
+            }
+            if let Some(i) = self.idx(x, row) {
+                self.cells[i] = ch;
+            }
+            if cw == 2
+                && let Some(i2) = self.idx(x + 1, row)
+            {
+                self.cells[i2] = '\0';
+            }
+            x += cw;
+        }
+        true
+    }
+
+    fn put_arrow(&mut self, col: usize, row: usize, ch: char) {
+        if let Some(i) = self.idx(col, row)
+            && !self.box_mask[i]
+        {
+            self.cells[i] = ch;
+        }
+    }
+
+    fn flush_lines(&mut self, max_width: usize, out: &mut Vec<String>) {
+        // Materialize connector bitmasks into blank non-box cells.
+        for i in 0..self.cells.len() {
+            if !self.box_mask[i] && self.cells[i] == ' ' && self.conn[i] != 0 {
+                self.cells[i] = conn_mask_to_char(self.conn[i]);
+            }
+        }
+        // Upgrade box borders cleanly where orthogonal connectors exit/enter.
+        for r in 0..self.height {
+            for c in 0..self.width {
+                let i = r * self.width + c;
+                if !self.box_mask[i] {
+                    continue;
+                }
+                if self.cells[i] == '─'
+                    && r + 1 < self.height
+                    && (self.conn[(r + 1) * self.width + c] & CONN_N != 0
+                        || self.cells[(r + 1) * self.width + c] == '▼')
+                {
+                    self.cells[i] = '┬';
+                } else if self.cells[i] == '│'
+                    && c + 1 < self.width
+                    && (self.conn[r * self.width + c + 1] & CONN_W != 0)
+                {
+                    self.cells[i] = '├';
+                }
+            }
+        }
+
+        for r in 0..self.height {
+            let mut row_str = String::with_capacity(self.width);
+            for c in 0..self.width {
+                let ch = self.cells[r * self.width + c];
+                if ch != '\0' {
+                    row_str.push(ch);
+                }
+            }
+            let trimmed = row_str.trim_end();
+            if !trimmed.is_empty() {
+                out.push(clip_to_display_width(trimmed, max_width));
+            }
+        }
+    }
+}
+
+fn render_spatial_2d_flow_canvas(
+    spec: &FlowGraphSpec,
+    layout: &LayeredLayout,
+    max_width: usize,
+    out: &mut Vec<String>,
+) {
+    let n = spec.nodes.len().min(MAX_FLOW_NODES);
+    if n == 0 || layout.layers.is_empty() {
+        return;
+    }
+
+    // Partition edges into adjacent-layer, same-layer, and right-channel (skip/back/self).
+    let mut adj_by_layer: Vec<Vec<(usize, usize, Option<&str>)>> =
+        vec![Vec::new(); layout.layers.len()];
+    let mut right_edges: Vec<(usize, usize, Option<&str>, usize)> = Vec::new();
+    let mut extra_notes: Vec<String> = Vec::new();
+
+    for (u, v, lbl) in &layout.edges_idx {
+        let lu = layout.node_layer[*u];
+        let lv = layout.node_layer[*v];
+        if *u == *v {
+            right_edges.push((*u, *v, lbl.as_deref(), 0));
+        } else if lv == lu + 1 {
+            adj_by_layer[lu].push((*u, *v, lbl.as_deref()));
+        } else if lv == lu {
+            let from_lbl = spec.nodes[*u].label.trim();
+            let to_lbl = spec.nodes[*v].label.trim();
+            if let Some(l) = lbl.as_deref() {
+                extra_notes.push(format!("{from_lbl} ─[{l}]─▶ {to_lbl}"));
+            } else {
+                extra_notes.push(format!("{from_lbl} ──▶ {to_lbl}"));
+            }
+        } else {
+            let span = lv.abs_diff(lu);
+            right_edges.push((*u, *v, lbl.as_deref(), span));
+        }
+    }
+    right_edges.sort_by_key(|&(_, _, _, span)| span);
+
+    let lane_count = right_edges.len().min(3);
+    let right_gutter = if lane_count > 0 {
+        // Reserve 3 cols per channel + compact room for inline right-channel labels when wide.
+        let base_g = lane_count * 3 + 2;
+        if max_width >= 74 { base_g + 10 } else { base_g }
+    } else {
+        0
+    };
+    let node_area_w = max_width.saturating_sub(right_gutter).max(20);
+
+    // Phase 1: Horizontal packing & width allocation per layer (centered in `node_area_w`).
+    struct NodeBoxRect {
+        x: usize,
+        y: usize,
+        w: usize,
+        cx: usize,
+    }
+    let mut rects: Vec<NodeBoxRect> = (0..n)
+        .map(|_| NodeBoxRect {
+            x: 0,
+            y: 0,
+            w: 10,
+            cx: 5,
+        })
+        .collect();
+    let mut layer_subrows: Vec<Vec<Vec<(usize, usize)>>> = Vec::with_capacity(layout.layers.len());
+
+    for layer in &layout.layers {
+        let k = layer.len();
+        if k == 0 {
+            layer_subrows.push(Vec::new());
+            continue;
+        }
+        let ideals: Vec<usize> = layer
+            .iter()
+            .map(|&u| {
+                let lw = display_width(spec.nodes[u].label.trim()).min(MAX_FLOW_LABEL_CHARS);
+                (lw + 6).clamp(10, 30).min(node_area_w)
+            })
+            .collect();
+        let ideal_sum: usize = ideals.iter().sum();
+
+        if ideal_sum + k.saturating_sub(1) * 2 <= node_area_w {
+            let pairs: Vec<(usize, usize)> = layer.iter().copied().zip(ideals).collect();
+            layer_subrows.push(vec![pairs]);
+        } else if k * 8 + k.saturating_sub(1) <= node_area_w {
+            // Shrink proportionally so all sibling nodes remain side-by-side on one row.
+            let avail = node_area_w.saturating_sub(k.saturating_sub(1));
+            let base = (avail / k).max(8);
+            let rem = avail.saturating_sub(base * k);
+            let pairs: Vec<(usize, usize)> = layer
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, u)| (u, (base + usize::from(i < rem)).min(ideals[i].max(8))))
+                .collect();
+            layer_subrows.push(vec![pairs]);
+        } else {
+            // Extreme narrow viewport: pack into balanced sub-rows.
+            let per_row = ((node_area_w + 1) / 9).max(1);
+            let mut subs = Vec::new();
+            for chunk in layer.chunks(per_row) {
+                let ck = chunk.len();
+                let avail = node_area_w.saturating_sub(ck.saturating_sub(1));
+                let w = (avail / ck).max(8).min(node_area_w);
+                subs.push(chunk.iter().copied().map(|u| (u, w)).collect());
+            }
+            layer_subrows.push(subs);
+        }
+    }
+
+    // Assign x coordinates per layer sub-row (centered horizontally in `node_area_w`).
+    let mut max_box_right = 0usize;
+    for subs in &layer_subrows {
+        for sub in subs {
+            let ck = sub.len();
+            let sum_w: usize = sub.iter().map(|&(_, w)| w).sum();
+            let gap = if ck <= 1 {
+                0
+            } else if sum_w + (ck - 1) * 4 <= node_area_w {
+                4
+            } else if sum_w + (ck - 1) * 3 <= node_area_w {
+                3
+            } else if sum_w + (ck - 1) * 2 <= node_area_w {
+                2
+            } else {
+                1
+            };
+            let total_w = sum_w + ck.saturating_sub(1) * gap;
+            let mut cur_x = node_area_w.saturating_sub(total_w) / 2;
+            for &(u, w) in sub {
+                rects[u].x = cur_x;
+                rects[u].w = w;
+                rects[u].cx = cur_x + w / 2;
+                max_box_right = max_box_right.max(cur_x + w);
+                cur_x += w + gap;
+            }
+        }
+    }
+
+    // Phase 2: Precompute bus lanes and band heights between consecutive layers.
+    struct BandPlan {
+        bus_lanes: Vec<usize>,
+        num_buses: usize,
+        label_rows: usize,
+        height: usize,
+        has_bend: bool,
+    }
+    let mut band_plans: Vec<BandPlan> = Vec::with_capacity(layout.layers.len());
+    for (l, edges) in adj_by_layer.iter().enumerate() {
+        if l + 1 >= layout.layers.len() {
+            band_plans.push(BandPlan {
+                bus_lanes: Vec::new(),
+                num_buses: 0,
+                label_rows: 0,
+                height: 0,
+                has_bend: false,
+            });
+            continue;
+        }
+        if edges.is_empty() {
+            band_plans.push(BandPlan {
+                bus_lanes: Vec::new(),
+                num_buses: 0,
+                label_rows: 0,
+                height: 1,
+                has_bend: false,
+            });
+            continue;
+        }
+        let labeled_cnt = edges.iter().filter(|e| e.2.is_some()).count();
+        let has_bend = edges.iter().any(|&(u, v, _)| rects[u].cx != rects[v].cx);
+
+        // Assign horizontal bus lanes: edges sharing source `u` or target `v` (or disjoint spans)
+        // share a bus; crossing spans from distinct sources/targets get distinct bus rows.
+        let mut bus_lanes = vec![0usize; edges.len()];
+        let mut lane_entries: Vec<Vec<(usize, usize, usize, usize)>> = Vec::new(); // (u, v, lo, hi)
+        if has_bend {
+            for (ei, &(u, v, _)) in edges.iter().enumerate() {
+                let lo = rects[u].cx.min(rects[v].cx);
+                let hi = rects[u].cx.max(rects[v].cx);
+                let mut chosen = None;
+                for (li, entries) in lane_entries.iter().enumerate() {
+                    let conflict = entries.iter().any(|&(eu, ev, elo, ehi)| {
+                        let shared_endpoint = eu == u || ev == v;
+                        let disjoint = hi + 1 < elo || ehi + 1 < lo;
+                        !shared_endpoint && !disjoint
+                    });
+                    if !conflict {
+                        chosen = Some(li);
+                        break;
                     }
-                    let target = spec.nodes[ev].label.trim();
-                    let is_return = eu == ev || layout.node_layer[ev] <= layout.node_layer[eu];
-                    let edge_line = match (is_return, lbl_opt.as_deref()) {
-                        (true, Some(lbl)) => format!("│  ↺ [{lbl}]─▶ {target}"),
-                        (true, None) => format!("│  ↺ ─▶ {target}"),
-                        (false, Some(lbl)) => format!("│  ├─[{lbl}]─▶ {target}"),
-                        (false, None) => format!("│  ├─▶ {target}"),
+                }
+                let li = match chosen {
+                    Some(idx) => idx,
+                    None => {
+                        lane_entries.push(Vec::new());
+                        lane_entries.len() - 1
+                    }
+                };
+                lane_entries[li].push((u, v, lo, hi));
+                bus_lanes[ei] = li;
+            }
+        }
+        let num_buses = if has_bend {
+            lane_entries.len().max(1)
+        } else {
+            0
+        };
+        let label_rows = if labeled_cnt == 0 {
+            0
+        } else if labeled_cnt >= 3 {
+            2
+        } else {
+            1
+        };
+        let height = if has_bend {
+            num_buses + label_rows + 1 // bus row(s) + label row(s) + arrow row
+        } else {
+            2 // vertical stub/label row, then arrow row
+        };
+        band_plans.push(BandPlan {
+            bus_lanes,
+            num_buses,
+            label_rows,
+            height,
+            has_bend,
+        });
+    }
+
+    // Assign vertical y coordinates to every layer & node box.
+    let mut cur_y = 0usize;
+    let mut band_start_y = vec![0usize; layout.layers.len()];
+    for (l, subs) in layer_subrows.iter().enumerate() {
+        for (si, sub) in subs.iter().enumerate() {
+            if si > 0 {
+                cur_y += 1;
+            }
+            for &(u, _) in sub {
+                rects[u].y = cur_y;
+            }
+            cur_y += 3;
+        }
+        band_start_y[l] = cur_y;
+        cur_y += band_plans[l].height;
+    }
+    let total_h = cur_y.max(3);
+
+    let grid_w = max_width.max(1);
+    let mut grid = SpatialGrid::new(grid_w, total_h);
+
+    // Draw all rounded node boxes first.
+    for (u, node) in spec.nodes.iter().take(n).enumerate() {
+        grid.draw_node_box(rects[u].x, rects[u].y, rects[u].w, node);
+    }
+
+    // Draw adjacent-layer orthogonal connectors and downward arrowheads first.
+    for l in 0..layout.layers.len().saturating_sub(1) {
+        let edges = &adj_by_layer[l];
+        if edges.is_empty() {
+            continue;
+        }
+        let plan = &band_plans[l];
+        let y0 = band_start_y[l];
+        let arrow_y = y0 + plan.height - 1;
+
+        if !plan.has_bend {
+            for &(u, _, _) in edges {
+                let cx = rects[u].cx;
+                grid.draw_vline(cx, y0, arrow_y.saturating_sub(1));
+                grid.add_conn(cx, y0, CONN_N | CONN_S);
+                grid.put_arrow(cx, arrow_y, '▼');
+            }
+            continue;
+        }
+
+        // Draw orthogonal bus segments for every adjacent edge in band `l`.
+        for (ei, &(u, v, _)) in edges.iter().enumerate() {
+            let ux = rects[u].cx;
+            let vx = rects[v].cx;
+            let bus_y = y0 + plan.bus_lanes[ei];
+
+            // Vertical stem from parent bottom down to `bus_y`.
+            for r in y0..bus_y {
+                grid.add_conn(ux, r, CONN_N | CONN_S);
+            }
+            if ux == vx {
+                grid.add_conn(ux, bus_y, CONN_N | CONN_S);
+            } else if ux < vx {
+                grid.add_conn(ux, bus_y, CONN_N | CONN_E);
+                if ux + 1 < vx {
+                    grid.draw_hline(ux + 1, vx - 1, bus_y);
+                    grid.add_conn(ux + 1, bus_y, CONN_W);
+                    grid.add_conn(vx - 1, bus_y, CONN_E);
+                }
+                grid.add_conn(vx, bus_y, CONN_W | CONN_S);
+            } else {
+                grid.add_conn(ux, bus_y, CONN_N | CONN_W);
+                if vx + 1 < ux {
+                    grid.draw_hline(vx + 1, ux - 1, bus_y);
+                    grid.add_conn(vx + 1, bus_y, CONN_W);
+                    grid.add_conn(ux - 1, bus_y, CONN_E);
+                }
+                grid.add_conn(vx, bus_y, CONN_E | CONN_S);
+            }
+            // Vertical drop from `bus_y + 1` down to `arrow_y - 1`.
+            for r in (bus_y + 1)..arrow_y {
+                grid.add_conn(vx, r, CONN_N | CONN_S);
+            }
+            grid.put_arrow(vx, arrow_y, '▼');
+        }
+    }
+
+    // Draw sorted non-crossing right-side channels BEFORE branch labels so labels
+    // automatically see and avoid every skip-arc / back-edge vertical rail.
+    let channel_base_x = (max_box_right + 2).min(grid_w.saturating_sub(2));
+    for (idx, &(u, v, lbl_opt, _)) in right_edges.iter().enumerate() {
+        let lane = idx % 3;
+        let gx = (channel_base_x + lane * 3).min(grid_w.saturating_sub(1));
+        let uy = rects[u].y + 1;
+        let rx_u = rects[u].x + rects[u].w;
+
+        if u == v {
+            // Compact right-side self-loop.
+            if rx_u < gx {
+                grid.draw_hline(rx_u, gx.saturating_sub(1), uy);
+                grid.add_conn(rx_u, uy, CONN_W);
+                grid.add_conn(gx, uy, CONN_W | CONN_S);
+                if uy + 1 < total_h {
+                    grid.add_conn(gx, uy + 1, CONN_N | CONN_W);
+                    if rx_u + 1 < gx {
+                        grid.draw_hline(rx_u + 1, gx.saturating_sub(1), uy + 1);
+                    }
+                    grid.put_arrow(rx_u, uy + 1, '◄');
+                }
+            }
+            if let Some(lbl) = lbl_opt {
+                let tag = format!("↺ {lbl}");
+                if !grid.put_label(gx + 1, uy, &tag) {
+                    extra_notes.push(format!("↺ [{lbl}]─▶ {}", spec.nodes[u].label.trim()));
+                }
+            }
+            continue;
+        }
+
+        let vy = rects[v].y + 1;
+        let rx_v = rects[v].x + rects[v].w;
+        if rx_u < gx && rx_v < gx {
+            // Exit right from source node `u` to channel column `gx`.
+            grid.draw_hline(rx_u, gx.saturating_sub(1), uy);
+            grid.add_conn(rx_u, uy, CONN_W);
+            // Vertical travel along `gx`.
+            if uy < vy {
+                grid.add_conn(gx, uy, CONN_W | CONN_S);
+                if uy + 1 < vy {
+                    grid.draw_vline(gx, uy + 1, vy - 1);
+                    grid.add_conn(gx, uy + 1, CONN_N);
+                    grid.add_conn(gx, vy - 1, CONN_S);
+                }
+                grid.add_conn(gx, vy, CONN_N | CONN_W);
+            } else if vy < uy {
+                grid.add_conn(gx, uy, CONN_W | CONN_N);
+                if vy + 1 < uy {
+                    grid.draw_vline(gx, vy + 1, uy - 1);
+                    grid.add_conn(gx, vy + 1, CONN_N);
+                    grid.add_conn(gx, uy - 1, CONN_S);
+                }
+                grid.add_conn(gx, vy, CONN_S | CONN_W);
+            }
+            // Return left from `gx` into target node `v` with arrowhead `◄`.
+            if rx_v + 1 < gx {
+                grid.draw_hline(rx_v + 1, gx.saturating_sub(1), vy);
+                grid.add_conn(gx.saturating_sub(1), vy, CONN_E);
+                grid.add_conn(rx_v + 1, vy, CONN_W);
+            }
+            grid.put_arrow(rx_v, vy, '◄');
+        }
+        if let Some(lbl) = lbl_opt {
+            let mid_y = (uy + vy) / 2;
+            let prefix = if vy < uy { "↺ " } else { "" };
+            let tag = format!("{prefix}{lbl}");
+            if !grid.put_label(gx + 1, mid_y, &tag) {
+                let arrow = if vy < uy { "↺" } else { "↳" };
+                extra_notes.push(format!(
+                    "{arrow} [{lbl}] {} ─▶ {}",
+                    spec.nodes[u].label.trim(),
+                    spec.nodes[v].label.trim()
+                ));
+            }
+        }
+    }
+
+    // Place adjacent-layer branch labels cleanly with full knowledge of all connectors & rails.
+    for l in 0..layout.layers.len().saturating_sub(1) {
+        let edges = &adj_by_layer[l];
+        if edges.is_empty() {
+            continue;
+        }
+        let plan = &band_plans[l];
+        let y0 = band_start_y[l];
+        let arrow_y = y0 + plan.height - 1;
+
+        if !plan.has_bend {
+            for &(u, v, lbl) in edges {
+                let Some(lbl_txt) = lbl else {
+                    continue;
+                };
+                let cx = rects[u].cx;
+                let placed = grid.put_label(cx + 2, y0, lbl_txt)
+                    || (cx > display_width(lbl_txt) + 1
+                        && grid.put_label(cx - display_width(lbl_txt) - 1, y0, lbl_txt));
+                if !placed {
+                    extra_notes.push(format!(
+                        "{} ─[{lbl_txt}]─▶ {}",
+                        spec.nodes[u].label.trim(),
+                        spec.nodes[v].label.trim()
+                    ));
+                }
+            }
+            continue;
+        }
+
+        if plan.label_rows > 0 {
+            let base_lbl_y = y0 + plan.num_buses;
+            for &(u, v, lbl_opt) in edges {
+                let Some(lbl) = lbl_opt else {
+                    continue;
+                };
+                let lw = display_width(lbl);
+                let ux = rects[u].cx;
+                let vx = rects[v].cx;
+                let mut placed = false;
+
+                for row_off in 0..plan.label_rows {
+                    let ly = base_lbl_y + row_off;
+                    if ly >= arrow_y {
+                        break;
+                    }
+                    let candidates: [Option<usize>; 4] = if vx < ux {
+                        [
+                            vx.checked_sub(lw + 1),
+                            Some(vx + 2),
+                            vx.checked_sub(lw),
+                            Some(vx + 1),
+                        ]
+                    } else {
+                        [
+                            Some(vx + 2),
+                            vx.checked_sub(lw + 1),
+                            Some(vx + 1),
+                            vx.checked_sub(lw),
+                        ]
                     };
-                    lines.push(clip_to_display_width(&edge_line, max_width));
+                    for cand in candidates.into_iter().flatten() {
+                        if grid.put_label(cand, ly, lbl) {
+                            placed = true;
+                            break;
+                        }
+                    }
+                    if placed {
+                        break;
+                    }
+                }
+                if !placed {
+                    extra_notes.push(format!(
+                        "{} ─[{lbl}]─▶ {}",
+                        spec.nodes[u].label.trim(),
+                        spec.nodes[v].label.trim()
+                    ));
                 }
             }
         }
     }
 
-    lines
+    grid.flush_lines(max_width, out);
+    if !extra_notes.is_empty() {
+        let joined = extra_notes.join(" · ");
+        append_wrapped_line(out, &joined, max_width);
+    }
+    let legend = "● Built   ○ Planned   ✕ Blocked";
+    out.push(clip_to_display_width(legend, max_width));
 }
 
 /// Renders [`BudgetGaugeSpec`] into crisp visual bar lines strictly bounded by
@@ -2444,12 +3119,82 @@ mod tests {
         assert!(dot.contains("splines=true"));
         assert!(dot.contains("\"vector\" -> \"vector\""));
 
-        let spine = render_flow_graph_unicode(&spec, 76);
-        let joined = spine.join("\n");
-        assert!(joined.contains("├─[validate_spec]─▶ SpecValidated"));
-        assert!(joined.contains("↺ [retry_render]─▶ VectorReady"));
-        for line in &spine {
-            assert!(display_width(line) <= 76);
+        let canvas = render_flow_graph_unicode(&spec, 76);
+        let joined = canvas.join("\n");
+        assert!(
+            joined.contains('╭') && joined.contains('╰') && joined.contains('▼'),
+            "expected true 2D spatial boxes and arrowheads:\n{joined}"
+        );
+        assert!(
+            joined.contains("validate_spec") && joined.contains("retry_render"),
+            "expected edge labels preserved in 2D spatial canvas:\n{joined}"
+        );
+        for line in &canvas {
+            assert!(
+                display_width(line) <= 76,
+                "line exceeded 76 cols ({}): {line}",
+                display_width(line)
+            );
+        }
+    }
+
+    #[test]
+    fn twelve_node_visual_fsm_renders_2d_spatial_boxes_within_bounds() {
+        let json = r#"{
+            "title": "VisualRenderFsm lifecycle",
+            "direction": "top_down",
+            "nodes": [
+                {"id":"idle","label":"Idle","status":"built"},
+                {"id":"valid","label":"SpecValidated","status":"built"},
+                {"id":"dot","label":"dot -Tsvg","status":"built"},
+                {"id":"rej","label":"Rejected","status":"blocked"},
+                {"id":"vg","label":"VectorReady: GraphvizDot","status":"built"},
+                {"id":"vr","label":"VectorReady: PureRustSvg","status":"built"},
+                {"id":"ras","label":"Rasterize PNG ladder","status":"built"},
+                {"id":"rp","label":"RasterReady: PNG","status":"built"},
+                {"id":"rn","label":"RasterReady: None","status":"built"},
+                {"id":"pres","label":"Present (probe TTY)","status":"built"},
+                {"id":"kitty","label":"InlineKittyPng","status":"built"},
+                {"id":"sixel","label":"InlineSixel","status":"built"},
+                {"id":"plain","label":"InlineUnicodeSpine","status":"built"}
+            ],
+            "edges": [
+                {"from":"idle","to":"valid"},
+                {"from":"valid","to":"dot","label":"ok"},
+                {"from":"valid","to":"rej","label":"bad spec/write"},
+                {"from":"dot","to":"vg","label":"bounded ok"},
+                {"from":"dot","to":"vr","label":"absent/fail"},
+                {"from":"vg","to":"ras"},
+                {"from":"vr","to":"ras","label":"via SVG file"},
+                {"from":"ras","to":"rp","label":"verified"},
+                {"from":"ras","to":"rn","label":"all fail"},
+                {"from":"rp","to":"pres"},
+                {"from":"rn","to":"pres"},
+                {"from":"rn","to":"plain","label":"degrades"},
+                {"from":"pres","to":"kitty","label":"png+Kitty"},
+                {"from":"pres","to":"sixel","label":"png+Sixel"},
+                {"from":"pres","to":"plain","label":"!png or Plain"}
+            ]
+        }"#;
+        let spec = FlowGraphSpec::from_json_str(json).expect("valid 13-node spec");
+        for width in [68usize, 88, 110] {
+            let lines = render_flow_graph_unicode(&spec, width);
+            let joined = lines.join("\n");
+            assert!(
+                joined.contains('╭') && joined.contains('▼') && joined.contains("● Built"),
+                "expected 2D boxes + arrowheads + legend at width={width}:\n{joined}"
+            );
+            assert!(
+                joined.contains("degrades") && joined.contains("bad spec/write"),
+                "expected branch and skip labels preserved at width={width}:\n{joined}"
+            );
+            for line in &lines {
+                assert!(
+                    display_width(line) <= width,
+                    "line exceeded width={width} ({}): {line}",
+                    display_width(line)
+                );
+            }
         }
     }
 }

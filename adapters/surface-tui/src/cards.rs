@@ -11,11 +11,15 @@ use std::path::Path;
 
 use hexcore_ports::json::Json;
 use hexcore_ui::tokens::{HxTheme, HxToken};
-use hexcore_ui::visual_catalog::clip_to_display_width;
+use hexcore_ui::visual_catalog::{
+    FlowGraphSpec, clip_to_display_width, display_width, render_flow_graph_unicode,
+};
 use hexcore_ui::{StatusTone, TimelineCard, UiWorkspaceStore};
 
 use crate::graphics::{
-    TerminalGraphicsCap, load_confined_diagram_png, load_confined_diagram_png_in,
+    TerminalGraphicsCap, compute_aspect_cell_dims, load_confined_diagram_png,
+    load_confined_diagram_png_in, load_confined_diagram_sixel, load_confined_diagram_sixel_in,
+    read_png_dimensions,
 };
 use crate::layout::{ellipsize, tok_color, wrap_text_lines};
 use crate::markdown::{StyledRow, append_markdown_rows, style_diff_line, style_flow_graph_line};
@@ -303,7 +307,9 @@ fn summarize_tool_args(tool_name: &str, raw: &str) -> String {
             }
         }
         "shell_exec" => {
-            if let Some(cmd) = extract_json_str(trimmed, "command") {
+            if let Some(cmd) =
+                extract_json_str(trimmed, "command").or_else(|| extract_json_str(trimmed, "cmd"))
+            {
                 parts.push(cmd.to_owned());
             }
         }
@@ -387,8 +393,12 @@ fn summarize_tool_output(raw: &str) -> String {
     String::from("(structured result)")
 }
 
-/// Renders `emit_visual_graph` JSON output (`unicode_lines` + `svg_path` + optional
-/// confined `png_path`) inline into transcript `rows` when valid, returning `true` if handled (`O(L)`).
+/// Renders `emit_visual_graph` JSON output inline into transcript `rows`:
+/// - Kitty terminals: aspect-preserving native Kitty PNG placement
+/// - Sixel terminals: native DEC Sixel placement
+/// - Standard Truecolor terminals (e.g. Ptyxis/VTE): live-reflowed 2D spatial rounded-box diagram
+///
+/// Always attaches a clickable `[Open PNG]` / `[Open SVG]` button directly on the `[VIS]` header (`O(V*E + W*H)`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_visual_tool_output_rows(
     output_preview: &str,
@@ -403,12 +413,24 @@ pub(crate) fn append_visual_tool_output_rows(
     let Ok(parsed) = Json::parse(output_preview.trim()) else {
         return false;
     };
-    let lines = parsed.field("unicode_lines").and_then(Json::as_array);
+    let live_spec = parsed
+        .field("spec")
+        .and_then(|v| FlowGraphSpec::from_json(v).ok());
+    let fallback_lines = parsed.field("unicode_lines").and_then(Json::as_array);
     let bg = tok_color(theme, HxToken::Canvas);
     let soft = tok_color(theme, HxToken::Soft);
-    let primary = tok_color(theme, HxToken::Primary);
-    let muted = tok_color(theme, HxToken::Muted);
+    let primary = tok_color(theme, HxToken::PrimaryText);
     let info = tok_color(theme, HxToken::Info);
+
+    let title_str = live_spec
+        .as_ref()
+        .map(|s| s.title.trim())
+        .or_else(|| {
+            fallback_lines
+                .and_then(|arr| arr.first())
+                .and_then(Json::as_str)
+        })
+        .unwrap_or("Visual Graph");
 
     let open_target: Option<(&str, &str)> = parsed
         .field("png_path")
@@ -423,80 +445,139 @@ pub(crate) fn append_visual_tool_output_rows(
                 .map(|p| ("[Open SVG]", p))
         });
 
-    let push_open_row = |rows: &mut Vec<StyledRow>| {
+    let build_header_row = || -> StyledRow {
         if let Some((btn_label, target_path)) = open_target {
-            let leaf = target_path.rsplit('/').next().unwrap_or(target_path);
-            let avail_leaf = body_w.saturating_sub(btn_label.len() + 2);
+            let btn_w = btn_label.len();
+            let title_budget = body_w.saturating_sub(btn_w + 2).max(8);
+            let clipped_title = clip_to_display_width(title_str, title_budget);
+            let title_cols = display_width(&clipped_title);
+            let btn_offset = u16::try_from(title_cols + 2).unwrap_or(u16::MAX);
             let mut row = StyledRow::new(
-                None,
+                Some(("VIS", info)),
                 vec![
+                    (clipped_title, Style::new().fg(primary).bg(bg).bold()),
+                    ("  ".to_owned(), Style::new().bg(bg)),
                     (
                         btn_label.to_owned(),
                         Style::new().fg(primary).bg(soft).bold(),
                     ),
-                    (
-                        format!("  {}", clip_to_display_width(leaf, avail_leaf)),
-                        Style::new().fg(muted).bg(bg),
-                    ),
                 ],
             );
-            row.diagram_open_path = Some(target_path.to_owned());
-            rows.push(row);
+            row.diagram_open_btn = Some((btn_offset, btn_w as u16, target_path.to_owned()));
+            row
+        } else {
+            let clipped_title = clip_to_display_width(title_str, body_w);
+            StyledRow::new(
+                Some(("VIS", info)),
+                style_flow_graph_line(&clipped_title, theme, true),
+            )
         }
     };
 
-    let kitty_png_path = if graphics_cap == TerminalGraphicsCap::Kitty {
-        parsed
+    // 1. Native Kitty PNG placement with IHDR aspect-ratio preservation.
+    if graphics_cap == TerminalGraphicsCap::Kitty
+        && let Some(raw_png_path) = parsed
             .field("png_path")
             .and_then(Json::as_str)
             .filter(|raw| !raw.trim().is_empty())
-            .and_then(|raw| {
-                let bytes = match diagrams_dir {
-                    Some(dir) => load_confined_diagram_png_in(dir, raw),
-                    None => load_confined_diagram_png(raw),
-                }?;
-                bytes.starts_with(b"\x89PNG\r\n\x1a\n").then_some(raw)
-            })
-    } else {
-        None
-    };
-
-    if let Some(raw_png_path) = kitty_png_path {
-        let title = lines
-            .and_then(|arr| arr.first())
-            .and_then(Json::as_str)
-            .unwrap_or("Visual Graph");
-        let clipped_title = clip_to_display_width(title, body_w);
-        rows.push(StyledRow::new(
-            Some(("VIS", info)),
-            style_flow_graph_line(&clipped_title, theme, true),
-        ));
-        push_open_row(rows);
+        && let Some(bytes) = match diagrams_dir {
+            Some(dir) => load_confined_diagram_png_in(dir, raw_png_path),
+            None => load_confined_diagram_png(raw_png_path),
+        }
+        && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+    {
+        rows.push(build_header_row());
         let image_id = u32::try_from(card_idx).unwrap_or(0).saturating_add(1);
-        let slot_rows = max_image_rows.clamp(1, 12);
+        let max_cols = u16::try_from(body_w).unwrap_or(u16::MAX).max(1);
+        let max_rows = u16::try_from(max_image_rows.clamp(1, 24)).unwrap_or(16);
+        let (target_cols, slot_rows) = match read_png_dimensions(&bytes) {
+            Some((iw, ih)) => compute_aspect_cell_dims(iw, ih, max_cols, max_rows),
+            None => (max_cols, max_rows.min(14)),
+        };
         for _ in 0..slot_rows {
             let mut slot = StyledRow::blank();
-            slot.image_slot = Some((image_id, raw_png_path.to_owned()));
+            slot.image_slot = Some((
+                image_id,
+                TerminalGraphicsCap::Kitty,
+                raw_png_path.to_owned(),
+                Some(target_cols),
+            ));
             rows.push(slot);
         }
         return true;
     }
 
-    let Some(lines) = lines else {
-        return false;
-    };
-    if lines.is_empty() {
-        return false;
-    }
-    for (idx, item) in lines.iter().take(48).enumerate() {
-        if let Some(line) = item.as_str() {
-            let clipped = clip_to_display_width(line, body_w);
-            rows.push(StyledRow::new(
-                (idx == 0).then_some(("VIS", info)),
-                style_flow_graph_line(&clipped, theme, idx == 0),
-            ));
+    // 2. Native DEC Sixel placement when a confined `.six` payload is available.
+    if graphics_cap == TerminalGraphicsCap::Sixel
+        && let Some(raw_six_path) = parsed
+            .field("sixel_path")
+            .and_then(Json::as_str)
+            .filter(|raw| !raw.trim().is_empty())
+        && match diagrams_dir {
+            Some(dir) => load_confined_diagram_sixel_in(dir, raw_six_path),
+            None => load_confined_diagram_sixel(raw_six_path),
         }
+        .is_some()
+    {
+        rows.push(build_header_row());
+        let image_id = u32::try_from(card_idx).unwrap_or(0).saturating_add(1);
+        let slot_rows = max_image_rows.clamp(6, 20);
+        for _ in 0..slot_rows {
+            let mut slot = StyledRow::blank();
+            slot.image_slot = Some((
+                image_id,
+                TerminalGraphicsCap::Sixel,
+                raw_six_path.to_owned(),
+                None,
+            ));
+            rows.push(slot);
+        }
+        return true;
     }
-    push_open_row(rows);
+
+    // 3. Universal Truecolor 2D spatial rounded-box canvas (live-reflowed to `body_w`).
+    let rendered_lines: Vec<String> = if let Some(ref spec) = live_spec {
+        render_flow_graph_unicode(spec, body_w)
+    } else {
+        let Some(arr) = fallback_lines else {
+            return false;
+        };
+        arr.iter()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect()
+    };
+    if rendered_lines.is_empty() {
+        return false;
+    }
+
+    rows.push(build_header_row());
+    let body_lines: Vec<&String> = rendered_lines.iter().skip(1).take(160).collect();
+    let last_idx = body_lines.len().saturating_sub(1);
+    for (i, line) in body_lines.iter().enumerate() {
+        let clipped = clip_to_display_width(line, body_w);
+        if i == last_idx
+            && let Some((btn_label, target_path)) = open_target
+        {
+            let btn_w = btn_label.len();
+            let line_cols = display_width(&clipped);
+            if line_cols + 3 + btn_w <= body_w {
+                let mut spans = style_flow_graph_line(&clipped, theme, false);
+                spans.push(("   ".to_owned(), Style::new().bg(bg)));
+                spans.push((
+                    btn_label.to_owned(),
+                    Style::new().fg(primary).bg(soft).bold(),
+                ));
+                let mut row = StyledRow::new(None, spans);
+                let btn_off = u16::try_from(line_cols + 3).unwrap_or(u16::MAX);
+                row.diagram_open_btn = Some((btn_off, btn_w as u16, target_path.to_owned()));
+                rows.push(row);
+                continue;
+            }
+        }
+        rows.push(StyledRow::new(
+            None,
+            style_flow_graph_line(&clipped, theme, false),
+        ));
+    }
     true
 }

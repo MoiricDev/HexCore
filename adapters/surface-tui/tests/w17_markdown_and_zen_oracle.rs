@@ -247,7 +247,7 @@ fn mode_adaptive_layout_adapts_drawers_per_mode_with_zero_collisions() {
         "Chat mode at 160 cols should show Left Sessions Rail:\n{chat_wide}"
     );
     assert!(
-        !chat_wide.contains("Workbench []]"),
+        !chat_wide.contains("Workbench · ]"),
         "Chat mode must start with Right Workbench collapsed:\n{chat_wide}"
     );
     assert!(
@@ -257,11 +257,11 @@ fn mode_adaptive_layout_adapts_drawers_per_mode_with_zero_collisions() {
 
     let chat_med = app.render(120, 36).plain_text();
     assert!(
-        !chat_med.contains("Sessions [[]"),
+        !chat_med.contains("Sessions · ["),
         "Chat mode below 140 cols should hide Left Sessions Rail for wide transcript:\n{chat_med}"
     );
     assert!(
-        !chat_med.contains("Workbench []]"),
+        !chat_med.contains("Workbench · ]"),
         "Chat mode below 140 cols must keep Right Workbench collapsed:\n{chat_med}"
     );
 
@@ -269,8 +269,8 @@ fn mode_adaptive_layout_adapts_drawers_per_mode_with_zero_collisions() {
     app.store_mut().set_operating_mode(OperatingMode::Research);
     assert_eq!(app.store().daily.workbench_tab, WorkbenchTab::Realms);
     let research_160 = app.render(160, 40).plain_text();
-    assert!(research_160.contains("Sessions [[]"));
-    assert!(research_160.contains("Workbench []]"));
+    assert!(research_160.contains("Sessions · ["));
+    assert!(research_160.contains("Workbench · ]"));
     assert!(research_160.contains("[+ Pin]"));
 
     // Engineer mode: opens Right Workbench on Trace.
@@ -278,11 +278,11 @@ fn mode_adaptive_layout_adapts_drawers_per_mode_with_zero_collisions() {
     assert_eq!(app.store().daily.workbench_tab, WorkbenchTab::Trace);
     let eng_wide = app.render(160, 40).plain_text();
     assert!(
-        eng_wide.contains("Sessions [[]"),
+        eng_wide.contains("Sessions · ["),
         "Engineer mode must show Left Sessions Rail at 160 cols:\n{eng_wide}"
     );
     assert!(
-        eng_wide.contains("Workbench []]") && eng_wide.contains("Live Tool Receipts"),
+        eng_wide.contains("Workbench · ]") && eng_wide.contains("Live Tool Receipts"),
         "Engineer mode must show Right Workbench on Trace at 160 cols:\n{eng_wide}"
     );
 

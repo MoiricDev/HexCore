@@ -32,7 +32,8 @@ use hexcore_ui::{NavSection, ThemePref, UiConfig, UiWorkspaceStore};
 use self::chrome::{PALETTE_ENTRIES, PaletteAction};
 use self::graphics::{
     ImagePlacement, KITTY_CLEAR_ALL, TerminalGraphicsCap, detect_terminal_graphics_cap,
-    encode_kitty_png_placement, load_confined_diagram_png, load_confined_diagram_png_in,
+    encode_kitty_png_placement, encode_sixel_placement, load_confined_diagram_png,
+    load_confined_diagram_png_in, load_confined_diagram_sixel, load_confined_diagram_sixel_in,
 };
 use self::input::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind, TerminalEvent,
@@ -87,6 +88,7 @@ pub struct TuiApp {
     last_image_placements: Vec<ImagePlacement>,
     on_posture_change: Option<fn(hexcore_ports::containment::EditPosture)>,
     on_phase_change: Option<fn(&str)>,
+    on_diagram_open: Option<fn(&std::path::Path)>,
 }
 
 impl std::fmt::Debug for TuiApp {
@@ -132,6 +134,7 @@ impl TuiApp {
             last_image_placements: Vec::new(),
             on_posture_change: None,
             on_phase_change: None,
+            on_diagram_open: None,
         }
     }
 
@@ -149,6 +152,11 @@ impl TuiApp {
     /// Overrides the confined diagrams directory used for inline PNG loading (tests) (`O(1)`).
     pub fn set_diagrams_dir(&mut self, dir: impl Into<PathBuf>) {
         self.diagrams_dir = Some(dir.into());
+    }
+
+    /// Explicitly expands or collapses `[TOL]` tool-call groups (walkthroughs/tests) (`O(1)`).
+    pub fn set_show_tools(&mut self, show: bool) {
+        self.show_tools = show;
     }
 
     /// Sets the initial [`OperatingMode`] and mode-aligned workbench tab (`O(1)`).
@@ -175,6 +183,11 @@ impl TuiApp {
     /// Installs a host callback notified whenever the user changes `/phase` live (`O(1)`).
     pub fn set_phase_hook(&mut self, hook: fn(&str)) {
         self.on_phase_change = Some(hook);
+    }
+
+    /// Installs a deterministic test hook replacing `xdg-open` on `[Open PNG]`/`[Open SVG]` click (`O(1)`).
+    pub fn set_diagram_open_hook(&mut self, hook: fn(&std::path::Path)) {
+        self.on_diagram_open = Some(hook);
     }
 
     fn notify_phase_hook(&self) {
@@ -871,7 +884,28 @@ impl TuiApp {
                     .find(|(_, rect)| rect.contains(c, r))
                     .cloned()
                 {
-                    match graphics::open_confined_diagram_externally(&diag_path) {
+                    let res = if let Some(hook) = self.on_diagram_open {
+                        let base_opt = self
+                            .diagrams_dir
+                            .clone()
+                            .or_else(graphics::confined_diagrams_dir);
+                        match base_opt.and_then(|b| {
+                            graphics::resolve_confined_diagram_path_in(&b, &diag_path)
+                        }) {
+                            Some(canon) => {
+                                hook(&canon);
+                                Ok(canon)
+                            }
+                            None => Err(String::from(
+                                "diagram path rejected (must be a .png or .svg inside hexcore/diagrams)",
+                            )),
+                        }
+                    } else if let Some(ref dir) = self.diagrams_dir {
+                        graphics::open_confined_diagram_externally_in(dir, &diag_path)
+                    } else {
+                        graphics::open_confined_diagram_externally(&diag_path)
+                    };
+                    match res {
                         Ok(canon) => {
                             let leaf = canon
                                 .file_name()
@@ -981,7 +1015,10 @@ impl TuiApp {
             ansi.truncate(ansi.len() - sync_end.len());
         }
 
-        let new_placements = if self.graphics_cap == TerminalGraphicsCap::Kitty {
+        let new_placements = if matches!(
+            self.graphics_cap,
+            TerminalGraphicsCap::Kitty | TerminalGraphicsCap::Sixel
+        ) {
             self.hit_map.image_placements.clone()
         } else {
             Vec::new()
@@ -999,28 +1036,47 @@ impl TuiApp {
                     .any(|p| placement_rect_changed(&cur, prev, p))
         });
 
-        if !self.last_image_placements.is_empty()
-            && (placements_changed || full_redraw || rect_dirty)
-        {
+        let had_kitty = self
+            .last_image_placements
+            .iter()
+            .any(|p| p.protocol == TerminalGraphicsCap::Kitty);
+        if had_kitty && (placements_changed || full_redraw || rect_dirty) {
             ansi.push_str(KITTY_CLEAR_ALL);
         }
         if !new_placements.is_empty() && (placements_changed || full_redraw || rect_dirty) {
             for p in &new_placements {
-                let png_bytes = match self.diagrams_dir.as_deref() {
-                    Some(dir) => load_confined_diagram_png_in(dir, &p.png_path),
-                    None => load_confined_diagram_png(&p.png_path),
-                };
-                if let Some(bytes) = png_bytes
-                    && let Some(seq) = encode_kitty_png_placement(
-                        &bytes,
-                        p.image_id,
-                        p.col_1based,
-                        p.row_1based,
-                        p.cols,
-                        p.rows,
-                    )
-                {
-                    ansi.push_str(&seq);
+                match p.protocol {
+                    TerminalGraphicsCap::Kitty => {
+                        let png_bytes = match self.diagrams_dir.as_deref() {
+                            Some(dir) => load_confined_diagram_png_in(dir, &p.asset_path),
+                            None => load_confined_diagram_png(&p.asset_path),
+                        };
+                        if let Some(bytes) = png_bytes
+                            && let Some(seq) = encode_kitty_png_placement(
+                                &bytes,
+                                p.image_id,
+                                p.col_1based,
+                                p.row_1based,
+                                p.cols,
+                                p.rows,
+                            )
+                        {
+                            ansi.push_str(&seq);
+                        }
+                    }
+                    TerminalGraphicsCap::Sixel => {
+                        let six_bytes = match self.diagrams_dir.as_deref() {
+                            Some(dir) => load_confined_diagram_sixel_in(dir, &p.asset_path),
+                            None => load_confined_diagram_sixel(&p.asset_path),
+                        };
+                        if let Some(bytes) = six_bytes
+                            && let Some(seq) =
+                                encode_sixel_placement(&bytes, p.col_1based, p.row_1based)
+                        {
+                            ansi.push_str(&seq);
+                        }
+                    }
+                    TerminalGraphicsCap::Plain => {}
                 }
             }
         }

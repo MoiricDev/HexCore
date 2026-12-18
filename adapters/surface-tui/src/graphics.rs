@@ -33,15 +33,16 @@ pub enum TerminalGraphicsCap {
     Plain,
 }
 
-/// Active Kitty inline image placement inside a rendered TUI frame.
+/// Active inline image placement inside a rendered TUI frame (Kitty PNG or DEC Sixel).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImagePlacement {
     pub image_id: u32,
+    pub protocol: TerminalGraphicsCap,
     pub col_1based: u16,
     pub row_1based: u16,
     pub cols: u16,
     pub rows: u16,
-    pub png_path: String,
+    pub asset_path: String,
 }
 
 /// Detects [`TerminalGraphicsCap`] from the process environment (`O(1)`).
@@ -142,6 +143,113 @@ pub fn encode_base64(input: &[u8]) -> String {
         }
     }
     out
+}
+
+/// Parses PNG `(width, height)` directly from the 8-byte `IHDR` payload (`O(1)`).
+#[must_use]
+pub fn read_png_dimensions(png_bytes: &[u8]) -> Option<(u32, u32)> {
+    if png_bytes.len() < 24 || !png_bytes.starts_with(PNG_MAGIC) || &png_bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
+    let h = u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Computes aspect-preserving `(cols, rows)` for an inline terminal image assuming
+/// standard `1:2` monospace cell aspect ratio (`cell_h ≈ 2 * cell_w`) (`O(1)`).
+#[must_use]
+pub fn compute_aspect_cell_dims(
+    img_w: u32,
+    img_h: u32,
+    max_cols: u16,
+    max_rows: u16,
+) -> (u16, u16) {
+    let mc = max_cols.max(1);
+    let mr = max_rows.max(1);
+    if img_w == 0 || img_h == 0 {
+        return (mc, mr);
+    }
+    // Cell width ~= 1 unit, cell height ~= 2 units => target_cols / target_rows = 2 * img_w / img_h.
+    let w_num = u64::from(img_w).saturating_mul(2);
+    let h_den = u64::from(img_h);
+    let rows_if_full_w = (u64::from(mc).saturating_mul(h_den)).div_ceil(w_num.max(1));
+    if rows_if_full_w <= u64::from(mr) {
+        let rows = u16::try_from(rows_if_full_w.max(1)).unwrap_or(mr).min(mr);
+        (mc, rows)
+    } else {
+        let cols_if_full_h = (u64::from(mr).saturating_mul(w_num)).div_ceil(h_den.max(1));
+        let cols = u16::try_from(cols_if_full_h.max(1)).unwrap_or(mc).min(mc);
+        (cols, mr)
+    }
+}
+
+/// Encodes a cursor-positioned DEC Sixel placement after validating DCS framing (`O(B)`).
+#[must_use]
+pub fn encode_sixel_placement(
+    sixel_bytes: &[u8],
+    col_1based: u16,
+    row_1based: u16,
+) -> Option<String> {
+    if sixel_bytes.len() > MAX_DIAGRAM_PNG_BYTES
+        || !sixel_bytes.starts_with(b"\x1bP")
+        || !sixel_bytes.ends_with(b"\x1b\\")
+    {
+        return None;
+    }
+    let body = std::str::from_utf8(sixel_bytes).ok()?;
+    let col = col_1based.max(1);
+    let row = row_1based.max(1);
+    let mut out = String::with_capacity(body.len() + 24);
+    let _ = write!(out, "\x1b[{row};{col}H{body}");
+    Some(out)
+}
+
+/// Loads a confined `.six` DEC Sixel payload under [`confined_diagrams_dir`] (`O(B)`).
+#[must_use]
+pub fn load_confined_diagram_sixel(raw_path: &str) -> Option<Vec<u8>> {
+    let base_dir = confined_diagrams_dir()?;
+    load_confined_diagram_sixel_in(&base_dir, raw_path)
+}
+
+/// Loads a confined `.six` DEC Sixel payload strictly inside `base_dir` (`O(B)`).
+#[must_use]
+pub fn load_confined_diagram_sixel_in(base_dir: &Path, raw_path: &str) -> Option<Vec<u8>> {
+    if raw_path.is_empty() || raw_path.contains('\0') {
+        return None;
+    }
+    let candidate = Path::new(raw_path);
+    if candidate.extension() != Some(OsStr::new("six")) {
+        return None;
+    }
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let canon_base = fs::canonicalize(base_dir).ok()?;
+    let canon_file = fs::canonicalize(candidate).ok()?;
+    if canon_file == canon_base || !canon_file.starts_with(&canon_base) {
+        return None;
+    }
+    if canon_file.extension() != Some(OsStr::new("six")) {
+        return None;
+    }
+    let meta = fs::metadata(&canon_file).ok()?;
+    if !meta.is_file() || meta.len() > MAX_DIAGRAM_PNG_BYTES as u64 {
+        return None;
+    }
+    let file = File::open(&canon_file).ok()?;
+    let mut buf = Vec::with_capacity(meta.len().min(MAX_DIAGRAM_PNG_BYTES as u64) as usize);
+    file.take(MAX_DIAGRAM_PNG_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_DIAGRAM_PNG_BYTES || !buf.starts_with(b"\x1bP") || !buf.ends_with(b"\x1b\\")
+    {
+        return None;
+    }
+    Some(buf)
 }
 
 /// Encodes a cursor-positioned Kitty Graphics Protocol PNG transmission (`O(B)`).
@@ -291,11 +399,12 @@ pub fn resolve_confined_diagram_path_in(base_dir: &Path, raw_path: &str) -> Opti
 }
 
 /// Launches the host desktop viewer (`xdg-open`) detached with `/dev/null` stdio for a
-/// confined `.png`/`.svg` diagram under `$XDG_STATE_HOME/hexcore/diagrams` (`O(L)`).
-pub fn open_confined_diagram_externally(raw_path: &str) -> Result<PathBuf, String> {
-    let base_dir = confined_diagrams_dir()
-        .ok_or_else(|| String::from("could not resolve diagrams directory"))?;
-    let canon = resolve_confined_diagram_path_in(&base_dir, raw_path).ok_or_else(|| {
+/// confined `.png`/`.svg` diagram under `base_dir` (`O(L)`).
+pub fn open_confined_diagram_externally_in(
+    base_dir: &Path,
+    raw_path: &str,
+) -> Result<PathBuf, String> {
+    let canon = resolve_confined_diagram_path_in(base_dir, raw_path).ok_or_else(|| {
         String::from("diagram path rejected (must be a .png or .svg inside hexcore/diagrams)")
     })?;
     Command::new("xdg-open")
@@ -306,6 +415,14 @@ pub fn open_confined_diagram_externally(raw_path: &str) -> Result<PathBuf, Strin
         .spawn()
         .map_err(|e| format!("failed to launch xdg-open: {e}"))?;
     Ok(canon)
+}
+
+/// Launches the host desktop viewer (`xdg-open`) detached with `/dev/null` stdio for a
+/// confined `.png`/`.svg` diagram under `$XDG_STATE_HOME/hexcore/diagrams` (`O(L)`).
+pub fn open_confined_diagram_externally(raw_path: &str) -> Result<PathBuf, String> {
+    let base_dir = confined_diagrams_dir()
+        .ok_or_else(|| String::from("could not resolve diagrams directory"))?;
+    open_confined_diagram_externally_in(&base_dir, raw_path)
 }
 
 /// Formats a terminal OSC 8 clickable hyperlink (`\x1b]8;;{uri}\x1b\\{label}\x1b]8;;\x1b\\`) (`O(L)`).
