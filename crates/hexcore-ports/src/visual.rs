@@ -353,13 +353,12 @@ impl VisualRenderFsm {
                     }
                 }
             }
-            (
-                VisualRenderPhase::VectorReady { .. },
-                VisualRenderEvent::RasterSkippedOrFailed,
-            ) => VisualRenderPhase::RasterReady {
-                rasterizer: RasterBackend::None,
-                png_bytes: 0,
-            },
+            (VisualRenderPhase::VectorReady { .. }, VisualRenderEvent::RasterSkippedOrFailed) => {
+                VisualRenderPhase::RasterReady {
+                    rasterizer: RasterBackend::None,
+                    png_bytes: 0,
+                }
+            }
             (
                 VisualRenderPhase::RasterReady {
                     rasterizer,
@@ -801,10 +800,7 @@ struct LayeredLayout {
 
 /// Pure stack-allocated topological layer solver for bounded graphs (`n <= 16`).
 /// Handles self-loops, back-edges, and skip-edges deterministically without panicking (`O(V^2 + E)`).
-fn solve_layered_topology(
-    n: usize,
-    edges: &[(usize, usize)],
-) -> ([usize; MAX_FLOW_NODES], usize) {
+fn solve_layered_topology(n: usize, edges: &[(usize, usize)]) -> ([usize; MAX_FLOW_NODES], usize) {
     let n = n.min(MAX_FLOW_NODES);
     let mut node_layer = [0usize; MAX_FLOW_NODES];
     if n == 0 {
@@ -1046,8 +1042,7 @@ fn push_hex_byte(out: &mut String, byte: u16) {
 }
 
 fn semantic_tint_hex(p: &SvgThemePalette, accent: &str) -> String {
-    if let (Some((br, bg, bb)), Some((ar, ag, ab))) =
-        (parse_hex_rgb(p.card), parse_hex_rgb(accent))
+    if let (Some((br, bg, bb)), Some((ar, ag, ab))) = (parse_hex_rgb(p.card), parse_hex_rgb(accent))
     {
         let is_dark = (br + bg + bb) < 384;
         let pct = if is_dark { 16u16 } else { 11u16 };
@@ -1207,7 +1202,7 @@ fn compute_channel_headroom(
         68
     };
     let self_loop_headroom = if effective_dir == FlowDirection::TopDown && self_count > 0 {
-        64usize.max(max_self_pill_w + 28)
+        76usize.max(max_self_pill_w + 32)
     } else {
         0
     };
@@ -1232,18 +1227,28 @@ pub fn render_flow_graph_svg_with_palette(
         let mut out = String::new();
         let _ = write!(
             out,
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 360 120\" role=\"img\" aria-label=\""
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"360\" height=\"120\" viewBox=\"0 0 360 120\" role=\"img\" aria-label=\""
         );
         push_xml_escaped(&mut out, &title);
         out.push_str("\">\n  <style>\n    :root {\n");
         push_palette_css_vars(&mut out, "      ", primary);
         out.push_str("      font-family: system-ui, -apple-system, \"Segoe UI\", Roboto, sans-serif;\n    }\n  </style>\n");
-        out.push_str("  <rect width=\"100%\" height=\"100%\" rx=\"12\" fill=\"var(--bg)\" />\n");
-        out.push_str(
-            "  <text x=\"24\" y=\"48\" font-size=\"14\" font-weight=\"600\" fill=\"var(--fg)\">",
+        let _ = writeln!(
+            out,
+            "  <rect class=\"hx-bg\" width=\"360\" height=\"120\" rx=\"12\" fill=\"{}\" />",
+            primary.bg
+        );
+        let _ = write!(
+            out,
+            "  <text class=\"hx-fg\" x=\"24\" y=\"48\" font-family=\"sans-serif\" font-size=\"14\" font-weight=\"600\" fill=\"{}\">",
+            primary.fg
         );
         push_xml_escaped(&mut out, &title);
-        out.push_str("</text>\n  <text x=\"24\" y=\"76\" font-size=\"12\" fill=\"var(--muted)\">(empty graph)</text>\n</svg>");
+        let _ = write!(
+            out,
+            "</text>\n  <text class=\"hx-muted\" x=\"24\" y=\"76\" font-family=\"sans-serif\" font-size=\"12\" fill=\"{}\">(empty graph)</text>\n</svg>",
+            primary.muted
+        );
         return out;
     }
 
@@ -1381,10 +1386,11 @@ pub fn render_flow_graph_svg_with_palette(
                 })
                 .collect();
             let max_row_w = row_widths.iter().copied().max().unwrap_or(160);
+            let left_pad = margin_x + self_loop_headroom;
             let mut y = top_header_h;
             for (l_idx, row) in layout.layers.iter().enumerate() {
                 let rw = row_widths[l_idx];
-                let mut x = margin_x + (max_row_w.saturating_sub(rw)) / 2;
+                let mut x = left_pad + (max_row_w.saturating_sub(rw)) / 2;
                 for &u in row {
                     let w = box_widths[u];
                     rects[u] = (x, y, w, box_h);
@@ -1395,7 +1401,7 @@ pub fn render_flow_graph_svg_with_palette(
                     y += row_gaps[l_idx];
                 }
             }
-            let max_right = margin_x + max_row_w;
+            let max_right = left_pad + max_row_w;
             let node_bottom = y;
             let total_w = max_right + margin_x;
             let total_h = node_bottom + legend_h;
@@ -1404,39 +1410,56 @@ pub fn render_flow_graph_svg_with_palette(
     };
 
     // Route edges first into a buffer so we can expand `canvas_w` if right-side
-    // channels (self-loops, TopDown skip-arcs, or TopDown back-edges) widen it.
-    let skip_channel_start = max_box_right + self_loop_headroom;
+    // channels (TopDown skip-arcs or TopDown back-edges) widen it.
+    // In TopDown mode, self-loops live on the LEFT margin (zero crossings with right-side
+    // skip/back arcs), and skip-arcs are ordered innermost-shortest to outermost-longest.
+    let skip_channel_start = max_box_right + 16;
     let skip_channel_w = if effective_dir == FlowDirection::TopDown && skip_count > 0 {
-        36 + skip_count * 34
+        44 + skip_count * 54
     } else {
         0
     };
     let back_channel_start = skip_channel_start + skip_channel_w;
 
+    // Pre-assign TopDown skip-arc lanes sorted by layer span ascending (innermost = shortest span)
+    // so nested skip arcs never cross each other.
+    let mut skip_edges_sorted: Vec<(usize, usize)> = Vec::new();
+    for (e_idx, &(u, v, _)) in layout.edges_idx.iter().enumerate() {
+        if u != v && layout.node_layer[u] + 1 < layout.node_layer[v] {
+            skip_edges_sorted.push((layout.node_layer[v] - layout.node_layer[u], e_idx));
+        }
+    }
+    skip_edges_sorted.sort_unstable();
+    let mut skip_lane_by_edge = vec![0usize; layout.edges_idx.len()];
+    for (lane, &(_, e_idx)) in skip_edges_sorted.iter().enumerate() {
+        skip_lane_by_edge[e_idx] = lane;
+    }
+
     let mut edge_buf = String::with_capacity(1024);
-    let mut skip_lane = 0usize;
     let mut back_lane = 0usize;
     let mut max_right_extent = max_box_right;
 
-    for &(u, v, ref lbl_opt) in &layout.edges_idx {
+    for (e_idx, &(u, v, ref lbl_opt)) in layout.edges_idx.iter().enumerate() {
         let (x1, y1, w1, h1) = rects[u];
         let (x2, y2, w2, h2) = rects[v];
         let pill_w = lbl_opt.as_deref().map_or(0, edge_pill_width);
 
         let (path_d, lx, ly, dashed) = if u == v {
-            // Teardrop cubic self-loop extending >= 48px out from node box.
+            // Teardrop cubic self-loop extending >= 48px out from node box (LEFT side in TopDown
+            // so retry loops never cross right-side skip/back channels).
             match effective_dir {
                 FlowDirection::TopDown => {
-                    let sx = x1 + w1;
+                    let sx = x1;
                     let sy = y1 + 14;
-                    let tx = x1 + w1;
+                    let tx = x1;
                     let ty = y1 + h1 - 14;
-                    let cx = x1 + w1 + 64;
-                    let cy1 = y1.saturating_sub(4);
-                    let cy2 = y1 + h1 + 4;
-                    let label_x = x1 + w1 + 48usize.max(pill_w / 2 + 14);
+                    let cx = x1.saturating_sub(64);
+                    let cy1 = y1.saturating_sub(6);
+                    let cy2 = y1 + h1 + 6;
+                    let label_x = x1
+                        .saturating_sub(48usize.max(pill_w / 2 + 16))
+                        .max(pill_w / 2 + 12);
                     let label_y = y1 + h1 / 2;
-                    max_right_extent = max_right_extent.max(x1 + w1 + 48);
                     (
                         format!("M {sx} {sy} C {cx} {cy1}, {cx} {cy2}, {tx} {ty}"),
                         label_x,
@@ -1464,6 +1487,7 @@ pub fn render_flow_graph_svg_with_palette(
             }
         } else if layout.node_layer[u] < layout.node_layer[v] {
             let layer_span = layout.node_layer[v] - layout.node_layer[u];
+            let s_lane = skip_lane_by_edge[e_idx];
             match effective_dir {
                 FlowDirection::LeftToRight => {
                     let sx = x1 + w1;
@@ -1472,8 +1496,7 @@ pub fn render_flow_graph_svg_with_palette(
                     let ty = y2 + h2 / 2;
                     let mx = (sx + tx) / 2;
                     if layer_span > 1 {
-                        let lift = 44 + (layer_span - 2) * 20 + skip_lane * 22;
-                        skip_lane += 1;
+                        let lift = 44 + (layer_span - 2) * 20 + s_lane * 22;
                         let cy = sy.min(ty).saturating_sub(lift);
                         let y_mid = (sy + ty + 2 * cy) / 4;
                         (
@@ -1497,9 +1520,9 @@ pub fn render_flow_graph_svg_with_palette(
                         let sy = y1 + h1 / 2;
                         let tx = x2 + w2;
                         let ty = y2 + h2 / 2;
-                        let target_x = skip_channel_start + 36 + skip_lane * 34;
-                        skip_lane += 1;
-                        let rail_x = target_x.max((8 * target_x).saturating_sub(sx + tx).div_ceil(6));
+                        let target_x = skip_channel_start + 36 + s_lane * 54;
+                        let rail_x =
+                            target_x.max((8 * target_x).saturating_sub(sx + tx).div_ceil(6));
                         let apex_x = (sx + tx + 6 * rail_x) / 8;
                         let label_x = apex_x.max(skip_channel_start + pill_w / 2 + 12);
                         let label_y = (sy + ty) / 2;
@@ -1549,7 +1572,7 @@ pub fn render_flow_graph_svg_with_palette(
                     let sy = y1 + h1 / 2;
                     let tx = x2 + w2;
                     let ty = y2 + h2 / 2;
-                    let target_x = back_channel_start + 36 + lane * 34;
+                    let target_x = back_channel_start + 44 + lane * 54;
                     let rail_x = target_x.max((8 * target_x).saturating_sub(sx + tx).div_ceil(6));
                     let apex_x = (sx + tx + 6 * rail_x) / 8;
                     let label_x = apex_x.max(back_channel_start + pill_w / 2 + 12);
@@ -1572,7 +1595,8 @@ pub fn render_flow_graph_svg_with_palette(
         };
         let _ = writeln!(
             edge_buf,
-            "  <path d=\"{path_d}\" fill=\"none\" stroke=\"var(--muted)\" stroke-width=\"1.5\"{dash_attr} marker-end=\"url(#hx-arrow)\" />"
+            "  <path class=\"hx-edge\" d=\"{path_d}\" fill=\"none\" stroke=\"{}\" stroke-width=\"1.6\"{dash_attr} marker-end=\"url(#hx-arrow)\" />",
+            primary.muted
         );
         if let Some(lbl) = lbl_opt {
             let px = lx.saturating_sub(pill_w / 2);
@@ -1581,12 +1605,14 @@ pub fn render_flow_graph_svg_with_palette(
             canvas_h = canvas_h.max(py + 24 + legend_h);
             let _ = writeln!(
                 edge_buf,
-                "  <rect x=\"{px}\" y=\"{py}\" width=\"{pill_w}\" height=\"20\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1\" />"
+                "  <rect class=\"hx-pill\" x=\"{px}\" y=\"{py}\" width=\"{pill_w}\" height=\"20\" rx=\"6\" fill=\"{}\" stroke=\"{}\" stroke-width=\"1\" />",
+                primary.card, primary.border
             );
             let _ = write!(
                 edge_buf,
-                "  <text x=\"{lx}\" y=\"{}\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"500\" fill=\"var(--muted)\">",
-                ly + 4
+                "  <text class=\"hx-muted\" x=\"{lx}\" y=\"{}\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"11.5\" font-weight=\"500\" fill=\"{}\">",
+                ly + 4,
+                primary.muted
             );
             push_xml_escaped(&mut edge_buf, lbl);
             edge_buf.push_str("</text>\n");
@@ -1594,11 +1620,14 @@ pub fn render_flow_graph_svg_with_palette(
     }
 
     canvas_w = canvas_w.max(max_right_extent + margin_x);
+    let ok_bg = semantic_tint_hex(primary, primary.ok);
+    let warn_bg = semantic_tint_hex(primary, primary.warn);
+    let crit_bg = semantic_tint_hex(primary, primary.crit);
 
-    let mut out = String::with_capacity(2048 + edge_buf.len());
+    let mut out = String::with_capacity(2560 + edge_buf.len());
     let _ = write!(
         out,
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {canvas_w} {canvas_h}\" role=\"img\" aria-label=\""
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{canvas_w}\" height=\"{canvas_h}\" viewBox=\"0 0 {canvas_w} {canvas_h}\" role=\"img\" aria-label=\""
     );
     push_xml_escaped(&mut out, &title);
     out.push_str("\">\n  <style>\n    :root {\n");
@@ -1607,18 +1636,57 @@ pub fn render_flow_graph_svg_with_palette(
         "      font-family: system-ui, -apple-system, \"Segoe UI\", Roboto, sans-serif;\n    }\n",
     );
     if let Some(dark) = dark_override {
+        let dark_ok_bg = semantic_tint_hex(dark, dark.ok);
+        let dark_warn_bg = semantic_tint_hex(dark, dark.warn);
+        let dark_crit_bg = semantic_tint_hex(dark, dark.crit);
         out.push_str("    @media (prefers-color-scheme: dark) {\n      :root {\n");
         push_palette_css_vars(&mut out, "        ", dark);
-        out.push_str("      }\n    }\n");
+        out.push_str("      }\n");
+        let _ = writeln!(out, "      .hx-bg {{ fill: {}; }}", dark.bg);
+        let _ = writeln!(out, "      .hx-fg {{ fill: {}; }}", dark.fg);
+        let _ = writeln!(out, "      .hx-muted {{ fill: {}; }}", dark.muted);
+        let _ = writeln!(out, "      .hx-edge {{ stroke: {}; }}", dark.muted);
+        let _ = writeln!(out, "      .hx-arrow-path {{ fill: {}; }}", dark.muted);
+        let _ = writeln!(
+            out,
+            "      .hx-pill {{ fill: {}; stroke: {}; }}",
+            dark.card, dark.border
+        );
+        let _ = writeln!(
+            out,
+            "      .hx-node-built {{ fill: {dark_ok_bg}; stroke: {}; }}",
+            dark.border_strong
+        );
+        let _ = writeln!(
+            out,
+            "      .hx-node-planned {{ fill: {dark_warn_bg}; stroke: {}; }}",
+            dark.warn
+        );
+        let _ = writeln!(
+            out,
+            "      .hx-node-blocked {{ fill: {dark_crit_bg}; stroke: {}; }}",
+            dark.crit
+        );
+        let _ = writeln!(out, "      .hx-dot-ok {{ fill: {}; }}", dark.ok);
+        let _ = writeln!(out, "      .hx-dot-warn {{ fill: {}; }}", dark.warn);
+        let _ = writeln!(out, "      .hx-dot-crit {{ fill: {}; }}", dark.crit);
+        out.push_str("    }\n");
     }
     out.push_str("  </style>\n");
-    out.push_str(
-        "  <defs>\n    <marker id=\"hx-arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M 0 1.5 L 10 5 L 0 8.5 z\" fill=\"var(--muted)\" />\n    </marker>\n    <filter id=\"hx-shadow\" x=\"-8%\" y=\"-12%\" width=\"116%\" height=\"128%\">\n      <feDropShadow dx=\"0\" dy=\"1.5\" stdDeviation=\"2\" flood-color=\"#000000\" flood-opacity=\"0.10\" />\n    </filter>\n  </defs>\n",
-    );
-    out.push_str("  <rect width=\"100%\" height=\"100%\" rx=\"12\" fill=\"var(--bg)\" />\n");
     let _ = write!(
         out,
-        "  <text x=\"{margin_x}\" y=\"{title_y}\" font-size=\"15\" font-weight=\"600\" fill=\"var(--fg)\">"
+        "  <defs>\n    <marker id=\"hx-arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path class=\"hx-arrow-path\" d=\"M 0 1.5 L 10 5 L 0 8.5 z\" fill=\"{}\" />\n    </marker>\n    <filter id=\"hx-shadow\" x=\"-8%\" y=\"-12%\" width=\"116%\" height=\"128%\">\n      <feDropShadow dx=\"0\" dy=\"1.5\" stdDeviation=\"2\" flood-color=\"#000000\" flood-opacity=\"0.10\" />\n    </filter>\n  </defs>\n",
+        primary.muted
+    );
+    let _ = writeln!(
+        out,
+        "  <rect class=\"hx-bg\" width=\"{canvas_w}\" height=\"{canvas_h}\" rx=\"12\" fill=\"{}\" />",
+        primary.bg
+    );
+    let _ = write!(
+        out,
+        "  <text class=\"hx-fg\" x=\"{margin_x}\" y=\"{title_y}\" font-family=\"sans-serif\" font-size=\"15\" font-weight=\"600\" fill=\"{}\">",
+        primary.fg
     );
     push_xml_escaped(&mut out, &title);
     out.push_str("</text>\n");
@@ -1630,36 +1698,48 @@ pub fn render_flow_graph_svg_with_palette(
     for (idx, node) in spec.nodes.iter().take(n).enumerate() {
         let (x, y, w, h) = rects[idx];
         let lbl = clip_to_display_width(node.label.trim(), MAX_FLOW_LABEL_CHARS);
-        let (fill_var, stroke_var, dash_attr, dot_var) = match node.status {
-            NodeStatus::Built => ("var(--ok-bg)", "var(--border-strong)", "", "var(--ok)"),
+        let (node_cls, fill_hex, stroke_hex, dash_attr, dot_cls, dot_hex) = match node.status {
+            NodeStatus::Built => (
+                "hx-node-built",
+                ok_bg.as_str(),
+                primary.border_strong,
+                "",
+                "hx-dot-ok",
+                primary.ok,
+            ),
             NodeStatus::Planned => (
-                "var(--warn-bg)",
-                "var(--warn)",
+                "hx-node-planned",
+                warn_bg.as_str(),
+                primary.warn,
                 " stroke-dasharray=\"5 3\"",
-                "var(--warn)",
+                "hx-dot-warn",
+                primary.warn,
             ),
             NodeStatus::Blocked => (
-                "var(--crit-bg)",
-                "var(--crit)",
+                "hx-node-blocked",
+                crit_bg.as_str(),
+                primary.crit,
                 " stroke-dasharray=\"4 3\"",
-                "var(--crit)",
+                "hx-dot-crit",
+                primary.crit,
             ),
         };
         let _ = writeln!(
             out,
-            "  <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"10\" fill=\"{fill_var}\" stroke=\"{stroke_var}\" stroke-width=\"1.5\"{dash_attr} filter=\"url(#hx-shadow)\" />"
+            "  <rect class=\"{node_cls}\" x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"10\" fill=\"{fill_hex}\" stroke=\"{stroke_hex}\" stroke-width=\"1.5\"{dash_attr} filter=\"url(#hx-shadow)\" />"
         );
         let dot_cx = x + 16;
         let dot_cy = y + h / 2;
         let _ = writeln!(
             out,
-            "  <circle cx=\"{dot_cx}\" cy=\"{dot_cy}\" r=\"4.5\" fill=\"{dot_var}\" />"
+            "  <circle class=\"{dot_cls}\" cx=\"{dot_cx}\" cy=\"{dot_cy}\" r=\"4.5\" fill=\"{dot_hex}\" />"
         );
         let text_x = x + 28;
         let text_y = y + h / 2 + 4;
         let _ = write!(
             out,
-            "  <text x=\"{text_x}\" y=\"{text_y}\" font-size=\"13\" font-weight=\"500\" fill=\"var(--fg)\">"
+            "  <text class=\"hx-fg\" x=\"{text_x}\" y=\"{text_y}\" font-family=\"sans-serif\" font-size=\"13\" font-weight=\"500\" fill=\"{}\">",
+            primary.fg
         );
         push_xml_escaped(&mut out, &lbl);
         out.push_str("</text>\n");
@@ -1673,18 +1753,24 @@ pub fn render_flow_graph_svg_with_palette(
     let x_blocked = x_planned + 88;
     let _ = writeln!(
         out,
-        "  <circle cx=\"{x_built}\" cy=\"{leg_dot_y}\" r=\"4\" fill=\"var(--ok)\" /><text x=\"{}\" y=\"{leg_y}\" font-size=\"12\" fill=\"var(--muted)\">Built</text>",
-        x_built + 10
+        "  <circle class=\"hx-dot-ok\" cx=\"{x_built}\" cy=\"{leg_dot_y}\" r=\"4\" fill=\"{}\" /><text class=\"hx-muted\" x=\"{}\" y=\"{leg_y}\" font-family=\"sans-serif\" font-size=\"12\" fill=\"{}\">Built</text>",
+        primary.ok,
+        x_built + 10,
+        primary.muted
     );
     let _ = writeln!(
         out,
-        "  <circle cx=\"{x_planned}\" cy=\"{leg_dot_y}\" r=\"4\" fill=\"var(--warn)\" /><text x=\"{}\" y=\"{leg_y}\" font-size=\"12\" fill=\"var(--muted)\">Planned</text>",
-        x_planned + 10
+        "  <circle class=\"hx-dot-warn\" cx=\"{x_planned}\" cy=\"{leg_dot_y}\" r=\"4\" fill=\"{}\" /><text class=\"hx-muted\" x=\"{}\" y=\"{leg_y}\" font-family=\"sans-serif\" font-size=\"12\" fill=\"{}\">Planned</text>",
+        primary.warn,
+        x_planned + 10,
+        primary.muted
     );
     let _ = writeln!(
         out,
-        "  <circle cx=\"{x_blocked}\" cy=\"{leg_dot_y}\" r=\"4\" fill=\"var(--crit)\" /><text x=\"{}\" y=\"{leg_y}\" font-size=\"12\" fill=\"var(--muted)\">Blocked</text>",
-        x_blocked + 10
+        "  <circle class=\"hx-dot-crit\" cx=\"{x_blocked}\" cy=\"{leg_dot_y}\" r=\"4\" fill=\"{}\" /><text class=\"hx-muted\" x=\"{}\" y=\"{leg_y}\" font-family=\"sans-serif\" font-size=\"12\" fill=\"{}\">Blocked</text>",
+        primary.crit,
+        x_blocked + 10,
+        primary.muted
     );
     out.push_str("</svg>");
     out
@@ -1829,9 +1915,10 @@ pub fn render_flow_graph_unicode(spec: &FlowGraphSpec, max_width: usize) -> Vec<
             }
         }
         // Concise edge annotations for labeled, skip-layer, or back edges.
-        let needs_edge_summary = layout.edges_idx.iter().any(|(u, v, lbl)| {
-            lbl.is_some() || layout.node_layer[*v] != layout.node_layer[*u] + 1
-        });
+        let needs_edge_summary = layout
+            .edges_idx
+            .iter()
+            .any(|(u, v, lbl)| lbl.is_some() || layout.node_layer[*v] != layout.node_layer[*u] + 1);
         if needs_edge_summary && !layout.edges_idx.is_empty() {
             let mut parts = Vec::with_capacity(layout.edges_idx.len());
             for (u, v, lbl) in &layout.edges_idx {
@@ -2162,14 +2249,20 @@ mod tests {
             }
         }
         assert_eq!(node_boxes.len(), 6);
-        let max_box_right = node_boxes.iter().map(|&(x, _, bw, _)| x + bw).max().unwrap();
+        let max_box_right = node_boxes
+            .iter()
+            .map(|&(x, _, bw, _)| x + bw)
+            .max()
+            .unwrap();
 
         // Check self-loop cubic span >= 36px and dashed back-edge rails >= 24px clear of boxes.
         let mut saw_self_loop = false;
         let mut saw_back_edge = false;
         for line in svg.lines() {
-            if let Some(d_start) = line.find("<path d=\"M ") {
-                let rest = &line[d_start + 9..];
+            if line.contains("<path ")
+                && let Some(d_start) = line.find("d=\"M ")
+            {
+                let rest = &line[d_start + 3..];
                 let d_end = rest.find('"').unwrap();
                 let d = &rest[..d_end];
                 if line.contains("stroke-dasharray=\"5 3\"")
@@ -2185,10 +2278,10 @@ mod tests {
                         .split_whitespace()
                         .filter_map(|s| s.parse().ok())
                         .collect();
-                    // Self-loop starts & ends at same x, curves right in TopDown.
+                    // Self-loop starts & ends at same x, curves left in TopDown.
                     if start_coords.len() == 2 && nums.len() == 6 && start_coords[0] == nums[4] {
                         saw_self_loop = true;
-                        let span_x = nums[0].saturating_sub(start_coords[0]);
+                        let span_x = nums[0].abs_diff(start_coords[0]);
                         assert!(span_x >= 36, "self-loop span {span_x} < 36");
                     } else if nums.len() == 6 {
                         saw_back_edge = true;
@@ -2274,7 +2367,9 @@ mod tests {
         }
         assert_eq!(node_boxes.len(), 4);
         let pill_w = edge_pill_width("very_long_adjacent_transition");
-        let gap_ab = node_boxes[1].0.saturating_sub(node_boxes[0].0 + node_boxes[0].2);
+        let gap_ab = node_boxes[1]
+            .0
+            .saturating_sub(node_boxes[0].0 + node_boxes[0].2);
         assert!(
             gap_ab >= pill_w + 24,
             "adjacent col_gap={gap_ab} must be >= pill_w+24 ({})",
@@ -2302,7 +2397,11 @@ mod tests {
         assert!(saw_skip, "expected quadratic skip-arc path");
 
         // Back-edge rail_y must be >= max_node_bottom + 24.
-        let max_bottom = node_boxes.iter().map(|&(_, y, _, bh)| y + bh).max().unwrap();
+        let max_bottom = node_boxes
+            .iter()
+            .map(|&(_, y, _, bh)| y + bh)
+            .max()
+            .unwrap();
         let mut saw_back = false;
         for line in svg.lines() {
             if line.contains("stroke-dasharray=\"5 3\"")
@@ -2506,7 +2605,10 @@ mod kani_proofs {
             assert!(node_layer[i] < layer_count);
         }
         let eff = auto_direction(dir, layer_count);
-        assert!(matches!(eff, FlowDirection::LeftToRight | FlowDirection::TopDown));
+        assert!(matches!(
+            eff,
+            FlowDirection::LeftToRight | FlowDirection::TopDown
+        ));
         let (top_header_h, self_headroom) = compute_channel_headroom(eff, 1, layer_count, 1, 48);
         assert!(top_header_h >= 68);
         assert!(eff != FlowDirection::TopDown || self_headroom >= 64);

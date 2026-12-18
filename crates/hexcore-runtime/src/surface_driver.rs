@@ -881,60 +881,12 @@ mod tests {
 
     #[test]
     fn emit_visual_graph_tool_result_survives_surface_driver_without_truncation() {
-        use hexcore_ports::model::{
-            ModelRequest, ModelResponse, ModelStreamDelta, ProviderError, TokenUsage, ToolCall,
-        };
-
-        struct VisualToolModel {
-            step: usize,
-        }
-
-        impl DynDeliberativePort for VisualToolModel {
-            fn stream_turn(
-                &mut self,
-                _req: ModelRequest,
-                on_delta: &mut dyn FnMut(ModelStreamDelta),
-            ) -> Result<ModelResponse, ProviderError> {
-                self.step += 1;
-                if self.step == 1 {
-                    let args = r#"{"title":"Six-Phase Surf FSM Verification Graph","direction":"left_to_right","nodes":[{"id":"n1","label":"LocalCheck","status":"built"},{"id":"n2","label":"SearchDiscover","status":"built"},{"id":"n3","label":"Triage","status":"built"},{"id":"n4","label":"Fetch","status":"built"},{"id":"n5","label":"Extract","status":"planned"},{"id":"n6","label":"Done","status":"built"}],"edges":[{"from":"n1","to":"n2","label":"miss"},{"from":"n2","to":"n3","label":"urls"},{"from":"n3","to":"n4","label":"top"},{"from":"n4","to":"n5","label":"chunks"},{"from":"n5","to":"n6","label":"verify"}]}"#;
-                    Ok(ModelResponse {
-                        text: String::new(),
-                        reasoning: None,
-                        tool_calls: vec![ToolCall {
-                            id: String::from("vis-1"),
-                            name: String::from("emit_visual_graph"),
-                            arguments_json: String::from(args),
-                        }],
-                        usage: TokenUsage {
-                            input_tokens: 16,
-                            output_tokens: 32,
-                            cached_read_tokens: 0,
-                        },
-                        stop_reason: Some(String::from("tool_calls")),
-                    })
-                } else {
-                    let txt = String::from("Diagram emitted cleanly.");
-                    on_delta(ModelStreamDelta::Text(txt.clone()));
-                    Ok(ModelResponse {
-                        text: txt,
-                        reasoning: None,
-                        tool_calls: Vec::new(),
-                        usage: TokenUsage {
-                            input_tokens: 24,
-                            output_tokens: 8,
-                            cached_read_tokens: 8,
-                        },
-                        stop_reason: Some(String::from("stop")),
-                    })
-                }
-            }
-        }
+        use llm_fake::{FakeToolCall, FakeTurnScript};
 
         let work_item = WorkItemId(88);
-        let channel = SurfaceChannel::new(work_item);
+        let channel = SurfaceChannel::new(work_item, 16, 128);
         let worker = channel.clone();
-        let client = channel.clone();
+        let mut client = channel.clone();
         let cfg = SessionConfig::new(
             "vis-seam",
             "Emit diagram.",
@@ -942,7 +894,7 @@ mod tests {
             "fake",
             "fake-visual",
             4,
-            0,
+            128,
             BTreeMap::new(),
             false,
             true,
@@ -954,15 +906,20 @@ mod tests {
         thread::scope(|scope| {
             let _shutdown = channel.shutdown_guard();
             scope.spawn(move || {
-                let mut model = VisualToolModel { step: 0 };
-                let mut router = ModelRouter::new(&mut model);
-                InteractiveSurfaceDriver::run_loop(
-                    &worker,
-                    &mut router,
-                    &cfg,
-                    &spent,
-                    &telemetry,
-                );
+                let mut fake = FakeLlmAdapter::new(32);
+                let args = r#"{"title":"Six-Phase Surf FSM Verification Graph","direction":"left_to_right","nodes":[{"id":"n1","label":"LocalCheck","status":"built"},{"id":"n2","label":"SearchDiscover","status":"built"},{"id":"n3","label":"Triage","status":"built"},{"id":"n4","label":"Fetch","status":"built"},{"id":"n5","label":"Extract","status":"planned"},{"id":"n6","label":"Done","status":"built"}],"edges":[{"from":"n1","to":"n2","label":"miss"},{"from":"n2","to":"n3","label":"urls"},{"from":"n3","to":"n4","label":"top"},{"from":"n4","to":"n5","label":"chunks"},{"from":"n5","to":"n6","label":"verify"}]}"#;
+                fake.push_script(FakeTurnScript::reasoning_with_tools(
+                    "Rendering the 6-phase FSM.",
+                    None,
+                    vec![FakeToolCall {
+                        call_id: String::from("vis-1"),
+                        tool_name: String::from("emit_visual_graph"),
+                        args_json: String::from(args),
+                    }],
+                ));
+                fake.push_script(FakeTurnScript::text("Diagram emitted cleanly."));
+                let mut router = ModelRouter::new(&mut fake);
+                InteractiveSurfaceDriver::run_loop(&worker, &mut router, &cfg, &spent, &telemetry);
             });
 
             client
@@ -1018,7 +975,13 @@ mod tests {
             .field("svg_path")
             .and_then(Json::as_str)
             .expect("svg_path");
-        assert!(std::path::Path::new(svg_path).is_file(), "SVG must exist on disk");
+        assert!(
+            std::path::Path::new(svg_path).is_file(),
+            "SVG must exist on disk"
+        );
         let _ = std::fs::remove_file(svg_path);
+        if let Some(png_path) = parsed.field("png_path").and_then(Json::as_str) {
+            let _ = std::fs::remove_file(png_path);
+        }
     }
 }

@@ -293,11 +293,25 @@ mod tests {
             TerminalGraphicsCap::Sixel
         );
         assert_eq!(
-            detect_terminal_graphics_cap_from(Some("none"), Some("xterm-kitty"), Some("1"), None, None, None),
+            detect_terminal_graphics_cap_from(
+                Some("none"),
+                Some("xterm-kitty"),
+                Some("1"),
+                None,
+                None,
+                None
+            ),
             TerminalGraphicsCap::Plain
         );
         assert_eq!(
-            detect_terminal_graphics_cap_from(Some("auto"), Some("xterm-256color"), None, Some("/usr/share/ghostty"), None, None),
+            detect_terminal_graphics_cap_from(
+                Some("auto"),
+                Some("xterm-256color"),
+                None,
+                Some("/usr/share/ghostty"),
+                None,
+                None
+            ),
             TerminalGraphicsCap::Kitty
         );
         assert_eq!(
@@ -325,6 +339,9 @@ mod tests {
     #[test]
     fn osc8_link_strips_control_escapes() {
         let link = format_osc8_link("file:///tmp/a\x1b[31m.svg", "open\n diagram");
-        assert_eq!(link, "\x1b]8;;file:///tmp/a[31m.svg\x1b\\open diagram\x1b]8;;\x1b\\");
+        assert_eq!(
+            link,
+            "\x1b]8;;file:///tmp/a[31m.svg\x1b\\open diagram\x1b]8;;\x1b\\"
+        );
     }
 }
