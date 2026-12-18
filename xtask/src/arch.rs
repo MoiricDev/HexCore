@@ -80,9 +80,10 @@ pub fn run_arch(root: &Path) -> Result<String, String> {
     verify_model_agnostic_inner_crates(root)?;
     verify_governance_metadata(root)?;
     let capabilities_count = verify_capabilities_1to1(root)?;
+    let formal_summary = crate::prove::verify_formal_mirror_and_anticheat(root)?;
     verify_negative_ambient_fixture(root)?;
     Ok(format!(
-        "7/7 edge, pure hexcore-app & UI-disjointness rules verified across {members_count} workspace crates; inner no_std/dev-deps, allowlisted zero-dep foundation crates, unsafe allowlist, single-brain boundaries, model-agnostic inner crates, {capabilities_count}/{capabilities_count} 1:1 capabilities, and negative ambient-effect fixture verified"
+        "7/7 edge, pure hexcore-app & UI-disjointness rules verified across {members_count} workspace crates; inner no_std/dev-deps, allowlisted zero-dep foundation crates, unsafe allowlist, single-brain boundaries, model-agnostic inner crates, {capabilities_count}/{capabilities_count} 1:1 capabilities, {formal_summary}, and negative ambient-effect fixture verified"
     ))
 }
 

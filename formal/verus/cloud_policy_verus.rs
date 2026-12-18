@@ -1,3 +1,4 @@
+// @verus-mirror: crates/hexcore-kernel/src/cloud_policy.rs sha256=b8d2122dafc20843c929d5e4e4e0c63cf4233a2481a375e0ea22415542106c7d
 //! Unbounded Verus SMT specification and anti-gaming proofs for `hexcore-kernel::cloud_policy`.
 //!
 //! Kept outside the root Cargo workspace (`Cargo.toml`) so routine offline Rust builds

@@ -361,6 +361,13 @@ fn find_host_path_leak(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// Minimal FIPS 180-4 SHA-256 implementation (`#![forbid(unsafe_code)]`, zero external deps).
+/// Computes the lowercase FIPS 180-4 SHA-256 hex digest of `bytes` (`O(|bytes|)`).
+pub(crate) fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize_hex()
+}
+
 struct Sha256 {
     state: [u32; 8],
     block: [u8; 64],

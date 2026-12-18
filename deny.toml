@@ -1,0 +1,36 @@
+# HexCore supply-chain policy enforced by `cargo-deny` (Blue Team control).
+# Keep licenses permissive, deny known RustSec advisories, and restrict git dependencies
+# strictly to sovereign MoiricDev repositories.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+ignore = []
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+highlight = "all"
+deny = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+    "ssh://git@github.com/MoiricDev/Signet.git",
+]

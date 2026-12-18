@@ -741,6 +741,12 @@ mod tests {
         assert_eq!(snap_txt.remaining_headroom_uusd, 26_800_000);
         assert_eq!(snap_txt.day_of_month, 14);
         assert_eq!(snap_txt.suspect_unreaped_count, 1);
+        assert_eq!(
+            parse_budget_output("today_spend: $0.10\n")
+                .expect("minimal text budget")
+                .day_of_month,
+            1
+        );
     }
 
     #[test]
@@ -750,6 +756,26 @@ mod tests {
             .expect("normal budget should admit");
         assert_eq!(lease.lease_id(), "lease-fake-build-001");
         assert_eq!(lease.worst_case_uusd(), 201_600);
+
+        let mut fake_at_cap = sample_spec();
+        fake_at_cap.mins = 180;
+        assert!(
+            FakeCloudComputeAdapter::normal()
+                .plan_and_admit(&fake_at_cap)
+                .is_ok()
+        );
+        let mut fake_over_cap = sample_spec();
+        fake_over_cap.mins = 181;
+        assert!(matches!(
+            FakeCloudComputeAdapter::normal().plan_and_admit(&fake_over_cap),
+            Err(CloudComputeError::InvalidSpec(_))
+        ));
+        let mut fake_unknown = sample_spec();
+        fake_unknown.profile = String::from("unknown-profile");
+        assert!(matches!(
+            FakeCloudComputeAdapter::normal().plan_and_admit(&fake_unknown),
+            Err(CloudComputeError::UnknownProfile(_))
+        ));
 
         let daily_err = FakeCloudComputeAdapter::daily_cap_hit()
             .plan_and_admit(&sample_spec())
@@ -790,5 +816,95 @@ mod tests {
                 DenyReason::UnreapedOrphans { count: 2 }
             ))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nomos_cli_adapter_enforces_policy_gate_max_mins_and_live_parsing() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("target"))
+            .join(format!("hexcore-nomos-mock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("mkdir");
+        let db_path = base.join("offload.sqlite3");
+        let mock_bin = base.join("mock-nomos-ctl");
+
+        fs::write(
+            &mock_bin,
+            concat!(
+                "#!/bin/sh\n",
+                "if [ \"$1\" = \"profiles\" ]; then echo '{\"profiles\":[{\"machine_type\":\"c3d-standard-16-lssd\",\"vcpus\":16,\"ram_gib\":64,\"spot_uusd_per_sec\":56,\"default_mins\":120,\"hard_cap_mins\":180}]}'; exit 0; fi\n",
+                "if [ \"$1\" = \"budget\" ]; then echo '{\"today_spend_uusd\":100000,\"month_spot_spend_uusd\":2000000,\"remaining_headroom_uusd\":28000000,\"day_of_month\":15,\"suspect_unreaped_count\":0}'; exit 0; fi\n",
+                "if [ \"$1\" = \"audit\" ]; then echo '{\"active_leases\":1,\"suspect_unreaped_count\":0,\"details\":\"clean\"}'; exit 0; fi\n",
+                "if [ \"$1\" = \"burst\" ]; then echo '{\"lease_id\":\"lease-live-001\"}'; exit 0; fi\n",
+                "echo 'bad subcommand' >&2; exit 2\n",
+            ),
+        )
+        .expect("write mock nomos-ctl");
+        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let adapter = NomosCloudComputeAdapter::with_paths(
+            &mock_bin,
+            &db_path,
+            CloudBudgetEnvelope::default(),
+        )
+        .expect("valid adapter");
+
+        let profiles = adapter.profiles().expect("profiles");
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].machine_type, "c3d-standard-16-lssd");
+
+        let budget = adapter.budget_snapshot().expect("budget");
+        assert_eq!(budget.today_spend_uusd, 100_000);
+        assert_eq!(budget.day_of_month, 15);
+
+        let audit = adapter.audit_leases().expect("audit");
+        assert_eq!(audit.active_leases, 1);
+        assert_eq!(audit.suspect_unreaped_count, 0);
+
+        // Exact max_mins boundary (180) allowed, 181 rejected.
+        let mut at_cap = sample_spec();
+        at_cap.mins = 180;
+        let lease = adapter.plan_and_admit(&at_cap).expect("180 mins allowed");
+        assert_eq!(lease.lease_id(), "lease-live-001");
+
+        let mut over_cap = sample_spec();
+        over_cap.mins = 181;
+        assert!(matches!(
+            adapter.plan_and_admit(&over_cap),
+            Err(CloudComputeError::InvalidSpec(_))
+        ));
+
+        // Unknown profile rejected.
+        let mut unknown = sample_spec();
+        unknown.profile = String::from("n2-unknown-99");
+        assert!(matches!(
+            adapter.plan_and_admit(&unknown),
+            Err(CloudComputeError::UnknownProfile(_))
+        ));
+
+        // Tight budget envelope forces AdmissionRejected before invoking `burst`.
+        let tight = NomosCloudComputeAdapter::with_paths(
+            &mock_bin,
+            &db_path,
+            CloudBudgetEnvelope {
+                monthly_cap_uusd: 40_000_000,
+                daily_cap_uusd: 150_000,
+                fixed_overhead_uusd: 9_000_000,
+            },
+        )
+        .expect("tight adapter");
+        assert_eq!(
+            tight.plan_and_admit(&sample_spec()),
+            Err(CloudComputeError::AdmissionRejected(
+                OffloadDecision::EscalateToHuman(EscalationReason::DailyCapExceeded)
+            ))
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
