@@ -111,6 +111,9 @@ pub fn mode_system_prompt(posture: OperatingPosture, extra_scope_note: Option<&s
              Respect `#![forbid(unsafe_code)]`, `<= 350` LOC modular files, and explicit time/space complexity bounds.",
         ),
     };
+    prompt.push_str(
+        " Visual diagram discipline (Larkin & Simon / Sweller CLT): invoke `emit_visual_graph` ONLY when >= 3 interacting components or states benefit from spatial layout, and do NOT repeat the graph node-by-node in prose (give a concise 1-2 sentence takeaway instead).",
+    );
     if let Some(note) = extra_scope_note
         && !note.trim().is_empty()
     {

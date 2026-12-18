@@ -7,11 +7,13 @@
 //! Time complexity: `O(B_visible)` over lines in visible viewport cards.
 //! Space complexity: `O(V_rows)` styled span rows for the visible viewport.
 
+use hexcore_ports::json::Json;
 use hexcore_ui::tokens::{HxTheme, HxToken};
+use hexcore_ui::visual_catalog::clip_to_display_width;
 use hexcore_ui::{StatusTone, TimelineCard, UiWorkspaceStore};
 
 use crate::layout::{ellipsize, tok_color, wrap_text_lines};
-use crate::markdown::{StyledRow, append_markdown_rows, style_diff_line};
+use crate::markdown::{StyledRow, append_markdown_rows, style_diff_line, style_flow_graph_line};
 use crate::render::Style;
 
 pub(crate) fn append_card_rows(
@@ -157,6 +159,9 @@ pub(crate) fn append_card_rows(
                         vec![style_diff_line(line, body_w, theme)],
                     ));
                 }
+            } else if tool_name == "emit_visual_graph"
+                && append_visual_tool_output_rows(output_preview, body_w, theme, rows)
+            {
             } else if !output_preview.trim().is_empty() {
                 let clean_out = summarize_tool_output(output_preview);
                 for line in clean_out.lines().take(2) {
@@ -360,4 +365,42 @@ fn summarize_tool_output(raw: &str) -> String {
         return String::from("failed");
     }
     String::from("(structured result)")
+}
+
+/// Renders `emit_visual_graph` JSON output (`unicode_lines` + `svg_path`) inline
+/// into transcript `rows` when valid, returning `true` if handled (`O(L)`).
+pub(crate) fn append_visual_tool_output_rows(
+    output_preview: &str,
+    body_w: usize,
+    theme: HxTheme,
+    rows: &mut Vec<StyledRow>,
+) -> bool {
+    let Ok(parsed) = Json::parse(output_preview.trim()) else {
+        return false;
+    };
+    let Some(lines) = parsed.field("unicode_lines").and_then(Json::as_array) else {
+        return false;
+    };
+    if lines.is_empty() {
+        return false;
+    }
+    let bg = tok_color(theme, HxToken::Canvas);
+    let muted = tok_color(theme, HxToken::Muted);
+    for (idx, item) in lines.iter().take(48).enumerate() {
+        if let Some(line) = item.as_str() {
+            let clipped = clip_to_display_width(line, body_w);
+            rows.push(StyledRow::new(
+                None,
+                style_flow_graph_line(&clipped, theme, idx == 0),
+            ));
+        }
+    }
+    if let Some(svg_path) = parsed.field("svg_path").and_then(Json::as_str) {
+        let note = clip_to_display_width(&format!("svg: {svg_path}"), body_w);
+        rows.push(StyledRow::new(
+            None,
+            vec![(note, Style::new().fg(muted).bg(bg))],
+        ));
+    }
+    true
 }

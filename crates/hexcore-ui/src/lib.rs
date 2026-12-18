@@ -23,6 +23,7 @@ pub mod fenwick;
 pub mod store;
 pub mod tokens;
 pub mod view;
+pub mod visual_catalog;
 
 pub use autocomplete::{
     ComposerHistory, MAX_COMPOSER_HISTORY, active_at_query, apply_at_completion,
@@ -47,4 +48,8 @@ pub use tokens::{
 pub use view::{
     HxComponent, UiProjectionContext, WorkspaceProjection, mount_default_ui_seams,
     project_workspace,
+};
+pub use visual_catalog::{
+    BudgetGaugeSpec, FlowDirection, FlowEdge, FlowGraphSpec, FlowNode, NodeStatus,
+    render_budget_gauge_lines, render_flow_graph_svg, render_flow_graph_unicode,
 };
