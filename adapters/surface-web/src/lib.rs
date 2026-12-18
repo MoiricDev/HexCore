@@ -291,6 +291,56 @@ button:disabled, [aria-disabled="true"] {
 .warn-txt { color: var(--hx-warn); }
 .crit-txt { color: var(--hx-crit); }
 
+/* Interactive Visual Graph Canvas */
+.hx-vis-card { display: flex; flex-direction: column; gap: 8px; }
+.hx-vis-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.hx-vis-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.hx-vis-link {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+  color: inherit;
+}
+.hx-vis-stage {
+  overflow: auto;
+  max-height: 480px;
+  border: 1px solid var(--hx-border);
+  border-radius: 10px;
+  background: var(--hx-canvas);
+  padding: 12px;
+  text-align: center;
+}
+.hx-vis-stage img {
+  display: inline-block;
+  max-width: none;
+  height: auto;
+  transition: width 0.12s ease;
+}
+.hx-vis-fallback { font-size: 0.87rem; }
+.hx-vis-fallback summary { cursor: pointer; }
+.hx-vis-fallback pre {
+  margin: 6px 0 0;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hx-border);
+  background: var(--hx-canvas);
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.82rem;
+  line-height: 1.35;
+}
+
 @keyframes hx-spin { to { transform: rotate(360deg); } }
 .ring-spin { animation: hx-spin 1.8s linear infinite; transform-origin: 8px 8px; }
 [data-reduced-motion="true"] .ring-spin { animation: none; }
@@ -413,7 +463,7 @@ pub const APP_CLIENT_JS: &str = r##"(() => {
   }
 
   function escapeHtml(s) {
-    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
   function handleSurfaceEvent(ev) {
@@ -450,6 +500,37 @@ pub const APP_CLIENT_JS: &str = r##"(() => {
       if (kv) kv.textContent = `${ev.kv_total_pct}% (Z1 ${ev.kv_z1_pct}% · Z2 ${ev.kv_z2_pct}% · Z3 ${ev.kv_z3_pct}%)`;
       const kvBar = $("hx-kv-bar");
       if (kvBar) kvBar.style.width = `${ev.kv_total_pct}%`;
+    } else if (ev.type === "tool_call_card") {
+      if (ev.tool_name === "emit_visual_graph" && ev.output_preview) {
+        let parsed = null;
+        try { parsed = JSON.parse(ev.output_preview); } catch (_) {}
+        if (parsed && parsed.ok) {
+          const rawPath = String(parsed.svg_path || "");
+          const base = rawPath.split("/").pop() || "";
+          const safeSvg = /^[a-z0-9_-]{1,80}\.svg$/.test(base) ? base : "";
+          const lines = Array.isArray(parsed.unicode_lines) ? parsed.unicode_lines : [];
+          const title = lines.length > 0 ? String(lines[0]) : "Visual Graph";
+          const backend = parsed.backend ? String(parsed.backend) : "svg";
+          const callKey = String(ev.call_id || ev.turn_id || "vis").replace(/[^a-zA-Z0-9_-]/g, "_");
+          const svgUrl = safeSvg ? `/api/v1/diagrams/${safeSvg}` : "";
+          const stageHtml = svgUrl
+            ? `<div class="hx-vis-stage"><img src="${svgUrl}" alt="${escapeHtml(title)}" data-vis-zoom="100" style="width:100%" /></div>`
+            : `<div class="mut" style="font-size:0.87rem">Diagram preview unavailable (text fallback below).</div>`;
+          const linkHtml = svgUrl
+            ? `<a class="btn hx-vis-link" href="${svgUrl}" target="_blank" rel="noopener noreferrer">Open SVG</a>`
+            : "";
+          const fallbackHtml = lines.length > 0
+            ? `<details class="hx-vis-fallback"><summary class="mut">Text diagram fallback (${lines.length} lines)</summary><pre>${escapeHtml(lines.join("\n"))}</pre></details>`
+            : "";
+          const cardHtml = `<div class="hx-vis-hdr"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span class="b">${escapeHtml(title)}</span><span class="pill pill-accent">${escapeHtml(backend)}</span></div><div class="hx-vis-tools"><button type="button" class="btn" data-vis-action="out" aria-label="Zoom out">-</button><button type="button" class="btn" data-vis-action="fit" aria-label="Fit diagram">Fit</button><button type="button" class="btn" data-vis-action="in" aria-label="Zoom in">+</button>${linkHtml}</div></div>${stageHtml}${fallbackHtml}`;
+          const existing = document.querySelector(`[data-vis-call="${callKey}"]`);
+          if (existing) {
+            existing.innerHTML = cardHtml;
+          } else {
+            appendCard(`<section class="sf hx-vis-card" data-vis-call="${callKey}">${cardHtml}</section>`);
+          }
+        }
+      }
     } else if (ev.type === "evidence_published") {
       appendCard(`<section class="sf" style="display:flex;justify-content:space-between;align-items:center"><div><span class="b">Evidence</span> · ${escapeHtml(ev.title)} <span class="mut">· ${escapeHtml(ev.summary)}</span></div><button type="button" class="btn" onclick="document.getElementById('hx-inspector').classList.toggle('is-sheet-open')">View</button></section>`);
     } else if (ev.type === "turn_parked") {
@@ -518,6 +599,17 @@ pub const APP_CLIENT_JS: &str = r##"(() => {
     } else if (t.dataset.motionToggle) {
       const root = document.documentElement;
       root.dataset.reducedMotion = root.dataset.reducedMotion === "true" ? "false" : "true";
+    } else if (t.dataset.visAction) {
+      const card = t.closest(".hx-vis-card");
+      const img = card ? card.querySelector(".hx-vis-stage img") : null;
+      if (img) {
+        const cur = Number(img.dataset.visZoom || "100");
+        let next = 100;
+        if (t.dataset.visAction === "in") next = Math.min(300, cur + 25);
+        else if (t.dataset.visAction === "out") next = Math.max(40, cur - 25);
+        img.dataset.visZoom = String(next);
+        img.style.width = next + "%";
+      }
     } else if (t.dataset.scaleStep) {
       const cur = Number(document.documentElement.style.getPropertyValue("--hx-scale") || "1");
       const next = cur >= 1.5 ? 1.0 : Number((cur + 0.15).toFixed(2));
@@ -1036,5 +1128,16 @@ mod tests {
         let bundle = build_static_bundle();
         assert!(bundle.tokens_css.contains("--hx-primary-text: #9A5329;"));
         assert!(bundle.manifest_json.contains("\"display\": \"standalone\""));
+    }
+
+    #[test]
+    fn client_bundle_includes_interactive_visual_graph_svg_canvas_handler() {
+        let bundle = build_static_bundle();
+        assert!(bundle.app_js.contains("tool_call_card"));
+        assert!(bundle.app_js.contains("emit_visual_graph"));
+        assert!(bundle.app_js.contains("/api/v1/diagrams/"));
+        assert!(bundle.app_js.contains("hx-vis-stage"));
+        assert!(bundle.app_js.contains("data-vis-action"));
+        assert!(bundle.app_css.contains(".hx-vis-stage"));
     }
 }

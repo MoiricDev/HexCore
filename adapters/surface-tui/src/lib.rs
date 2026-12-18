@@ -10,6 +10,7 @@
 
 mod cards;
 mod chrome;
+pub mod graphics;
 pub mod input;
 pub mod layout;
 mod markdown;
@@ -21,6 +22,7 @@ pub mod web_raster;
 
 use std::collections::BTreeSet;
 use std::io;
+use std::path::PathBuf;
 
 use hexcore_ports::surface::{EventStreamPort, SubmissionPort, TurnStatus};
 use hexcore_ui::daily_driver::{EditPosture, WorkbenchTab};
@@ -28,6 +30,10 @@ use hexcore_ui::tokens::HxTheme;
 use hexcore_ui::{NavSection, ThemePref, UiConfig, UiWorkspaceStore};
 
 use self::chrome::{PALETTE_ENTRIES, PaletteAction};
+use self::graphics::{
+    ImagePlacement, KITTY_CLEAR_ALL, TerminalGraphicsCap, detect_terminal_graphics_cap,
+    encode_kitty_png_placement, load_confined_diagram_png, load_confined_diagram_png_in,
+};
 use self::input::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind, TerminalEvent,
     parse_input_events,
@@ -76,6 +82,9 @@ pub struct TuiApp {
     palette_open: bool,
     palette_index: usize,
     hover_pos: Option<(u16, u16)>,
+    graphics_cap: TerminalGraphicsCap,
+    diagrams_dir: Option<PathBuf>,
+    last_image_placements: Vec<ImagePlacement>,
     on_posture_change: Option<fn(hexcore_ports::containment::EditPosture)>,
     on_phase_change: Option<fn(&str)>,
 }
@@ -118,9 +127,28 @@ impl TuiApp {
             palette_open: false,
             palette_index: 0,
             hover_pos: None,
+            graphics_cap: detect_terminal_graphics_cap(),
+            diagrams_dir: None,
+            last_image_placements: Vec::new(),
             on_posture_change: None,
             on_phase_change: None,
         }
+    }
+
+    /// Overrides detected terminal inline graphics capability (deterministic tests) (`O(1)`).
+    pub fn set_graphics_cap(&mut self, cap: TerminalGraphicsCap) {
+        self.graphics_cap = cap;
+    }
+
+    /// Returns the active [`TerminalGraphicsCap`] (`O(1)`).
+    #[must_use]
+    pub const fn graphics_cap(&self) -> TerminalGraphicsCap {
+        self.graphics_cap
+    }
+
+    /// Overrides the confined diagrams directory used for inline PNG loading (tests) (`O(1)`).
+    pub fn set_diagrams_dir(&mut self, dir: impl Into<PathBuf>) {
+        self.diagrams_dir = Some(dir.into());
     }
 
     /// Sets the initial [`OperatingMode`] and mode-aligned workbench tab (`O(1)`).
@@ -899,6 +927,8 @@ impl TuiApp {
             palette_open: self.palette_open,
             palette_index: self.palette_index,
             hover_pos: self.hover_pos,
+            graphics_cap: self.graphics_cap,
+            diagrams_dir: self.diagrams_dir.clone(),
         }
     }
 
@@ -928,6 +958,52 @@ impl TuiApp {
         if had_sync_end {
             ansi.truncate(ansi.len() - sync_end.len());
         }
+
+        let new_placements = if self.graphics_cap == TerminalGraphicsCap::Kitty {
+            self.hit_map.image_placements.clone()
+        } else {
+            Vec::new()
+        };
+        let full_redraw = self
+            .prev_frame
+            .as_ref()
+            .is_none_or(|prev| prev.width != width || prev.height != height);
+        let placements_changed = new_placements != self.last_image_placements;
+        let rect_dirty = self.prev_frame.as_ref().is_some_and(|prev| {
+            prev.width == width
+                && prev.height == height
+                && new_placements
+                    .iter()
+                    .any(|p| placement_rect_changed(&cur, prev, p))
+        });
+
+        if !self.last_image_placements.is_empty()
+            && (placements_changed || full_redraw || rect_dirty)
+        {
+            ansi.push_str(KITTY_CLEAR_ALL);
+        }
+        if !new_placements.is_empty() && (placements_changed || full_redraw || rect_dirty) {
+            for p in &new_placements {
+                let png_bytes = match self.diagrams_dir.as_deref() {
+                    Some(dir) => load_confined_diagram_png_in(dir, &p.png_path),
+                    None => load_confined_diagram_png(&p.png_path),
+                };
+                if let Some(bytes) = png_bytes
+                    && let Some(seq) = encode_kitty_png_placement(
+                        &bytes,
+                        p.image_id,
+                        p.col_1based,
+                        p.row_1based,
+                        p.cols,
+                        p.rows,
+                    )
+                {
+                    ansi.push_str(&seq);
+                }
+            }
+        }
+        self.last_image_placements = new_placements;
+
         if let Some((cx, cy)) = self.hit_map.cursor_pos {
             use std::fmt::Write as _;
             let _ = write!(ansi, "\x1b[{};{}H\x1b[5 q\x1b[?25h", cy + 1, cx + 1);
@@ -940,6 +1016,21 @@ impl TuiApp {
         self.prev_frame = Some(cur);
         ansi
     }
+}
+
+fn placement_rect_changed(cur: &FrameBuffer, prev: &FrameBuffer, p: &ImagePlacement) -> bool {
+    let x0 = p.col_1based.saturating_sub(1);
+    let y0 = p.row_1based.saturating_sub(1);
+    let x1 = x0.saturating_add(p.cols).min(cur.width);
+    let y1 = y0.saturating_add(p.rows).min(cur.height);
+    for row in y0..y1 {
+        for col in x0..x1 {
+            if cur.cell(col, row) != prev.cell(col, row) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 trait TuiBackend {
@@ -1084,10 +1175,18 @@ where
 
         match backend.poll_read(40)? {
             PollReadResult::Timeout => {}
-            PollReadResult::Eof => break,
+            PollReadResult::Eof => {
+                if !app.last_image_placements.is_empty() {
+                    let _ = backend.write_frame(KITTY_CLEAR_ALL);
+                }
+                break;
+            }
             PollReadResult::Bytes(bytes) => {
                 for ev in parse_input_events(&bytes) {
                     if app.handle_terminal_event(ev, sub) == TuiAction::Quit {
+                        if !app.last_image_placements.is_empty() {
+                            let _ = backend.write_frame(KITTY_CLEAR_ALL);
+                        }
                         return Ok(());
                     }
                 }

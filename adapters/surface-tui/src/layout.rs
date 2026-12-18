@@ -7,6 +7,7 @@
 //! Time complexity: `O(log N + V_rows * W)`. Space complexity: `O(V_rows)`.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use hexcore_ui::daily_driver::{WorkbenchTab, format_usd_cents};
 use hexcore_ui::tokens::{HxTheme, HxToken, token_rgb};
@@ -16,7 +17,10 @@ use crate::chrome::{
     render_approval_modal, render_autocomplete_popup, render_command_palette, render_composer,
     render_footer,
 };
-use crate::panes::{render_fenwick_transcript, render_sessions_rail, render_workbench_drawer};
+use crate::graphics::{ImagePlacement, TerminalGraphicsCap};
+use crate::panes::{
+    render_fenwick_transcript_with_graphics, render_sessions_rail, render_workbench_drawer,
+};
 use crate::render::{
     Color, Constraint, FrameBuffer, Rect, Style, split_horizontal, split_vertical,
 };
@@ -53,6 +57,8 @@ pub struct TuiViewState {
     pub palette_open: bool,
     pub palette_index: usize,
     pub hover_pos: Option<(u16, u16)>,
+    pub graphics_cap: TerminalGraphicsCap,
+    pub diagrams_dir: Option<PathBuf>,
 }
 
 /// Clickable UI hit-target rectangles recorded during frame layout (`O(1)` lookup).
@@ -87,6 +93,8 @@ pub struct UiHitMap {
     pub modal_deny: Option<Rect>,
     /// 0-based `(col, row)` where the terminal hardware cursor should be shown when focused.
     pub cursor_pos: Option<(u16, u16)>,
+    /// Active inline Kitty image placements inside the visible transcript viewport.
+    pub image_placements: Vec<ImagePlacement>,
 }
 
 impl Default for UiHitMap {
@@ -133,6 +141,7 @@ impl Default for UiHitMap {
             modal_session: None,
             modal_deny: None,
             cursor_pos: None,
+            image_placements: Vec::new(),
         }
     }
 }
@@ -260,6 +269,8 @@ pub fn render_workspace_frame(store: &UiWorkspaceStore, fb: &mut FrameBuffer) ->
             palette_open: false,
             palette_index: 0,
             hover_pos: None,
+            graphics_cap: TerminalGraphicsCap::Plain,
+            diagrams_dir: None,
         },
         fb,
     )
@@ -588,7 +599,7 @@ pub fn render_workspace_frame_with_state(
     // Center pane ALWAYS keeps the live Transcript visible (never wiped out!).
     hit_map.transcript = main_stage_rect;
     let stage_focused = view.focus == FocusPane::Transcript;
-    render_fenwick_transcript(
+    render_fenwick_transcript_with_graphics(
         store,
         fb,
         main_stage_rect,
@@ -598,6 +609,8 @@ pub fn render_workspace_frame_with_state(
         view.show_tools,
         &view.expanded_tool_groups,
         &view.toggled_think_cards,
+        view.graphics_cap,
+        view.diagrams_dir.as_deref(),
         &mut hit_map,
     );
 
@@ -647,6 +660,7 @@ pub fn render_workspace_frame_with_state(
     if store.active_approval().is_some() {
         render_approval_modal(store, fb, stage_rect, theme, &mut hit_map);
         hit_map.cursor_pos = None;
+        hit_map.image_placements.clear();
     } else if view.palette_open {
         render_command_palette(
             store,
@@ -657,6 +671,7 @@ pub fn render_workspace_frame_with_state(
             &mut hit_map,
         );
         hit_map.cursor_pos = None;
+        hit_map.image_placements.clear();
     }
     if let Some((hx, hy)) = view.hover_pos {
         apply_hover_highlight(fb, &hit_map, hx, hy, theme);
