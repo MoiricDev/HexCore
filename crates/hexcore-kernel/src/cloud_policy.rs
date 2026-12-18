@@ -124,10 +124,22 @@ pub const fn evaluate_cloud_offload(
     } else {
         snapshot.day_of_month as u128
     };
-    let projected_month_spot =
-        ((snapshot.month_spot_spend_uusd as u128) + (job_worst_case_uusd as u128)) * 30 / day;
-    let projected_month_total = (envelope.fixed_overhead_uusd as u128) + projected_month_spot;
-    if projected_month_total >= (envelope.monthly_cap_uusd as u128) {
+    // Exact integer equivalence for positive `day`:
+    //   fixed_overhead + floor(((month_spot + job) * 30) / day) >= monthly_cap
+    // iff
+    //   fixed_overhead >= monthly_cap
+    //   || ((month_spot + job) * 30) >= (monthly_cap - fixed_overhead) * day.
+    // Avoiding u128 division preserves bit-exact semantics with zero overflow (< 2^96).
+    let monthly_exceeded = if envelope.fixed_overhead_uusd >= envelope.monthly_cap_uusd {
+        true
+    } else {
+        let spot_scaled =
+            ((snapshot.month_spot_spend_uusd as u128) + (job_worst_case_uusd as u128)) * 30;
+        let allowed_spot =
+            ((envelope.monthly_cap_uusd - envelope.fixed_overhead_uusd) as u128) * day;
+        spot_scaled >= allowed_spot
+    };
+    if monthly_exceeded {
         return OffloadDecision::EscalateToHuman(EscalationReason::MonthlyTrajectoryExceeded);
     }
 
@@ -271,5 +283,116 @@ mod tests {
         assert_eq!(format_usd_cents(4_200), "$0.0042");
         assert_eq!(format_usd_cents(10_000), "$0.01");
         assert_eq!(format_usd_cents(50), "$0.00");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn any_envelope() -> CloudBudgetEnvelope {
+        CloudBudgetEnvelope {
+            monthly_cap_uusd: kani::any(),
+            daily_cap_uusd: kani::any(),
+            fixed_overhead_uusd: kani::any(),
+        }
+    }
+
+    fn any_snapshot() -> BudgetSnapshot {
+        BudgetSnapshot {
+            today_spend_uusd: kani::any(),
+            month_spot_spend_uusd: kani::any(),
+            remaining_headroom_uusd: kani::any(),
+            day_of_month: kani::any(),
+            suspect_unreaped_count: kani::any(),
+        }
+    }
+
+    #[kani::proof]
+    fn prove_orphans_always_deny() {
+        let envelope = any_envelope();
+        let snapshot = any_snapshot();
+        let job_uusd: u64 = kani::any();
+        kani::assume(snapshot.suspect_unreaped_count > 0);
+
+        let decision = evaluate_cloud_offload(&envelope, &snapshot, job_uusd);
+        assert_eq!(
+            decision,
+            OffloadDecision::Deny(DenyReason::UnreapedOrphans {
+                count: snapshot.suspect_unreaped_count,
+            })
+        );
+        assert!(decision != OffloadDecision::Allow);
+    }
+
+    #[kani::proof]
+    fn prove_daily_cap_never_allows() {
+        let envelope = any_envelope();
+        let snapshot = any_snapshot();
+        let job_uusd: u64 = kani::any();
+        let exact_exceeds = (snapshot.today_spend_uusd as u128) + (job_uusd as u128)
+            > (envelope.daily_cap_uusd as u128);
+        let saturating_exceeds =
+            snapshot.today_spend_uusd.saturating_add(job_uusd) > envelope.daily_cap_uusd;
+        kani::assume(exact_exceeds || saturating_exceeds);
+
+        let decision = evaluate_cloud_offload(&envelope, &snapshot, job_uusd);
+        assert!(decision != OffloadDecision::Allow);
+        if snapshot.suspect_unreaped_count == 0 {
+            assert_eq!(
+                decision,
+                OffloadDecision::EscalateToHuman(EscalationReason::DailyCapExceeded)
+            );
+        }
+    }
+
+    #[kani::proof]
+    fn prove_headroom_and_monthly_trajectory_fail_closed() {
+        let envelope = any_envelope();
+        let snapshot = any_snapshot();
+        let job_uusd: u64 = kani::any();
+
+        let day: u128 = if snapshot.day_of_month == 0 {
+            1
+        } else {
+            snapshot.day_of_month as u128
+        };
+        let monthly_exceeded = if envelope.fixed_overhead_uusd >= envelope.monthly_cap_uusd {
+            true
+        } else {
+            let spot_scaled = ((snapshot.month_spot_spend_uusd as u128) + (job_uusd as u128)) * 30;
+            let allowed_spot =
+                ((envelope.monthly_cap_uusd - envelope.fixed_overhead_uusd) as u128) * day;
+            spot_scaled >= allowed_spot
+        };
+        let headroom_exceeded = job_uusd >= snapshot.remaining_headroom_uusd;
+        kani::assume(headroom_exceeded || monthly_exceeded);
+
+        let decision = evaluate_cloud_offload(&envelope, &snapshot, job_uusd);
+        assert!(decision != OffloadDecision::Allow);
+    }
+
+    #[kani::proof]
+    fn prove_cloud_policy_no_panic_or_overflow() {
+        let envelope = any_envelope();
+        let snapshot = any_snapshot();
+        let job_low: u64 = kani::any();
+        let job_high: u64 = kani::any();
+
+        let d_low = evaluate_cloud_offload(&envelope, &snapshot, job_low);
+        let d_high = evaluate_cloud_offload(&envelope, &snapshot, job_high);
+        if d_high == OffloadDecision::Allow {
+            assert_eq!(snapshot.suspect_unreaped_count, 0);
+            assert!(
+                (snapshot.today_spend_uusd as u128) + (job_high as u128)
+                    <= (envelope.daily_cap_uusd as u128)
+            );
+            assert!(job_high < snapshot.remaining_headroom_uusd);
+            assert!(envelope.fixed_overhead_uusd < envelope.monthly_cap_uusd);
+            // Monotonicity: lowering job cost never revokes Allow across all u64/u32 inputs.
+            if job_low <= job_high {
+                assert_eq!(d_low, OffloadDecision::Allow);
+            }
+        }
     }
 }

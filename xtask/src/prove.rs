@@ -5,8 +5,10 @@
 //! Space complexity: `O(B_inner_src)` temporary staged copy removed automatically on `Drop`.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use hexcore_kernel::json::Json;
 
 use crate::arch::TempDirGuard;
 use crate::{CheckResult, Status, report_results, run_cargo, tool_available};
@@ -17,33 +19,55 @@ pub(crate) fn run_prove(
     args: &mut impl Iterator<Item = String>,
 ) -> Result<(), String> {
     let mut skip_kani = false;
-    for arg in args {
+    let mut only_kani = false;
+    let mut harnesses: Vec<String> = Vec::new();
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--skip-kani" => skip_kani = true,
+            "--only-kani" => only_kani = true,
+            "--harness" => {
+                let name = args
+                    .next()
+                    .ok_or_else(|| String::from("missing value after `--harness`"))?;
+                harnesses.push(name);
+            }
             other => {
                 return Err(format!(
-                    "unknown argument for prove: `{other}` (expected `--skip-kani`)"
+                    "unknown argument for prove: `{other}` (expected `--skip-kani`, `--only-kani`, or `--harness <name>`)"
                 ));
             }
         }
     }
+    if skip_kani && only_kani {
+        return Err(String::from(
+            "cannot pass both `--skip-kani` and `--only-kani`",
+        ));
+    }
 
     let mut results = Vec::new();
-    for (name, pkg, target) in [
-        (
-            "proptest_kernel_and_gates",
-            "hexcore-runtime",
-            "prop_kernel_and_gates",
-        ),
-        ("proptest_workspace", "hexcore-workspace", "prop_workspace"),
-        ("proptest_arena", "hexcore-arena", "prop_arena"),
-    ] {
-        run_cargo(root, &["test", "-p", pkg, "--test", target])?;
+    if only_kani {
         results.push(CheckResult {
-            name: Box::leak(name.to_owned().into_boxed_str()),
-            status: Status::Passed,
-            scope: format!("cargo test -p {pkg} --test {target}"),
+            name: "proptest_suites",
+            status: Status::Skipped,
+            scope: String::from("skipped via --only-kani"),
         });
+    } else {
+        for (name, pkg, target) in [
+            (
+                "proptest_kernel_and_gates",
+                "hexcore-runtime",
+                "prop_kernel_and_gates",
+            ),
+            ("proptest_workspace", "hexcore-workspace", "prop_workspace"),
+            ("proptest_arena", "hexcore-arena", "prop_arena"),
+        ] {
+            run_cargo(root, &["test", "-p", pkg, "--test", target])?;
+            results.push(CheckResult {
+                name: Box::leak(name.to_owned().into_boxed_str()),
+                status: Status::Passed,
+                scope: format!("cargo test -p {pkg} --test {target}"),
+            });
+        }
     }
 
     if skip_kani {
@@ -59,7 +83,7 @@ pub(crate) fn run_prove(
             scope: String::from("cargo-kani not installed in environment"),
         });
     } else {
-        let kani_scope = run_kani_staged(root)?;
+        let kani_scope = run_kani_staged(root, &harnesses)?;
         results.push(CheckResult {
             name: "kani_bounded_proofs",
             status: Status::Passed,
@@ -70,27 +94,88 @@ pub(crate) fn run_prove(
     report_results("HexCore Formal & Property Verification Receipt", &results)
 }
 
-fn run_kani_staged(root: &Path) -> Result<String, String> {
+fn resolve_signet_kernel_src(root: &Path) -> Result<PathBuf, String> {
+    let output = Command::new("cargo")
+        .current_dir(root)
+        .args(["metadata", "--format-version", "1", "--locked"])
+        .output()
+        .map_err(|e| format!("failed to run `cargo metadata`: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`cargo metadata` failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let body = String::from_utf8(output.stdout)
+        .map_err(|e| format!("`cargo metadata` emitted non-UTF-8 output: {e}"))?;
+    let parsed =
+        Json::parse(&body).map_err(|e| format!("failed to parse `cargo metadata` JSON: {e}"))?;
+    let packages = parsed
+        .field("packages")
+        .and_then(Json::as_array)
+        .ok_or_else(|| String::from("`cargo metadata` missing `packages` array"))?;
+    for pkg in packages {
+        if pkg.field("name").and_then(Json::as_str) == Some("signet-kernel") {
+            let manifest = pkg
+                .field("manifest_path")
+                .and_then(Json::as_str)
+                .ok_or_else(|| String::from("signet-kernel missing manifest_path"))?;
+            let dir = Path::new(manifest)
+                .parent()
+                .ok_or_else(|| format!("invalid signet-kernel manifest path: {manifest}"))?;
+            return Ok(dir.join("src"));
+        }
+    }
+    Err(String::from(
+        "could not locate `signet-kernel` in `cargo metadata` packages",
+    ))
+}
+
+fn run_kani_staged(root: &Path, harnesses: &[String]) -> Result<String, String> {
     let stage = TempDirGuard::create("hexcore-kani-stage")?;
+    let signet_src = resolve_signet_kernel_src(root)?;
 
     let ws_toml = "\
 [workspace]
 resolver = \"3\"
-members = [\"crates/hexcore-kernel\", \"crates/hexcore-ports\"]
+members = [\"crates/signet-kernel\", \"crates/hexcore-kernel\", \"crates/hexcore-ports\"]
 
 [workspace.package]
 edition = \"2024\"
 version = \"0.1.0\"
 license = \"Apache-2.0\"
 
+[workspace.lints.rust]
+unsafe_code = \"deny\"
+unexpected_cfgs = { level = \"warn\", check-cfg = ['cfg(kani)'] }
+
 [workspace.dependencies]
+signet-kernel = { path = \"crates/signet-kernel\" }
 hexcore-kernel = { path = \"crates/hexcore-kernel\" }
 ";
     fs::write(stage.path.join("Cargo.toml"), ws_toml)
         .map_err(|e| format!("failed to write staged Cargo.toml: {e}"))?;
 
+    let signet_dst = stage.path.join("crates").join("signet-kernel");
+    copy_dir_recursive(&signet_src, &signet_dst.join("src"))?;
+    let signet_toml = "\
+[package]
+name = \"signet-kernel\"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+";
+    fs::write(signet_dst.join("Cargo.toml"), signet_toml)
+        .map_err(|e| format!("failed to write staged signet-kernel Cargo.toml: {e}"))?;
+
     for (pkg, deps) in [
-        ("hexcore-kernel", ""),
+        (
+            "hexcore-kernel",
+            "[dependencies]\nsignet-kernel.workspace = true\n",
+        ),
         (
             "hexcore-ports",
             "[dependencies]\nhexcore-kernel.workspace = true\n",
@@ -102,7 +187,7 @@ hexcore-kernel = { path = \"crates/hexcore-kernel\" }
         copy_dir_recursive(&src_dir, &dst_src)?;
 
         let pkg_toml = format!(
-            "[package]\nname = \"{pkg}\"\nversion.workspace = true\nedition.workspace = true\nlicense.workspace = true\n\n{deps}"
+            "[package]\nname = \"{pkg}\"\nversion.workspace = true\nedition.workspace = true\nlicense.workspace = true\n\n{deps}\n[lints]\nworkspace = true\n"
         );
         fs::write(dst_crate.join("Cargo.toml"), pkg_toml)
             .map_err(|e| format!("failed to write staged {pkg} Cargo.toml: {e}"))?;
@@ -117,10 +202,14 @@ hexcore-kernel = { path = \"crates/hexcore-kernel\" }
             .map_err(|e| format!("failed to patch staged {}: {e}", lib_rs_path.display()))?;
     }
 
-    let output = Command::new("cargo")
-        .current_dir(&stage.path)
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(&stage.path)
         .env_remove("CARGO_TARGET_DIR")
-        .args(["kani", "-p", "hexcore-kernel", "-p", "hexcore-ports"])
+        .args(["kani", "-p", "hexcore-kernel", "-p", "hexcore-ports"]);
+    for harness in harnesses {
+        cmd.args(["--harness", harness]);
+    }
+    let output = cmd
         .output()
         .map_err(|e| format!("failed to execute `cargo kani`: {e}"))?;
 
