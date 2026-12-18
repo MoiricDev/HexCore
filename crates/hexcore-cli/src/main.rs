@@ -41,7 +41,7 @@ use hexcore_runtime::{
     SessionDriver, SurfaceChannel, canonicalize_repos, mode_system_prompt,
     resolve_or_bootstrap_agent_home, scaffold_context_dir,
 };
-use hexcore_surface_tui::{TuiConfig, run_tui_with_files};
+use hexcore_surface_tui::TuiConfig;
 use hexcore_ui::build_improve_prompt;
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
 #[cfg(feature = "cloud-openai")]
@@ -1755,8 +1755,14 @@ where
 
         let mut sub_handle = channel.clone();
         let mut evt_handle = channel.clone();
-        ui_result = run_tui_with_files(tui_cfg, workspace_files, &mut sub_handle, &mut evt_handle)
-            .map_err(|e| format!("terminal UI error: {e}"));
+        ui_result = hexcore_surface_tui::run_tui_with_files_and_posture_hook(
+            tui_cfg,
+            workspace_files,
+            Some(hexcore_runtime::workspace_tools::set_process_edit_posture),
+            &mut sub_handle,
+            &mut evt_handle,
+        )
+        .map_err(|e| format!("terminal UI error: {e}"));
     });
     ui_result
 }

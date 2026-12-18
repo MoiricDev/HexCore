@@ -241,6 +241,7 @@ pub(crate) fn render_footer(
     hit_map: &mut UiHitMap,
 ) {
     let bg_surface = tok_color(theme, HxToken::Surface);
+    let bg_soft = tok_color(theme, HxToken::Soft);
     let fg_muted = tok_color(theme, HxToken::Muted);
     let fg_primary = tok_color(theme, HxToken::PrimaryText);
     let fg_ok = tok_color(theme, HxToken::Ok);
@@ -250,105 +251,74 @@ pub(crate) fn render_footer(
     fb.fill_rect(footer_rect, Style::new().fg(fg_muted).bg(bg_surface));
     let mut x = footer_rect.x + 1;
     let y = footer_rect.y;
-    let send_lbl = "[Enter] Send";
-    fb.draw_text(
-        x,
-        y,
-        footer_rect.width.saturating_sub(x),
-        send_lbl,
-        Style::new().fg(fg_ok).bg(bg_surface).bold(),
-    );
-    hit_map.btn_send = Rect::new(x, y, send_lbl.len() as u16, 1);
-    x = x.saturating_add(send_lbl.len() as u16 + 2);
+    let draw_pill = |fb: &mut FrameBuffer, x: u16, label: &str, style: Style| -> Rect {
+        let w = label.chars().count() as u16;
+        let rect = Rect::new(x, y, w, 1);
+        fb.fill_rect(rect, style);
+        fb.draw_text(x, y, w, label, style);
+        rect
+    };
+
+    let send_lbl = " [Enter] Send ";
+    hit_map.btn_send = draw_pill(fb, x, send_lbl, Style::new().fg(fg_ok).bg(bg_soft).bold());
+    x = x.saturating_add(send_lbl.chars().count() as u16 + 1);
 
     let reas_lbl = if store.show_reasoning {
-        "[Ctrl+R] Hide Think"
+        " [Ctrl+R] Hide Think "
     } else {
-        "[Ctrl+R] Show Think"
+        " [Ctrl+R] Show Think "
     };
-    fb.draw_text(
-        x,
-        y,
-        footer_rect.width.saturating_sub(x),
-        reas_lbl,
-        Style::new().fg(fg_info).bg(bg_surface),
-    );
-    hit_map.btn_reasoning = Rect::new(x, y, reas_lbl.len() as u16, 1);
-    x = x.saturating_add(reas_lbl.len() as u16 + 2);
+    hit_map.btn_reasoning = draw_pill(fb, x, reas_lbl, Style::new().fg(fg_info).bg(bg_soft));
+    x = x.saturating_add(reas_lbl.chars().count() as u16 + 1);
 
     let tools_lbl = if show_tools {
-        "[Ctrl+O] Hide Tools"
+        " [Ctrl+O] Hide Tools "
     } else {
-        "[Ctrl+O] Show Tools"
+        " [Ctrl+O] Show Tools "
     };
-    if x + (tools_lbl.len() as u16) < footer_rect.x + footer_rect.width {
-        fb.draw_text(
-            x,
-            y,
-            footer_rect.width.saturating_sub(x),
-            tools_lbl,
-            Style::new().fg(fg_info).bg(bg_surface),
-        );
-        hit_map.btn_tools = Rect::new(x, y, tools_lbl.len() as u16, 1);
-        x = x.saturating_add(tools_lbl.len() as u16 + 2);
+    if x + (tools_lbl.chars().count() as u16) < footer_rect.x + footer_rect.width {
+        hit_map.btn_tools = draw_pill(fb, x, tools_lbl, Style::new().fg(fg_info).bg(bg_soft));
+        x = x.saturating_add(tools_lbl.chars().count() as u16 + 1);
     }
 
     let theme_lbl = match theme {
-        HxTheme::Dark => "[Ctrl+T] Light",
-        HxTheme::Light => "[Ctrl+T] Dark",
+        HxTheme::Dark => " [Ctrl+T] Light ",
+        HxTheme::Light => " [Ctrl+T] Dark ",
     };
-    if x + (theme_lbl.len() as u16) < footer_rect.x + footer_rect.width {
-        fb.draw_text(
-            x,
-            y,
-            footer_rect.width.saturating_sub(x),
-            theme_lbl,
-            Style::new().fg(fg_primary).bg(bg_surface),
-        );
-        hit_map.btn_theme = Rect::new(x, y, theme_lbl.len() as u16, 1);
-        x = x.saturating_add(theme_lbl.len() as u16 + 2);
+    if x + (theme_lbl.chars().count() as u16) < footer_rect.x + footer_rect.width {
+        hit_map.btn_theme = draw_pill(fb, x, theme_lbl, Style::new().fg(fg_primary).bg(bg_soft));
+        x = x.saturating_add(theme_lbl.chars().count() as u16 + 1);
     }
 
-    let palette_lbl = "[Ctrl+K] Palette";
-    if x + (palette_lbl.len() as u16) < footer_rect.x + footer_rect.width {
-        fb.draw_text(
+    let palette_lbl = " [Ctrl+K] Palette ";
+    if x + (palette_lbl.chars().count() as u16) < footer_rect.x + footer_rect.width {
+        hit_map.btn_palette = draw_pill(
+            fb,
             x,
-            y,
-            footer_rect.width.saturating_sub(x),
             palette_lbl,
-            Style::new().fg(fg_primary).bg(bg_surface).bold(),
+            Style::new().fg(fg_primary).bg(bg_soft).bold(),
         );
-        hit_map.btn_palette = Rect::new(x, y, palette_lbl.len() as u16, 1);
-        x = x.saturating_add(palette_lbl.len() as u16 + 2);
+        x = x.saturating_add(palette_lbl.chars().count() as u16 + 1);
     }
 
     if matches!(
         store.turn_status,
         hexcore_ports::surface::TurnStatus::Active
     ) {
-        let abort_lbl = "[Esc] Abort";
-        fb.draw_text(
+        let abort_lbl = " [Esc] Abort ";
+        hit_map.btn_abort = Some(draw_pill(
+            fb,
             x,
-            y,
-            footer_rect.width.saturating_sub(x),
             abort_lbl,
-            Style::new().fg(fg_crit).bg(bg_surface).bold(),
-        );
-        hit_map.btn_abort = Some(Rect::new(x, y, abort_lbl.len() as u16, 1));
-        x = x.saturating_add(abort_lbl.len() as u16 + 2);
+            Style::new().fg(fg_crit).bg(bg_soft).bold(),
+        ));
+        x = x.saturating_add(abort_lbl.chars().count() as u16 + 1);
     }
 
-    let quit_lbl = "[Ctrl+Q] Quit";
-    if x + (quit_lbl.len() as u16) < footer_rect.x + footer_rect.width {
-        fb.draw_text(
-            x,
-            y,
-            footer_rect.width.saturating_sub(x),
-            quit_lbl,
-            Style::new().fg(fg_muted).bg(bg_surface),
-        );
-        hit_map.btn_quit = Rect::new(x, y, quit_lbl.len() as u16, 1);
-        x = x.saturating_add(quit_lbl.len() as u16 + 2);
+    let quit_lbl = " [Ctrl+Q] Quit ";
+    if x + (quit_lbl.chars().count() as u16) < footer_rect.x + footer_rect.width {
+        hit_map.btn_quit = draw_pill(fb, x, quit_lbl, Style::new().fg(fg_muted).bg(bg_soft));
+        x = x.saturating_add(quit_lbl.chars().count() as u16 + 1);
     }
 
     if let Some(ref notice) = store.status_notice

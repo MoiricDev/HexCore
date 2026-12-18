@@ -59,7 +59,6 @@ pub enum TuiAction {
 }
 
 /// Pure, testable TUI state machine backed by [`UiWorkspaceStore`] and dirty-cell diffing.
-#[derive(Debug)]
 pub struct TuiApp {
     store: UiWorkspaceStore,
     prev_frame: Option<FrameBuffer>,
@@ -74,6 +73,19 @@ pub struct TuiApp {
     right_rail_open: Option<bool>,
     palette_open: bool,
     palette_index: usize,
+    hover_pos: Option<(u16, u16)>,
+    on_posture_change: Option<fn(hexcore_ports::containment::EditPosture)>,
+}
+
+impl std::fmt::Debug for TuiApp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TuiApp")
+            .field("focus", &self.focus)
+            .field("show_tools", &self.show_tools)
+            .field("palette_open", &self.palette_open)
+            .field("hover_pos", &self.hover_pos)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TuiApp {
@@ -102,7 +114,27 @@ impl TuiApp {
             right_rail_open: None,
             palette_open: false,
             palette_index: 0,
+            hover_pos: None,
+            on_posture_change: None,
         }
+    }
+
+    /// Installs a host callback notified whenever the user changes [`EditPosture`] live (`O(1)`).
+    pub fn set_posture_hook(&mut self, hook: fn(hexcore_ports::containment::EditPosture)) {
+        self.on_posture_change = Some(hook);
+    }
+
+    fn notify_posture_hook(&self) {
+        let Some(hook) = self.on_posture_change else {
+            return;
+        };
+        let port_posture = match self.store.daily.edit_posture {
+            EditPosture::ReadOnly => hexcore_ports::containment::EditPosture::ReadOnly,
+            EditPosture::AskEdits => hexcore_ports::containment::EditPosture::AskEdits,
+            EditPosture::AutoWorkspace => hexcore_ports::containment::EditPosture::AutoWorkspace,
+            EditPosture::NoBars => hexcore_ports::containment::EditPosture::NoBars,
+        };
+        hook(port_posture);
     }
 
     /// Borrows the underlying [`UiWorkspaceStore`] (`O(1)`).
@@ -282,6 +314,8 @@ impl TuiApp {
         } else if trimmed.starts_with("/realms") {
             self.right_rail_open = Some(true);
             self.store.daily.workbench_tab = WorkbenchTab::Realms;
+        } else if trimmed.starts_with("/posture") {
+            self.notify_posture_hook();
         }
     }
 
@@ -750,6 +784,7 @@ impl TuiApp {
                             } else {
                                 self.store.set_edit_posture(next);
                             }
+                            self.notify_posture_hook();
                         }
                         SettingsAction::ToggleThinking => {
                             self.store.toggle_reasoning();
@@ -810,6 +845,10 @@ impl TuiApp {
                 }
                 TuiAction::Continue
             }
+            MouseEventKind::Moved => {
+                self.hover_pos = Some((mouse.column, mouse.row));
+                TuiAction::Continue
+            }
             MouseEventKind::Down(_) | MouseEventKind::Up(_) => TuiAction::Continue,
         }
     }
@@ -826,6 +865,7 @@ impl TuiApp {
             right_rail_open: self.right_rail_open,
             palette_open: self.palette_open,
             palette_index: self.palette_index,
+            hover_pos: self.hover_pos,
         }
     }
 
@@ -907,13 +947,30 @@ where
     S: SubmissionPort,
     E: EventStreamPort,
 {
+    run_tui_with_files_and_posture_hook(cfg, workspace_files, None, sub, stream)
+}
+
+/// Runs the interactive raw-TTY TUI loop with `@file` autocomplete paths and a live
+/// [`hexcore_ports::containment::EditPosture`] synchronization callback (`O(1)` per change).
+pub fn run_tui_with_files_and_posture_hook<S, E>(
+    cfg: TuiConfig,
+    workspace_files: Vec<String>,
+    posture_hook: Option<fn(hexcore_ports::containment::EditPosture)>,
+    sub: &mut S,
+    stream: &mut E,
+) -> io::Result<()>
+where
+    S: SubmissionPort,
+    E: EventStreamPort,
+{
     let mut guard = TerminalGuard::enter()?;
-    run_tui_loop_with(cfg, workspace_files, sub, stream, &mut guard)
+    run_tui_loop_with(cfg, workspace_files, posture_hook, sub, stream, &mut guard)
 }
 
 fn run_tui_loop_with<S, E, B>(
     cfg: TuiConfig,
     workspace_files: Vec<String>,
+    posture_hook: Option<fn(hexcore_ports::containment::EditPosture)>,
     sub: &mut S,
     stream: &mut E,
     backend: &mut B,
@@ -924,6 +981,9 @@ where
     B: TuiBackend,
 {
     let mut app = TuiApp::new(cfg);
+    if let Some(hook) = posture_hook {
+        app.set_posture_hook(hook);
+    }
     if !workspace_files.is_empty() {
         app.store_mut().set_workspace_files(workspace_files);
     }

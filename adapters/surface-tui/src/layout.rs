@@ -52,6 +52,7 @@ pub struct TuiViewState {
     pub right_rail_open: Option<bool>,
     pub palette_open: bool,
     pub palette_index: usize,
+    pub hover_pos: Option<(u16, u16)>,
 }
 
 /// Clickable UI hit-target rectangles recorded during frame layout (`O(1)` lookup).
@@ -258,6 +259,7 @@ pub fn render_workspace_frame(store: &UiWorkspaceStore, fb: &mut FrameBuffer) ->
             right_rail_open: None,
             palette_open: false,
             palette_index: 0,
+            hover_pos: None,
         },
         fb,
     )
@@ -388,27 +390,33 @@ pub fn render_workspace_frame_with_state(
     );
 
     if rail_toggles_w > 0 {
-        let right_lbl = "[]] Bench";
-        let left_lbl = "[[] Rail";
-        let rx = (header_rect.x + header_rect.width).saturating_sub(right_lbl.len() as u16 + 1);
-        let lx = rx.saturating_sub(left_lbl.len() as u16 + 2);
+        let bg_soft = tok_color(theme, HxToken::Soft);
+        let right_lbl = " Bench ▶ ";
+        let left_lbl = " ◀ Rail ";
+        let right_w = right_lbl.chars().count() as u16;
+        let left_w = left_lbl.chars().count() as u16;
+        let rx = (header_rect.x + header_rect.width).saturating_sub(right_w + 1);
+        let lx = rx.saturating_sub(left_w + 1);
+        let left_rect = Rect::new(lx, header_rect.y, left_w, 1);
+        let right_rect = Rect::new(rx, header_rect.y, right_w, 1);
+        fb.fill_rect(left_rect, Style::new().fg(fg_text).bg(bg_soft).bold());
         fb.draw_text(
             lx,
             header_rect.y,
-            left_lbl.len() as u16,
+            left_w,
             left_lbl,
-            Style::new().fg(fg_muted).bg(bg_surface),
+            Style::new().fg(fg_text).bg(bg_soft).bold(),
         );
-        hit_map.btn_toggle_left_rail = Some(Rect::new(lx, header_rect.y, left_lbl.len() as u16, 1));
+        hit_map.btn_toggle_left_rail = Some(left_rect);
+        fb.fill_rect(right_rect, Style::new().fg(fg_primary).bg(bg_soft).bold());
         fb.draw_text(
             rx,
             header_rect.y,
-            right_lbl.len() as u16,
+            right_w,
             right_lbl,
-            Style::new().fg(fg_primary).bg(bg_surface),
+            Style::new().fg(fg_primary).bg(bg_soft).bold(),
         );
-        hit_map.btn_toggle_right_rail =
-            Some(Rect::new(rx, header_rect.y, right_lbl.len() as u16, 1));
+        hit_map.btn_toggle_right_rail = Some(right_rect);
     }
 
     let sub_text = if let Some(ref esc) = store.daily.moe_escalation {
@@ -609,7 +617,127 @@ pub fn render_workspace_frame_with_state(
         );
         hit_map.cursor_pos = None;
     }
+    if let Some((hx, hy)) = view.hover_pos {
+        apply_hover_highlight(fb, &hit_map, hx, hy, theme);
+    }
     hit_map
+}
+
+fn apply_hover_highlight(
+    fb: &mut FrameBuffer,
+    hit_map: &UiHitMap,
+    hx: u16,
+    hy: u16,
+    theme: HxTheme,
+) {
+    let mut target: Option<Rect> = None;
+    let candidates_opt = [
+        hit_map.modal_approve,
+        hit_map.modal_session,
+        hit_map.modal_deny,
+        hit_map.btn_toggle_left_rail,
+        hit_map.btn_toggle_right_rail,
+        hit_map.btn_new_session,
+        hit_map.btn_custody_shield,
+        hit_map.btn_abort,
+    ];
+    for r in candidates_opt.into_iter().flatten() {
+        if r.contains(hx, hy) {
+            target = Some(r);
+            break;
+        }
+    }
+    if target.is_none() {
+        let fixed = [
+            hit_map.btn_send,
+            hit_map.btn_reasoning,
+            hit_map.btn_tools,
+            hit_map.btn_theme,
+            hit_map.btn_palette,
+            hit_map.btn_quit,
+        ];
+        for r in fixed {
+            if r.contains(hx, hy) {
+                target = Some(r);
+                break;
+            }
+        }
+    }
+    if target.is_none() {
+        for &(_, r) in &hit_map.workbench_tabs {
+            if r.contains(hx, hy) {
+                target = Some(r);
+                break;
+            }
+        }
+    }
+    if target.is_none() {
+        for (_, r) in &hit_map.session_hits {
+            if r.contains(hx, hy) {
+                target = Some(*r);
+                break;
+            }
+        }
+    }
+    if target.is_none() {
+        for (_, r) in &hit_map.settings_toggle_hits {
+            if r.contains(hx, hy) {
+                target = Some(*r);
+                break;
+            }
+        }
+    }
+    if target.is_none() {
+        for (_, r) in &hit_map.realms_pin_hits {
+            if r.contains(hx, hy) {
+                target = Some(*r);
+                break;
+            }
+        }
+    }
+    if target.is_none() {
+        for (_, r) in &hit_map.workflow_launch_hits {
+            if r.contains(hx, hy) {
+                target = Some(*r);
+                break;
+            }
+        }
+    }
+    if target.is_none() {
+        for &(_, r) in &hit_map.palette_item_hits {
+            if r.contains(hx, hy) {
+                target = Some(r);
+                break;
+            }
+        }
+    }
+    if target.is_none() {
+        for &(_, r) in &hit_map.tool_group_hits {
+            if r.contains(hx, hy) {
+                target = Some(r);
+                break;
+            }
+        }
+    }
+    if target.is_none() {
+        for &(_, r) in &hit_map.think_card_hits {
+            if r.contains(hx, hy) {
+                target = Some(r);
+                break;
+            }
+        }
+    }
+    if let Some(rect) = target {
+        let hover_bg = tok_color(theme, HxToken::Primary);
+        let hover_fg = tok_color(theme, HxToken::OnPrimary);
+        for row in rect.y..rect.y.saturating_add(rect.height) {
+            for col in rect.x..rect.x.saturating_add(rect.width) {
+                if let Some(cell) = fb.cell_mut(col, row) {
+                    cell.style = Style::new().fg(hover_fg).bg(hover_bg).bold();
+                }
+            }
+        }
+    }
 }
 
 /// Extracts a concise human-readable model name from cloud resource paths
