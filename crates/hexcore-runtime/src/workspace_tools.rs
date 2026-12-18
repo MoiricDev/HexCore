@@ -2370,11 +2370,19 @@ fn exec_confined_command<S: OsSandboxPort>(
         is_mcp_server: false,
         masked_rel_paths: masked_rel_paths.to_vec(),
     };
+    let spec = crate::verify_tools::build_toolchain_shell_spec(
+        cmd,
+        String::new(),
+        false,
+        Vec::new(),
+        4 * 1024 * 1024 * 1024,
+        60,
+    );
     let mut bridge = ArenaSpillBridge(spill);
-    match exec::command(
+    match exec::shell_command(
         sandbox,
         &mut bridge,
-        cmd,
+        spec,
         always_spill,
         lease_proof,
         gate_proof,

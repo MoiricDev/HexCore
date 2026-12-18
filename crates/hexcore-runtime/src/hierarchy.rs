@@ -447,15 +447,24 @@ where
         is_mcp_server: false,
         masked_rel_paths: hierarchy.out_of_scope_prefixes.clone(),
     };
-    let spawn_out = match sandbox.spawn_confined(cmd, lease_proof, gate_spawn, &confined_proof) {
-        Ok(o) => o,
-        Err(e) => {
-            return (
-                json_err(&format!("confined execution failed: {e:?}")),
-                false,
-            );
-        }
-    };
+    let spec = crate::verify_tools::build_toolchain_shell_spec(
+        cmd,
+        String::new(),
+        false,
+        Vec::new(),
+        8 * 1024 * 1024 * 1024,
+        120,
+    );
+    let spawn_out =
+        match sandbox.spawn_confined_shell(spec, lease_proof, gate_spawn, &confined_proof) {
+            Ok(o) => o,
+            Err(e) => {
+                return (
+                    json_err(&format!("confined execution failed: {e:?}")),
+                    false,
+                );
+            }
+        };
 
     let receipt = TerminalReceipt {
         command: target.command.clone(),
@@ -502,7 +511,15 @@ where
             is_mcp_server: false,
             masked_rel_paths: hierarchy.out_of_scope_prefixes.clone(),
         };
-        match sandbox.spawn_confined(neg_cmd, lease_proof, neg_proof, &confined_proof) {
+        let neg_spec = crate::verify_tools::build_toolchain_shell_spec(
+            neg_cmd,
+            String::new(),
+            false,
+            Vec::new(),
+            8 * 1024 * 1024 * 1024,
+            120,
+        );
+        match sandbox.spawn_confined_shell(neg_spec, lease_proof, neg_proof, &confined_proof) {
             Ok(neg_out) => {
                 let neg_receipt = TerminalReceipt {
                     command: neg_prog.to_owned(),
