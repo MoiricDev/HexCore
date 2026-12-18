@@ -25,7 +25,10 @@ use hexcore_ports::containment::{
 use hexcore_ports::model::ToolSpec;
 use hexcore_ports::verification::{CheckStatus, GateRejection, TerminalReceipt, sha256_bytes};
 use hexcore_sandbox::LinuxConfinedFs;
-use hexcore_verification::{extract_counterexample_witness, verify_differential_falsifiability};
+use hexcore_verification::{
+    audit_candidate_diff_escapes, extract_counterexample_witness,
+    verify_differential_falsifiability,
+};
 use hexcore_workspace::WorkspaceTools;
 use hexcore_workspace::exec::{self, MAX_INLINE_SUMMARY_BYTES};
 use hexcore_workspace::patch::{self, PatchHunk};
@@ -37,16 +40,16 @@ const MAX_STAGED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STAGED_FILES: usize = 2_048;
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Tool declaration for read-only ephemeral compiler/test/Kani verification (`verify_probe`).
+/// Tool declaration for read-only ephemeral compiler/test/Kani/Verus verification (`verify_probe`).
 #[must_use]
 pub fn verify_probe_tool_spec() -> ToolSpec {
     ToolSpec {
         name: String::from("verify_probe"),
         description: String::from(
-            "Validates optional in-memory `hunks_by_file` inside an ephemeral sandboxed copy (zero repo mutation) and runs `compile`, `test`, or `kani` checks (`repo` optional if single repo).",
+            "Validates optional in-memory `hunks_by_file` inside an ephemeral sandboxed copy (zero repo mutation), enforces pre-solver anti-escape gates, and runs `compile`, `test`, `kani`, or `verus` oracles (`repo` optional if single repo).",
         ),
         parameters_json: String::from(
-            "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"compile\",\"test\",\"kani\"]},\"target\":{\"type\":\"string\"},\"hunks_by_file\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"rel_path\":{\"type\":\"string\"},\"allow_create\":{\"type\":\"boolean\"},\"hunks\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"search\":{\"type\":\"string\"},\"replace\":{\"type\":\"string\"}},\"required\":[\"search\",\"replace\"]}}},\"required\":[\"rel_path\",\"hunks\"]}}},\"required\":[\"mode\"]}",
+            "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"compile\",\"test\",\"kani\",\"verus\"]},\"target\":{\"type\":\"string\"},\"hunks_by_file\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"rel_path\":{\"type\":\"string\"},\"allow_create\":{\"type\":\"boolean\"},\"hunks\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"search\":{\"type\":\"string\"},\"replace\":{\"type\":\"string\"}},\"required\":[\"search\",\"replace\"]}}},\"required\":[\"rel_path\",\"hunks\"]}}},\"required\":[\"mode\"]}",
         ),
     }
 }
@@ -77,12 +80,13 @@ struct VerifyProbeReport {
     spilled_handle: Option<u64>,
     truncated: bool,
     diagnostics_preview: String,
+    counterexample_witness: Option<CounterexampleWitness>,
 }
 
 impl VerifyProbeReport {
     /// Serializes this probe report via `hexcore_kernel::json` (`O(B)` time & space).
     fn to_json_string(&self) -> String {
-        let mut out = String::with_capacity(256 + self.diagnostics_preview.len());
+        let mut out = String::with_capacity(384 + self.diagnostics_preview.len());
         out.push_str(r#"{"ok":"#);
         out.push_str(if self.ok { "true" } else { "false" });
         out.push_str(r#","repo":"#);
@@ -111,8 +115,43 @@ impl VerifyProbeReport {
             self.truncated
         ));
         push_json_escaped(&mut out, &self.diagnostics_preview);
+        out.push_str(r#","counterexample_witness":"#);
+        match &self.counterexample_witness {
+            None => out.push_str("null"),
+            Some(w) => {
+                out.push_str(r#"{"oracle_kind":"#);
+                push_json_escaped(&mut out, w.oracle_kind.as_str());
+                out.push_str(r#","error_code":"#);
+                push_json_escaped(&mut out, &w.error_code);
+                out.push_str(r#","rel_path":"#);
+                match w.rel_path.as_deref() {
+                    Some(p) => push_json_escaped(&mut out, p),
+                    None => out.push_str("null"),
+                }
+                out.push_str(r#","line_span":"#);
+                match w.line_span {
+                    Some((start, end)) => out.push_str(&format!("[{start},{end}]")),
+                    None => out.push_str("null"),
+                }
+                out.push_str(r#","minimal_message":"#);
+                push_json_escaped(&mut out, &w.minimal_message);
+                out.push_str(&format!(
+                    r#","falsifiability_proven":{}}}"#,
+                    w.falsifiability_proven
+                ));
+            }
+        }
         out.push('}');
         out
+    }
+}
+
+fn oracle_kind_for_mode(mode: &str) -> OracleKind {
+    match mode {
+        "compile" => OracleKind::Compiler,
+        "kani" => OracleKind::Kani,
+        "verus" => OracleKind::Verus,
+        _ => OracleKind::TestSuite,
     }
 }
 
@@ -195,14 +234,14 @@ pub(crate) fn exec_verify_probe<S: OsSandboxPort>(
     };
     let Some(mode) = parsed.field("mode").and_then(Json::as_str) else {
         return (
-            json_error("missing `mode` (`compile`, `test`, or `kani`)"),
+            json_error("missing `mode` (`compile`, `test`, `kani`, or `verus`)"),
             false,
             true,
         );
     };
-    if !matches!(mode, "compile" | "test" | "kani") {
+    if !matches!(mode, "compile" | "test" | "kani" | "verus") {
         return (
-            json_error("`mode` must be `compile`, `test`, or `kani`"),
+            json_error("`mode` must be `compile`, `test`, `kani`, or `verus`"),
             false,
             true,
         );
@@ -324,20 +363,16 @@ where
     let mode = parsed.field("mode").and_then(Json::as_str).ok_or_else(|| {
         make_err(
             "MISSING_MODE",
-            "missing `mode` (`compile`, `test`, or `kani`)",
+            "missing `mode` (`compile`, `test`, `kani`, or `verus`)",
         )
     })?;
-    if !matches!(mode, "compile" | "test" | "kani") {
+    if !matches!(mode, "compile" | "test" | "kani" | "verus") {
         return Err(make_err(
             "BAD_MODE",
-            "`mode` must be `compile`, `test`, or `kani`",
+            "`mode` must be `compile`, `test`, `kani`, or `verus`",
         ));
     }
-    let oracle_kind = match mode {
-        "compile" => OracleKind::Compiler,
-        "kani" => OracleKind::Kani,
-        _ => OracleKind::TestSuite,
-    };
+    let oracle_kind = oracle_kind_for_mode(mode);
     let target = parsed
         .field("target")
         .and_then(Json::as_str)
@@ -360,6 +395,12 @@ where
             "EMPTY_CANDIDATE",
             "differential falsifiability requires at least one candidate hunk",
         ));
+    }
+    for (rel, bytes) in &staged_candidates {
+        let src = String::from_utf8_lossy(bytes);
+        if let Err(reason) = audit_candidate_diff_escapes(rel, &src) {
+            return Err(make_err("ANTI_ESCAPE_REJECTED", &reason));
+        }
     }
 
     let masked_rel_paths: &[String] = hierarchy
@@ -470,6 +511,12 @@ fn run_staged_probe_once<S: OsSandboxPort>(
     gate_proof: RuntimeGatedProof,
     confined_proof: &SandboxConfinedProof,
 ) -> Result<(VerifyProbeReport, TerminalReceipt, String), String> {
+    // Pre-solver O(B) anti-escape gate over all staged candidate hunks before launching any checker.
+    for (rel, bytes) in staged_candidates {
+        let src = String::from_utf8_lossy(bytes);
+        audit_candidate_diff_escapes(rel, &src).map_err(|reason| json_error(&reason))?;
+    }
+
     let (exec_root, staged_ephemerally, staged_file_count, guard_holder) =
         if staged_candidates.is_empty() {
             (root.to_path_buf(), false, 0usize, None)
@@ -501,6 +548,17 @@ fn run_staged_probe_once<S: OsSandboxPort>(
 
     let (program, cmd_args) =
         select_checker_command(&exec_root, mode, target).map_err(|e| json_error(&e))?;
+
+    // Audit on-disk Verus targets too when invoked without staged hunks so escapes cannot slip in.
+    if mode == "verus"
+        && let Some(t) = target
+        && !staged_candidates.iter().any(|(rel, _)| rel == t)
+    {
+        let on_disk = fs::read_to_string(exec_root.join(t))
+            .map_err(|e| json_error(&format!("failed to read Verus target `{t}`: {e}")))?;
+        audit_candidate_diff_escapes(t, &on_disk).map_err(|reason| json_error(&reason))?;
+    }
+
     let cmd = ConfinedCommand {
         program: program.clone(),
         args: cmd_args.clone(),
@@ -538,6 +596,17 @@ fn run_staged_probe_once<S: OsSandboxPort>(
             CheckStatus::Failed
         },
     };
+    let counterexample_witness = if outcome.exit_code != 0 {
+        Some(extract_counterexample_witness(
+            oracle_kind_for_mode(mode),
+            b"",
+            outcome.summary.as_bytes(),
+            None,
+            false,
+        ))
+    } else {
+        None
+    };
     let report = VerifyProbeReport {
         ok: outcome.exit_code == 0,
         repo: alias.to_owned(),
@@ -550,6 +619,7 @@ fn run_staged_probe_once<S: OsSandboxPort>(
         spilled_handle: outcome.spilled_handle.map(|h| h.0),
         truncated: outcome.truncated,
         diagnostics_preview: preview,
+        counterexample_witness,
     };
     Ok((report, receipt, outcome.summary))
 }
@@ -848,6 +918,31 @@ fn select_checker_command(
     mode: &str,
     target: Option<&str>,
 ) -> Result<(String, Vec<String>), String> {
+    if mode == "verus" {
+        let Some(t) = target else {
+            return Err(String::from(
+                "`verus` mode requires an explicit `.rs` `target` file (e.g. `formal/verus/cloud_policy_verus.rs`)",
+            ));
+        };
+        if !is_safe_probe_target(t) {
+            return Err(format!("unsafe probe target `{t}`"));
+        }
+        if !t.ends_with(".rs") {
+            return Err(format!(
+                "`verus` mode requires a `.rs` target file, got `{t}`"
+            ));
+        }
+        if !workspace_root.join(t).is_file() {
+            return Err(format!(
+                "Verus probe target `{t}` does not exist in workspace"
+            ));
+        }
+        return Ok((
+            String::from("verus"),
+            vec![String::from("--crate-type=lib"), t.to_owned()],
+        ));
+    }
+
     if let Some(t) = target {
         if !is_safe_probe_target(t) {
             return Err(format!("unsafe probe target `{t}`"));
@@ -880,8 +975,8 @@ fn select_checker_command(
                         t.to_owned(),
                     ],
                 )),
-                _ => Err(String::from(
-                    "`kani` mode is supported only for Rust crates",
+                _ => Err(format!(
+                    "`{mode}` mode is supported only for Rust crates/specs"
                 )),
             };
         }
@@ -905,8 +1000,8 @@ fn select_checker_command(
                     String::from("/usr/bin/python3"),
                     vec![String::from("--"), t.to_owned()],
                 )),
-                _ => Err(String::from(
-                    "`kani` mode is supported only for Rust crates",
+                _ => Err(format!(
+                    "`{mode}` mode is supported only for Rust crates/specs"
                 )),
             };
         }
@@ -970,5 +1065,177 @@ mod tests {
         ] {
             assert!(!is_safe_probe_target(bad), "should reject `{bad}`");
         }
+    }
+
+    #[test]
+    fn verus_mode_selects_lib_command_and_fails_closed_on_bad_targets() {
+        let dir =
+            std::env::temp_dir().join(format!("hexcore-verus-select-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("formal/verus")).unwrap();
+        fs::write(dir.join("formal/verus/sample_verus.rs"), "verus! {}\n").unwrap();
+
+        let (prog, args) =
+            select_checker_command(&dir, "verus", Some("formal/verus/sample_verus.rs")).unwrap();
+        assert_eq!(prog, "verus");
+        assert_eq!(
+            args,
+            vec!["--crate-type=lib", "formal/verus/sample_verus.rs"]
+        );
+
+        assert!(select_checker_command(&dir, "verus", None).is_err());
+        assert!(select_checker_command(&dir, "verus", Some("src/main.c")).is_err());
+        assert!(
+            select_checker_command(&dir, "verus", Some("formal/verus/missing_verus.rs")).is_err()
+        );
+        assert!(
+            verify_probe_tool_spec()
+                .parameters_json
+                .contains("\"verus\"")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_probe_blocks_escape_hatches_before_invoking_sandbox_and_emits_verus_witness() {
+        use hexcore_kernel::lease::LeaseState;
+        use hexcore_kernel::ledger::{WorkItemId, WorkerId};
+        use hexcore_ports::containment::{
+            ConfinedOutput, ConfinementAttestation, GateDecision, PolicyGate, ResolvedArgs,
+            SandboxError, SandboxPlatform,
+        };
+
+        struct CountingFakeSandbox {
+            exec_calls: usize,
+            exit_code: i32,
+            stderr: String,
+        }
+
+        impl OsSandboxPort for CountingFakeSandbox {
+            fn verify_confinement(&self) -> Result<ConfinementAttestation, SandboxError> {
+                Ok(ConfinementAttestation {
+                    platform: SandboxPlatform::LinuxBwrapLandlockSeccomp,
+                    filesystem_restricted: true,
+                    network_isolated: true,
+                    syscall_filtered: true,
+                    ptrace_disabled: true,
+                    core_dumps_disabled: true,
+                    env_secrets_scrubbed: true,
+                })
+            }
+
+            fn spawn_confined(
+                &mut self,
+                _cmd: ConfinedCommand,
+                _lease: &ActiveLeaseProof,
+                _gate: RuntimeGatedProof,
+                _confined: &SandboxConfinedProof,
+            ) -> Result<ConfinedOutput, SandboxError> {
+                self.exec_calls += 1;
+                Ok(ConfinedOutput {
+                    exit_code: self.exit_code,
+                    stdout_preview: String::new(),
+                    stderr_preview: self.stderr.clone(),
+                    spilled_handle_id: None,
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "hexcore-verus-probe-gate-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("formal/verus")).unwrap();
+        fs::write(
+            dir.join("formal/verus/spec_verus.rs"),
+            "verus! {\n    pub fn f(x: u64) -> u64 { x }\n}\n",
+        )
+        .unwrap();
+
+        let mut repos = BTreeMap::new();
+        repos.insert(String::from("app"), dir.clone());
+        let arena = StepArena::new(256 * 1024, true).unwrap();
+        let mut spill = SessionSpillStore::new(256 * 1024).unwrap();
+        let mut lease_state = LeaseState::new(WorkItemId(1));
+        let guard = lease_state.claim_lease(WorkerId(1), 0).unwrap();
+
+        // 1. Staged candidate containing `admit()` is rejected pre-solver (`exec_calls == 0`).
+        let mut gate = PolicyGate::new();
+        let GateDecision::Cleared { proof: gate_p1, .. } = gate.evaluate(ResolvedArgs {
+            tool_name: String::from("verify_probe"),
+            call_id: String::from("c1"),
+            canonical_json: String::from("{}"),
+        }) else {
+            panic!("empty gate should clear");
+        };
+        let mut sbx = CountingFakeSandbox {
+            exec_calls: 0,
+            exit_code: 0,
+            stderr: String::new(),
+        };
+        let cheat_args = r#"{"mode":"verus","target":"formal/verus/spec_verus.rs","hunks_by_file":[{"rel_path":"formal/verus/spec_verus.rs","hunks":[{"search":"pub fn f(x: u64) -> u64 { x }","replace":"pub fn f(x: u64) -> u64 { proof { admit(); } x }"}]}]}"#;
+        let (cheat_json, cheat_ok, _) = exec_verify_probe(
+            cheat_args,
+            &repos,
+            None,
+            &arena,
+            &mut spill,
+            &mut sbx,
+            guard.proof(),
+            gate_p1,
+        );
+        assert!(!cheat_ok);
+        assert_eq!(sbx.exec_calls, 0, "solver must never run on escaped diff");
+        assert!(
+            cheat_json.contains("anti-escape gate rejected"),
+            "{cheat_json}"
+        );
+
+        // 2. Clean Verus failure emits structured `counterexample_witness` JSON.
+        let GateDecision::Cleared { proof: gate_p2, .. } = gate.evaluate(ResolvedArgs {
+            tool_name: String::from("verify_probe"),
+            call_id: String::from("c2"),
+            canonical_json: String::from("{}"),
+        }) else {
+            panic!("empty gate should clear");
+        };
+        let mut failing_sbx = CountingFakeSandbox {
+            exec_calls: 0,
+            exit_code: 1,
+            stderr: String::from(
+                "error: postcondition not satisfied\n  --> formal/verus/spec_verus.rs:2:5\nverification results:: 0 verified, 1 errors\n",
+            ),
+        };
+        let clean_args = r#"{"mode":"verus","target":"formal/verus/spec_verus.rs"}"#;
+        let (fail_json, fail_ok, _) = exec_verify_probe(
+            clean_args,
+            &repos,
+            None,
+            &arena,
+            &mut spill,
+            &mut failing_sbx,
+            guard.proof(),
+            gate_p2,
+        );
+        assert!(!fail_ok);
+        assert_eq!(failing_sbx.exec_calls, 1);
+        assert!(
+            fail_json.contains("\"oracle_kind\":\"verus\""),
+            "{fail_json}"
+        );
+        assert!(
+            fail_json.contains("\"error_code\":\"VERUS_POSTCONDITION\""),
+            "{fail_json}"
+        );
+        assert!(
+            fail_json.contains("\"rel_path\":\"formal/verus/spec_verus.rs\""),
+            "{fail_json}"
+        );
+        assert!(fail_json.contains("\"line_span\":[2,2]"), "{fail_json}");
+
+        drop(guard);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

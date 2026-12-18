@@ -59,6 +59,96 @@ pub fn process_edit_posture() -> EditPosture {
     EditPosture::from_u8(PROCESS_EDIT_POSTURE.load(Ordering::Acquire))
 }
 
+/// Two-phase Engineer Mode filesystem capability lock enforcing Frozen-Proof Spec -> Impl
+/// separation (`O(1)` atomic storage).
+///
+/// - [`Self::Open`]: standard `EditPosture` rules apply with no phase restriction.
+/// - [`Self::SpecLock`]: allows file writes ONLY under verification spec/test paths
+///   (`tests/**`, `*/tests/**`, `formal/verus/**`, `*_oracle.rs`, `*_verus.rs`) while denying
+///   edits to production `src/` until a probe falsifies the spec.
+/// - [`Self::Synthesize`]: locks verification spec/test paths read-only (including staged
+///   `verify_probe` hunks) so implementation turns must satisfy the oracle rather than
+///   weakening assertions or proof obligations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EngineeringPhase {
+    #[default]
+    Open,
+    SpecLock,
+    Synthesize,
+}
+
+impl EngineeringPhase {
+    /// Parses `open`, `spec-lock`, or `synthesize` (`O(|raw|)`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "open" => Ok(Self::Open),
+            "spec-lock" | "speclock" | "spec" => Ok(Self::SpecLock),
+            "synthesize" | "impl" | "implementation" => Ok(Self::Synthesize),
+            other => Err(format!(
+                "invalid engineering phase `{other}`; expected `open`, `spec-lock`, or `synthesize`"
+            )),
+        }
+    }
+
+    /// Canonical lowercase identifier (`O(1)`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::SpecLock => "spec-lock",
+            Self::Synthesize => "synthesize",
+        }
+    }
+
+    /// Compact `u8` encoding for lock-free atomic storage (`O(1)`).
+    #[must_use]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Open => 0,
+            Self::SpecLock => 1,
+            Self::Synthesize => 2,
+        }
+    }
+
+    /// Decodes a `u8` into [`EngineeringPhase`], defaulting to [`Self::Open`] (`O(1)`).
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::SpecLock,
+            2 => Self::Synthesize,
+            _ => Self::Open,
+        }
+    }
+}
+
+/// Process-wide [`EngineeringPhase`] (defaults to [`EngineeringPhase::Open`]).
+static PROCESS_ENGINEERING_PHASE: AtomicU8 = AtomicU8::new(EngineeringPhase::Open.to_u8());
+
+/// Sets the process-wide [`EngineeringPhase`] (`O(1)`).
+pub fn set_process_engineering_phase(phase: EngineeringPhase) {
+    PROCESS_ENGINEERING_PHASE.store(phase.to_u8(), Ordering::Release);
+}
+
+/// Reads the process-wide [`EngineeringPhase`] (`O(1)`).
+#[must_use]
+pub fn process_engineering_phase() -> EngineeringPhase {
+    EngineeringPhase::from_u8(PROCESS_ENGINEERING_PHASE.load(Ordering::Acquire))
+}
+
+/// Returns `true` when `rel_path` belongs to a verification spec, formal proof, or test oracle
+/// (`tests/**`, `*/tests/**`, `formal/verus/**`, `*/formal/verus/**`, `*_oracle.rs`, `*_verus.rs`)
+/// (`O(|rel_path|)`).
+#[must_use]
+pub fn is_verification_spec_path(rel_path: &str) -> bool {
+    let clean = rel_path.trim().trim_start_matches("./");
+    clean.starts_with("tests/")
+        || clean.contains("/tests/")
+        || clean.starts_with("formal/verus/")
+        || clean.contains("/formal/verus/")
+        || clean.ends_with("_oracle.rs")
+        || clean.ends_with("_verus.rs")
+}
+
 /// Redacts common credential token shapes in unconfined host output (`O(|text|)`).
 #[must_use]
 pub(crate) fn redact_host_secrets(text: &str) -> String {
@@ -459,6 +549,7 @@ pub(crate) struct WorkspacePolicyEvaluator {
     interactive_confirm: bool,
     session_writes_approved: Arc<AtomicBool>,
     edit_posture_override: Option<EditPosture>,
+    engineering_phase_override: Option<EngineeringPhase>,
 }
 
 impl WorkspacePolicyEvaluator {
@@ -597,6 +688,10 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
             return Self::deny("malformed tool arguments JSON");
         };
 
+        let phase = self
+            .engineering_phase_override
+            .unwrap_or_else(process_engineering_phase);
+
         match args.tool_name.as_str() {
             "read_slice" | "read_file" | "read_outline" | "patch_validate" | "patch_apply"
             | "edit_file" | "write_file" => {
@@ -606,6 +701,22 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
                 );
                 if let Some(v) = self.check_repo_and_paths(&parsed, true, forbid_vcs) {
                     return v;
+                }
+                if forbid_vcs && let Some(rel) = parsed.field("rel_path").and_then(Json::as_str) {
+                    match phase {
+                        EngineeringPhase::Open => {}
+                        EngineeringPhase::SpecLock if !is_verification_spec_path(rel) => {
+                            return Self::deny(format!(
+                                "engineering phase `spec-lock` permits writes only to verification spec/test paths (`tests/`, `formal/verus/`, `*_oracle.rs`, `*_verus.rs`); `{rel}` denied until spec is falsified"
+                            ));
+                        }
+                        EngineeringPhase::Synthesize if is_verification_spec_path(rel) => {
+                            return Self::deny(format!(
+                                "engineering phase `synthesize` locks verification spec path `{rel}` read-only; edit production `src/` instead of weakening the oracle"
+                            ));
+                        }
+                        _ => {}
+                    }
                 }
             }
             "search_literals" | "search_regex" | "search_files" | "exec_command"
@@ -713,12 +824,19 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
                 }
                 if let Some(files) = parsed.field("hunks_by_file").and_then(Json::as_array) {
                     for item in files {
-                        if let Some(rel) = item.field("rel_path").and_then(Json::as_str)
-                            && !is_safe_rel_path(rel)
-                        {
-                            return Self::deny(format!(
-                                "unsafe relative path `{rel}` in `hunks_by_file`"
-                            ));
+                        if let Some(rel) = item.field("rel_path").and_then(Json::as_str) {
+                            if !is_safe_rel_path(rel) {
+                                return Self::deny(format!(
+                                    "unsafe relative path `{rel}` in `hunks_by_file`"
+                                ));
+                            }
+                            if phase == EngineeringPhase::Synthesize
+                                && is_verification_spec_path(rel)
+                            {
+                                return Self::deny(format!(
+                                    "engineering phase `synthesize` forbids staging edits to locked spec path `{rel}`"
+                                ));
+                            }
                         }
                     }
                 }
@@ -807,6 +925,29 @@ pub fn build_workspace_policy_gate_with_posture(
     hierarchy: Option<&ContextHierarchy>,
     edit_posture_override: Option<EditPosture>,
 ) -> PolicyGate {
+    build_workspace_policy_gate_with_phase(
+        repos,
+        allow_write,
+        interactive_confirm,
+        session_writes_approved,
+        hierarchy,
+        edit_posture_override,
+        None,
+    )
+}
+
+/// Builds a [`PolicyGate`] with explicit [`EditPosture`] and [`EngineeringPhase`] overrides
+/// (or `None` to honor process-wide atomic defaults).
+#[must_use]
+pub fn build_workspace_policy_gate_with_phase(
+    repos: &BTreeMap<String, PathBuf>,
+    allow_write: bool,
+    interactive_confirm: bool,
+    session_writes_approved: Arc<AtomicBool>,
+    hierarchy: Option<&ContextHierarchy>,
+    edit_posture_override: Option<EditPosture>,
+    engineering_phase_override: Option<EngineeringPhase>,
+) -> PolicyGate {
     let mut gate = PolicyGate::new();
     gate.register(Box::new(WorkspacePolicyEvaluator {
         allowed_repos: repos.keys().cloned().collect(),
@@ -814,6 +955,7 @@ pub fn build_workspace_policy_gate_with_posture(
         interactive_confirm,
         session_writes_approved,
         edit_posture_override,
+        engineering_phase_override,
     }));
     let effective = edit_posture_override.unwrap_or_else(process_edit_posture);
     if effective != EditPosture::NoBars
@@ -2809,5 +2951,130 @@ mod tests {
         let redacted = redact_host_secrets("token=sk-1234567890abcdef1234 ok");
         assert!(redacted.contains("[REDACTED]"));
         assert!(!redacted.contains("sk-1234567890abcdef1234"));
+    }
+
+    #[test]
+    fn engineering_phase_gate_enforces_spec_lock_and_synthesize_boundaries() {
+        let mut repos = BTreeMap::new();
+        repos.insert(String::from("app"), PathBuf::from("/tmp/fake-repo"));
+        let session_flag = Arc::new(AtomicBool::new(false));
+
+        assert!(is_verification_spec_path(
+            "formal/verus/cloud_policy_verus.rs"
+        ));
+        assert!(is_verification_spec_path("tests/integration.rs"));
+        assert!(is_verification_spec_path(
+            "crates/hexcore-runtime/tests/foo.rs"
+        ));
+        assert!(is_verification_spec_path(
+            "crates/hexcore-cli/tests/mesh_oracle.rs"
+        ));
+        assert!(is_verification_spec_path("src/custom_verus.rs"));
+        assert!(!is_verification_spec_path(
+            "crates/hexcore-kernel/src/step.rs"
+        ));
+        assert!(!is_verification_spec_path("src/lib.rs"));
+
+        let write_req = |rel: &str| ResolvedArgs {
+            tool_name: String::from("write_file"),
+            call_id: String::from("p1"),
+            canonical_json: format!("{{\"rel_path\":\"{rel}\",\"content\":\"ok\"}}"),
+        };
+        let edit_req = |rel: &str| ResolvedArgs {
+            tool_name: String::from("edit_file"),
+            call_id: String::from("p2"),
+            canonical_json: format!(
+                "{{\"rel_path\":\"{rel}\",\"hunks\":[{{\"search\":\"a\",\"replace\":\"b\"}}]}}"
+            ),
+        };
+        let probe_req = |rel: &str| ResolvedArgs {
+            tool_name: String::from("verify_probe"),
+            call_id: String::from("p3"),
+            canonical_json: format!(
+                "{{\"mode\":\"verus\",\"target\":\"{rel}\",\"hunks_by_file\":[{{\"rel_path\":\"{rel}\",\"hunks\":[{{\"search\":\"a\",\"replace\":\"b\"}}]}}]}}"
+            ),
+        };
+
+        // 1. SpecLock permits verification specs/tests and denies production src/ edits.
+        let mut spec_gate = build_workspace_policy_gate_with_phase(
+            &repos,
+            true,
+            false,
+            Arc::clone(&session_flag),
+            None,
+            Some(EditPosture::AutoWorkspace),
+            Some(EngineeringPhase::SpecLock),
+        );
+        assert!(matches!(
+            spec_gate.evaluate(write_req("formal/verus/budget_verus.rs")),
+            GateDecision::Cleared { .. }
+        ));
+        assert!(matches!(
+            spec_gate.evaluate(edit_req("crates/hexcore-runtime/tests/cegis_oracle.rs")),
+            GateDecision::Cleared { .. }
+        ));
+        assert!(matches!(
+            spec_gate.evaluate(write_req("crates/hexcore-kernel/src/step.rs")),
+            GateDecision::Denied { .. }
+        ));
+        assert!(matches!(
+            spec_gate.evaluate(edit_req("src/lib.rs")),
+            GateDecision::Denied { .. }
+        ));
+
+        // 2. Synthesize permits production src/ edits and locks verification spec paths read-only
+        //    (including staged verify_probe hunks).
+        let mut synth_gate = build_workspace_policy_gate_with_phase(
+            &repos,
+            true,
+            false,
+            Arc::clone(&session_flag),
+            None,
+            Some(EditPosture::AutoWorkspace),
+            Some(EngineeringPhase::Synthesize),
+        );
+        assert!(matches!(
+            synth_gate.evaluate(write_req("crates/hexcore-kernel/src/step.rs")),
+            GateDecision::Cleared { .. }
+        ));
+        assert!(matches!(
+            synth_gate.evaluate(edit_req("src/lib.rs")),
+            GateDecision::Cleared { .. }
+        ));
+        assert!(matches!(
+            synth_gate.evaluate(write_req("formal/verus/budget_verus.rs")),
+            GateDecision::Denied { .. }
+        ));
+        assert!(matches!(
+            synth_gate.evaluate(edit_req("crates/hexcore-runtime/tests/cegis_oracle.rs")),
+            GateDecision::Denied { .. }
+        ));
+        assert!(matches!(
+            synth_gate.evaluate(probe_req("formal/verus/budget_verus.rs")),
+            GateDecision::Denied { .. }
+        ));
+        assert!(matches!(
+            synth_gate.evaluate(probe_req("src/lib.rs")),
+            GateDecision::Cleared { .. }
+        ));
+
+        // 3. Open permits both spec and production paths under AutoWorkspace.
+        let mut open_gate = build_workspace_policy_gate_with_phase(
+            &repos,
+            true,
+            false,
+            Arc::clone(&session_flag),
+            None,
+            Some(EditPosture::AutoWorkspace),
+            Some(EngineeringPhase::Open),
+        );
+        assert!(matches!(
+            open_gate.evaluate(write_req("formal/verus/budget_verus.rs")),
+            GateDecision::Cleared { .. }
+        ));
+        assert!(matches!(
+            open_gate.evaluate(write_req("crates/hexcore-kernel/src/step.rs")),
+            GateDecision::Cleared { .. }
+        ));
     }
 }

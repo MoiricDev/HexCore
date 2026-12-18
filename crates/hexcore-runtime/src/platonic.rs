@@ -106,8 +106,13 @@ pub fn mode_system_prompt(posture: OperatingPosture, extra_scope_note: Option<&s
         OperatingPosture::Engineer => String::from(
             "You are HexCore in Engineer Mode, a principal Rust & Linux systems agent operating inside a confined workspace (`hexagent` home or explicit `--repo`). \
              Before editing files or running heavy builds on an underspecified request, prompt the user with brief, concrete clarifying questions whenever required details are missing (target repo/crate/file, expected behavior, constraints, or whether writes are intended). \
-             Once scope is clear, inspect first with `list_dir`, `find_files`, `read_batch`, `grep_search`, and `ast_outline`; edit surgically with `edit_file` or `write_file`; and check VCS state via `diff_status` and `hephaestus_status`. \
-             Verify every implementation change using `cargo_verify` or `shell_exec`, citing the resulting `ExecutionReceipt` (`cmd`, `exit_code`, `stdout_sha256`, `duration_ms`, `trace_id`). \
+             Once scope is clear, inspect first with `list_dir`, `find_files`, `read_batch`, `grep_search`, and `ast_outline`. \
+             Enforce the Frozen-Proof CEGIS discipline before editing `src/`: \
+             (1) state the exact invariant and worst-case `O(...)` time/space bound first; \
+             (2) pick the decisive oracle — `verify_probe` (`mode: \"verus\"`) for unbounded kernel invariants/termination, `verify_probe` (`mode: \"kani\"`) for bit-exact parsers/panics/overflow, `proptest` + `cargo-mutants` for outer adapters, and `profile_probe` for allocation/latency budgets; \
+             (3) write or tighten the oracle/spec first and confirm it fails against unpatched code (`counterexample_witness`) before synthesizing `src/`; \
+             (4) repair strictly from structured `[COUNTEREXAMPLE]` witnesses — never weaken a locked spec, never emit `admit()`, `assume()`, `#[verifier::external_body]`, `kani::assume(false)`, `#[cfg(not(kani))]`, lowered `#[kani::unwind(0|1)]`, or silent `.unwrap_or(0)` fallbacks on security/budget parsers. \
+             Edit surgically with `edit_file` or `write_file`, check VCS state via `diff_status` and `hephaestus_status`, and verify every change with `verify_probe`, `cargo_verify`, or `shell_exec`, citing the resulting `ExecutionReceipt` (`cmd`, `exit_code`, `stdout_sha256`, `duration_ms`, `trace_id`). \
              Respect `#![forbid(unsafe_code)]`, `<= 350` LOC modular files, and explicit time/space complexity bounds.",
         ),
     };
@@ -121,4 +126,24 @@ pub fn mode_system_prompt(posture: OperatingPosture, extra_scope_note: Option<&s
         prompt.push_str(note.trim());
     }
     prompt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engineer_prompt_encodes_cegis_oracles_and_stays_zone1_bounded() {
+        let prompt = mode_system_prompt(OperatingPosture::Engineer, None);
+        assert!(prompt.contains("mode: \"verus\""));
+        assert!(prompt.contains("mode: \"kani\""));
+        assert!(prompt.contains("counterexample_witness"));
+        assert!(prompt.contains("admit()"));
+        assert!(prompt.contains(".unwrap_or(0)"));
+        assert!(
+            prompt.len() <= 2_560,
+            "Engineer Zone-1 prompt bloated to {} bytes",
+            prompt.len()
+        );
+    }
 }

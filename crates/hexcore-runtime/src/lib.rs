@@ -87,6 +87,9 @@ pub use warrant_gate::{
     enforce_tool_slot_warrants,
 };
 pub use workspace_tools::{
-    ArenaSpillBridge, build_workspace_policy_gate, canonicalize_repos, is_safe_rel_path,
-    resolve_confined_path, verify_citations, verify_grounded_citations, workspace_tool_specs,
+    ArenaSpillBridge, EngineeringPhase, build_workspace_policy_gate,
+    build_workspace_policy_gate_with_phase, canonicalize_repos, is_safe_rel_path,
+    is_verification_spec_path, process_engineering_phase, resolve_confined_path,
+    set_process_engineering_phase, verify_citations, verify_grounded_citations,
+    workspace_tool_specs,
 };
