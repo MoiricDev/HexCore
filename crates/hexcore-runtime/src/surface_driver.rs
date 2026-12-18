@@ -402,6 +402,10 @@ impl InteractiveSurfaceDriver {
         let mut session = match PersistentSession::open(interactive_cfg, router, None) {
             Ok(s) => s,
             Err(err) => {
+                append_tui_diagnostic_log(
+                    TurnId(0),
+                    &format!("failed to open persistent session: {err}"),
+                );
                 channel.push_event(SurfaceEvent::TextDelta {
                     turn_id: TurnId(0),
                     delta: format!("[error] failed to open persistent session: {err}"),
@@ -495,6 +499,7 @@ impl InteractiveSurfaceDriver {
                         });
                     }
                     if let Some(ref err) = outcome.error {
+                        append_tui_diagnostic_log(turn_id, err);
                         channel.push_event(SurfaceEvent::TextDelta {
                             turn_id,
                             delta: format!("\n[error] {err}"),
@@ -653,6 +658,7 @@ impl InteractiveSurfaceDriver {
             if let Some(ref err) = outcome.error
                 && !aborted
             {
+                append_tui_diagnostic_log(turn_id, err);
                 channel.push_event(SurfaceEvent::TextDelta {
                     turn_id,
                     delta: format!("\n[error] {err}"),
@@ -690,6 +696,48 @@ impl InteractiveSurfaceDriver {
             break;
         }
     }
+}
+
+fn append_tui_diagnostic_log(turn_id: TurnId, detail: &str) {
+    use std::io::Write as _;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const MAX_LOG_BYTES: u64 = 1024 * 1024;
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".local").join("state"))
+        });
+    let Some(state_root) = base else {
+        return;
+    };
+    let dir = state_root.join("hexcore");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("tui.log");
+    let truncate = std::fs::metadata(&path)
+        .map(|m| m.len() >= MAX_LOG_BYTES)
+        .unwrap_or(false);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    let Ok(mut file) = opts.open(&path) else {
+        return;
+    };
+    let epoch_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let clean = crate::workspace_tools::redact_host_secrets(detail).replace('\n', " ");
+    let _ = writeln!(file, "[ts={epoch_s}] turn={} error={clean}", turn_id.0);
 }
 
 #[cfg(test)]

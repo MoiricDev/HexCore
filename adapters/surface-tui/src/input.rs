@@ -82,6 +82,7 @@ pub enum MouseButton {
 pub enum MouseEventKind {
     Down(MouseButton),
     Up(MouseButton),
+    Moved,
     ScrollUp,
     ScrollDown,
 }
@@ -345,7 +346,7 @@ fn parse_sgr_mouse(rest: &[u8]) -> Option<(usize, Option<MouseEvent>)> {
             _ => return Some((term_idx + 1, None)),
         }
     } else if (btn & 32) != 0 {
-        return Some((term_idx + 1, None));
+        MouseEventKind::Moved
     } else {
         let button = match btn & 3 {
             0 => MouseButton::Left,

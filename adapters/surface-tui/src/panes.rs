@@ -490,8 +490,6 @@ pub(crate) fn render_workbench_drawer(
     let bg = tok_color(theme, HxToken::Surface);
     let soft = tok_color(theme, HxToken::Soft);
     let fg = tok_color(theme, HxToken::Text);
-    let muted = tok_color(theme, HxToken::Muted);
-    let primary = tok_color(theme, HxToken::PrimaryText);
     let border = tok_color(theme, HxToken::BorderStrong);
 
     fb.fill_rect(rect, Style::new().fg(fg).bg(bg));
@@ -523,9 +521,12 @@ pub(crate) fn render_workbench_drawer(
         }
         let tab_rect = Rect::new(tx, tab_y, w, 1);
         let st = if active {
-            Style::new().fg(primary).bg(soft).bold()
+            Style::new()
+                .fg(tok_color(theme, HxToken::OnPrimary))
+                .bg(tok_color(theme, HxToken::Primary))
+                .bold()
         } else {
-            Style::new().fg(muted).bg(bg)
+            Style::new().fg(fg).bg(soft)
         };
         fb.fill_rect(tab_rect, st);
         fb.draw_text(tx, tab_y, w, &pill, st);

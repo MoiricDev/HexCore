@@ -348,6 +348,16 @@ impl FrameBuffer {
         }
     }
 
+    /// Returns a mutable reference to the cell at `(col, row)`, or `None` if out of bounds (`O(1)`).
+    pub fn cell_mut(&mut self, col: u16, row: u16) -> Option<&mut Cell> {
+        if col < self.width && row < self.height {
+            let idx = usize::from(row) * usize::from(self.width) + usize::from(col);
+            self.cells.get_mut(idx)
+        } else {
+            None
+        }
+    }
+
     pub fn set_cell(&mut self, col: u16, row: u16, ch: char, style: Style) {
         if col < self.width && row < self.height {
             let idx = usize::from(row) * usize::from(self.width) + usize::from(col);

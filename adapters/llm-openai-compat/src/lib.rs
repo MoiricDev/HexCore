@@ -107,7 +107,7 @@ impl OpenAiCompatAdapter {
         let fingerprint = format!("{}@{}", config.model, config.base_url).into_boxed_str();
         let timeout = Duration::from_secs(config.timeout_secs.max(1));
         let connect_timeout = Duration::from_secs(timeout.as_secs().min(15));
-        let per_read_timeout = Duration::from_secs(timeout.as_secs().min(45));
+        let per_read_timeout = timeout;
         let tls_cfg = ureq::tls::TlsConfig::builder()
             .root_certs(ureq::tls::RootCerts::PlatformVerifier)
             .build();
@@ -293,30 +293,41 @@ impl OpenAiCompatAdapter {
         payload: &str,
         session_affinity: Option<&str>,
     ) -> Result<(ureq::http::Response<ureq::Body>, Instant), ModelPortError> {
-        let mut req = self
-            .agent
-            .post(endpoint)
-            .header("Content-Type", "application/json")
-            .header("Accept", accept);
-        if let Some(affinity) = session_affinity {
-            req = req.header("x-session-affinity", affinity);
-        }
-        if let Some(secret) = &self.config.api_key {
-            let header_val = std::str::from_utf8(&secret.raw_value).map_err(|_| {
-                ModelPortError::CredentialBoundaryViolation(String::from(
-                    "stored credential is not valid UTF-8",
-                ))
-            })?;
-            req = req.header(&secret.header_name, header_val);
-        }
-
-        let dispatch_instant = Instant::now();
-        let response =
-            req.send(payload.as_bytes())
-                .map_err(|err| ModelPortError::ProviderFault {
-                    status: 0,
-                    message: format!("HTTP transport error: {err}"),
+        let mut attempt = 0u8;
+        let (response, dispatch_instant) = loop {
+            let mut req = self
+                .agent
+                .post(endpoint)
+                .header("Content-Type", "application/json")
+                .header("Accept", accept);
+            if let Some(affinity) = session_affinity {
+                req = req.header("x-session-affinity", affinity);
+            }
+            if let Some(secret) = &self.config.api_key {
+                let header_val = std::str::from_utf8(&secret.raw_value).map_err(|_| {
+                    ModelPortError::CredentialBoundaryViolation(String::from(
+                        "stored credential is not valid UTF-8",
+                    ))
                 })?;
+                req = req.header(&secret.header_name, header_val);
+            }
+            let dispatch_instant = Instant::now();
+            match req.send(payload.as_bytes()) {
+                Ok(resp) => break (resp, dispatch_instant),
+                Err(err) => {
+                    let msg = format!("HTTP transport error: {err}");
+                    if attempt == 0 && msg.to_ascii_lowercase().contains("timeout") {
+                        attempt += 1;
+                        std::thread::sleep(Duration::from_millis(500));
+                        continue;
+                    }
+                    return Err(ModelPortError::ProviderFault {
+                        status: 0,
+                        message: msg,
+                    });
+                }
+            }
+        };
 
         let status = response.status().as_u16();
         if status == 429 || status == 503 {
