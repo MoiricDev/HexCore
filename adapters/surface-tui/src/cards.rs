@@ -7,15 +7,21 @@
 //! Time complexity: `O(B_visible)` over lines in visible viewport cards.
 //! Space complexity: `O(V_rows)` styled span rows for the visible viewport.
 
+use std::path::Path;
+
 use hexcore_ports::json::Json;
 use hexcore_ui::tokens::{HxTheme, HxToken};
 use hexcore_ui::visual_catalog::clip_to_display_width;
 use hexcore_ui::{StatusTone, TimelineCard, UiWorkspaceStore};
 
+use crate::graphics::{
+    TerminalGraphicsCap, load_confined_diagram_png, load_confined_diagram_png_in,
+};
 use crate::layout::{ellipsize, tok_color, wrap_text_lines};
 use crate::markdown::{StyledRow, append_markdown_rows, style_diff_line, style_flow_graph_line};
 use crate::render::Style;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn append_card_rows(
     store: &UiWorkspaceStore,
     card: &TimelineCard,
@@ -23,6 +29,9 @@ pub(crate) fn append_card_rows(
     think_expanded: bool,
     body_w: usize,
     theme: HxTheme,
+    graphics_cap: TerminalGraphicsCap,
+    diagrams_dir: Option<&Path>,
+    max_image_rows: usize,
     rows: &mut Vec<StyledRow>,
 ) {
     let bg = tok_color(theme, HxToken::Canvas);
@@ -160,7 +169,16 @@ pub(crate) fn append_card_rows(
                     ));
                 }
             } else if tool_name == "emit_visual_graph"
-                && append_visual_tool_output_rows(output_preview, body_w, theme, rows)
+                && append_visual_tool_output_rows(
+                    output_preview,
+                    card_idx,
+                    body_w,
+                    theme,
+                    graphics_cap,
+                    diagrams_dir,
+                    max_image_rows,
+                    rows,
+                )
             {
             } else if !output_preview.trim().is_empty() {
                 let clean_out = summarize_tool_output(output_preview);
@@ -369,26 +387,81 @@ fn summarize_tool_output(raw: &str) -> String {
     String::from("(structured result)")
 }
 
-/// Renders `emit_visual_graph` JSON output (`unicode_lines` + `svg_path`) inline
-/// into transcript `rows` when valid, returning `true` if handled (`O(L)`).
+/// Renders `emit_visual_graph` JSON output (`unicode_lines` + `svg_path` + optional
+/// confined `png_path`) inline into transcript `rows` when valid, returning `true` if handled (`O(L)`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn append_visual_tool_output_rows(
     output_preview: &str,
+    card_idx: usize,
     body_w: usize,
     theme: HxTheme,
+    graphics_cap: TerminalGraphicsCap,
+    diagrams_dir: Option<&Path>,
+    max_image_rows: usize,
     rows: &mut Vec<StyledRow>,
 ) -> bool {
     let Ok(parsed) = Json::parse(output_preview.trim()) else {
         return false;
     };
-    let Some(lines) = parsed.field("unicode_lines").and_then(Json::as_array) else {
+    let lines = parsed.field("unicode_lines").and_then(Json::as_array);
+    let bg = tok_color(theme, HxToken::Canvas);
+    let muted = tok_color(theme, HxToken::Muted);
+    let info = tok_color(theme, HxToken::Info);
+
+    let kitty_png_path = if graphics_cap == TerminalGraphicsCap::Kitty {
+        parsed
+            .field("png_path")
+            .and_then(Json::as_str)
+            .filter(|raw| !raw.trim().is_empty())
+            .and_then(|raw| {
+                let bytes = match diagrams_dir {
+                    Some(dir) => load_confined_diagram_png_in(dir, raw),
+                    None => load_confined_diagram_png(raw),
+                }?;
+                bytes.starts_with(b"\x89PNG\r\n\x1a\n").then_some(raw)
+            })
+    } else {
+        None
+    };
+
+    if let Some(raw_png_path) = kitty_png_path {
+        let title = lines
+            .and_then(|arr| arr.first())
+            .and_then(Json::as_str)
+            .unwrap_or("Visual Graph");
+        let clipped_title = clip_to_display_width(title, body_w);
+        rows.push(StyledRow::new(
+            Some(("VIS", info)),
+            style_flow_graph_line(&clipped_title, theme, true),
+        ));
+        if let Some(svg_path) = parsed.field("svg_path").and_then(Json::as_str) {
+            let link = if svg_path.starts_with('/') {
+                format!("svg: file://{svg_path}")
+            } else {
+                format!("svg: {svg_path}")
+            };
+            let note = clip_to_display_width(&link, body_w);
+            rows.push(StyledRow::new(
+                None,
+                vec![(note, Style::new().fg(muted).bg(bg))],
+            ));
+        }
+        let image_id = u32::try_from(card_idx).unwrap_or(0).saturating_add(1);
+        let slot_rows = max_image_rows.clamp(1, 12);
+        for _ in 0..slot_rows {
+            let mut slot = StyledRow::blank();
+            slot.image_slot = Some((image_id, raw_png_path.to_owned()));
+            rows.push(slot);
+        }
+        return true;
+    }
+
+    let Some(lines) = lines else {
         return false;
     };
     if lines.is_empty() {
         return false;
     }
-    let bg = tok_color(theme, HxToken::Canvas);
-    let muted = tok_color(theme, HxToken::Muted);
-    let info = tok_color(theme, HxToken::Info);
     for (idx, item) in lines.iter().take(48).enumerate() {
         if let Some(line) = item.as_str() {
             let clipped = clip_to_display_width(line, body_w);

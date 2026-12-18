@@ -9,6 +9,7 @@
 //! Time complexity: `O(log N + V_rows * W)`. Space complexity: `O(V_rows)`.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use hexcore_ui::daily_driver::{EditPosture, WorkbenchTab, format_usd_cents};
 use hexcore_ui::tokens::{HxTheme, HxToken};
@@ -16,6 +17,7 @@ use hexcore_ui::visual_catalog::{clip_to_display_width, render_budget_gauge_line
 use hexcore_ui::{TimelineCard, UiWorkspaceStore};
 
 use crate::cards::{append_card_rows, append_visual_tool_output_rows};
+use crate::graphics::{ImagePlacement, TerminalGraphicsCap};
 use crate::layout::{
     SettingsAction, UiHitMap, draw_titled_box, draw_titled_box_focused, ellipsize, tok_color,
     wrap_text_lines,
@@ -187,6 +189,37 @@ pub(crate) fn render_fenwick_transcript(
     toggled_think_cards: &BTreeSet<usize>,
     hit_map: &mut UiHitMap,
 ) {
+    render_fenwick_transcript_with_graphics(
+        store,
+        fb,
+        rect,
+        theme,
+        focused,
+        scroll_from_bottom,
+        show_tools,
+        expanded_tool_groups,
+        toggled_think_cards,
+        TerminalGraphicsCap::Plain,
+        None,
+        hit_map,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_fenwick_transcript_with_graphics(
+    store: &UiWorkspaceStore,
+    fb: &mut FrameBuffer,
+    rect: Rect,
+    theme: HxTheme,
+    focused: bool,
+    scroll_from_bottom: usize,
+    show_tools: bool,
+    expanded_tool_groups: &BTreeSet<usize>,
+    toggled_think_cards: &BTreeSet<usize>,
+    graphics_cap: TerminalGraphicsCap,
+    diagrams_dir: Option<&Path>,
+    hit_map: &mut UiHitMap,
+) {
     let bg = tok_color(theme, HxToken::Canvas);
     let border = tok_color(theme, HxToken::Border);
     let primary = tok_color(theme, HxToken::PrimaryText);
@@ -201,6 +234,7 @@ pub(crate) fn render_fenwick_transcript(
     let pad = if inner.width >= 24 { 2u16 } else { 1u16 };
     let body_w = usize::from(inner.width.saturating_sub(pad.saturating_mul(2) + 6)).max(12);
     let max_rows = usize::from(inner.height);
+    let max_image_rows = max_rows.saturating_sub(3).clamp(1, 12);
     let effective_scroll = if store.auto_scroll {
         0
     } else {
@@ -242,12 +276,15 @@ pub(crate) fn render_fenwick_transcript(
                         false,
                         body_w,
                         theme,
+                        graphics_cap,
+                        diagrams_dir,
+                        max_image_rows,
                         &mut group_rows,
                     );
                 }
             } else {
                 let mut rendered_visual = false;
-                for card in store.cards.range(group_start..group_end) {
+                for (offset, card) in store.cards.range(group_start..group_end).enumerate() {
                     if let TimelineCard::ToolCall {
                         tool_name,
                         output_preview,
@@ -256,8 +293,12 @@ pub(crate) fn render_fenwick_transcript(
                         && tool_name == "emit_visual_graph"
                         && append_visual_tool_output_rows(
                             output_preview,
+                            group_start + offset,
                             body_w,
                             theme,
+                            graphics_cap,
+                            diagrams_dir,
+                            max_image_rows,
                             &mut group_rows,
                         )
                     {
@@ -282,6 +323,9 @@ pub(crate) fn render_fenwick_transcript(
             think_expanded,
             body_w,
             theme,
+            graphics_cap,
+            diagrams_dir,
+            max_image_rows,
             &mut card_rows,
         );
         collected += card_rows.len();
@@ -293,7 +337,7 @@ pub(crate) fn render_fenwick_transcript(
     }
     while rendered_rows
         .last()
-        .is_some_and(|r| r.badge.is_none() && r.spans.is_empty())
+        .is_some_and(|r| r.badge.is_none() && r.spans.is_empty() && r.image_slot.is_none())
     {
         rendered_rows.pop();
     }
@@ -314,6 +358,9 @@ pub(crate) fn render_fenwick_transcript(
     let title = format!(" Transcript · {} cards · {scroll_tag} ", store.cards.len());
     draw_titled_box_focused(fb, rect, &title, theme, bg, focused);
 
+    let mut active_slot: Option<(u32, String, usize, u16)> = None;
+    let body_col_0 = inner.x + pad + 6;
+    let body_cols = u16::try_from(body_w).unwrap_or(u16::MAX).max(1);
     for (i, srow) in rendered_rows
         .iter()
         .skip(start_row)
@@ -321,6 +368,38 @@ pub(crate) fn render_fenwick_transcript(
         .enumerate()
     {
         let row = inner.y + i as u16;
+        match (&srow.image_slot, &mut active_slot) {
+            (Some((id, path)), Some((cur_id, cur_path, _, count)))
+                if *id == *cur_id && path == cur_path =>
+            {
+                *count = count.saturating_add(1);
+            }
+            (Some((id, path)), slot_opt) => {
+                if let Some((prev_id, prev_path, start_i, count)) = slot_opt.take() {
+                    hit_map.image_placements.push(ImagePlacement {
+                        image_id: prev_id,
+                        col_1based: body_col_0.saturating_add(1),
+                        row_1based: inner.y.saturating_add(start_i as u16).saturating_add(1),
+                        cols: body_cols,
+                        rows: count,
+                        png_path: prev_path,
+                    });
+                }
+                *slot_opt = Some((*id, path.clone(), i, 1));
+            }
+            (None, slot_opt) => {
+                if let Some((prev_id, prev_path, start_i, count)) = slot_opt.take() {
+                    hit_map.image_placements.push(ImagePlacement {
+                        image_id: prev_id,
+                        col_1based: body_col_0.saturating_add(1),
+                        row_1based: inner.y.saturating_add(start_i as u16).saturating_add(1),
+                        cols: body_cols,
+                        rows: count,
+                        png_path: prev_path,
+                    });
+                }
+            }
+        }
         if let Some(group_start) = srow.tool_group_start {
             hit_map
                 .tool_group_hits
@@ -359,6 +438,16 @@ pub(crate) fn render_fenwick_transcript(
                 &spans,
             );
         }
+    }
+    if let Some((prev_id, prev_path, start_i, count)) = active_slot {
+        hit_map.image_placements.push(ImagePlacement {
+            image_id: prev_id,
+            col_1based: body_col_0.saturating_add(1),
+            row_1based: inner.y.saturating_add(start_i as u16).saturating_add(1),
+            cols: body_cols,
+            rows: count,
+            png_path: prev_path,
+        });
     }
 
     // Thin 1-column vertical scroll thumb on the right edge when scrollable.
@@ -489,6 +578,7 @@ fn render_tool_group_header<'a>(
         spans: vec![(ellipsize(&pill, body_w), Style::new().fg(pill_fg).bg(bg))],
         tool_group_start: Some(group_start),
         think_card_idx: None,
+        image_slot: None,
     };
     if expanded {
         for (_, st) in &mut header_row.spans {

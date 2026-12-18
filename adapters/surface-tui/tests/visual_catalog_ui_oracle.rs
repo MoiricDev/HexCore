@@ -5,10 +5,18 @@
 //! - `emit_visual_graph` tool output renders inline in the transcript without requiring `show_tools`.
 //! - Right Workbench `Trace` tab renders `BudgetGauge` bar and warnings with zero geometry collisions.
 
+use std::fs;
+use std::path::PathBuf;
+
+use hexcore_surface_tui::graphics::{
+    KITTY_CLEAR_ALL, TerminalGraphicsCap, load_confined_diagram_png, load_confined_diagram_png_in,
+};
 use hexcore_surface_tui::layout::{TuiViewState, render_workspace_frame_with_state};
+use hexcore_surface_tui::png_raster::{PngRasterConfig, rasterize_framebuffer_png};
 use hexcore_surface_tui::render::FrameBuffer;
 use hexcore_surface_tui::{TuiApp, TuiConfig};
 use hexcore_ui::daily_driver::{BudgetSnapshot, DEFAULT_DAILY_CAP_UUSD, WorkbenchTab};
+use hexcore_ui::tokens::HxTheme;
 use hexcore_ui::{OperatingMode, TimelineCard, UiConfig, UiWorkspaceStore};
 
 fn rects_overlap(
@@ -146,5 +154,144 @@ fn trace_tab_renders_budget_gauge_bar_and_orphan_alert_without_collisions() {
     assert!(
         screen.contains("ORPHAN GATE"),
         "expected orphan gate alert in Trace tab:\n{screen}"
+    );
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn kitty_mode_emits_chunked_png_with_cup_and_clears_on_plain_switch() {
+    let base = std::env::temp_dir().join(format!("hexcore-tui-kitty-oracle-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("create temp diagrams dir");
+    let _guard = TempDirGuard(base.clone());
+
+    let png_path = base.join("pipeline_abcdef0123456789.png");
+    let svg_path = base.join("pipeline_abcdef0123456789.svg");
+    let sample_fb = FrameBuffer::new(4, 2);
+    let png_bytes = rasterize_framebuffer_png(&sample_fb, &PngRasterConfig::for_theme(HxTheme::Dark));
+    fs::write(&png_path, &png_bytes).expect("write valid png");
+    fs::write(&svg_path, b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").expect("write svg");
+
+    let payload = format!(
+        "{{\"ok\":true,\"backend\":\"native_svg\",\"fsm_phase\":\"presented\",\"presentation_mode\":\"kitty_png\",\"svg_path\":\"{}\",\"png_path\":\"{}\",\"unicode_lines\":[\"Tool Pipeline\",\"┌──────────┐ ──▶ ┌──────────┐\",\"│ ● Kernel │     │ ○ Driver │\",\"└──────────┘     └──────────┘\"],\"node_count\":2,\"edge_count\":1}}",
+        svg_path.display(),
+        png_path.display()
+    );
+
+    let mut app = TuiApp::new(TuiConfig {
+        work_item_id: 23,
+        provider_label: String::from("local"),
+        model_label: String::from("acumen-edge"),
+        posture_label: String::from("read-only"),
+        show_reasoning: false,
+    });
+    app.set_initial_mode(OperatingMode::Engineer);
+    app.set_diagrams_dir(base.clone());
+    app.set_graphics_cap(TerminalGraphicsCap::Kitty);
+    app.store_mut().push_card(TimelineCard::ToolCall {
+        turn_id: 1,
+        call_id: String::from("tc-kitty-1"),
+        tool_name: String::from("emit_visual_graph"),
+        args_preview: String::from("{\"title\":\"Tool Pipeline\"}"),
+        running: false,
+        exit_code: Some(0),
+        duration_ms: Some(6),
+        stdout_sha256: None,
+        diff_preview: None,
+        output_preview: payload.clone(),
+    });
+
+    let ansi_kitty = app.render_diff_ansi(140, 36);
+    assert_eq!(app.hit_map().image_placements.len(), 1);
+    let pl = &app.hit_map().image_placements[0];
+    let expected_prefix = format!(
+        "\x1b[{};{}H\x1b_Ga=T,f=100,t=d,i={},c={},r={},q=2,",
+        pl.row_1based, pl.col_1based, pl.image_id, pl.cols, pl.rows
+    );
+    assert!(
+        ansi_kitty.contains(&expected_prefix),
+        "expected Kitty APC placement with exact CUP coordinates {expected_prefix}"
+    );
+    let fb_kitty = app.render(140, 36);
+    let kitty_txt = fb_kitty.plain_text();
+    assert!(kitty_txt.contains("Tool Pipeline"));
+    assert!(
+        !kitty_txt.contains("● Kernel"),
+        "Kitty mode should reserve blank image rows instead of Unicode box fallback"
+    );
+
+    app.set_graphics_cap(TerminalGraphicsCap::Plain);
+    let ansi_clear = app.render_diff_ansi(140, 36);
+    assert!(
+        ansi_clear.contains(KITTY_CLEAR_ALL),
+        "switching away from Kitty placement must emit KITTY_CLEAR_ALL"
+    );
+    assert!(
+        !ansi_clear.contains("\x1b_Ga=T"),
+        "Plain mode must not emit Kitty image transmit sequences"
+    );
+    let plain_txt = app.render(140, 36).plain_text();
+    assert!(
+        plain_txt.contains("Tool Pipeline") && plain_txt.contains("● Kernel"),
+        "Plain mode must render clean [VIS] Unicode diagram:\n{plain_txt}"
+    );
+
+    let mut plain_app = TuiApp::new(TuiConfig {
+        work_item_id: 24,
+        provider_label: String::from("local"),
+        model_label: String::from("acumen-edge"),
+        posture_label: String::from("read-only"),
+        show_reasoning: false,
+    });
+    plain_app.set_diagrams_dir(base);
+    plain_app.set_graphics_cap(TerminalGraphicsCap::Plain);
+    plain_app.store_mut().push_card(TimelineCard::ToolCall {
+        turn_id: 1,
+        call_id: String::from("tc-plain-1"),
+        tool_name: String::from("emit_visual_graph"),
+        args_preview: String::from("{\"title\":\"Tool Pipeline\"}"),
+        running: false,
+        exit_code: Some(0),
+        duration_ms: Some(4),
+        stdout_sha256: None,
+        diff_preview: None,
+        output_preview: payload,
+    });
+    let pure_plain_ansi = plain_app.render_diff_ansi(140, 36);
+    assert!(!pure_plain_ansi.contains("\x1b_G"));
+}
+
+#[test]
+fn load_confined_diagram_png_rejects_traversal_and_outside_paths() {
+    assert!(load_confined_diagram_png("/etc/passwd").is_none());
+    assert!(load_confined_diagram_png("../escape.png").is_none());
+
+    let root = std::env::temp_dir().join(format!("hexcore-tui-confinement-{}", std::process::id()));
+    let confined = root.join("diagrams");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&confined).expect("create confined dir");
+    let _guard = TempDirGuard(root.clone());
+
+    let outside_png = root.join("outside.png");
+    let inside_png = confined.join("inside.png");
+    fs::write(&outside_png, b"\x89PNG\r\n\x1a\n").expect("write outside png");
+    fs::write(&inside_png, b"\x89PNG\r\n\x1a\n").expect("write inside png");
+
+    assert!(load_confined_diagram_png_in(&confined, "/etc/passwd").is_none());
+    assert!(load_confined_diagram_png_in(&confined, "../escape.png").is_none());
+    assert!(
+        load_confined_diagram_png_in(&confined, &outside_png.to_string_lossy()).is_none(),
+        "must reject PNG outside confined diagrams dir"
+    );
+    assert!(
+        load_confined_diagram_png_in(&confined, &inside_png.to_string_lossy()).is_some(),
+        "must allow regular PNG inside confined diagrams dir"
     );
 }
