@@ -36,7 +36,7 @@ HexCore pins `rust-version = "1.100.1"` across workspace crates, while Kani `0.6
 2. It stages `signet-kernel`, `hexcore-kernel`, and `hexcore-ports` into an isolated temporary workspace (cleaned automatically on `Drop`), strips `rust-version`, and adds `#![cfg_attr(kani, feature(allocator_api, drop_guard, never_type))]`.
 3. It runs `cargo kani -p hexcore-kernel -p hexcore-ports` (optionally filtered with `--harness <name>` or `--only-kani`).
 
-GitHub Actions executes this staged verification in `.github/workflows/formal-verification.yml` on pull requests touching `crates/hexcore-kernel/**`, `crates/hexcore-ports/**`, `formal/**`, `xtask/src/prove.rs`, or the workflow file itself, on pushes to `develop`, and on manual `workflow_dispatch`. Separating formal verification into its own workflow keeps the fast offline `CI/ci` lane quick while gating kernel and port changes automatically.
+GitHub Actions executes this staged verification in `.github/workflows/formal-verification.yml` on pull requests touching `crates/hexcore-kernel/**`, `crates/hexcore-ports/**`, `formal/**`, `xtask/src/prove.rs`, or the workflow file itself, on pushes to `develop`, and on manual `workflow_dispatch`. Separating formal verification into its own workflow keeps the four parallel `Rust Workspace` jobs (`rustfmt-and-repo-policy`, `hexagonal-boundaries`, `clippy-and-rustdoc`, and `workspace-tests-and-doctests`) fast and offline while checking kernel and port changes automatically.
 
 ## Tier 2: Verus Anti-Gaming Specifications
 

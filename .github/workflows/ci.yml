@@ -1,4 +1,4 @@
-name: CI
+name: Rust Workspace
 
 on:
   push:
@@ -15,8 +15,8 @@ permissions:
   contents: read
 
 jobs:
-  ci:
-    name: ci
+  rustfmt-and-repo-policy:
+    name: rustfmt-and-repo-policy
     runs-on: ubuntu-latest
     env:
       CARGO_TERM_COLOR: always
@@ -30,7 +30,7 @@ jobs:
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.100.1"
-          components: rustfmt, clippy
+          components: rustfmt
 
       - name: Configure Signet read-only deploy key
         env:
@@ -47,15 +47,125 @@ jobs:
       - name: Restore Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          prefix-key: fast
+          prefix-key: ws-policy
+
+      - name: Run rustfmt and repository policy rules
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: cargo run --package xtask --locked -- policy
+
+  hexagonal-boundaries:
+    name: hexagonal-boundaries
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust 1.100.1 toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+
+      - name: Configure Signet read-only deploy key
+        env:
+          SIGNET_DEPLOY_KEY: ${{ secrets.SIGNET_DEPLOY_KEY }}
+        run: |
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$SIGNET_DEPLOY_KEY" > "$HOME/.ssh/signet_ro"
+          chmod 600 "$HOME/.ssh/signet_ro"
+          ssh-keyscan -t ed25519 github.com >> "$HOME/.ssh/known_hosts"
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
+          echo "GIT_SSH_COMMAND=ssh -i $HOME/.ssh/signet_ro -o IdentitiesOnly=yes" >> "$GITHUB_ENV"
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: ws-arch
+
+      - name: Run hexagonal boundary and ambient-effect rules
+        run: cargo run --package xtask --locked -- arch
+
+  clippy-and-rustdoc:
+    name: clippy-and-rustdoc
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust 1.100.1 toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+
+      - name: Configure Signet read-only deploy key
+        env:
+          SIGNET_DEPLOY_KEY: ${{ secrets.SIGNET_DEPLOY_KEY }}
+        run: |
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$SIGNET_DEPLOY_KEY" > "$HOME/.ssh/signet_ro"
+          chmod 600 "$HOME/.ssh/signet_ro"
+          ssh-keyscan -t ed25519 github.com >> "$HOME/.ssh/known_hosts"
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
+          echo "GIT_SSH_COMMAND=ssh -i $HOME/.ssh/signet_ro -o IdentitiesOnly=yes" >> "$GITHUB_ENV"
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: ws-lint-doc
+
+      - name: Run clippy and rustdoc
+        run: cargo run --package xtask --locked -- lint-doc
+
+  workspace-tests-and-doctests:
+    name: workspace-tests-and-doctests
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust 1.100.1 toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Configure Signet read-only deploy key
+        env:
+          SIGNET_DEPLOY_KEY: ${{ secrets.SIGNET_DEPLOY_KEY }}
+        run: |
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$SIGNET_DEPLOY_KEY" > "$HOME/.ssh/signet_ro"
+          chmod 600 "$HOME/.ssh/signet_ro"
+          ssh-keyscan -t ed25519 github.com >> "$HOME/.ssh/known_hosts"
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
+          echo "GIT_SSH_COMMAND=ssh -i $HOME/.ssh/signet_ro -o IdentitiesOnly=yes" >> "$GITHUB_ENV"
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: ws-tests
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2
         with:
           tool: cargo-nextest
 
-      - name: Run pure-Rust xtask fast-lane CI
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: cargo run --package xtask --locked -- ci
+      - name: Run workspace unit, integration, and doc tests
+        run: cargo run --package xtask --locked -- tests
