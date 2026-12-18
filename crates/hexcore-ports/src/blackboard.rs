@@ -23,6 +23,7 @@ pub enum OracleKind {
     Compiler,
     TestSuite,
     Kani,
+    Verus,
     SymbolicConstraint,
 }
 
@@ -34,6 +35,7 @@ impl OracleKind {
             Self::Compiler => "compiler",
             Self::TestSuite => "test-suite",
             Self::Kani => "kani",
+            Self::Verus => "verus",
             Self::SymbolicConstraint => "symbolic-constraint",
         }
     }

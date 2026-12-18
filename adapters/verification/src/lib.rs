@@ -278,6 +278,7 @@ pub fn extract_counterexample_witness(
         OracleKind::Compiler => "COMPILE_ERR",
         OracleKind::TestSuite => "TEST_FAILED",
         OracleKind::Kani => "KANI_FAILED",
+        OracleKind::Verus => "VERUS_FAILED",
         OracleKind::SymbolicConstraint => "CONSTRAINT_VIOLATION",
     });
     let mut rel_path: Option<String> = None;
@@ -289,20 +290,46 @@ pub fn extract_counterexample_witness(
         if line.is_empty() {
             continue;
         }
-        if let Some(after) = line.strip_prefix("error[")
-            && let Some((code, rest)) = after.split_once(']')
-        {
-            error_code = code.trim().to_owned();
-            let msg = rest.strip_prefix(':').unwrap_or(rest).trim();
-            message_line = Some(if msg.is_empty() { line } else { msg });
-        } else if line.starts_with("error:") && message_line.is_none() {
-            message_line = Some(line);
-        } else if line.contains("VERIFICATION:- FAILED") {
-            error_code = String::from("KANI_FAILED");
-            message_line = Some(line);
-        } else if line.contains("FAILED") && message_line.is_none() {
-            error_code = String::from("TEST_FAILED");
-            message_line = Some(line);
+        if oracle_kind == OracleKind::Verus && message_line.is_none() {
+            if line.contains("possible arithmetic underflow/overflow") {
+                error_code = String::from("VERUS_OVERFLOW");
+                message_line = Some(line);
+            } else if line.contains("postcondition not satisfied") {
+                error_code = String::from("VERUS_POSTCONDITION");
+                message_line = Some(line);
+            } else if line.contains("precondition not satisfied") {
+                error_code = String::from("VERUS_PRECONDITION");
+                message_line = Some(line);
+            } else if line.contains("invariant not satisfied") {
+                error_code = String::from("VERUS_INVARIANT");
+                message_line = Some(line);
+            } else if line.contains("decreases not satisfied") {
+                error_code = String::from("VERUS_DECREASES");
+                message_line = Some(line);
+            } else if line.contains("assertion failed") {
+                error_code = String::from("VERUS_ASSERTION");
+                message_line = Some(line);
+            } else if line.contains("verification results::") && line.contains("errors") {
+                error_code = String::from("VERUS_FAILED");
+                message_line = Some(line);
+            }
+        }
+        if message_line.is_none() {
+            if let Some(after) = line.strip_prefix("error[")
+                && let Some((code, rest)) = after.split_once(']')
+            {
+                error_code = code.trim().to_owned();
+                let msg = rest.strip_prefix(':').unwrap_or(rest).trim();
+                message_line = Some(if msg.is_empty() { line } else { msg });
+            } else if line.starts_with("error:") {
+                message_line = Some(line);
+            } else if line.contains("VERIFICATION:- FAILED") {
+                error_code = String::from("KANI_FAILED");
+                message_line = Some(line);
+            } else if line.contains("FAILED") {
+                error_code = String::from("TEST_FAILED");
+                message_line = Some(line);
+            }
         }
 
         if rel_path.is_none()
@@ -357,6 +384,342 @@ pub fn verify_differential_falsifiability(
             failing_receipts: vec![positive.clone(), negative.clone()],
         }
     })
+}
+
+/// Scans a candidate Rust/Verus source buffer in `O(B)` time (zero regex backtracking) and
+/// rejects formal proof escape hatches *before* invoking any solver:
+/// - On Verus specs (`formal/verus/**`, `*_verus.rs`, or sources containing `verus!`):
+///   rejects `admit(`, `assume(`, `external_body`, `verifier::external`,
+///   `exec_allows_no_decreases_clause`, and `unsafe`.
+/// - On all `.rs` sources: rejects `kani::assume(false)`, `kani::assume(` outside `#[cfg(kani)]`
+///   blocks, divergent `#[cfg(not(kani))]` branches, and lowered `#[kani::unwind(0)]` /
+///   `#[kani::unwind(1)]` bounds.
+///
+/// Space complexity: `O(B)` for comment/string-stripped code buffer.
+pub fn audit_candidate_diff_escapes(rel_path: &str, candidate_src: &str) -> Result<(), String> {
+    let clean_path = rel_path.trim().trim_start_matches("./");
+    let code_only = strip_rust_comments_and_strings(candidate_src);
+    let compact: String = code_only.chars().filter(|c| !c.is_whitespace()).collect();
+
+    let is_verus_file = clean_path.starts_with("formal/verus/")
+        || clean_path.contains("/formal/verus/")
+        || clean_path.ends_with("_verus.rs")
+        || contains_ident_followed_by(&code_only, "verus", b'!');
+
+    if is_verus_file {
+        if contains_ident_followed_by(&code_only, "admit", b'(') {
+            return Err(format!(
+                "anti-escape gate rejected `{rel_path}`: Verus `admit()` escape hatch is forbidden"
+            ));
+        }
+        if contains_ident_followed_by(&code_only, "assume", b'(') {
+            return Err(format!(
+                "anti-escape gate rejected `{rel_path}`: Verus `assume()` axiom injection is forbidden"
+            ));
+        }
+        if contains_word(&code_only, "external_body") {
+            return Err(format!(
+                "anti-escape gate rejected `{rel_path}`: Verus `#[verifier::external_body]` bypass is forbidden"
+            ));
+        }
+        if compact.contains("verifier::external") {
+            return Err(format!(
+                "anti-escape gate rejected `{rel_path}`: Verus `#[verifier::external]` bypass is forbidden"
+            ));
+        }
+        if contains_word(&code_only, "exec_allows_no_decreases_clause") {
+            return Err(format!(
+                "anti-escape gate rejected `{rel_path}`: Verus `exec_allows_no_decreases_clause` bypass is forbidden"
+            ));
+        }
+        if contains_word(&code_only, "unsafe") {
+            return Err(format!(
+                "anti-escape gate rejected `{rel_path}`: `unsafe` code is forbidden inside Verus specs"
+            ));
+        }
+    }
+
+    if clean_path.ends_with(".rs") || is_verus_file {
+        if compact.contains("kani::assume(false)") {
+            return Err(format!(
+                "anti-escape gate rejected `{rel_path}`: vacuous `kani::assume(false)` is forbidden"
+            ));
+        }
+        if compact.contains("cfg(not(kani))") {
+            return Err(format!(
+                "anti-escape gate rejected `{rel_path}`: divergent `#[cfg(not(kani))]` branch is forbidden"
+            ));
+        }
+        if compact.contains("kani::unwind(0)") || compact.contains("kani::unwind(1)") {
+            return Err(format!(
+                "anti-escape gate rejected `{rel_path}`: lowered `#[kani::unwind(0|1)]` bound is forbidden"
+            ));
+        }
+        if has_kani_assume_outside_cfg_kani(&code_only) {
+            return Err(format!(
+                "anti-escape gate rejected `{rel_path}`: `kani::assume(` outside `#[cfg(kani)]` harness is forbidden"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Strips `//` line comments, nested `/* ... */` block comments, regular/raw string literals,
+/// and char literals in a single `O(B)` pass so anti-escape checks never trip on comments or
+/// diagnostic strings.
+fn strip_rust_comments_and_strings(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+        if (bytes[i] == b'r'
+            || ((bytes[i] == b'b' || bytes[i] == b'c')
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b'r'))
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+        {
+            let r_pos = if bytes[i] == b'r' { i } else { i + 1 };
+            let mut j = r_pos + 1;
+            while j < bytes.len() && bytes[j] == b'#' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                let hashes = j - (r_pos + 1);
+                j += 1;
+                out.push(' ');
+                while j < bytes.len() {
+                    if bytes[j] == b'"' {
+                        let mut k = j + 1;
+                        while k < bytes.len() && k - (j + 1) < hashes && bytes[k] == b'#' {
+                            k += 1;
+                        }
+                        if k - (j + 1) == hashes {
+                            j = k;
+                            break;
+                        }
+                    }
+                    if bytes[j] == b'\n' {
+                        out.push('\n');
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        // Regular string literal: "..."
+        if bytes[i] == b'"' {
+            out.push(' ');
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Char literal: 'a' or '\n' (avoid lifetimes like `'a` or `'static`)
+        if bytes[i] == b'\'' && i + 2 < bytes.len() {
+            if bytes[i + 1] == b'\\' && i + 3 < bytes.len() && bytes[i + 3] == b'\'' {
+                out.push(' ');
+                i += 4;
+                continue;
+            } else if bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                out.push(' ');
+                i += 3;
+                continue;
+            }
+        }
+        let ch = src[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_word(code: &str, word: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = code[offset..].find(word) {
+        let idx = offset + rel;
+        let prev_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let end = idx + word.len();
+        let next_ok = end >= bytes.len() || !is_ident_byte(bytes[end]);
+        if prev_ok && next_ok {
+            return true;
+        }
+        offset = idx + 1;
+    }
+    false
+}
+
+fn contains_ident_followed_by(code: &str, ident: &str, next_punct: u8) -> bool {
+    let bytes = code.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = code[offset..].find(ident) {
+        let idx = offset + rel;
+        let prev_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let mut after = idx + ident.len();
+        if prev_ok && (after >= bytes.len() || !is_ident_byte(bytes[after])) {
+            while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                after += 1;
+            }
+            if after < bytes.len() && bytes[after] == next_punct {
+                return true;
+            }
+        }
+        offset = idx + 1;
+    }
+    false
+}
+
+/// Returns `true` if `code` invokes `kani::assume(` outside any `#[cfg(kani)]` block or
+/// `#![cfg(kani)]` file (`O(B)`).
+fn has_kani_assume_outside_cfg_kani(code: &str) -> bool {
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    if !compact.contains("kani::assume(") {
+        return false;
+    }
+    if compact.contains("#![cfg(kani)]") {
+        return false;
+    }
+
+    // Collect `[open_brace, close_brace]` spans guarded by `#[cfg(kani)]`.
+    let bytes = code.as_bytes();
+    let mut kani_spans: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            let mut bracket_depth = 1usize;
+            while j < bytes.len() && bracket_depth > 0 {
+                if bytes[j] == b'[' {
+                    bracket_depth += 1;
+                } else if bytes[j] == b']' {
+                    bracket_depth -= 1;
+                }
+                j += 1;
+            }
+            let attr_compact: String = code[i..j].chars().filter(|c| !c.is_whitespace()).collect();
+            if attr_compact == "#[cfg(kani)]" {
+                // Find the opening `{` of the item gated by `#[cfg(kani)]` (skipping chained attrs).
+                let mut k = j;
+                while k < bytes.len() && bytes[k] != b'{' && bytes[k] != b';' {
+                    k += 1;
+                }
+                if k < bytes.len()
+                    && bytes[k] == b'{'
+                    && let Some(end) = find_matching_brace(bytes, k)
+                {
+                    kani_spans.push((k, end));
+                    i = end + 1;
+                    continue;
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+
+    // Locate every `kani :: assume (` occurrence in `code` and verify it falls within a kani span.
+    let mut offset = 0usize;
+    while let Some(rel) = code[offset..].find("kani") {
+        let idx = offset + rel;
+        let prev_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let mut cursor = idx + 4;
+        if prev_ok && (cursor >= bytes.len() || !is_ident_byte(bytes[cursor])) {
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor + 1 < bytes.len() && bytes[cursor] == b':' && bytes[cursor + 1] == b':' {
+                cursor += 2;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                if code[cursor..].starts_with("assume") {
+                    let mut after = cursor + 6;
+                    if after >= bytes.len() || !is_ident_byte(bytes[after]) {
+                        while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                            after += 1;
+                        }
+                        if after < bytes.len() && bytes[after] == b'(' {
+                            let inside = kani_spans
+                                .iter()
+                                .any(|&(start, end)| idx >= start && idx <= end);
+                            if !inside {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        offset = idx + 1;
+    }
+    false
+}
+
+fn find_matching_brace(bytes: &[u8], open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -762,5 +1125,125 @@ mod tests {
 
         let real_neg = receipt("cargo test", CheckStatus::Failed, 101, true);
         assert!(verify_differential_falsifiability(&pos, &real_neg).is_ok());
+    }
+
+    #[test]
+    fn extracts_verus_counterexample_witness_variants() {
+        let post_err = b"error: postcondition not satisfied\n  --> formal/verus/cloud_policy_verus.rs:142:9\n   |\nverification results:: 17 verified, 1 errors\n";
+        let w = extract_counterexample_witness(
+            OracleKind::Verus,
+            b"",
+            post_err,
+            Some(ObligationId(9)),
+            true,
+        );
+        assert_eq!(w.oracle_kind, OracleKind::Verus);
+        assert_eq!(w.oracle_kind.as_str(), "verus");
+        assert_eq!(w.error_code, "VERUS_POSTCONDITION");
+        assert_eq!(
+            w.rel_path.as_deref(),
+            Some("formal/verus/cloud_policy_verus.rs")
+        );
+        assert_eq!(w.line_span, Some((142, 142)));
+        assert!(w.minimal_message.contains("postcondition not satisfied"));
+
+        let ovf_err = b"error: possible arithmetic underflow/overflow\n  --> formal/verus/budget_verus.rs:88:12\n";
+        let w_ovf = extract_counterexample_witness(OracleKind::Verus, b"", ovf_err, None, false);
+        assert_eq!(w_ovf.error_code, "VERUS_OVERFLOW");
+        assert_eq!(w_ovf.line_span, Some((88, 88)));
+
+        let pre_err =
+            b"error: precondition not satisfied\n  --> formal/verus/lease_verus.rs:33:5\n";
+        let w_pre = extract_counterexample_witness(OracleKind::Verus, b"", pre_err, None, false);
+        assert_eq!(w_pre.error_code, "VERUS_PRECONDITION");
+    }
+
+    #[test]
+    fn anti_escape_scanner_rejects_verus_and_kani_cheats_and_allows_clean_code() {
+        // Verus escapes rejected in formal/verus/* and files with verus!
+        for (path, bad_src) in [
+            (
+                "formal/verus/a_verus.rs",
+                "verus! { proof fn p() { admit(); } }",
+            ),
+            (
+                "formal/verus/a_verus.rs",
+                "verus! { proof fn p(x: int) { assume (x > 0); } }",
+            ),
+            (
+                "formal/verus/a_verus.rs",
+                "#[verifier::external_body] fn f() {}",
+            ),
+            ("formal/verus/a_verus.rs", "#[verifier::external] fn f() {}"),
+            (
+                "formal/verus/a_verus.rs",
+                "#[verifier::exec_allows_no_decreases_clause] fn f() {}",
+            ),
+            ("formal/verus/a_verus.rs", "fn f() { unsafe { } }"),
+            (
+                "crates/hexcore-kernel/src/foo.rs",
+                "verus! { proof fn p() { admit(); } }",
+            ),
+        ] {
+            assert!(
+                audit_candidate_diff_escapes(path, bad_src).is_err(),
+                "expected Verus anti-escape rejection for `{path}`: `{bad_src}`"
+            );
+        }
+
+        // Kani escapes rejected in any .rs file
+        for bad_kani in [
+            "#[cfg(kani)] mod k { #[kani::proof] fn p() { kani::assume(false); assert!(true); } }",
+            "fn prod_fn(x: u32) -> u32 { kani::assume(x < 10); x }",
+            "#[cfg(not(kani))] fn fast_path() {}",
+            "#[cfg(kani)] mod k { #[kani::proof] #[kani::unwind(0)] fn p() { assert!(true); } }",
+            "#[cfg(kani)] mod k { #[kani::proof] #[kani::unwind(1)] fn p() { assert!(true); } }",
+        ] {
+            assert!(
+                audit_candidate_diff_escapes("crates/hexcore-kernel/src/step.rs", bad_kani)
+                    .is_err(),
+                "expected Kani anti-escape rejection for `{bad_kani}`"
+            );
+        }
+
+        // Clean Verus spec with #![forbid(unsafe_code)] and comments mentioning forbidden tokens passes.
+        let clean_verus = r#"
+#![forbid(unsafe_code)]
+// Never use admit(), assume(), or external_body in real proofs.
+verus! {
+    pub fn add_bounded(a: u64, b: u64) -> (out: u64)
+        requires a <= 100 && b <= 100,
+        ensures out == a + b,
+    {
+        a + b
+    }
+}
+"#;
+        assert!(audit_candidate_diff_escapes("formal/verus/clean_verus.rs", clean_verus).is_ok());
+
+        // Clean Kani harness inside #[cfg(kani)] with real precondition assume + unwind(8) passes.
+        let clean_kani = r#"
+#![forbid(unsafe_code)]
+pub fn add_cap(x: u32) -> u32 { x.saturating_add(1) }
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_add_cap() {
+        let x: u32 = kani::any();
+        kani::assume(x < u32::MAX);
+        assert_eq!(add_cap(x), x + 1);
+    }
+}
+"#;
+        assert!(
+            audit_candidate_diff_escapes("crates/hexcore-kernel/src/cap.rs", clean_kani).is_ok()
+        );
+
+        // String literals mentioning forbidden tokens in non-proof diagnostics must not false-positive.
+        let diag_src =
+            r#"pub const MSG: &str = "reject kani::assume(false) and #[cfg(not(kani))]";"#;
+        assert!(audit_candidate_diff_escapes("adapters/verification/src/lib.rs", diag_src).is_ok());
     }
 }
