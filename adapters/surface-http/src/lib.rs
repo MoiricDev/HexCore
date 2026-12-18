@@ -17,7 +17,4 @@ pub mod server;
 
 pub use auth::{PairingAuth, hmac_sha256};
 pub use client::UnixSurfaceClient;
-pub use server::{
-    DaemonEndpoints, DiagramReadError, MAX_DIAGRAM_SVG_BYTES, StaticWebAsset, SurfaceDaemonConfig,
-    SurfaceDaemonHandle, is_safe_diagram_svg_name, read_confined_diagram_svg_in,
-};
+pub use server::{DaemonEndpoints, StaticWebAsset, SurfaceDaemonConfig, SurfaceDaemonHandle};

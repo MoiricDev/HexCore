@@ -95,6 +95,8 @@ pub struct UiHitMap {
     pub cursor_pos: Option<(u16, u16)>,
     /// Active inline Kitty image placements inside the visible transcript viewport.
     pub image_placements: Vec<ImagePlacement>,
+    /// Clickable `[Open PNG]` / `[Open SVG]` diagram launch targets in the transcript.
+    pub diagram_open_hits: Vec<(String, Rect)>,
 }
 
 impl Default for UiHitMap {
@@ -142,6 +144,7 @@ impl Default for UiHitMap {
             modal_deny: None,
             cursor_pos: None,
             image_placements: Vec::new(),
+            diagram_open_hits: Vec::new(),
         }
     }
 }
@@ -779,6 +782,14 @@ fn apply_hover_highlight(
         for &(_, r) in &hit_map.think_card_hits {
             if r.contains(hx, hy) {
                 target = Some(r);
+                break;
+            }
+        }
+    }
+    if target.is_none() {
+        for (_, r) in &hit_map.diagram_open_hits {
+            if r.contains(hx, hy) {
+                target = Some(*r);
                 break;
             }
         }

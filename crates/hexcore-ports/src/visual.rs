@@ -1357,10 +1357,16 @@ pub fn render_flow_graph_svg_with_palette(
             (total_w.max(360), total_h.max(200), node_bottom, max_right)
         }
         FlowDirection::TopDown => {
-            let col_gap = if has_same_layer_edge {
-                44usize.max(max_same_layer_pill_w + 36)
+            let max_nodes_in_row = layout.layers.iter().map(Vec::len).max().unwrap_or(1);
+            let base_col_gap = if max_nodes_in_row >= 2 {
+                64usize
             } else {
                 44usize
+            };
+            let col_gap = if has_same_layer_edge {
+                base_col_gap.max(max_same_layer_pill_w + 36)
+            } else {
+                base_col_gap
             };
             let gap_count = layout.layers.len().saturating_sub(1);
             let mut row_gaps = vec![72usize; gap_count];
@@ -1539,10 +1545,14 @@ pub fn render_flow_graph_svg_with_palette(
                         let tx = x2 + w2 / 2;
                         let ty = y2;
                         let my = (sy + ty) / 2;
+                        // Bias fan-out edge pills slightly toward their child node so sibling
+                        // branch labels (e.g. `InvalidSpec` vs `dot -Tsvg ok`) never touch.
+                        let lx = if sx == tx { sx } else { (sx + 2 * tx) / 3 };
+                        let ly = if sx == tx { my } else { (sy + 2 * ty) / 3 };
                         (
                             format!("M {sx} {sy} C {sx} {my}, {tx} {my}, {tx} {ty}"),
-                            (sx + tx) / 2,
-                            my,
+                            lx,
+                            ly,
                             false,
                         )
                     }

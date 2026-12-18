@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 
 /// Escape sequence deleting all visible/cached Kitty images (`O(1)`).
 pub const KITTY_CLEAR_ALL: &str = "\x1b_Ga=d,d=A,q=2\x1b\\";
@@ -256,6 +257,55 @@ pub fn load_confined_diagram_png_in(base_dir: &Path, raw_path: &str) -> Option<V
         return None;
     }
     Some(buf)
+}
+
+/// Resolves and validates a `.png` or `.svg` diagram path strictly confined inside `base_dir`
+/// (fail-closed against traversal, NUL bytes, symlinks outside `base_dir`, or other extensions) (`O(L)`).
+#[must_use]
+pub fn resolve_confined_diagram_path_in(base_dir: &Path, raw_path: &str) -> Option<PathBuf> {
+    if raw_path.is_empty() || raw_path.contains('\0') {
+        return None;
+    }
+    let candidate = Path::new(raw_path);
+    let ext = candidate.extension().and_then(OsStr::to_str)?;
+    if !matches!(ext, "png" | "svg") {
+        return None;
+    }
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let canon_base = fs::canonicalize(base_dir).ok()?;
+    let canon_file = fs::canonicalize(candidate).ok()?;
+    if canon_file == canon_base || !canon_file.starts_with(&canon_base) {
+        return None;
+    }
+    let canon_ext = canon_file.extension().and_then(OsStr::to_str)?;
+    if !matches!(canon_ext, "png" | "svg") {
+        return None;
+    }
+    let meta = fs::metadata(&canon_file).ok()?;
+    meta.is_file().then_some(canon_file)
+}
+
+/// Launches the host desktop viewer (`xdg-open`) detached with `/dev/null` stdio for a
+/// confined `.png`/`.svg` diagram under `$XDG_STATE_HOME/hexcore/diagrams` (`O(L)`).
+pub fn open_confined_diagram_externally(raw_path: &str) -> Result<PathBuf, String> {
+    let base_dir = confined_diagrams_dir()
+        .ok_or_else(|| String::from("could not resolve diagrams directory"))?;
+    let canon = resolve_confined_diagram_path_in(&base_dir, raw_path).ok_or_else(|| {
+        String::from("diagram path rejected (must be a .png or .svg inside hexcore/diagrams)")
+    })?;
+    Command::new("xdg-open")
+        .arg(&canon)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to launch xdg-open: {e}"))?;
+    Ok(canon)
 }
 
 /// Formats a terminal OSC 8 clickable hyperlink (`\x1b]8;;{uri}\x1b\\{label}\x1b]8;;\x1b\\`) (`O(L)`).

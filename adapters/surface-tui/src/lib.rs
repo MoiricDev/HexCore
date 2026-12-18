@@ -864,6 +864,28 @@ impl TuiApp {
                         return TuiAction::Continue;
                     }
                 }
+                if let Some((diag_path, _)) = self
+                    .hit_map
+                    .diagram_open_hits
+                    .iter()
+                    .find(|(_, rect)| rect.contains(c, r))
+                    .cloned()
+                {
+                    match graphics::open_confined_diagram_externally(&diag_path) {
+                        Ok(canon) => {
+                            let leaf = canon
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("diagram");
+                            self.store.status_notice = Some(format!("Opened diagram: {leaf}"));
+                        }
+                        Err(err) => {
+                            self.store.status_notice = Some(format!("Open diagram failed: {err}"));
+                        }
+                    }
+                    self.focus = FocusPane::Transcript;
+                    return TuiAction::Continue;
+                }
                 if self.hit_map.btn_quit.contains(c, r) {
                     return TuiAction::Quit;
                 }

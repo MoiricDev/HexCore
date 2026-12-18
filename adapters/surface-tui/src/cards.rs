@@ -405,8 +405,45 @@ pub(crate) fn append_visual_tool_output_rows(
     };
     let lines = parsed.field("unicode_lines").and_then(Json::as_array);
     let bg = tok_color(theme, HxToken::Canvas);
+    let soft = tok_color(theme, HxToken::Soft);
+    let primary = tok_color(theme, HxToken::Primary);
     let muted = tok_color(theme, HxToken::Muted);
     let info = tok_color(theme, HxToken::Info);
+
+    let open_target: Option<(&str, &str)> = parsed
+        .field("png_path")
+        .and_then(Json::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(|p| ("[Open PNG]", p))
+        .or_else(|| {
+            parsed
+                .field("svg_path")
+                .and_then(Json::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|p| ("[Open SVG]", p))
+        });
+
+    let push_open_row = |rows: &mut Vec<StyledRow>| {
+        if let Some((btn_label, target_path)) = open_target {
+            let leaf = target_path.rsplit('/').next().unwrap_or(target_path);
+            let avail_leaf = body_w.saturating_sub(btn_label.len() + 2);
+            let mut row = StyledRow::new(
+                None,
+                vec![
+                    (
+                        btn_label.to_owned(),
+                        Style::new().fg(primary).bg(soft).bold(),
+                    ),
+                    (
+                        format!("  {}", clip_to_display_width(leaf, avail_leaf)),
+                        Style::new().fg(muted).bg(bg),
+                    ),
+                ],
+            );
+            row.diagram_open_path = Some(target_path.to_owned());
+            rows.push(row);
+        }
+    };
 
     let kitty_png_path = if graphics_cap == TerminalGraphicsCap::Kitty {
         parsed
@@ -434,18 +471,7 @@ pub(crate) fn append_visual_tool_output_rows(
             Some(("VIS", info)),
             style_flow_graph_line(&clipped_title, theme, true),
         ));
-        if let Some(svg_path) = parsed.field("svg_path").and_then(Json::as_str) {
-            let link = if svg_path.starts_with('/') {
-                format!("svg: file://{svg_path}")
-            } else {
-                format!("svg: {svg_path}")
-            };
-            let note = clip_to_display_width(&link, body_w);
-            rows.push(StyledRow::new(
-                None,
-                vec![(note, Style::new().fg(muted).bg(bg))],
-            ));
-        }
+        push_open_row(rows);
         let image_id = u32::try_from(card_idx).unwrap_or(0).saturating_add(1);
         let slot_rows = max_image_rows.clamp(1, 12);
         for _ in 0..slot_rows {
@@ -471,17 +497,6 @@ pub(crate) fn append_visual_tool_output_rows(
             ));
         }
     }
-    if let Some(svg_path) = parsed.field("svg_path").and_then(Json::as_str) {
-        let link = if svg_path.starts_with('/') {
-            format!("svg: file://{svg_path}")
-        } else {
-            format!("svg: {svg_path}")
-        };
-        let note = clip_to_display_width(&link, body_w);
-        rows.push(StyledRow::new(
-            None,
-            vec![(note, Style::new().fg(muted).bg(bg))],
-        ));
-    }
+    push_open_row(rows);
     true
 }
