@@ -380,6 +380,107 @@ pub struct WarrantedFact {
     pub invalidated_witnesses: Vec<ClaimWitness>,
 }
 
+/// Four-valued paraconsistent outcome tag of the Aletheia bitemporal lattice (`O(1)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ParaconsistentStatus {
+    /// One surviving object holds across active top-tier claims.
+    Warranted,
+    /// Two or more active top-tier claims disagree on `object` without mutual supersession.
+    Contested,
+    /// No active claims survive, and at least one claim was expired or unanchored.
+    Invalidated,
+    /// Input was empty, strictly future-dated, or mixed heterogeneous conflict keys.
+    Indeterminate,
+}
+
+/// Zero-allocation bitemporal and authority projection of a [`VerifiedClaimCandidate`] (`O(1)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ClaimLatticeProjection {
+    pub tier: SourceTier,
+    pub valid_from: u64,
+    pub valid_to: Option<u64>,
+    pub anchored: bool,
+    pub supersedes: bool,
+}
+
+impl ClaimLatticeProjection {
+    /// Projects a [`VerifiedClaimCandidate`] onto its pure bitemporal/authority fields (`O(1)`).
+    #[must_use]
+    pub const fn from_candidate(candidate: &VerifiedClaimCandidate) -> Self {
+        Self {
+            tier: candidate.tier,
+            valid_from: candidate.valid_from,
+            valid_to: candidate.valid_to,
+            anchored: !candidate.verbatim_quote.is_empty() && candidate.span_proof.byte_len > 0,
+            supersedes: candidate.supersedes,
+        }
+    }
+
+    /// Returns `true` iff this claim is anchored and valid at `now_epoch_s` (`O(1)`).
+    #[must_use]
+    pub const fn is_active_at(self, now_epoch_s: u64) -> bool {
+        if !self.anchored || self.valid_from > now_epoch_s {
+            return false;
+        }
+        match self.valid_to {
+            Some(end) => now_epoch_s <= end,
+            None => true,
+        }
+    }
+
+    /// Returns `true` iff this claim is unanchored or past `valid_to` at `now_epoch_s` (`O(1)`).
+    #[must_use]
+    pub const fn is_expired_or_unanchored_at(self, now_epoch_s: u64) -> bool {
+        if !self.anchored {
+            return true;
+        }
+        match self.valid_to {
+            Some(end) => now_epoch_s > end,
+            None => false,
+        }
+    }
+}
+
+/// Pure `O(1)` zero-allocation join of two same-key claims in the four-valued
+/// paraconsistent bitemporal lattice (`Warranted` / `Contested` / `Invalidated` / `Indeterminate`).
+#[must_use]
+pub const fn resolve_pair_status(
+    a: ClaimLatticeProjection,
+    b: ClaimLatticeProjection,
+    same_object: bool,
+    now_epoch_s: u64,
+) -> ParaconsistentStatus {
+    let a_active = a.is_active_at(now_epoch_s);
+    let b_active = b.is_active_at(now_epoch_s);
+
+    match (a_active, b_active) {
+        (false, false) => {
+            if a.is_expired_or_unanchored_at(now_epoch_s)
+                || b.is_expired_or_unanchored_at(now_epoch_s)
+            {
+                ParaconsistentStatus::Invalidated
+            } else {
+                ParaconsistentStatus::Indeterminate
+            }
+        }
+        (true, false) | (false, true) => ParaconsistentStatus::Warranted,
+        (true, true) => {
+            let a_superseded = b.supersedes && a.valid_from < b.valid_from;
+            let b_superseded = a.supersedes && b.valid_from < a.valid_from;
+            if a.tier.dominates(b.tier)
+                || b.tier.dominates(a.tier)
+                || same_object
+                || a_superseded
+                || b_superseded
+            {
+                ParaconsistentStatus::Warranted
+            } else {
+                ParaconsistentStatus::Contested
+            }
+        }
+    }
+}
+
 /// Deterministic outcome emitted by the paraconsistent bitemporal lattice.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolutionOutcome {
@@ -393,6 +494,19 @@ pub enum ResolutionOutcome {
     Invalidated(Vec<ClaimWitness>),
     /// Input was empty, strictly future-dated, or mixed heterogeneous `(subject, predicate)` pairs.
     Indeterminate,
+}
+
+impl ResolutionOutcome {
+    /// Projects a full [`ResolutionOutcome`] onto its four-valued [`ParaconsistentStatus`] (`O(1)`).
+    #[must_use]
+    pub const fn status(&self) -> ParaconsistentStatus {
+        match self {
+            Self::Warranted(_) => ParaconsistentStatus::Warranted,
+            Self::Contested(_, _) => ParaconsistentStatus::Contested,
+            Self::Invalidated(_) => ParaconsistentStatus::Invalidated,
+            Self::Indeterminate => ParaconsistentStatus::Indeterminate,
+        }
+    }
 }
 
 fn cmp_candidates(a: &VerifiedClaimCandidate, b: &VerifiedClaimCandidate) -> core::cmp::Ordering {
@@ -578,4 +692,311 @@ pub fn resolve_claim_groups(
         .into_values()
         .map(|group| resolve_single_group(&group, now_epoch_s))
         .collect()
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn any_source_tier() -> SourceTier {
+        match kani::any::<u8>() % 3 {
+            0 => SourceTier::PrimaryAuthority,
+            1 => SourceTier::PeerReviewed,
+            _ => SourceTier::SecondaryWeb,
+        }
+    }
+
+    fn any_voc_input() -> VocNetGateInput {
+        VocNetGateInput {
+            local_fresh_hit: kani::any(),
+            local_age_s: kani::any(),
+            local_ttl_s: kani::any(),
+            epistemic_uncertainty_q16: kani::any(),
+            expected_utility_q16: kani::any(),
+            probe_cost_q16: kani::any(),
+            min_voc_threshold_q16: kani::any(),
+            network_permitted: kani::any(),
+        }
+    }
+
+    #[kani::proof]
+    fn prove_voc_gate_no_overflow_and_fail_closed() {
+        let input = any_voc_input();
+        let outcome = evaluate_voc_net_gate(&input);
+        assert_eq!(outcome.decision, decide_voc_net_gate(&input));
+
+        if input.local_fresh_hit && input.local_age_s < input.local_ttl_s {
+            assert_eq!(outcome.decision, VocNetGateDecision::LocalCacheHit);
+            assert_eq!(outcome.evoi_q16, 0);
+            assert_eq!(outcome.net_voc_q16, 0);
+            assert_eq!(
+                outcome.local_ttl_remaining_s,
+                input.local_ttl_s - input.local_age_s
+            );
+            assert!(outcome.local_ttl_remaining_s > 0);
+        } else {
+            assert_eq!(outcome.local_ttl_remaining_s, 0);
+            assert!(outcome.net_voc_q16 <= outcome.evoi_q16);
+            if !input.network_permitted {
+                assert_eq!(outcome.decision, VocNetGateDecision::AbstainLowVoc);
+            }
+            let warranted = input.network_permitted
+                && outcome.net_voc_q16 > 0
+                && outcome.net_voc_q16 >= input.min_voc_threshold_q16;
+            assert_eq!(
+                outcome.decision == VocNetGateDecision::ExternalProbeWarranted,
+                warranted
+            );
+        }
+    }
+
+    #[kani::proof]
+    fn prove_voc_gate_q16_monotone_in_cost_and_threshold() {
+        let base = any_voc_input();
+        kani::assume(!(base.local_fresh_hit && base.local_age_s < base.local_ttl_s));
+
+        let mut higher_barrier = base;
+        higher_barrier.probe_cost_q16 = kani::any();
+        higher_barrier.min_voc_threshold_q16 = kani::any();
+        kani::assume(higher_barrier.probe_cost_q16 >= base.probe_cost_q16);
+        kani::assume(higher_barrier.min_voc_threshold_q16 >= base.min_voc_threshold_q16);
+
+        let out_base = evaluate_voc_net_gate(&base);
+        let out_barrier = evaluate_voc_net_gate(&higher_barrier);
+        assert_eq!(out_barrier.evoi_q16, out_base.evoi_q16);
+        assert!(out_barrier.net_voc_q16 <= out_base.net_voc_q16);
+        if out_base.decision == VocNetGateDecision::AbstainLowVoc {
+            assert_eq!(out_barrier.decision, VocNetGateDecision::AbstainLowVoc);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_voc_gate_q16_monotone_in_uncertainty() {
+        let mut base = any_voc_input();
+        kani::assume(!(base.local_fresh_hit && base.local_age_s < base.local_ttl_s));
+        // Bound bit-width for fast SAT bit-blasting while preserving full Q0.16 scaling structure.
+        let u_low: u8 = kani::any();
+        let u_high: u8 = kani::any();
+        let util_hi: u8 = kani::any();
+        kani::assume(u_low <= u_high);
+        base.epistemic_uncertainty_q16 = (u_low as u16) << 8;
+        base.expected_utility_q16 = (util_hi as u16) << 8;
+
+        let mut higher_gain = base;
+        higher_gain.epistemic_uncertainty_q16 = (u_high as u16) << 8;
+
+        let out_base = evaluate_voc_net_gate(&base);
+        let out_gain = evaluate_voc_net_gate(&higher_gain);
+        assert!(out_gain.evoi_q16 >= out_base.evoi_q16);
+        assert!(out_gain.net_voc_q16 >= out_base.net_voc_q16);
+        if out_base.decision == VocNetGateDecision::ExternalProbeWarranted {
+            assert_eq!(
+                out_gain.decision,
+                VocNetGateDecision::ExternalProbeWarranted
+            );
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn prove_span_inclusion_rejects_empty_oob_and_digest_mismatch() {
+        let doc = b"abcd";
+        let quote = "bc";
+        let digest_byte: u8 = kani::any();
+        let computed_byte: u8 = kani::any();
+        let proof = SpanInclusionProof {
+            doc_sha256: [digest_byte; 32],
+            byte_offset: kani::any(),
+            byte_len: kani::any(),
+        };
+
+        let ok = verify_span_inclusion(doc, quote, &proof, [computed_byte; 32]);
+        let expected =
+            digest_byte == computed_byte && proof.byte_offset == 1 && proof.byte_len == 2;
+        assert_eq!(ok, expected);
+        assert!(!verify_span_inclusion(doc, "", &proof, [digest_byte; 32]));
+    }
+
+    #[kani::proof]
+    fn prove_source_tier_and_bitemporal_lattice_invariants() {
+        let t1 = any_source_tier();
+        let t2 = any_source_tier();
+        let t3 = any_source_tier();
+
+        // Strict total order on authority dominance and Q0.16 weights.
+        assert!(!t1.dominates(t1));
+        if t1.dominates(t2) {
+            assert!(!t2.dominates(t1));
+            assert!(t1.authority_weight_q16() > t2.authority_weight_q16());
+        }
+        if t1.dominates(t2) && t2.dominates(t3) {
+            assert!(t1.dominates(t3));
+        }
+
+        // Active vs. expired/unanchored are strictly disjoint for any u64 timestamps.
+        let now: u64 = kani::any();
+        let proj = ClaimLatticeProjection {
+            tier: t1,
+            valid_from: kani::any(),
+            valid_to: if kani::any() { Some(kani::any()) } else { None },
+            anchored: kani::any(),
+            supersedes: kani::any(),
+        };
+
+        let active = proj.is_active_at(now);
+        let expired_or_unanchored = proj.is_expired_or_unanchored_at(now);
+        assert!(!(active && expired_or_unanchored));
+        if !proj.anchored {
+            assert!(!active);
+            assert!(expired_or_unanchored);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_paraconsistent_status_lattice_invariants() {
+        let now: u64 = kani::any();
+        let a = ClaimLatticeProjection {
+            tier: any_source_tier(),
+            valid_from: kani::any(),
+            valid_to: if kani::any() { Some(kani::any()) } else { None },
+            anchored: kani::any(),
+            supersedes: kani::any(),
+        };
+        let b = ClaimLatticeProjection {
+            tier: any_source_tier(),
+            valid_from: kani::any(),
+            valid_to: if kani::any() { Some(kani::any()) } else { None },
+            anchored: kani::any(),
+            supersedes: kani::any(),
+        };
+        let same_object: bool = kani::any();
+
+        let ab = resolve_pair_status(a, b, same_object, now);
+        let ba = resolve_pair_status(b, a, same_object, now);
+        // Commutativity across all symbolic tiers, u64 timestamps, and supersession flags.
+        assert_eq!(ab, ba);
+
+        // Idempotence on identical claim projection.
+        let aa = resolve_pair_status(a, a, true, now);
+        if a.is_active_at(now) {
+            assert_eq!(aa, ParaconsistentStatus::Warranted);
+        } else if a.is_expired_or_unanchored_at(now) {
+            assert_eq!(aa, ParaconsistentStatus::Invalidated);
+        } else {
+            assert_eq!(aa, ParaconsistentStatus::Indeterminate);
+        }
+
+        // Exact 4-state paraconsistent classification.
+        let a_active = a.is_active_at(now);
+        let b_active = b.is_active_at(now);
+        if a_active && b_active {
+            if a.tier.dominates(b.tier) || b.tier.dominates(a.tier) || same_object {
+                assert_eq!(ab, ParaconsistentStatus::Warranted);
+            } else {
+                let a_superseded = b.supersedes && a.valid_from < b.valid_from;
+                let b_superseded = a.supersedes && b.valid_from < a.valid_from;
+                if a_superseded || b_superseded {
+                    assert_eq!(ab, ParaconsistentStatus::Warranted);
+                } else {
+                    assert_eq!(ab, ParaconsistentStatus::Contested);
+                }
+            }
+        } else if a_active || b_active {
+            assert_eq!(ab, ParaconsistentStatus::Warranted);
+        } else if a.is_expired_or_unanchored_at(now) || b.is_expired_or_unanchored_at(now) {
+            assert_eq!(ab, ParaconsistentStatus::Invalidated);
+        } else {
+            assert_eq!(ab, ParaconsistentStatus::Indeterminate);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_pair_status_matches_resolve_claims_exhaustively() {
+        let tiers = [
+            SourceTier::PrimaryAuthority,
+            SourceTier::PeerReviewed,
+            SourceTier::SecondaryWeb,
+        ];
+        // Temporal scenarios relative to now = 100: active(50..=150), active(80..None),
+        // expired(10..=90), future(120..None), unanchored.
+        let scenarios: [(u64, Option<u64>, bool); 5] = [
+            (50, Some(150), true),
+            (80, None, true),
+            (10, Some(90), true),
+            (120, None, true),
+            (50, None, false),
+        ];
+        let now = 100u64;
+
+        for &tier_a in &tiers {
+            for &tier_b in &tiers {
+                for &(vf_a, vt_a, anch_a) in &scenarios {
+                    for &(vf_b, vt_b, anch_b) in &scenarios {
+                        for sup_a in [false, true] {
+                            for sup_b in [false, true] {
+                                for same_object in [false, true] {
+                                    let claim_a = VerifiedClaimCandidate {
+                                        triple: ClaimTriple::new("s", "p", "o1"),
+                                        tier: tier_a,
+                                        valid_from: vf_a,
+                                        valid_to: vt_a,
+                                        observed_at: 0,
+                                        source_id: String::from("a"),
+                                        verbatim_quote: if anch_a {
+                                            String::from("q")
+                                        } else {
+                                            String::new()
+                                        },
+                                        span_proof: SpanInclusionProof {
+                                            doc_sha256: [1u8; 32],
+                                            byte_offset: 0,
+                                            byte_len: u32::from(anch_a),
+                                        },
+                                        supersedes: sup_a,
+                                    };
+                                    let claim_b = VerifiedClaimCandidate {
+                                        triple: ClaimTriple::new(
+                                            "s",
+                                            "p",
+                                            if same_object { "o1" } else { "o2" },
+                                        ),
+                                        tier: tier_b,
+                                        valid_from: vf_b,
+                                        valid_to: vt_b,
+                                        observed_at: 0,
+                                        source_id: String::from("b"),
+                                        verbatim_quote: if anch_b {
+                                            String::from("q")
+                                        } else {
+                                            String::new()
+                                        },
+                                        span_proof: SpanInclusionProof {
+                                            doc_sha256: [2u8; 32],
+                                            byte_offset: 0,
+                                            byte_len: u32::from(anch_b),
+                                        },
+                                        supersedes: sup_b,
+                                    };
+                                    let full =
+                                        resolve_claims(&[claim_a.clone(), claim_b.clone()], now);
+                                    let fast = resolve_pair_status(
+                                        ClaimLatticeProjection::from_candidate(&claim_a),
+                                        ClaimLatticeProjection::from_candidate(&claim_b),
+                                        same_object,
+                                        now,
+                                    );
+                                    assert_eq!(full.status(), fast);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

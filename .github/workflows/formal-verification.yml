@@ -1,0 +1,75 @@
+name: Formal Verification
+
+on:
+  pull_request:
+    branches: ["main", "develop", "release/**"]
+    paths:
+      - "crates/hexcore-kernel/**"
+      - "crates/hexcore-ports/**"
+      - "formal/**"
+      - "xtask/src/prove.rs"
+      - ".github/workflows/formal-verification.yml"
+  push:
+    branches: ["develop"]
+  workflow_dispatch:
+
+concurrency:
+  group: formal-verification-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  kani:
+    name: kani
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      KANI_VERSION: "0.68.0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust 1.100.1 toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Configure Signet read-only deploy key
+        env:
+          SIGNET_DEPLOY_KEY: ${{ secrets.SIGNET_DEPLOY_KEY }}
+        run: |
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$SIGNET_DEPLOY_KEY" > "$HOME/.ssh/signet_ro"
+          chmod 600 "$HOME/.ssh/signet_ro"
+          ssh-keyscan -t ed25519 github.com >> "$HOME/.ssh/known_hosts"
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
+          echo "GIT_SSH_COMMAND=ssh -i $HOME/.ssh/signet_ro -o IdentitiesOnly=yes" >> "$GITHUB_ENV"
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: formal-kani
+
+      - name: Cache Kani verifier and toolchain
+        id: kani-cache
+        uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4.2.0
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: ${{ runner.os }}-kani-${{ env.KANI_VERSION }}
+
+      - name: Install and set up kani-verifier
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked kani-verifier --version "${KANI_VERSION}"
+          cargo kani setup
+
+      - name: Run staged Kani bounded proofs on hexcore-kernel and hexcore-ports
+        run: cargo run --package xtask --locked -- prove --only-kani

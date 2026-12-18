@@ -323,7 +323,10 @@ impl SurfFsm {
                 SurfState::SynthesizeOrBacktrack,
                 SurfEvent::SynthesisEvaluated(SurfResolution::Contested),
             ) => {
-                if !self.budget.tie_breaker_used && self.budget.can_hop() {
+                if !self.budget.tie_breaker_used
+                    && self.budget.can_hop()
+                    && self.budget.max_urls > 0
+                {
                     self.budget.tie_breaker_used = true;
                     self.state = SurfState::SearchDiscover;
                     SurfAction::Tier1TieBreaker
@@ -615,5 +618,160 @@ mod tests {
         );
         assert!(!one_hop.budget().tie_breaker_used);
         assert!(one_hop.is_done());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn any_surf_state() -> SurfState {
+        match kani::any::<u8>() % 7 {
+            0 => SurfState::LocalCheck,
+            1 => SurfState::SearchDiscover,
+            2 => SurfState::TriageUrls,
+            3 => SurfState::FetchQuarantined,
+            4 => SurfState::ExtractAndVerify,
+            5 => SurfState::SynthesizeOrBacktrack,
+            _ => SurfState::Done,
+        }
+    }
+
+    fn any_surf_resolution() -> SurfResolution {
+        match kani::any::<u8>() % 3 {
+            0 => SurfResolution::Warranted,
+            1 => SurfResolution::Contested,
+            _ => SurfResolution::Empty,
+        }
+    }
+
+    fn any_surf_event() -> SurfEvent {
+        match kani::any::<u8>() % 7 {
+            0 => SurfEvent::LocalHit,
+            1 => SurfEvent::LocalMiss,
+            2 => SurfEvent::UrlsDiscovered { count: kani::any() },
+            3 => SurfEvent::UrlsTriaged {
+                selected: kani::any(),
+            },
+            4 => SurfEvent::ChunksFetched { count: kani::any() },
+            5 => SurfEvent::ClaimsExtracted {
+                verified_count: kani::any(),
+            },
+            _ => SurfEvent::SynthesisEvaluated(any_surf_resolution()),
+        }
+    }
+
+    fn reachable_budget_invariant(fsm: &SurfFsm) -> bool {
+        match fsm.state {
+            SurfState::SearchDiscover | SurfState::TriageUrls | SurfState::FetchQuarantined => {
+                fsm.budget.hops_used < fsm.budget.max_hops && fsm.budget.max_urls > 0
+            }
+            SurfState::ExtractAndVerify | SurfState::SynthesizeOrBacktrack => {
+                fsm.budget.hops_used <= fsm.budget.max_hops && fsm.budget.max_urls > 0
+            }
+            SurfState::LocalCheck | SurfState::Done => fsm.budget.hops_used <= fsm.budget.max_hops,
+        }
+    }
+
+    #[kani::proof]
+    fn prove_surf_capability_masks_fail_closed() {
+        let state = any_surf_state();
+        let mask = state.capabilities();
+
+        assert!(!mask.allows_write_exec());
+        assert_eq!(mask.allows_local_read(), state == SurfState::LocalCheck);
+        assert_eq!(
+            mask.allows_search_discover(),
+            state == SurfState::SearchDiscover
+        );
+        assert_eq!(
+            mask.allows_fetch_quarantined(),
+            state == SurfState::FetchQuarantined
+        );
+        assert_eq!(
+            mask.allows_extract_claims(),
+            state == SurfState::ExtractAndVerify
+        );
+        if matches!(
+            state,
+            SurfState::TriageUrls | SurfState::SynthesizeOrBacktrack | SurfState::Done
+        ) {
+            assert_eq!(mask, SurfCapabilityMask::NONE);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_surf_inductive_hop_bound_and_no_quarantine_skip() {
+        let initial = SurfFsm::new(SurfBudget::new(kani::any(), kani::any()));
+        assert!(reachable_budget_invariant(&initial));
+
+        let pre_state = any_surf_state();
+        let pre_budget = SurfBudget {
+            max_hops: kani::any(),
+            hops_used: kani::any(),
+            max_urls: kani::any(),
+            tie_breaker_used: kani::any(),
+        };
+        let pre_rewrite: bool = kani::any();
+        let mut fsm = SurfFsm {
+            state: pre_state,
+            budget: pre_budget,
+            rewrite_used: pre_rewrite,
+        };
+        kani::assume(reachable_budget_invariant(&fsm));
+
+        let event = any_surf_event();
+        let action = fsm.step(event);
+
+        // Inductive preservation: hops_used never exceeds max_hops for any u8 budget.
+        assert!(reachable_budget_invariant(&fsm));
+        assert!(fsm.budget().hops_used <= fsm.budget().max_hops);
+
+        // Done is an absorbing terminal state; illegal transitions mutate nothing.
+        if pre_state == SurfState::Done {
+            assert!(matches!(action, SurfAction::RejectedTransition { .. }));
+            assert_eq!(fsm.state(), SurfState::Done);
+        }
+        if matches!(action, SurfAction::RejectedTransition { .. }) {
+            assert_eq!(fsm.state(), pre_state);
+            assert_eq!(fsm.budget(), pre_budget);
+            assert_eq!(fsm.rewrite_used(), pre_rewrite);
+        }
+
+        // Quarantine cannot be skipped: ExtractAndVerify is only reachable from FetchQuarantined
+        // with non-zero fetched chunks, and FetchQuarantined is only reachable from TriageUrls.
+        if fsm.state() == SurfState::ExtractAndVerify && pre_state != SurfState::ExtractAndVerify {
+            assert_eq!(pre_state, SurfState::FetchQuarantined);
+            assert!(matches!(event, SurfEvent::ChunksFetched { count } if count > 0));
+        }
+        if let SurfAction::FetchQuarantined { max_urls } = action {
+            assert_eq!(pre_state, SurfState::TriageUrls);
+            assert!(max_urls > 0 && max_urls <= pre_budget.max_urls);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(13)]
+    fn prove_surf_bounded_step_termination() {
+        let max_hops: u8 = kani::any();
+        let max_urls: u8 = kani::any();
+        kani::assume(max_hops <= 2);
+
+        let mut fsm = SurfFsm::new(SurfBudget::new(max_hops, max_urls));
+        let max_valid_steps = 5usize * (max_hops as usize) + 1;
+
+        let mut step_idx = 0usize;
+        while step_idx < max_valid_steps && !fsm.is_done() {
+            let event = any_surf_event();
+            let action = fsm.step(event);
+            kani::assume(!matches!(action, SurfAction::RejectedTransition { .. }));
+            assert!(fsm.budget().hops_used <= max_hops);
+            assert!(!fsm.capabilities().allows_write_exec());
+            step_idx += 1;
+        }
+
+        assert!(fsm.is_done());
+        assert_eq!(fsm.capabilities(), SurfCapabilityMask::NONE);
+        assert!(fsm.budget().hops_used <= max_hops);
     }
 }
