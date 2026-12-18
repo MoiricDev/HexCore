@@ -797,7 +797,7 @@ mod imp {
             "--clearenv",
             "--setenv",
             "PATH",
-            "/usr/bin:/bin:/opt/cargo/bin",
+            "/usr/bin:/bin:/opt/cargo/bin:/opt/verus",
             "--setenv",
             "HOME",
             "/tmp",

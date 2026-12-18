@@ -7,6 +7,7 @@
 //! Space complexity: `O(B_staged + Q_spill)` capped at `32 MiB` staging bytes.
 
 use std::collections::BTreeMap;
+use std::env;
 use std::fs;
 use std::mem::DropGuard;
 use std::path::{Path, PathBuf};
@@ -19,7 +20,7 @@ use hexcore_kernel::json::{Json, push_json_escaped};
 use hexcore_kernel::lease::ActiveLeaseProof;
 use hexcore_ports::blackboard::{CounterexampleWitness, OracleKind};
 use hexcore_ports::containment::{
-    ConfinedCommand, OsSandboxPort, RuntimeGatedProof, SandboxConfinedProof,
+    ConfinedCommand, ConfinedShellSpec, OsSandboxPort, RuntimeGatedProof, SandboxConfinedProof,
     attest_sandbox_confined,
 };
 use hexcore_ports::model::ToolSpec;
@@ -584,11 +585,12 @@ fn run_staged_probe_once<S: OsSandboxPort>(
             masked_rel_paths.to_vec()
         },
     };
+    let shell_spec = build_probe_shell_spec(cmd);
     let mut bridge = ArenaSpillBridge(spill);
-    let outcome = exec::command(
+    let outcome = exec::shell_command(
         sandbox,
         &mut bridge,
-        cmd,
+        shell_spec,
         false,
         lease_proof,
         gate_proof,
@@ -596,7 +598,19 @@ fn run_staged_probe_once<S: OsSandboxPort>(
     )
     .map_err(|err| json_error(&err.to_string()))?;
 
-    let preview = clamp_preview(&outcome.summary, MAX_INLINE_SUMMARY_BYTES);
+    let full_diag_bytes: &[u8] = outcome
+        .spilled_handle
+        .and_then(|h| spill.get(ArenaHandle(h.0)))
+        .unwrap_or(outcome.summary.as_bytes());
+    let mut preview = clamp_preview(&outcome.summary, MAX_INLINE_SUMMARY_BYTES);
+    if mode == "verus"
+        && let Some(verus_line) = summarize_verus_json_results(full_diag_bytes)
+    {
+        preview = clamp_preview(
+            &format!("{verus_line}\n{preview}"),
+            MAX_INLINE_SUMMARY_BYTES,
+        );
+    }
     let digest = sha256_bytes(outcome.summary.as_bytes());
     let receipt = TerminalReceipt {
         command: format!("{program} {}", cmd_args.join(" ")),
@@ -611,12 +625,6 @@ fn run_staged_probe_once<S: OsSandboxPort>(
         },
     };
     let counterexample_witness = if outcome.exit_code != 0 {
-        // Read full un-truncated spilled bytes when available so large Verus `--output-json`
-        // payloads never clip trailing `[stderr]` failure diagnostics before witness extraction.
-        let full_diag_bytes: &[u8] = outcome
-            .spilled_handle
-            .and_then(|h| spill.get(ArenaHandle(h.0)))
-            .unwrap_or(outcome.summary.as_bytes());
         Some(extract_counterexample_witness(
             oracle_kind_for_mode(mode),
             b"",
@@ -783,6 +791,141 @@ where
         output_preview: clamp_preview(&summary, MAX_INLINE_SUMMARY_BYTES),
     };
     (report.to_json_string(), exit_code == 0, false)
+}
+
+fn discover_verus_toolchain_dir() -> Option<PathBuf> {
+    if let Some(vh) = env::var_os("VERUS_HOME").filter(|v| !v.is_empty()) {
+        let dir = PathBuf::from(vh);
+        if dir.join("verus").is_file() {
+            return Some(fs::canonicalize(&dir).unwrap_or(dir));
+        }
+    }
+    if let Some(path_var) = env::var_os("PATH") {
+        for entry in env::split_paths(&path_var) {
+            let candidate = entry.join("verus");
+            if candidate.is_file()
+                && let Ok(canon_bin) = fs::canonicalize(&candidate)
+                && let Some(parent) = canon_bin.parent()
+                && parent.is_dir()
+            {
+                return Some(parent.to_path_buf());
+            }
+        }
+    }
+    if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        let dir = PathBuf::from(xdg).join("verus");
+        if dir.join("verus").is_file() {
+            return Some(fs::canonicalize(&dir).unwrap_or(dir));
+        }
+    }
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home_dir = PathBuf::from(home);
+        for rel in [".local/opt/verus", ".verus"] {
+            let dir = home_dir.join(rel);
+            if dir.join("verus").is_file() {
+                return Some(fs::canonicalize(&dir).unwrap_or(dir));
+            }
+        }
+    }
+    None
+}
+
+/// Builds a read-only [`ConfinedShellSpec`] for `verify_probe` that mounts host Rust,
+/// Kani, and Verus toolchains read-only under `/opt/*`, clears host `RUSTC_WRAPPER`
+/// overrides, and grants sufficient virtual address space (`8 GiB`) for Z3/rustc/CBMC (`O(1)`).
+fn build_probe_shell_spec(command: ConfinedCommand) -> ConfinedShellSpec {
+    let mut ro_binds: Vec<(String, String)> = Vec::new();
+    let mut env_overrides: Vec<(String, String)> = vec![
+        (String::from("CARGO_TERM_COLOR"), String::from("never")),
+        (
+            String::from("CARGO_TARGET_DIR"),
+            String::from("/tmp/probe-target"),
+        ),
+        (String::from("RUSTC_WRAPPER"), String::new()),
+        (
+            String::from("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"),
+            String::new(),
+        ),
+        (String::from("RUSTC_WORKSPACE_WRAPPER"), String::new()),
+    ];
+
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home_dir = PathBuf::from(home);
+        let cargo_dir = home_dir.join(".cargo");
+        if cargo_dir.is_dir() {
+            for sub in ["bin", "registry", "git"] {
+                let src = cargo_dir.join(sub);
+                if src.exists() {
+                    ro_binds.push((
+                        src.to_string_lossy().into_owned(),
+                        format!("/opt/cargo/{sub}"),
+                    ));
+                }
+            }
+            env_overrides.push((String::from("CARGO_HOME"), String::from("/opt/cargo")));
+        }
+        let rustup_dir = home_dir.join(".rustup");
+        if rustup_dir.is_dir() {
+            ro_binds.push((
+                rustup_dir.to_string_lossy().into_owned(),
+                String::from("/opt/rustup"),
+            ));
+            env_overrides.push((String::from("RUSTUP_HOME"), String::from("/opt/rustup")));
+        }
+        let kani_dir = env::var_os("KANI_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir.join(".kani"));
+        if kani_dir.is_dir() {
+            ro_binds.push((
+                kani_dir.to_string_lossy().into_owned(),
+                String::from("/opt/kani"),
+            ));
+            env_overrides.push((String::from("KANI_HOME"), String::from("/opt/kani")));
+        }
+    }
+
+    if let Some(verus_dir) = discover_verus_toolchain_dir() {
+        ro_binds.push((
+            verus_dir.to_string_lossy().into_owned(),
+            String::from("/opt/verus"),
+        ));
+        env_overrides.push((
+            String::from("PATH"),
+            String::from("/usr/bin:/bin:/opt/cargo/bin:/opt/verus"),
+        ));
+    }
+
+    ConfinedShellSpec {
+        command,
+        cwd_rel: String::new(),
+        writable_workspace: false,
+        env_overrides,
+        max_memory_bytes: 8 * 1024 * 1024 * 1024,
+        max_cpu_secs: 180,
+        extra_ro_binds: ro_binds,
+    }
+}
+
+/// Extracts compact `"verification results:: V verified, E errors"` summary from Verus
+/// `--output-json` output so obligation counts never vanish behind head/tail truncation (`O(B)`).
+fn summarize_verus_json_results(raw: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let idx = text.find("\"verification-results\"")?;
+    let tail = &text[idx..];
+    let verified = extract_json_u64_after(tail, "\"verified\"")?;
+    let errors = extract_json_u64_after(tail, "\"errors\"")?;
+    Some(format!(
+        "verification results:: {verified} verified, {errors} errors"
+    ))
+}
+
+fn extract_json_u64_after(haystack: &str, key: &str) -> Option<u64> {
+    let pos = haystack.find(key)?;
+    let rest = haystack[pos + key.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u64>().ok()
 }
 
 fn cleanup_dir(path: PathBuf) {
@@ -1280,5 +1423,65 @@ mod tests {
 
         drop(guard);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_probe_verus_runs_inside_real_bwrap_sandbox_when_installed() {
+        use hexcore_kernel::lease::LeaseState;
+        use hexcore_kernel::ledger::{WorkItemId, WorkerId};
+        use hexcore_ports::containment::{GateDecision, PolicyGate, ResolvedArgs};
+        use hexcore_sandbox::LinuxOsSandbox;
+
+        if discover_verus_toolchain_dir().is_none() {
+            return;
+        }
+        let mut sbx = LinuxOsSandbox::default();
+        if sbx.verify_confinement().is_err() {
+            return;
+        }
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("workspace root");
+        if !repo_root
+            .join("formal/verus/cloud_policy_verus.rs")
+            .is_file()
+        {
+            return;
+        }
+
+        let mut repos = BTreeMap::new();
+        repos.insert(String::from("hexcore"), repo_root);
+        let arena = StepArena::new(256 * 1024, true).unwrap();
+        let mut spill = SessionSpillStore::new(512 * 1024).unwrap();
+        let mut lease_state = LeaseState::new(WorkItemId(42));
+        let guard = lease_state.claim_lease(WorkerId(1), 0).unwrap();
+        let mut gate = PolicyGate::new();
+        let GateDecision::Cleared { proof: gate_p, .. } = gate.evaluate(ResolvedArgs {
+            tool_name: String::from("verify_probe"),
+            call_id: String::from("verus-bwrap-1"),
+            canonical_json: String::from("{}"),
+        }) else {
+            panic!("empty gate should clear");
+        };
+
+        let args =
+            r#"{"repo":"hexcore","mode":"verus","target":"formal/verus/cloud_policy_verus.rs"}"#;
+        let (out_json, ok, is_input_err) = exec_verify_probe(
+            args,
+            &repos,
+            None,
+            &arena,
+            &mut spill,
+            &mut sbx,
+            guard.proof(),
+            gate_p,
+        );
+        assert!(!is_input_err, "unexpected input error: {out_json}");
+        assert!(ok, "verus inside real bwrap sandbox failed: {out_json}");
+        assert!(
+            out_json.contains("25 verified, 0 errors"),
+            "expected exact Verus obligation summary in verify_probe preview: {out_json}"
+        );
     }
 }

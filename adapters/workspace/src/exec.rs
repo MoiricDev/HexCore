@@ -9,7 +9,8 @@
 
 use hexcore_kernel::lease::ActiveLeaseProof;
 use hexcore_ports::containment::{
-    ConfinedCommand, OsSandboxPort, RuntimeGatedProof, SandboxConfinedProof,
+    ConfinedCommand, ConfinedOutput, ConfinedShellSpec, OsSandboxPort, RuntimeGatedProof,
+    SandboxConfinedProof,
 };
 
 use crate::search::PikeVmRegex;
@@ -68,6 +69,30 @@ pub fn command<P: OsSandboxPort, S: SpillStore>(
     confined: &SandboxConfinedProof,
 ) -> Result<ExecCommandOutcome, WorkspaceError> {
     let out = sandbox.spawn_confined(cmd, lease, gate, confined)?;
+    finalize_exec_outcome(out, spill, always_spill)
+}
+
+/// Executes a configured [`ConfinedShellSpec`] through [`OsSandboxPort::spawn_confined_shell`]
+/// (preserving read-only toolchain binds, environment overrides, and resource limits) with
+/// bounded spill/summary projection (`O(B_out)`).
+pub fn shell_command<P: OsSandboxPort, S: SpillStore>(
+    sandbox: &mut P,
+    spill: &mut S,
+    spec: ConfinedShellSpec,
+    always_spill: bool,
+    lease: &ActiveLeaseProof,
+    gate: RuntimeGatedProof,
+    confined: &SandboxConfinedProof,
+) -> Result<ExecCommandOutcome, WorkspaceError> {
+    let out = sandbox.spawn_confined_shell(spec, lease, gate, confined)?;
+    finalize_exec_outcome(out, spill, always_spill)
+}
+
+fn finalize_exec_outcome<S: SpillStore>(
+    out: ConfinedOutput,
+    spill: &mut S,
+    always_spill: bool,
+) -> Result<ExecCommandOutcome, WorkspaceError> {
     let combined = format_combined_output(&out.stdout_preview, &out.stderr_preview);
     let total_bytes = combined.len();
 
