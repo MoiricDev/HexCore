@@ -19,6 +19,7 @@ use hexcore_ports::containment::{
     ConfinedCommand, EditPosture, EvaluatorTier, InterventionVerdict, OsSandboxPort,
     PolicyEvaluator, PolicyGate, ResolvedArgs, RuntimeGatedProof, attest_sandbox_confined,
 };
+use hexcore_ports::github_forge::is_protected_branch;
 use hexcore_ports::model::ToolSpec;
 use hexcore_sandbox::LinuxConfinedFs;
 use hexcore_workspace::exec::{self, ArenaSliceRequest};
@@ -33,6 +34,7 @@ use hexcore_workspace::{SpillHandle, SpillLineWindow, SpillStore, WorkspaceError
 use crate::agent_home::is_forbidden_operator_path;
 use crate::cloud_tools::{cloud_tool_specs, exec_cloud_tool};
 use crate::fs_tools::exec_w16_fs_tool;
+use crate::github_tools::{exec_github_tool, github_tool_specs};
 use crate::hierarchy::{ContextHierarchy, HierarchyPolicyEvaluator};
 use crate::knowledge_tools::{exec_web_verify_fact_runtime, process_allow_net};
 use crate::plane_tools::exec_w16_plane_tool;
@@ -370,6 +372,7 @@ pub fn workspace_tool_specs(allow_write: bool) -> Vec<ToolSpec> {
         },
         verify_probe_tool_spec(),
     ];
+    specs.extend(github_tool_specs());
     if allow_write {
         specs.push(ToolSpec {
             name: String::from("patch_apply"),
@@ -430,6 +433,11 @@ const WORKSPACE_TOOL_NAMES: &[&str] = &[
     "arena_slice",
     "verify_probe",
     "profile_probe",
+    "gh_issue_list",
+    "gh_pr_status",
+    "gh_pr_checks",
+    "gh_pr_create",
+    "gh_pr_comment",
 ];
 
 fn shell_cmd_looks_mutating(cmd: &str) -> bool {
@@ -552,7 +560,10 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
             "patch_apply" | "edit_file" | "write_file"
         );
         let is_mutating_tool = is_workspace_edit_tool
-            || matches!(args.tool_name.as_str(), "exec_command" | "profile_probe");
+            || matches!(
+                args.tool_name.as_str(),
+                "exec_command" | "profile_probe" | "gh_pr_create" | "gh_pr_comment"
+            );
         let writes_unlocked = match posture {
             EditPosture::ReadOnly => false,
             EditPosture::AskEdits => session_or_flag_writes,
@@ -638,7 +649,20 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
             | "moirai_route"
             | "cloud_budget_status"
             | "cloud_lease_audit"
-            | "cloud_offload_plan" => {}
+            | "cloud_offload_plan"
+            | "gh_issue_list"
+            | "gh_pr_status"
+            | "gh_pr_checks"
+            | "gh_pr_comment" => {}
+            "gh_pr_create" => {
+                if let Some(head) = parsed.field("head_branch").and_then(Json::as_str)
+                    && is_protected_branch(head)
+                {
+                    return Self::deny(format!(
+                        "protected branch `{head}` denied as PR head_branch"
+                    ));
+                }
+            }
             "web_verify_fact" | "web_fetch_external" => {
                 if let Some(u) = parsed.field("url").and_then(Json::as_str)
                     && let Err(err) = hexcore_web_knowledge::parse_and_validate_https_url(u)
@@ -1138,6 +1162,9 @@ where
         return res;
     }
     if let Some(res) = exec_cloud_tool(name, args_json) {
+        return res;
+    }
+    if let Some(res) = exec_github_tool(name, args_json) {
         return res;
     }
     if name == "web_verify_fact" {

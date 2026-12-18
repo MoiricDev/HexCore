@@ -18,6 +18,7 @@ pub mod compaction;
 pub mod containment;
 pub mod dialect;
 pub mod escalation;
+pub mod github_forge;
 pub mod intervention;
 pub mod knowledge;
 pub mod ledger_store;

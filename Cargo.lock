@@ -352,6 +352,7 @@ dependencies = [
  "hexcore-ports",
  "hexcore-sandbox",
  "hexcore-topology",
+ "hexcore-vcs-github",
  "hexcore-verification",
  "hexcore-web-knowledge",
  "hexcore-workspace",
@@ -404,6 +405,14 @@ dependencies = [
 
 [[package]]
 name = "hexcore-ui"
+version = "0.1.0"
+dependencies = [
+ "hexcore-kernel",
+ "hexcore-ports",
+]
+
+[[package]]
+name = "hexcore-vcs-github"
 version = "0.1.0"
 dependencies = [
  "hexcore-kernel",

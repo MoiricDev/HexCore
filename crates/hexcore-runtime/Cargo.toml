@@ -19,6 +19,7 @@ hexcore-memory.workspace = true
 hexcore-ports.workspace = true
 hexcore-sandbox.workspace = true
 hexcore-topology.workspace = true
+hexcore-vcs-github.workspace = true
 hexcore-verification.workspace = true
 hexcore-web-knowledge.workspace = true
 hexcore-workspace.workspace = true

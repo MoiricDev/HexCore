@@ -14,6 +14,7 @@ pub mod credentials;
 pub mod dialect_registry;
 pub mod eval_harness;
 pub mod fs_tools;
+pub mod github_tools;
 pub mod hierarchy;
 mod home_path_guard;
 pub mod knowledge_tools;
@@ -46,6 +47,7 @@ pub use credentials::{
 pub use dialect_registry::{
     DialectRegistry, read_and_verify_council_receipt, write_council_receipt_atomic,
 };
+pub use github_tools::{exec_github_tool_gated, exec_github_tool_with_port, github_tool_specs};
 pub use hexcore_app::{
     CAPABILITY_DESCRIPTORS, CapabilityDescriptor, assess_warrants, assess_warrants_owned,
     evaluate_voc, grade_council_disagreement, parse_json_document, parse_tool_envelope,
