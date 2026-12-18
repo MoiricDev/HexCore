@@ -15,6 +15,306 @@ use hexcore_kernel::json::Json;
 use crate::arch::TempDirGuard;
 use crate::{CheckResult, Status, report_results, run_cargo, tool_available};
 
+const MIN_KANI_HARNESSES: usize = 29;
+const MIN_VERUS_OBLIGATIONS: usize = 68;
+
+/// Static Red-Team / Blue-Team formal integrity gate run on every `cargo xtask arch` and
+/// `cargo xtask prove` invocation (`O(F * B)`):
+/// 1. Verifies every `formal/verus/*_verus.rs` pins an up-to-date `// @verus-mirror: <path> sha256=<hex>`
+///    matching the exact production kernel source file (prevents silent mirror drift).
+/// 2. Scans all Verus specs for forbidden proof-escape primitives (`admit(`, `assume(`, `external_body`,
+///    `verifier::external`, `exec_allows_no_decreases_clause`, `unsafe`).
+/// 3. Scans all `#[cfg(kani)]` blocks in `crates/hexcore-kernel/src` and `crates/hexcore-ports/src`
+///    for vacuous `kani::assume(false)` escapes or assertion-free `#[kani::proof]` harnesses.
+pub(crate) fn verify_formal_mirror_and_anticheat(root: &Path) -> Result<String, String> {
+    let verus_dir = root.join("formal").join("verus");
+    let verus_files = collect_verus_specs(&verus_dir)?;
+    let mut mirror_count = 0usize;
+    for file in &verus_files {
+        let rel = file.strip_prefix(root).unwrap_or(file);
+        let src = fs::read_to_string(file)
+            .map_err(|e| format!("failed to read {}: {e}", rel.display()))?;
+        mirror_count += audit_verus_spec_source(root, rel, &src)?;
+    }
+
+    let mut kani_proof_count = 0usize;
+    for crate_dir in ["crates/hexcore-kernel/src", "crates/hexcore-ports/src"] {
+        let dir = root.join(crate_dir);
+        if dir.is_dir() {
+            kani_proof_count += audit_kani_dir(root, &dir)?;
+        }
+    }
+    if kani_proof_count < MIN_KANI_HARNESSES {
+        return Err(format!(
+            "formal proof floor regression: found {kani_proof_count} #[kani::proof] harnesses, minimum required is {MIN_KANI_HARNESSES}"
+        ));
+    }
+
+    Ok(format!(
+        "{mirror_count} Verus SHA-256 mirrors & anti-cheat rules + {kani_proof_count} Kani harnesses audited"
+    ))
+}
+
+fn collect_verus_specs(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read Verus spec directory {}: {e}", dir.display()))?;
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with("_verus.rs"))
+        {
+            files.push(path);
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        return Err(format!("no *_verus.rs specs found in {}", dir.display()));
+    }
+    Ok(files)
+}
+
+fn audit_verus_spec_source(root: &Path, rel: &Path, src: &str) -> Result<usize, String> {
+    let mut mirrors_verified = 0usize;
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("// @verus-mirror:") {
+            let mut parts = rest.split_whitespace();
+            let target_rel = parts.next().ok_or_else(|| {
+                format!(
+                    "{}: malformed `@verus-mirror` directive (missing target path)",
+                    rel.display()
+                )
+            })?;
+            let hash_part = parts.next().ok_or_else(|| {
+                format!(
+                    "{}: malformed `@verus-mirror` directive (missing `sha256=<hex>`)",
+                    rel.display()
+                )
+            })?;
+            let expected_hex = hash_part.strip_prefix("sha256=").ok_or_else(|| {
+                format!(
+                    "{}: `@verus-mirror` hash must use `sha256=<64-hex>`",
+                    rel.display()
+                )
+            })?;
+            if expected_hex.len() != 64 || !expected_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "{}: invalid `@verus-mirror` sha256 digest `{expected_hex}`",
+                    rel.display()
+                ));
+            }
+            let target_path = root.join(target_rel);
+            let target_bytes = fs::read(&target_path).map_err(|e| {
+                format!(
+                    "{}: failed to read mirrored target `{target_rel}`: {e}",
+                    rel.display()
+                )
+            })?;
+            let actual_hex = crate::release::sha256_bytes_hex(&target_bytes);
+            if actual_hex != expected_hex.to_ascii_lowercase() {
+                return Err(format!(
+                    "Verus mirror drift detected for `{}`: `{target_rel}` actual sha256={actual_hex} != pinned sha256={expected_hex}. Audit and update the paired Verus spec before bumping the mirror digest.",
+                    rel.display()
+                ));
+            }
+            mirrors_verified += 1;
+        }
+    }
+    if mirrors_verified == 0 {
+        return Err(format!(
+            "{}: missing mandatory `// @verus-mirror: <target> sha256=<64-hex>` directive",
+            rel.display()
+        ));
+    }
+
+    let code_only = strip_rust_comments(src);
+    const FORBIDDEN_VERUS_PATTERNS: &[(&str, &str)] = &[
+        ("admit(", "Verus `admit()` escape hatch is forbidden"),
+        ("assume(", "Verus `assume()` axiom injection is forbidden"),
+        (
+            "external_body",
+            "Verus `#[verifier::external_body]` bypass is forbidden",
+        ),
+        (
+            "verifier::external",
+            "Verus `#[verifier::external]` bypass is forbidden",
+        ),
+        (
+            "exec_allows_no_decreases_clause",
+            "Verus termination bypass `exec_allows_no_decreases_clause` is forbidden",
+        ),
+        (
+            "unsafe",
+            "`unsafe` code is forbidden inside formal Verus specs",
+        ),
+    ];
+    for (needle, reason) in FORBIDDEN_VERUS_PATTERNS {
+        if contains_code_pattern(&code_only, needle) {
+            return Err(format!(
+                "formal anti-cheat violation in {}: {reason}",
+                rel.display()
+            ));
+        }
+    }
+    Ok(mirrors_verified)
+}
+
+fn audit_kani_dir(root: &Path, dir: &Path) -> Result<usize, String> {
+    let mut count = 0usize;
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        if ft.is_dir() {
+            count += audit_kani_dir(root, &path)?;
+        } else if ft.is_file() && path.extension().is_some_and(|e| e == "rs") {
+            let src = fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            count += audit_kani_source(rel, &src)?;
+        }
+    }
+    Ok(count)
+}
+
+fn audit_kani_source(rel: &Path, src: &str) -> Result<usize, String> {
+    let code_only = strip_rust_comments(src);
+    if !code_only.contains("#[kani::proof]") {
+        return Ok(0);
+    }
+    let compact: String = code_only.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains("kani::assume(false)") {
+        return Err(format!(
+            "formal anti-cheat violation in {}: vacuous `kani::assume(false)` is forbidden",
+            rel.display()
+        ));
+    }
+    let mut count = 0usize;
+    let mut cursor = 0usize;
+    while let Some(pos) = code_only[cursor..].find("#[kani::proof]") {
+        let start = cursor + pos;
+        let after = &code_only[start..];
+        let fn_pos = after.find("fn ").ok_or_else(|| {
+            format!(
+                "{}: `#[kani::proof]` attribute not followed by `fn`",
+                rel.display()
+            )
+        })?;
+        let brace_rel = after[fn_pos..]
+            .find('{')
+            .ok_or_else(|| format!("{}: `#[kani::proof]` function missing body", rel.display()))?;
+        let body_start = start + fn_pos + brace_rel;
+        let body_end = find_matching_brace(&code_only, body_start).ok_or_else(|| {
+            format!(
+                "{}: unbalanced braces in `#[kani::proof]` harness",
+                rel.display()
+            )
+        })?;
+        let body = &code_only[body_start..=body_end];
+        if !body.contains("assert!(")
+            && !body.contains("assert_eq!(")
+            && !body.contains("assert_ne!(")
+        {
+            return Err(format!(
+                "formal anti-cheat violation in {}: `#[kani::proof]` harness lacks any `assert!`/`assert_eq!`/`assert_ne!` check",
+                rel.display()
+            ));
+        }
+        count += 1;
+        cursor = body_end + 1;
+    }
+    Ok(count)
+}
+
+fn find_matching_brace(src: &str, open_idx: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_rust_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn contains_code_pattern(code: &str, needle: &str) -> bool {
+    let mut offset = 0usize;
+    while let Some(rel) = code[offset..].find(needle) {
+        let idx = offset + rel;
+        let prev_ok = idx == 0
+            || !code[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let after_idx = idx + needle.len();
+        let next_ok = needle.ends_with('(')
+            || after_idx >= code.len()
+            || !code[after_idx..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if prev_ok && next_ok {
+            return true;
+        }
+        offset = idx + 1;
+    }
+    false
+}
+
 /// Executes `proptest` suites, `Kani` bounded model-checking harnesses, and `Verus` SMT specs.
 pub(crate) fn run_prove(
     root: &Path,
@@ -61,6 +361,12 @@ pub(crate) fn run_prove(
     }
 
     let mut results = Vec::new();
+    let audit_scope = verify_formal_mirror_and_anticheat(root)?;
+    results.push(CheckResult {
+        name: "formal_mirror_and_anticheat",
+        status: Status::Passed,
+        scope: audit_scope,
+    });
     if only_kani || only_verus {
         results.push(CheckResult {
             name: "proptest_suites",
@@ -145,26 +451,10 @@ pub(crate) fn run_prove(
 
 fn run_verus_suite(root: &Path) -> Result<String, String> {
     let dir = root.join("formal").join("verus");
-    let entries = fs::read_dir(&dir)
-        .map_err(|e| format!("failed to read Verus spec directory {}: {e}", dir.display()))?;
-    let mut files: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
-        if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with("_verus.rs"))
-        {
-            files.push(path);
-        }
-    }
-    files.sort();
-    if files.is_empty() {
-        return Err(format!("no *_verus.rs specs found in {}", dir.display()));
-    }
+    let files = collect_verus_specs(&dir)?;
 
     let mut summaries = Vec::with_capacity(files.len());
+    let mut total_verified = 0usize;
     for file in &files {
         let rel = file.strip_prefix(root).unwrap_or(file);
         let output = Command::new("verus")
@@ -188,10 +478,43 @@ fn run_verus_suite(root: &Path) -> Result<String, String> {
             .lines()
             .find(|l| l.contains("verification results::"))
             .map(str::trim)
-            .unwrap_or("verified");
+            .ok_or_else(|| {
+                format!(
+                    "verus output for {} missing `verification results::` summary",
+                    rel.display()
+                )
+            })?;
+        let count =
+            parse_leading_count_after(res_line, "verification results::").ok_or_else(|| {
+                format!(
+                    "could not parse verified obligation count from `{res_line}` in {}",
+                    rel.display()
+                )
+            })?;
+        if !res_line.contains("0 errors") {
+            return Err(format!(
+                "verus reported non-zero errors on {}: `{res_line}`",
+                rel.display()
+            ));
+        }
+        total_verified += count;
         summaries.push(format!("{}: {res_line}", rel.display()));
     }
-    Ok(summaries.join("; "))
+    if total_verified < MIN_VERUS_OBLIGATIONS {
+        return Err(format!(
+            "Verus obligation floor regression: verified {total_verified} < minimum required {MIN_VERUS_OBLIGATIONS}"
+        ));
+    }
+    Ok(format!(
+        "{total_verified} total obligations verified ({})",
+        summaries.join("; ")
+    ))
+}
+
+fn parse_leading_count_after(line: &str, marker: &str) -> Option<usize> {
+    let rest = line.split_once(marker)?.1.trim();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
 }
 
 fn resolve_signet_kernel_src(root: &Path) -> Result<PathBuf, String> {
@@ -327,6 +650,19 @@ workspace = true
         .filter(|l| l.contains("successfully verified harnesses"))
         .map(str::trim)
         .collect();
+    if harnesses.is_empty() {
+        let mut total_harnesses = 0usize;
+        for line in &summaries {
+            if let Some(n) = parse_leading_count_after(line, "Complete -") {
+                total_harnesses += n;
+            }
+        }
+        if total_harnesses < MIN_KANI_HARNESSES {
+            return Err(format!(
+                "Kani harness floor regression: verified {total_harnesses} < minimum required {MIN_KANI_HARNESSES}"
+            ));
+        }
+    }
     let scope = if summaries.is_empty() {
         String::from("cargo kani -p hexcore-kernel -p hexcore-ports passed")
     } else {
@@ -357,4 +693,93 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_verus_mirror_drift() {
+        let tmp = TempDirGuard::create("hexcore-verus-drift-test").expect("temp dir");
+        let prod = tmp.path.join("crates/hexcore-kernel/src");
+        fs::create_dir_all(&prod).expect("mkdir");
+        fs::write(prod.join("sample.rs"), "pub fn f() -> u64 { 1 }\n").expect("write prod");
+        let bad_hash = "0".repeat(64);
+        let spec = format!(
+            "// @verus-mirror: crates/hexcore-kernel/src/sample.rs sha256={bad_hash}\nverus! {{ pub fn f() -> u64 {{ 1 }} }}\n"
+        );
+        let err = audit_verus_spec_source(&tmp.path, Path::new("formal/verus/s.rs"), &spec)
+            .expect_err("drift must fail");
+        assert!(err.contains("Verus mirror drift detected"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_verus_cheat_primitives_but_allows_comments() {
+        let tmp = TempDirGuard::create("hexcore-verus-cheat-test").expect("temp dir");
+        let prod = tmp.path.join("crates/hexcore-kernel/src");
+        fs::create_dir_all(&prod).expect("mkdir");
+        let prod_bytes = b"pub fn ok() -> u64 { 42 }\n";
+        fs::write(prod.join("ok.rs"), prod_bytes).expect("write prod");
+        let digest = crate::release::sha256_bytes_hex(prod_bytes);
+
+        let clean = format!(
+            "// @verus-mirror: crates/hexcore-kernel/src/ok.rs sha256={digest}\n// never call admit() or assume(false)\nverus! {{ pub fn ok() -> u64 {{ 42 }} }}\n"
+        );
+        assert_eq!(
+            audit_verus_spec_source(&tmp.path, Path::new("formal/verus/ok_verus.rs"), &clean)
+                .expect("clean spec passes"),
+            1
+        );
+
+        for cheat in [
+            "admit();",
+            "assume(false);",
+            "#[verifier::external_body] pub fn ok() {}",
+            "unsafe { let _ = 1; }",
+        ] {
+            let bad = format!(
+                "// @verus-mirror: crates/hexcore-kernel/src/ok.rs sha256={digest}\nverus! {{ {cheat} }}\n"
+            );
+            let err =
+                audit_verus_spec_source(&tmp.path, Path::new("formal/verus/bad_verus.rs"), &bad)
+                    .expect_err("cheat must fail");
+            assert!(err.contains("formal anti-cheat violation"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn rejects_vacuous_or_assertionless_kani_harness() {
+        let vacuous = r#"
+            #[kani::proof]
+            fn bad_vacuous() {
+                kani::assume(false);
+                assert!(true);
+            }
+        "#;
+        let err = audit_kani_source(Path::new("vac.rs"), vacuous).expect_err("vacuous must fail");
+        assert!(err.contains("kani::assume(false)"), "got: {err}");
+
+        let empty = r#"
+            #[kani::proof]
+            fn bad_empty() {
+                let x: u8 = kani::any();
+                let _ = x;
+            }
+        "#;
+        let err = audit_kani_source(Path::new("empty.rs"), empty).expect_err("empty must fail");
+        assert!(err.contains("lacks any `assert!`"), "got: {err}");
+
+        let good = r#"
+            #[kani::proof]
+            fn ok_harness() {
+                let x: u8 = kani::any();
+                assert_eq!(x, x);
+            }
+        "#;
+        assert_eq!(
+            audit_kani_source(Path::new("good.rs"), good).expect("valid harness passes"),
+            1
+        );
+    }
 }

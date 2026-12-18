@@ -736,4 +736,98 @@ mod tests {
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].name, "xtask-arch");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn gh_cli_adapter_enforces_maker_persona_forbidden_args_and_parsing() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("hexcore-gh-mock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // 1. Mock returning `kmosoti` must fail closed on mutating calls.
+        let bad_actor_bin = dir.join("gh-kmosoti");
+        fs::write(
+            &bad_actor_bin,
+            "#!/bin/sh\nif [ \"$1\" = \"api\" ]; then echo kmosoti; exit 0; fi\nexit 1\n",
+        )
+        .expect("write bad actor mock");
+        fs::set_permissions(&bad_actor_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut bad_adapter = GhCliForgeAdapter::with_binary(&bad_actor_bin);
+        assert_eq!(bad_adapter.active_actor().expect("actor"), "kmosoti");
+        let err = bad_adapter
+            .create_pr(&valid_pr_request("feat/redteam"))
+            .expect_err("kmosoti must be denied by real GhCliForgeAdapter");
+        assert_eq!(
+            err,
+            GitHubForgeError::PersonaViolation {
+                expected: String::from(MAKER_PERSONA),
+                actual: String::from("kmosoti"),
+            }
+        );
+
+        // 2. Forbidden args gate blocks `--force`, `-f`, and `auth token`.
+        assert_eq!(
+            reject_forbidden_args(&["pr", "create", "--force"]),
+            Err(GitHubForgeError::ForcePushForbidden)
+        );
+        assert!(matches!(
+            reject_forbidden_args(&["auth", "token"]),
+            Err(GitHubForgeError::CommandFailed(_))
+        ));
+
+        // 3. Mock returning `kennmosoti-maker` exercises full live read + create + comment + error paths.
+        let ok_bin = dir.join("gh-maker");
+        fs::write(
+            &ok_bin,
+            concat!(
+                "#!/bin/sh\n",
+                "if [ \"$1\" = \"api\" ]; then echo kennmosoti-maker; exit 0; fi\n",
+                "if [ \"$1\" = \"issue\" ]; then echo '[{\"number\":7,\"title\":\"Bug\",\"state\":\"OPEN\",\"labels\":[{\"name\":\"sec\"}],\"url\":\"https://github.com/MoiricDev/HexCore/issues/7\"}]'; exit 0; fi\n",
+                "if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then echo '{\"statusCheckRollup\":[{\"name\":\"verus\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]}'; exit 0; fi\n",
+                "if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"create\" ]; then echo 'https://github.com/MoiricDev/HexCore/pull/105'; exit 0; fi\n",
+                "if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"comment\" ]; then echo 'https://github.com/MoiricDev/HexCore/pull/105#issuecomment-1'; exit 0; fi\n",
+                "echo 'unexpected ghp_1234567890abcdef123456' >&2; exit 2\n",
+            ),
+        )
+        .expect("write ok actor mock");
+        fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut ok_adapter = GhCliForgeAdapter::with_binary(&ok_bin);
+        let repo = ForgeRepo::new("MoiricDev", "HexCore");
+
+        let issues = ok_adapter.list_issues(&repo, "open", 10).expect("issues");
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].number, 7);
+
+        let checks = ok_adapter.pr_checks(&repo, 105).expect("checks");
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "verus");
+
+        let created = ok_adapter
+            .create_pr(&valid_pr_request("feat/blue-team"))
+            .expect("create_pr");
+        assert_eq!(created.number, 105);
+        assert_eq!(created.actor, MAKER_PERSONA);
+        assert_eq!(created.url, "https://github.com/MoiricDev/HexCore/pull/105");
+
+        let commented = ok_adapter
+            .comment_pr(&repo, 105, "Verified.")
+            .expect("comment_pr");
+        assert_eq!(commented.pr_number, 105);
+        assert!(commented.url.contains("#issuecomment-1"));
+
+        // Non-zero exit path redacts tokens from stderr.
+        let fail_err = ok_adapter
+            .run_gh(&["unknown-subcmd"])
+            .expect_err("non-zero exit must fail");
+        let msg = format!("{fail_err}");
+        assert!(msg.contains("[REDACTED_GH_TOKEN]") && !msg.contains("ghp_1234567890"));
+
+        // Short non-token prefix must NOT be redacted (kills >= -> < mutant).
+        assert_eq!(redact_github_tokens("ghp_abc"), "ghp_abc");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

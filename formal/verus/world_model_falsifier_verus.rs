@@ -1,3 +1,4 @@
+// @verus-mirror: crates/hexcore-kernel/src/world_model_slice.rs sha256=01438b5dea5cc11b0a3a0712e371ab3ddbcd4034d56b4772a2b0262b9f870b73
 //! Unbounded Verus SMT specification and anti-gaming proofs for `hexcore-kernel::world_model_slice`
 //! falsifiers `F1` (`unknown_rate_bps`) and `F2` (`strong_accuracy_bps` vs `base_ok_rate_bps`).
 //!

@@ -1,3 +1,4 @@
+// @verus-mirror: crates/hexcore-kernel/src/aletheia.rs sha256=dead6a8941e9636efec6357fe07927a01a3f6493560443fe446a3348b1c47e3b
 //! Unbounded Verus SMT specification and anti-gaming proofs for `hexcore-kernel::aletheia`.
 //!
 //! # Exact Verification Command

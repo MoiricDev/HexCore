@@ -61,6 +61,16 @@ verus --crate-type=lib formal/verus/cloud_policy_verus.rs
 
 Formal proofs can still be gamed if a harness silently collapses its domain. Three rules govern every Kani and Verus artifact in HexCore:
 
-- **No vacuous assumptions.** Every `kani::assume(...)` precondition must remain satisfiable across the intended domain, and Kani's built-in reachability check must confirm assertions are reachable rather than trivially skipped by contradictory assumptions.
-- **No spec-only theater.** Every Verus `proof fn` must tie back to an executable mirror of a production `#![no_std]` kernel function, and any behavioral change in `crates/hexcore-kernel` must update its paired Tier 1 Kani proof and Tier 2 Verus spec in the same pull request.
+- **No vacuous assumptions.** Every `kani::assume(...)` precondition must remain satisfiable across the intended domain, and `xtask` statically rejects `kani::assume(false)` and assertion-free `#[kani::proof]` harnesses on every `cargo xtask arch` and `cargo xtask prove` run.
+- **Zero-drift Verus mirror lock and anti-cheat scan.** Every `formal/verus/*_verus.rs` file must pin `// @verus-mirror: <production-path> sha256=<64-hex>` matching the exact SHA-256 of its production kernel source file, and `xtask` rejects forbidden Verus escape hatches (`admit(`, `assume(`, `external_body`, `verifier::external`, `exec_allows_no_decreases_clause`, `unsafe`) plus proof-count floor regressions (`MIN_KANI_HARNESSES`, `MIN_VERUS_OBLIGATIONS`).
 - **Strict five-state epistemic honesty.** Every verification receipt reports exact commands using `passed`, `failed`, `not_run`, `skipped`, or `inconclusive`. If `cargo-kani` or `verus` is absent from `PATH`, the receipt MUST report `not_run` with the missing binary named explicitly and MUST NEVER substitute `passed`.
+
+## Red Team vs. Blue Team Threat Model
+
+| Red Team Attack Vector | Failure Mechanism | Blue Team Defense (In-Repo / Imported) |
+| :--- | :--- | :--- |
+| **1. Mirror drift** | Mutating `crates/hexcore-kernel/src/*.rs` without updating `formal/verus/*_verus.rs` so Verus passes stale proofs. | `xtask/src/prove.rs::verify_formal_mirror_and_anticheat` enforces SHA-256 `@verus-mirror` locks inside `cargo xtask arch` (runs on every PR) and `cargo xtask prove`. |
+| **2. Proof-escape injection** | Inserting `admit()`, `assume(false)`, `#[verifier::external_body]`, `kani::assume(false)`, or deleting proofs to turn CI green. | Deterministic anti-cheat scanner + non-decreasing floors (`>= 29` Kani harnesses, `>= 68` Verus obligations) in `xtask/src/prove.rs`. |
+| **3. TCB adapter-shell bypass** | Keeping `hexcore-kernel` verified while inverting a guard inside I/O adapters (`adapters/cloud-compute`, `adapters/vcs-github`). | Imported **`cargo-mutants`** CI gate (`mutants-tcb-adapters`) mutating `verify_maker_persona`, `reject_forbidden_args`, and `plan_and_admit` against mock subprocess tests. |
+| **4. Supply-chain & RustSec drift** | Compromised verifier archive download or vulnerable transitive crate in `Cargo.lock` (e.g., `RUSTSEC-2026-0649/0650/0659`). | SHA-256 checksum pinning of Verus release archive in `.github/workflows/formal-verification.yml` + imported **`cargo-deny`** (`deny.toml`, `supply-chain` CI job). |
+| **5. CI gate weakening** | Agent PR editing `.github/workflows/formal-verification.yml` or `xtask/src/prove.rs` to filter out checks. | `.github/CODEOWNERS` (`* @kmosoti`) + immutable maker/reviewer split (`@kennmosoti-maker` cannot self-approve `main` or bypass CI). |

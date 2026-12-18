@@ -7,6 +7,10 @@ on:
       - "crates/hexcore-kernel/**"
       - "crates/hexcore-ports/**"
       - "formal/**"
+      - "deny.toml"
+      - "Cargo.lock"
+      - "adapters/cloud-compute/**"
+      - "adapters/vcs-github/**"
       - "xtask/src/prove.rs"
       - ".github/workflows/formal-verification.yml"
   push:
@@ -80,6 +84,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       VERUS_RELEASE: "0.2026.12.13.c2ee748"
+      VERUS_ARCHIVE_SHA256: "89abcab3d7c28414c3f6b8a438e67a5d1f45d4432e67a6f565130be60d76e865"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -115,12 +120,13 @@ jobs:
           path: ~/.local/opt/verus
           key: ${{ runner.os }}-verus-${{ env.VERUS_RELEASE }}
 
-      - name: Download Verus Linux x86_64 release
+      - name: Download and SHA-256 verify Verus Linux x86_64 release
         if: steps.verus-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$HOME/.local/opt" /tmp/verus-dl
           curl -fsSL -o /tmp/verus-dl/verus.zip \
             "https://github.com/verus-lang/verus/releases/download/release/${VERUS_RELEASE}/verus-${VERUS_RELEASE}-x86-linux.zip"
+          echo "${VERUS_ARCHIVE_SHA256}  /tmp/verus-dl/verus.zip" | sha256sum -c -
           unzip -q -o /tmp/verus-dl/verus.zip -d /tmp/verus-dl/extracted
           rm -rf "$HOME/.local/opt/verus"
           mv /tmp/verus-dl/extracted/verus-x86-linux "$HOME/.local/opt/verus"
@@ -132,3 +138,71 @@ jobs:
 
       - name: Run Verus unbounded SMT proofs via xtask
         run: cargo run --package xtask --locked -- prove --only-verus
+
+  supply-chain:
+    name: supply-chain
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure Signet read-only deploy key
+        env:
+          SIGNET_DEPLOY_KEY: ${{ secrets.SIGNET_DEPLOY_KEY }}
+        run: |
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$SIGNET_DEPLOY_KEY" > "$HOME/.ssh/signet_ro"
+          chmod 600 "$HOME/.ssh/signet_ro"
+          ssh-keyscan -t ed25519 github.com >> "$HOME/.ssh/known_hosts"
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
+          echo "GIT_SSH_COMMAND=ssh -i $HOME/.ssh/signet_ro -o IdentitiesOnly=yes" >> "$GITHUB_ENV"
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2
+        with:
+          tool: cargo-deny
+
+      - name: Enforce RustSec advisories, licenses, bans, and git sources
+        run: cargo deny check
+
+  mutants:
+    name: mutants-tcb-adapters
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust 1.100.1 toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Configure Signet read-only deploy key
+        env:
+          SIGNET_DEPLOY_KEY: ${{ secrets.SIGNET_DEPLOY_KEY }}
+        run: |
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$SIGNET_DEPLOY_KEY" > "$HOME/.ssh/signet_ro"
+          chmod 600 "$HOME/.ssh/signet_ro"
+          ssh-keyscan -t ed25519 github.com >> "$HOME/.ssh/known_hosts"
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
+          echo "GIT_SSH_COMMAND=ssh -i $HOME/.ssh/signet_ro -o IdentitiesOnly=yes" >> "$GITHUB_ENV"
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: formal-mutants
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2
+        with:
+          tool: cargo-mutants
+
+      - name: Run mutation testing on security-critical adapter guards
+        run: cargo mutants -p hexcore-cloud-compute -p hexcore-vcs-github --re '(verify_maker_persona|reject_forbidden_args|plan_and_admit)' -- --locked
