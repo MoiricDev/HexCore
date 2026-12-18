@@ -23,6 +23,7 @@ use hexcore_workspace::exec::{self, MAX_INLINE_SUMMARY_BYTES};
 use hexcore_workspace::sha256;
 
 use crate::agent_home::is_forbidden_operator_path;
+use crate::verify_tools::build_toolchain_shell_spec;
 use crate::workspace_tools::{
     ArenaSpillBridge, hex_encode, is_safe_rel_path, json_error, process_edit_posture,
     redact_host_secrets, resolve_repo_entry,
@@ -153,7 +154,7 @@ pub(crate) fn exec_shell_exec<S: OsSandboxPort>(
         Err(err) => return err,
     };
     if is_forbidden_operator_path(Path::new(cmd_raw))
-        || cmd_raw.contains("/home/kmosoti/.ssh")
+        || cmd_raw.contains("/.ssh")
         || cmd_raw.contains("credentials.env")
     {
         return (
@@ -181,25 +182,24 @@ pub(crate) fn exec_shell_exec<S: OsSandboxPort>(
     let Ok(confined) = attest_sandbox_confined(&att) else {
         return (json_error("sandbox attestation failed"), false, false);
     };
-    let spec = ConfinedShellSpec {
-        command: ConfinedCommand {
+    let spec = build_toolchain_shell_spec(
+        ConfinedCommand {
             program: String::from("/bin/sh"),
             args: vec![String::from("-c"), cmd_raw.to_owned()],
             workspace_root: root.to_string_lossy().into_owned(),
             is_mcp_server: false,
             masked_rel_paths: masked.to_vec(),
         },
-        cwd_rel: shell_state.cwd_rel.clone(),
-        writable_workspace: writable,
-        env_overrides: shell_state
+        shell_state.cwd_rel.clone(),
+        writable,
+        shell_state
             .env
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
-        max_memory_bytes: 1024 * 1024 * 1024,
-        max_cpu_secs: 30,
-        extra_ro_binds: Vec::new(),
-    };
+        4 * 1024 * 1024 * 1024,
+        60,
+    );
     run_and_emit_receipt(
         alias,
         cmd_raw,
@@ -385,4 +385,79 @@ fn finalize_shell_receipt(
     push_json_escaped(&mut json, &summary);
     json.push('}');
     (json, exit_code == 0, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hexcore_kernel::lease::LeaseState;
+    use hexcore_kernel::ledger::{WorkItemId, WorkerId};
+    use hexcore_ports::containment::{GateDecision, PolicyGate, ResolvedArgs};
+    use hexcore_sandbox::LinuxOsSandbox;
+
+    #[test]
+    fn shell_exec_exposes_readonly_toolchains_inside_bwrap_while_blocking_ssh() {
+        let mut sbx = LinuxOsSandbox::default();
+        if sbx.verify_confinement().is_err() {
+            return;
+        }
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("workspace root");
+        let mut repos = BTreeMap::new();
+        repos.insert(String::from("hexcore"), repo_root);
+        let mut spill = SessionSpillStore::new(256 * 1024).unwrap();
+        let mut state = PersistentShellState::default();
+        let mut receipts = Vec::new();
+        let mut lease_state = LeaseState::new(WorkItemId(45));
+        let guard = lease_state.claim_lease(WorkerId(1), 0).unwrap();
+        let mut gate = PolicyGate::new();
+
+        // 1. `cargo --version` resolves cleanly inside confined bwrap via `/opt/cargo/bin`.
+        let GateDecision::Cleared { proof: g1, .. } = gate.evaluate(ResolvedArgs {
+            tool_name: String::from("shell_exec"),
+            call_id: String::from("sh-bwrap-1"),
+            canonical_json: String::from("{}"),
+        }) else {
+            panic!("empty gate should clear");
+        };
+        let (out1, ok1, _) = exec_shell_exec(
+            r#"{"repo":"hexcore","cmd":"cargo --version"}"#,
+            &repos,
+            &[],
+            &mut spill,
+            &mut sbx,
+            guard.proof(),
+            g1,
+            false,
+            &mut state,
+            &mut receipts,
+        );
+        assert!(ok1, "confined shell_exec `cargo --version` failed: {out1}");
+        assert!(out1.contains("cargo "), "{out1}");
+
+        // 2. Generic `/.ssh` access remains blocked pre-spawn.
+        let GateDecision::Cleared { proof: g2, .. } = gate.evaluate(ResolvedArgs {
+            tool_name: String::from("shell_exec"),
+            call_id: String::from("sh-bwrap-2"),
+            canonical_json: String::from("{}"),
+        }) else {
+            panic!("empty gate should clear");
+        };
+        let (out2, ok2, _) = exec_shell_exec(
+            r#"{"repo":"hexcore","cmd":"cat /home/anyuser/.ssh/id_ed25519"}"#,
+            &repos,
+            &[],
+            &mut spill,
+            &mut sbx,
+            guard.proof(),
+            g2,
+            false,
+            &mut state,
+            &mut receipts,
+        );
+        assert!(!ok2);
+        assert!(out2.contains("forbidden access"), "{out2}");
+    }
 }

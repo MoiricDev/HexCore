@@ -3,16 +3,6 @@ name: Formal Verification
 on:
   pull_request:
     branches: ["main", "develop", "release/**"]
-    paths:
-      - "crates/hexcore-kernel/**"
-      - "crates/hexcore-ports/**"
-      - "formal/**"
-      - "deny.toml"
-      - "Cargo.lock"
-      - "adapters/cloud-compute/**"
-      - "adapters/vcs-github/**"
-      - "xtask/src/prove.rs"
-      - ".github/workflows/formal-verification.yml"
   push:
     branches: ["develop"]
   workflow_dispatch:
@@ -25,8 +15,40 @@ permissions:
   contents: read
 
 jobs:
+  detect-changes:
+    name: detect-changes
+    runs-on: ubuntu-latest
+    outputs:
+      formal_changed: ${{ steps.filter.outputs.formal_changed }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect formal-relevant changes
+        id: filter
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "formal_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          CHANGED=$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")
+          echo "Changed files:"
+          printf '%s\n' "$CHANGED"
+          if printf '%s\n' "$CHANGED" | grep -qE '^(crates/hexcore-kernel/|crates/hexcore-ports/|formal/|deny\.toml$|Cargo\.lock$|adapters/cloud-compute/|adapters/vcs-github/|adapters/sandbox/|crates/hexcore-runtime/src/(probes|verify_tools|shell_tools|workspace_tools|hierarchy)\.rs$|xtask/src/prove\.rs$|\.github/workflows/formal-verification\.yml$)'; then
+            echo "formal_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "formal_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
   kani:
     name: kani
+    needs: detect-changes
+    if: needs.detect-changes.outputs.formal_changed == 'true'
     runs-on: ubuntu-latest
     env:
       CARGO_TERM_COLOR: always
@@ -80,6 +102,8 @@ jobs:
 
   verus:
     name: verus
+    needs: detect-changes
+    if: needs.detect-changes.outputs.formal_changed == 'true'
     runs-on: ubuntu-latest
     env:
       CARGO_TERM_COLOR: always
@@ -141,6 +165,8 @@ jobs:
 
   supply-chain:
     name: supply-chain
+    needs: detect-changes
+    if: needs.detect-changes.outputs.formal_changed == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -170,6 +196,8 @@ jobs:
 
   mutants:
     name: mutants-tcb-adapters
+    needs: detect-changes
+    if: needs.detect-changes.outputs.formal_changed == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -206,3 +234,37 @@ jobs:
 
       - name: Run mutation testing on security-critical adapter guards
         run: cargo mutants -p hexcore-cloud-compute -p hexcore-vcs-github --re '(verify_maker_persona|reject_forbidden_args|plan_and_admit)' -- --locked
+
+  formal-gate:
+    name: formal-gate
+    needs: [detect-changes, kani, verus, supply-chain, mutants]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce all formal verification jobs completed cleanly
+        env:
+          CHANGED: ${{ needs.detect-changes.outputs.formal_changed }}
+          DETECT_RES: ${{ needs.detect-changes.result }}
+          KANI_RES: ${{ needs.kani.result }}
+          VERUS_RES: ${{ needs.verus.result }}
+          SUPPLY_RES: ${{ needs.supply-chain.result }}
+          MUTANTS_RES: ${{ needs.mutants.result }}
+        run: |
+          echo "formal_changed=$CHANGED detect=$DETECT_RES kani=$KANI_RES verus=$VERUS_RES supply=$SUPPLY_RES mutants=$MUTANTS_RES"
+          if [ "$DETECT_RES" != "success" ]; then
+            echo "::error::detect-changes job did not succeed ($DETECT_RES)"
+            exit 1
+          fi
+          if [ "$CHANGED" != "true" ]; then
+            echo "No formal-scoped paths changed; formal-gate passed without blocking unrelated PRs."
+            exit 0
+          fi
+          for pair in "kani:$KANI_RES" "verus:$VERUS_RES" "supply-chain:$SUPPLY_RES" "mutants:$MUTANTS_RES"; do
+            name="${pair%%:*}"
+            res="${pair#*:}"
+            if [ "$res" != "success" ]; then
+              echo "::error::required formal check '$name' finished with '$res' (expected 'success')"
+              exit 1
+            fi
+          done
+          echo "All formal verification gates (kani, verus, supply-chain, mutants) passed."

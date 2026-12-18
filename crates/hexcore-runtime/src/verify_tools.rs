@@ -8,7 +8,8 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use hexcore_arena::SessionSpillStore;
 use hexcore_kernel::json::{Json, push_json_escaped};
@@ -45,29 +46,42 @@ pub(crate) fn exec_diff_status<S: OsSandboxPort>(
     let Ok(confined) = attest_sandbox_confined(&att) else {
         return (json_error("sandbox attestation failed"), false, false);
     };
-    let (program, args) = if root.join(".jj").is_dir() {
+    let (program, args) = if root.join(".git").is_dir() {
+        (
+            "git",
+            vec![
+                String::from("-c"),
+                String::from("safe.directory=/workspace"),
+                String::from("status"),
+                String::from("--short"),
+            ],
+        )
+    } else if root.join(".jj").is_dir() {
         (
             "jj",
-            vec![String::from("--no-pager"), String::from("status")],
+            vec![
+                String::from("--no-pager"),
+                String::from("--ignore-working-copy"),
+                String::from("status"),
+            ],
         )
-    } else if root.join(".git").is_dir() {
-        ("git", vec![String::from("status"), String::from("--short")])
     } else {
         return exec_list_dir("{\"rel_path\":\".\"}", repos);
     };
-    let spec = ConfinedShellSpec {
-        command: ConfinedCommand {
+    let spec = build_toolchain_shell_spec(
+        ConfinedCommand {
             program: program.to_owned(),
             args,
             workspace_root: root.to_string_lossy().into_owned(),
             is_mcp_server: false,
             masked_rel_paths: masked.to_vec(),
         },
-        writable_workspace: false,
-        max_cpu_secs: 15,
-        max_memory_bytes: 512 * 1024 * 1024,
-        ..ConfinedShellSpec::default()
-    };
+        String::new(),
+        false,
+        Vec::new(),
+        1024 * 1024 * 1024,
+        15,
+    );
     match sandbox.spawn_confined_shell(spec, lease_proof, gate_proof, &confined) {
         Ok(res) => {
             let mut out = String::from("{\"ok\":true,\"repo\":");
@@ -156,59 +170,24 @@ pub(crate) fn exec_cargo_verify<S: OsSandboxPort>(
     let Ok(confined) = attest_sandbox_confined(&att) else {
         return (json_error("sandbox attestation failed"), false, false);
     };
-    let mut ro_binds = Vec::new();
-    let mut env_overrides = vec![
-        (
-            String::from("CARGO_TARGET_DIR"),
-            String::from("/tmp/cargo-target"),
-        ),
-        (String::from("CARGO_BUILD_RUSTC_WRAPPER"), String::new()),
-        (String::from("RUSTC_WRAPPER"), String::new()),
-        (
-            String::from("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"),
-            String::new(),
-        ),
-        (String::from("RUSTC_WORKSPACE_WRAPPER"), String::new()),
-    ];
-    if let Ok(home) = env::var("HOME") {
-        let cargo_dir = PathBuf::from(&home).join(".cargo");
-        let rustup_dir = PathBuf::from(&home).join(".rustup");
-        if cargo_dir.is_dir() {
-            for sub in ["bin", "registry", "git"] {
-                let src = cargo_dir.join(sub);
-                if src.exists() {
-                    ro_binds.push((
-                        src.to_string_lossy().into_owned(),
-                        format!("/opt/cargo/{sub}"),
-                    ));
-                }
-            }
-            env_overrides.push((String::from("CARGO_HOME"), String::from("/opt/cargo")));
-        }
-        if rustup_dir.is_dir() {
-            ro_binds.push((
-                rustup_dir.to_string_lossy().into_owned(),
-                String::from("/opt/rustup"),
-            ));
-            env_overrides.push((String::from("RUSTUP_HOME"), String::from("/opt/rustup")));
-        }
-    }
     let cmd_str = format!("cargo {}", args.join(" "));
-    let spec = ConfinedShellSpec {
-        command: ConfinedCommand {
+    let spec = build_toolchain_shell_spec(
+        ConfinedCommand {
             program: String::from("cargo"),
             args,
             workspace_root: root.to_string_lossy().into_owned(),
             is_mcp_server: false,
             masked_rel_paths: masked.to_vec(),
         },
-        cwd_rel: String::new(),
-        writable_workspace: false,
-        env_overrides,
-        max_memory_bytes: 8 * 1024 * 1024 * 1024,
-        max_cpu_secs: 120,
-        extra_ro_binds: ro_binds,
-    };
+        String::new(),
+        false,
+        vec![(
+            String::from("CARGO_TARGET_DIR"),
+            String::from("/tmp/cargo-target"),
+        )],
+        8 * 1024 * 1024 * 1024,
+        120,
+    );
     run_and_emit_receipt(
         alias,
         &cmd_str,
@@ -221,4 +200,213 @@ pub(crate) fn exec_cargo_verify<S: OsSandboxPort>(
         shell_state,
         receipts,
     )
+}
+
+/// Discovers the canonical host Verus toolchain directory portably (`VERUS_HOME` -> `PATH`
+/// symlink canonicalization -> `XDG_DATA_HOME`/home fallbacks) (`O(P)`).
+#[must_use]
+pub(crate) fn discover_verus_toolchain_dir() -> Option<PathBuf> {
+    if let Some(vh) = env::var_os("VERUS_HOME").filter(|v| !v.is_empty()) {
+        let dir = PathBuf::from(vh);
+        if dir.join("verus").is_file() {
+            return Some(fs::canonicalize(&dir).unwrap_or(dir));
+        }
+    }
+    if let Some(path_var) = env::var_os("PATH") {
+        for entry in env::split_paths(&path_var) {
+            let candidate = entry.join("verus");
+            if candidate.is_file()
+                && let Ok(canon_bin) = fs::canonicalize(&candidate)
+                && let Some(parent) = canon_bin.parent()
+                && parent.is_dir()
+            {
+                return Some(parent.to_path_buf());
+            }
+        }
+    }
+    if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        let dir = PathBuf::from(xdg).join("verus");
+        if dir.join("verus").is_file() {
+            return Some(fs::canonicalize(&dir).unwrap_or(dir));
+        }
+    }
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home_dir = PathBuf::from(home);
+        for rel in [".local/opt/verus", ".verus"] {
+            let dir = home_dir.join(rel);
+            if dir.join("verus").is_file() {
+                return Some(fs::canonicalize(&dir).unwrap_or(dir));
+            }
+        }
+    }
+    None
+}
+
+/// Resolves any Kani `kani-*/toolchain` absolute symlinks pointing inside `$HOME/.rustup/toolchains`
+/// so Kani's bundled nightly toolchain resolves cleanly inside `bwrap` without exposing `$HOME` (`O(K)`).
+fn collect_kani_toolchain_symlink_binds(kani_dir: &Path, rustup_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(canon_toolchains) = fs::canonicalize(rustup_dir.join("toolchains")) else {
+        return out;
+    };
+    let Ok(entries) = fs::read_dir(kani_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let link = entry.path().join("toolchain");
+        if let Ok(target) = fs::read_link(&link)
+            && target.is_absolute()
+            && let Ok(canon_target) = fs::canonicalize(&target)
+            && canon_target.starts_with(&canon_toolchains)
+            && canon_target.is_dir()
+            && !out.contains(&target)
+        {
+            out.push(target);
+        }
+    }
+    out
+}
+
+/// Shared read-only toolchain sandbox builder used by all confined runtime execution tools
+/// (`verify_probe`, `profile_probe`, `cargo_verify`, `diff_status`, `shell_exec`, `exec_command`,
+/// `verify_milestone`).
+///
+/// Mounts host Cargo (`bin`/`registry`/`git`), Rustup, Kani (including its resolved nightly
+/// symlink target), and Verus strictly read-only under `/opt/*`, clears host `RUSTC_WRAPPER`
+/// overrides, enables `CARGO_NET_OFFLINE=true`, and preserves caller `extra_env` overrides (`O(P)`).
+#[must_use]
+pub(crate) fn build_toolchain_shell_spec(
+    command: ConfinedCommand,
+    cwd_rel: String,
+    writable_workspace: bool,
+    extra_env: Vec<(String, String)>,
+    max_memory_bytes: u64,
+    max_cpu_secs: u64,
+) -> ConfinedShellSpec {
+    let mut ro_binds: Vec<(String, String)> = Vec::new();
+    let mut env_overrides: Vec<(String, String)> = vec![
+        (String::from("CARGO_TERM_COLOR"), String::from("never")),
+        (
+            String::from("CARGO_TARGET_DIR"),
+            String::from("/tmp/hexcore-sandbox-target"),
+        ),
+        (String::from("CARGO_NET_OFFLINE"), String::from("true")),
+        (String::from("CARGO_BUILD_RUSTC_WRAPPER"), String::new()),
+        (String::from("RUSTC_WRAPPER"), String::new()),
+        (
+            String::from("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"),
+            String::new(),
+        ),
+        (String::from("RUSTC_WORKSPACE_WRAPPER"), String::new()),
+    ];
+
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home_dir = PathBuf::from(home);
+        let cargo_dir = home_dir.join(".cargo");
+        if cargo_dir.is_dir() {
+            for sub in ["bin", "registry", "git"] {
+                let src = cargo_dir.join(sub);
+                if src.exists() {
+                    ro_binds.push((
+                        src.to_string_lossy().into_owned(),
+                        format!("/opt/cargo/{sub}"),
+                    ));
+                }
+            }
+            env_overrides.push((String::from("CARGO_HOME"), String::from("/opt/cargo")));
+        }
+        let rustup_dir = home_dir.join(".rustup");
+        if rustup_dir.is_dir() {
+            ro_binds.push((
+                rustup_dir.to_string_lossy().into_owned(),
+                String::from("/opt/rustup"),
+            ));
+            env_overrides.push((String::from("RUSTUP_HOME"), String::from("/opt/rustup")));
+        }
+        let kani_dir = env::var_os("KANI_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir.join(".kani"));
+        if kani_dir.is_dir() {
+            ro_binds.push((
+                kani_dir.to_string_lossy().into_owned(),
+                String::from("/opt/kani"),
+            ));
+            env_overrides.push((String::from("KANI_HOME"), String::from("/opt/kani")));
+            for tc_target in collect_kani_toolchain_symlink_binds(&kani_dir, &rustup_dir) {
+                let tc_str = tc_target.to_string_lossy().into_owned();
+                ro_binds.push((tc_str.clone(), tc_str));
+            }
+        }
+    }
+
+    if let Some(verus_dir) = discover_verus_toolchain_dir() {
+        ro_binds.push((
+            verus_dir.to_string_lossy().into_owned(),
+            String::from("/opt/verus"),
+        ));
+    }
+    env_overrides.push((
+        String::from("PATH"),
+        String::from("/usr/bin:/bin:/opt/cargo/bin:/opt/verus"),
+    ));
+    env_overrides.extend(extra_env);
+
+    ConfinedShellSpec {
+        command,
+        cwd_rel,
+        writable_workspace,
+        env_overrides,
+        max_memory_bytes,
+        max_cpu_secs,
+        extra_ro_binds: ro_binds,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hexcore_kernel::lease::LeaseState;
+    use hexcore_kernel::ledger::{WorkItemId, WorkerId};
+    use hexcore_ports::containment::{GateDecision, PolicyGate, ResolvedArgs};
+    use hexcore_sandbox::LinuxOsSandbox;
+
+    #[test]
+    fn diff_status_succeeds_inside_real_bwrap_on_colocated_jj_git_repo() {
+        let mut sbx = LinuxOsSandbox::default();
+        if sbx.verify_confinement().is_err() {
+            return;
+        }
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("workspace root");
+        let mut repos = BTreeMap::new();
+        repos.insert(String::from("hexcore"), repo_root);
+        let mut lease_state = LeaseState::new(WorkItemId(43));
+        let guard = lease_state.claim_lease(WorkerId(1), 0).unwrap();
+        let mut gate = PolicyGate::new();
+        let GateDecision::Cleared { proof: gate_p, .. } = gate.evaluate(ResolvedArgs {
+            tool_name: String::from("diff_status"),
+            call_id: String::from("diff-bwrap-1"),
+            canonical_json: String::from("{}"),
+        }) else {
+            panic!("empty gate should clear");
+        };
+
+        let (out_json, ok, is_input_err) = exec_diff_status(
+            r#"{"repo":"hexcore"}"#,
+            &repos,
+            &[],
+            &mut sbx,
+            guard.proof(),
+            gate_p,
+        );
+        assert!(!is_input_err, "unexpected input error: {out_json}");
+        assert!(ok, "diff_status inside real bwrap failed: {out_json}");
+        assert!(
+            out_json.contains("\"exit_code\":0"),
+            "expected exit_code 0 from confined diff_status: {out_json}"
+        );
+    }
 }
