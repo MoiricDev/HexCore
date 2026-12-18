@@ -110,6 +110,7 @@ pub fn exec_emit_visual_graph_in_dir(args_json: &str, diagrams_dir: &Path) -> (S
     let hash = fnv1a_64(svg.as_bytes());
     let svg_name = format!("{slug}_{hash:016x}.svg");
     let png_name = format!("{slug}_{hash:016x}.png");
+    let sixel_name = format!("{slug}_{hash:016x}.six");
     if let Err(e) = fs::create_dir_all(diagrams_dir) {
         fsm.step(VisualRenderEvent::Reject {
             reason: VisualRejectReason::WriteFailed,
@@ -150,6 +151,18 @@ pub fn exec_emit_visual_graph_in_dir(args_json: &str, diagrams_dir: &Path) -> (S
     };
 
     let protocol = detect_terminal_graphics_protocol();
+    let sixel_path_opt = if protocol == TerminalGraphicsProtocol::Sixel {
+        let sixel_candidate = diagrams_dir.join(sixel_name);
+        if rasterize_diagram_sixel(&svg_path, &sixel_candidate).is_some() {
+            Some(sixel_candidate)
+        } else {
+            let _ = fs::remove_file(&sixel_candidate);
+            None
+        }
+    } else {
+        None
+    };
+
     let final_phase = fsm.step(VisualRenderEvent::Present {
         protocol,
         is_web_surface: false,
@@ -173,6 +186,14 @@ pub fn exec_emit_visual_graph_in_dir(args_json: &str, diagrams_dir: &Path) -> (S
     } else {
         out.push_str("null");
     }
+    out.push_str(",\"sixel_path\":");
+    if let Some(sixel_path) = &sixel_path_opt {
+        push_json_escaped(&mut out, &sixel_path.to_string_lossy());
+    } else {
+        out.push_str("null");
+    }
+    out.push_str(",\"spec\":");
+    push_flow_graph_spec_json(&mut out, &spec);
     out.push_str(",\"unicode_lines\":[");
     for (idx, line) in unicode_lines.iter().enumerate() {
         if idx > 0 {
@@ -186,6 +207,85 @@ pub fn exec_emit_visual_graph_in_dir(args_json: &str, diagrams_dir: &Path) -> (S
     out.push_str(&spec.edges.len().to_string());
     out.push('}');
     (out, true, false)
+}
+
+fn push_flow_graph_spec_json(out: &mut String, spec: &FlowGraphSpec) {
+    out.push_str("{\"title\":");
+    push_json_escaped(out, spec.title.trim());
+    out.push_str(",\"direction\":");
+    push_json_escaped(out, spec.direction.as_str());
+    out.push_str(",\"nodes\":[");
+    for (idx, node) in spec.nodes.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"id\":");
+        push_json_escaped(out, node.id.trim());
+        out.push_str(",\"label\":");
+        push_json_escaped(out, node.label.trim());
+        out.push_str(",\"status\":");
+        let st = match node.status {
+            hexcore_ports::visual::NodeStatus::Built => "built",
+            hexcore_ports::visual::NodeStatus::Planned => "planned",
+            hexcore_ports::visual::NodeStatus::Blocked => "blocked",
+        };
+        push_json_escaped(out, st);
+        out.push('}');
+    }
+    out.push_str("],\"edges\":[");
+    for (idx, edge) in spec.edges.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"from\":");
+        push_json_escaped(out, edge.from.trim());
+        out.push_str(",\"to\":");
+        push_json_escaped(out, edge.to.trim());
+        if let Some(lbl) = edge
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push_str(",\"label\":");
+            push_json_escaped(out, lbl);
+        }
+        out.push('}');
+    }
+    out.push_str("]}");
+}
+
+fn rasterize_diagram_sixel(svg_path: &Path, sixel_path: &Path) -> Option<usize> {
+    let _ = fs::remove_file(sixel_path);
+    let out_arg = format!("sixel:{}", sixel_path.display());
+    let status = Command::new("magick")
+        .arg("-background")
+        .arg("none")
+        .arg("-density")
+        .arg("120")
+        .arg(svg_path)
+        .arg(out_arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    if !status.success() {
+        let _ = fs::remove_file(sixel_path);
+        return None;
+    }
+    let meta = fs::metadata(sixel_path).ok()?;
+    if !meta.is_file() || meta.len() < 5 || meta.len() > MAX_RASTER_PNG_BYTES as u64 {
+        let _ = fs::remove_file(sixel_path);
+        return None;
+    }
+    let bytes = fs::read(sixel_path).ok()?;
+    if bytes.starts_with(b"\x1bP") && bytes.ends_with(b"\x1b\\") {
+        Some(bytes.len())
+    } else {
+        let _ = fs::remove_file(sixel_path);
+        None
+    }
 }
 
 fn detect_terminal_graphics_protocol() -> TerminalGraphicsProtocol {

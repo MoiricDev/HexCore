@@ -12,6 +12,7 @@ use hexcore_ports::json::Json;
 use hexcore_surface_tui::png_raster::{PngRasterConfig, rasterize_framebuffer_png};
 use hexcore_surface_tui::web_raster::{render_web_desktop_png, render_web_mobile_png};
 use hexcore_ui::NavSection;
+use hexcore_ui::daily_driver::WorkbenchTab;
 use hexcore_ui::tokens::{HxTheme, HxToken, contrast_ratio_f64, token_rgb};
 
 use crate::cmd_w16_walkthrough::{build_w16_walkthrough_app, render_w16_extra_frames};
@@ -117,8 +118,9 @@ pub fn dispatch_ui_walkthrough(opts: UiWalkthroughOptions) -> Result<(), String>
         .map_err(|e| format!("failed to write PNG `{}`: {e}", mobile_path.display()))?;
     written_web_pngs.push(mobile_path);
 
-    // Render 4th TUI PNG: Realms Knowledge tab at 160x45, plus Wave 16 frames.
+    // Render 4th TUI PNG: Realms Knowledge tab at 160x45, plus Wave 16 + visual diagram frames.
     app.store_mut().nav_section = NavSection::Knowledge;
+    app.store_mut().daily.workbench_tab = WorkbenchTab::Realms;
     let fb_realms = app.render(160, 45);
     let realms_path = out_dir.join(format!("{prefix}_160x45_realms.png"));
     fs::write(
@@ -127,6 +129,7 @@ pub fn dispatch_ui_walkthrough(opts: UiWalkthroughOptions) -> Result<(), String>
     )
     .map_err(|e| format!("failed to write PNG `{}`: {e}", realms_path.display()))?;
     written_tui_pngs.push(realms_path);
+    app.store_mut().daily.workbench_tab = WorkbenchTab::Trace;
     render_w16_extra_frames(
         &mut app,
         prefix,

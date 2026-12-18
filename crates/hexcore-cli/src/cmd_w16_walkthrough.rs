@@ -16,7 +16,11 @@ use std::path::{Path, PathBuf};
 use hexcore_ports::surface::{SurfaceEvent, TurnId, TurnStatus};
 use hexcore_surface_tui::png_raster::{PngRasterConfig, rasterize_framebuffer_png};
 use hexcore_surface_tui::{TuiApp, TuiConfig};
-use hexcore_ui::{MoeEscalationBanner, NavSection, OperatingMode, RealmsRecord, TimelineCard};
+use hexcore_ui::daily_driver::WorkbenchTab;
+use hexcore_ui::tokens::HxTheme;
+use hexcore_ui::{
+    MoeEscalationBanner, NavSection, OperatingMode, RealmsRecord, ThemePref, TimelineCard,
+};
 
 /// Constructs the Wave 16 populated [`TuiApp`] showcasing `W16-H2` capabilities (`O(1)`).
 #[must_use]
@@ -127,11 +131,13 @@ pub fn render_w16_extra_frames(
     raster_cfg: &PngRasterConfig,
     written_tui_pngs: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
-    // Frame A: Live ToolCall card + unified diff + Markdown + syntax-highlighted Rust.
+    // Frame A: Live ToolCall card (expanded so unified diff is visible) + Markdown + Rust.
     app.store_mut().nav_section = NavSection::Conversations;
     app.store_mut().set_operating_mode(OperatingMode::Engineer);
+    app.store_mut().daily.workbench_tab = WorkbenchTab::Trace;
     app.store_mut().auto_scroll = true;
     app.store_mut().composer_input.clear();
+    app.set_show_tools(true);
     let tool_diff_path = out_dir.join(format!("{prefix}_160x45_tool_diff.png"));
     fs::write(
         &tool_diff_path,
@@ -139,6 +145,7 @@ pub fn render_w16_extra_frames(
     )
     .map_err(|e| format!("failed to write PNG `{}`: {e}", tool_diff_path.display()))?;
     written_tui_pngs.push(tool_diff_path);
+    app.set_show_tools(false);
 
     // Frame B: Interactive `[y] allow / [a] session / [n] deny` approval modal via TurnParked.
     app.store_mut()
@@ -158,6 +165,7 @@ pub fn render_w16_extra_frames(
     written_tui_pngs.push(approval_path);
 
     // Frame C: `/mode research` Platonic Reasoning (`arXiv:2611.41696`) + `Realms` tab.
+    // (`pending = true` marks the approval card resolved so the modal closes.)
     for card in &mut app.store_mut().cards {
         if let TimelineCard::ApprovalRequired { pending, .. } = card {
             *pending = true;
@@ -166,6 +174,7 @@ pub fn render_w16_extra_frames(
     app.store_mut().turn_status = TurnStatus::Idle;
     app.store_mut().status_notice = None;
     app.store_mut().set_operating_mode(OperatingMode::Research);
+    app.store_mut().daily.workbench_tab = WorkbenchTab::Realms;
     app.store_mut().nav_section = NavSection::Knowledge;
     let res_realms_path = out_dir.join(format!("{prefix}_160x45_research_realms.png"));
     fs::write(
@@ -174,6 +183,57 @@ pub fn render_w16_extra_frames(
     )
     .map_err(|e| format!("failed to write PNG `{}`: {e}", res_realms_path.display()))?;
     written_tui_pngs.push(res_realms_path);
+
+    // Frame D & E: Live 2D Spatial Inline Diagram (`VisualRenderFsm`, 13 nodes) in both
+    // Warm Paper Light and Obsidian Dark themes so visual review catches diagram defects.
+    app.store_mut().set_operating_mode(OperatingMode::Engineer);
+    app.store_mut().daily.workbench_tab = WorkbenchTab::Trace;
+    app.store_mut().push_card(TimelineCard::ToolCall {
+        turn_id: 18,
+        call_id: String::from("tc-vis-fsm"),
+        tool_name: String::from("emit_visual_graph"),
+        args_preview: String::from(r#"{"title":"VisualRenderFsm lifecycle"}"#),
+        running: false,
+        exit_code: Some(0),
+        duration_ms: Some(142),
+        stdout_sha256: None,
+        diff_preview: None,
+        output_preview: String::from(
+            r#"{"ok":true,"png_path":"/home/agent/.local/state/hexcore/diagrams/visualrenderfsm-lifecycle_761324d4e558d3d7.png","svg_path":"/home/agent/.local/state/hexcore/diagrams/visualrenderfsm-lifecycle_761324d4e558d3d7.svg","spec":{"title":"VisualRenderFsm lifecycle","direction":"top_down","nodes":[{"id":"idle","label":"Idle","status":"built"},{"id":"valid","label":"SpecValidated","status":"built"},{"id":"dot","label":"dot -Tsvg","status":"built"},{"id":"rej","label":"Rejected","status":"blocked"},{"id":"vg","label":"VectorReady: Graphviz","status":"built"},{"id":"vr","label":"VectorReady: RustSvg","status":"built"},{"id":"ras","label":"Rasterize PNG ladder","status":"built"},{"id":"rp","label":"RasterReady: PNG","status":"built"},{"id":"rn","label":"RasterReady: None","status":"planned"},{"id":"pres","label":"Present (probe TTY)","status":"built"},{"id":"kitty","label":"InlineKittyPng","status":"built"},{"id":"sixel","label":"InlineSixel","status":"built"},{"id":"plain","label":"Inline2DCanvas","status":"built"}],"edges":[{"from":"idle","to":"valid"},{"from":"valid","to":"dot","label":"ok"},{"from":"valid","to":"rej","label":"bad spec/write"},{"from":"dot","to":"vg","label":"bounded ok"},{"from":"dot","to":"vr","label":"absent/fail"},{"from":"vg","to":"ras"},{"from":"vr","to":"ras","label":"via SVG"},{"from":"ras","to":"rp","label":"verified"},{"from":"ras","to":"rn","label":"all fail"},{"from":"rp","to":"pres"},{"from":"rn","to":"pres"},{"from":"rn","to":"plain","label":"degrades"},{"from":"pres","to":"kitty","label":"png+Kitty"},{"from":"pres","to":"sixel","label":"png+Sixel"},{"from":"pres","to":"plain","label":"!png or Plain"}]},"unicode_lines":["VisualRenderFsm lifecycle"]}"#,
+        ),
+    });
+    app.store_mut().auto_scroll = true;
+
+    let diag_dark_path = out_dir.join(format!("{prefix}_160x54_diagram_dark.png"));
+    fs::write(
+        &diag_dark_path,
+        rasterize_framebuffer_png(&app.render(160, 54), raster_cfg),
+    )
+    .map_err(|e| format!("failed to write PNG `{}`: {e}", diag_dark_path.display()))?;
+    written_tui_pngs.push(diag_dark_path);
+
+    let prev_pref = app.store().prefs.theme_pref;
+    let prev_theme = app.store().prefs.resolved_theme;
+    app.store_mut().prefs.theme_pref = ThemePref::Light;
+    app.store_mut().prefs.resolved_theme = HxTheme::Light;
+    let light_cfg = PngRasterConfig::for_theme(HxTheme::Light);
+    let diag_light_path = out_dir.join(format!("{prefix}_160x54_diagram_light.png"));
+    fs::write(
+        &diag_light_path,
+        rasterize_framebuffer_png(&app.render(160, 54), &light_cfg),
+    )
+    .map_err(|e| format!("failed to write PNG `{}`: {e}", diag_light_path.display()))?;
+    written_tui_pngs.push(diag_light_path);
+
+    let diag_120_path = out_dir.join(format!("{prefix}_120x44_diagram_light.png"));
+    fs::write(
+        &diag_120_path,
+        rasterize_framebuffer_png(&app.render(120, 44), &light_cfg),
+    )
+    .map_err(|e| format!("failed to write PNG `{}`: {e}", diag_120_path.display()))?;
+    written_tui_pngs.push(diag_120_path);
+    app.store_mut().prefs.theme_pref = prev_pref;
+    app.store_mut().prefs.resolved_theme = prev_theme;
 
     Ok(())
 }

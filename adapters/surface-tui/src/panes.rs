@@ -19,8 +19,7 @@ use hexcore_ui::{TimelineCard, UiWorkspaceStore};
 use crate::cards::{append_card_rows, append_visual_tool_output_rows};
 use crate::graphics::{ImagePlacement, TerminalGraphicsCap};
 use crate::layout::{
-    SettingsAction, UiHitMap, draw_titled_box, draw_titled_box_focused, ellipsize, tok_color,
-    wrap_text_lines,
+    SettingsAction, UiHitMap, draw_titled_box_focused, ellipsize, tok_color, wrap_text_lines,
 };
 use crate::markdown::StyledRow;
 use crate::render::{Color, FrameBuffer, Rect, Style};
@@ -59,7 +58,7 @@ pub(crate) fn render_sessions_rail(
     let on_primary = tok_color(theme, HxToken::OnPrimary);
 
     fb.fill_rect(rect, Style::new().fg(fg).bg(bg));
-    draw_titled_box_focused(fb, rect, " Sessions [[] ", theme, bg, focused);
+    draw_titled_box_focused(fb, rect, " Sessions · [ ", theme, bg, focused);
     let inner = rect.inner(1);
     if inner.width < 8 || inner.height < 4 {
         return;
@@ -234,7 +233,7 @@ pub(crate) fn render_fenwick_transcript_with_graphics(
     let pad = if inner.width >= 24 { 2u16 } else { 1u16 };
     let body_w = usize::from(inner.width.saturating_sub(pad.saturating_mul(2) + 6)).max(12);
     let max_rows = usize::from(inner.height);
-    let max_image_rows = max_rows.saturating_sub(3).clamp(1, 12);
+    let max_image_rows = max_rows.saturating_sub(3).clamp(1, 24);
     let effective_scroll = if store.auto_scroll {
         0
     } else {
@@ -358,7 +357,7 @@ pub(crate) fn render_fenwick_transcript_with_graphics(
     let title = format!(" Transcript · {} cards · {scroll_tag} ", store.cards.len());
     draw_titled_box_focused(fb, rect, &title, theme, bg, focused);
 
-    let mut active_slot: Option<(u32, String, usize, u16)> = None;
+    let mut active_slot: Option<(u32, TerminalGraphicsCap, String, Option<u16>, usize, u16)> = None;
     let body_col_0 = inner.x + pad + 6;
     let body_cols = u16::try_from(body_w).unwrap_or(u16::MAX).max(1);
     for (i, srow) in rendered_rows
@@ -369,33 +368,40 @@ pub(crate) fn render_fenwick_transcript_with_graphics(
     {
         let row = inner.y + i as u16;
         match (&srow.image_slot, &mut active_slot) {
-            (Some((id, path)), Some((cur_id, cur_path, _, count)))
-                if *id == *cur_id && path == cur_path =>
-            {
+            (
+                Some((id, proto, path, cols_opt)),
+                Some((cur_id, cur_proto, cur_path, _, _, count)),
+            ) if *id == *cur_id && *proto == *cur_proto && path == cur_path => {
                 *count = count.saturating_add(1);
             }
-            (Some((id, path)), slot_opt) => {
-                if let Some((prev_id, prev_path, start_i, count)) = slot_opt.take() {
+            (Some((id, proto, path, cols_opt)), slot_opt) => {
+                if let Some((prev_id, prev_proto, prev_path, prev_cols, start_i, count)) =
+                    slot_opt.take()
+                {
                     hit_map.image_placements.push(ImagePlacement {
                         image_id: prev_id,
+                        protocol: prev_proto,
                         col_1based: body_col_0.saturating_add(1),
                         row_1based: inner.y.saturating_add(start_i as u16).saturating_add(1),
-                        cols: body_cols,
+                        cols: prev_cols.unwrap_or(body_cols).min(body_cols).max(1),
                         rows: count,
-                        png_path: prev_path,
+                        asset_path: prev_path,
                     });
                 }
-                *slot_opt = Some((*id, path.clone(), i, 1));
+                *slot_opt = Some((*id, *proto, path.clone(), *cols_opt, i, 1));
             }
             (None, slot_opt) => {
-                if let Some((prev_id, prev_path, start_i, count)) = slot_opt.take() {
+                if let Some((prev_id, prev_proto, prev_path, prev_cols, start_i, count)) =
+                    slot_opt.take()
+                {
                     hit_map.image_placements.push(ImagePlacement {
                         image_id: prev_id,
+                        protocol: prev_proto,
                         col_1based: body_col_0.saturating_add(1),
                         row_1based: inner.y.saturating_add(start_i as u16).saturating_add(1),
-                        cols: body_cols,
+                        cols: prev_cols.unwrap_or(body_cols).min(body_cols).max(1),
                         rows: count,
-                        png_path: prev_path,
+                        asset_path: prev_path,
                     });
                 }
             }
@@ -410,13 +416,14 @@ pub(crate) fn render_fenwick_transcript_with_graphics(
                 .think_card_hits
                 .push((card_idx, Rect::new(inner.x, row, inner.width, 1)));
         }
-        if let Some(diag_path) = srow.diagram_open_path.as_ref() {
-            let btn_w = 10u16.min(inner.width.saturating_sub(pad.saturating_mul(2) + 6));
-            if btn_w > 0 {
-                hit_map.diagram_open_hits.push((
-                    diag_path.clone(),
-                    Rect::new(inner.x + pad + 6, row, btn_w, 1),
-                ));
+        if let Some((btn_off, btn_w, ref diag_path)) = srow.diagram_open_btn {
+            let bx = inner.x + pad + 6 + btn_off;
+            let right_lim = inner.x + inner.width.saturating_sub(pad);
+            let avail_w = right_lim.saturating_sub(bx).min(btn_w);
+            if avail_w > 0 {
+                hit_map
+                    .diagram_open_hits
+                    .push((diag_path.clone(), Rect::new(bx, row, avail_w, 1)));
             }
         }
         if srow.badge.is_none() && srow.spans.is_empty() {
@@ -448,14 +455,15 @@ pub(crate) fn render_fenwick_transcript_with_graphics(
             );
         }
     }
-    if let Some((prev_id, prev_path, start_i, count)) = active_slot {
+    if let Some((prev_id, prev_proto, prev_path, prev_cols, start_i, count)) = active_slot {
         hit_map.image_placements.push(ImagePlacement {
             image_id: prev_id,
+            protocol: prev_proto,
             col_1based: body_col_0.saturating_add(1),
             row_1based: inner.y.saturating_add(start_i as u16).saturating_add(1),
-            cols: body_cols,
+            cols: prev_cols.unwrap_or(body_cols).min(body_cols).max(1),
             rows: count,
-            png_path: prev_path,
+            asset_path: prev_path,
         });
     }
 
@@ -588,7 +596,7 @@ fn render_tool_group_header<'a>(
         tool_group_start: Some(group_start),
         think_card_idx: None,
         image_slot: None,
-        diagram_open_path: None,
+        diagram_open_btn: None,
     };
     if expanded {
         for (_, st) in &mut header_row.spans {
@@ -616,7 +624,7 @@ pub(crate) fn render_workbench_drawer(
     let border = tok_color(theme, HxToken::BorderStrong);
 
     fb.fill_rect(rect, Style::new().fg(fg).bg(bg));
-    draw_titled_box(fb, rect, " Workbench []] ", theme, bg);
+    draw_titled_box_focused(fb, rect, " Workbench · ] ", theme, bg, false);
     let inner = rect.inner(1);
     if inner.width < 16 || inner.height < 4 {
         return;
@@ -687,6 +695,31 @@ fn render_trace_tab(store: &UiWorkspaceStore, fb: &mut FrameBuffer, area: Rect, 
     let mut row = area.y;
     let max_row = area.y + area.height;
     let val_w = usize::from(area.width.saturating_sub(12));
+
+    // Zone 2 KV gauge (distinct filled vs dim empty cells so utilization is unambiguous).
+    let z2_pct = store.daily.zone2_usage_pct.min(100);
+    let filled = usize::from(z2_pct) / 10;
+    let z2_fg = if z2_pct >= 80 { warn } else { ok };
+    if row < max_row {
+        let pct_str = format!("{z2_pct}% ");
+        let filled_str = "█".repeat(filled);
+        let empty_str = "░".repeat(10usize.saturating_sub(filled));
+        fb.draw_spans(
+            area.x + 1,
+            row,
+            area.width.saturating_sub(2),
+            &[
+                ("Zone 2:   ", Style::new().fg(muted).bg(bg)),
+                (&pct_str, Style::new().fg(z2_fg).bg(bg).bold()),
+                ("[", Style::new().fg(muted).bg(bg)),
+                (&filled_str, Style::new().fg(z2_fg).bg(bg).bold()),
+                (&empty_str, Style::new().fg(border).bg(bg)),
+                ("]", Style::new().fg(muted).bg(bg)),
+            ],
+        );
+        row += 1;
+    }
+
     let mut kv = |label: &str, val: &str, val_fg: Color| {
         if row < max_row {
             let clipped = ellipsize(val, val_w);
@@ -702,16 +735,6 @@ fn render_trace_tab(store: &UiWorkspaceStore, fb: &mut FrameBuffer, area: Rect, 
             row += 1;
         }
     };
-
-    // Zone 2 KV gauge
-    let z2_pct = store.daily.zone2_usage_pct.min(100);
-    let filled = usize::from(z2_pct) / 10;
-    let gauge = format!(
-        "{z2_pct}% [{}{}]",
-        "█".repeat(filled),
-        "░".repeat(10usize.saturating_sub(filled))
-    );
-    kv("Zone 2:   ", &gauge, if z2_pct >= 80 { warn } else { ok });
 
     let is_local = matches!(
         store.cfg.provider_label.as_str(),
@@ -769,15 +792,22 @@ fn render_trace_tab(store: &UiWorkspaceStore, fb: &mut FrameBuffer, area: Rect, 
             let clipped = clip_to_display_width(&gline, gauge_w);
             if gi == 0
                 && let Some(end_bracket) = clipped.find(']')
+                && let Some(inner_bar) = clipped.get(1..end_bracket)
             {
-                let bar_part = &clipped[..=end_bracket];
+                let filled_n = inner_bar.chars().filter(|&c| c == '█').count();
+                let empty_n = inner_bar.chars().filter(|&c| c != '█').count();
+                let filled_part = "█".repeat(filled_n);
+                let empty_part = "░".repeat(empty_n);
                 let rest_part = &clipped[end_bracket + 1..];
                 fb.draw_spans(
                     area.x + 1,
                     row,
                     area.width.saturating_sub(2),
                     &[
-                        (bar_part, Style::new().fg(gauge_fg).bg(bg).bold()),
+                        ("[", Style::new().fg(muted).bg(bg)),
+                        (&filled_part, Style::new().fg(gauge_fg).bg(bg).bold()),
+                        (&empty_part, Style::new().fg(border).bg(bg)),
+                        ("]", Style::new().fg(muted).bg(bg)),
                         (rest_part, Style::new().fg(fg).bg(bg)),
                     ],
                 );

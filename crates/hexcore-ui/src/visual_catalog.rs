@@ -149,7 +149,7 @@ mod tests {
         }
 
         let wide = render_flow_graph_unicode(&spec, 96).join("\n");
-        assert!(wide.contains('┌') && wide.contains('┘') && wide.contains("──▶"));
+        assert!(wide.contains('╭') && wide.contains('╯') && wide.contains("──▶"));
     }
 
     #[test]

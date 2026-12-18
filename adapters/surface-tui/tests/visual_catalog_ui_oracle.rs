@@ -6,11 +6,17 @@
 //! - Right Workbench `Trace` tab renders `BudgetGauge` bar and warnings with zero geometry collisions.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hexcore_surface_tui::graphics::{
-    KITTY_CLEAR_ALL, TerminalGraphicsCap, load_confined_diagram_png, load_confined_diagram_png_in,
+use hexcore_ports::surface::{
+    InboxLane, QueueDepth, Submission, SubmissionError, SubmissionPort, SubmissionReceipt,
 };
+use hexcore_surface_tui::graphics::{
+    KITTY_CLEAR_ALL, TerminalGraphicsCap, compute_aspect_cell_dims, load_confined_diagram_png,
+    load_confined_diagram_png_in, read_png_dimensions,
+};
+use hexcore_surface_tui::input::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use hexcore_surface_tui::layout::{TuiViewState, render_workspace_frame_with_state};
 use hexcore_surface_tui::png_raster::{PngRasterConfig, rasterize_framebuffer_png};
 use hexcore_surface_tui::render::FrameBuffer;
@@ -305,5 +311,206 @@ fn load_confined_diagram_png_rejects_traversal_and_outside_paths() {
     assert!(
         load_confined_diagram_png_in(&confined, &inside_png.to_string_lossy()).is_some(),
         "must allow regular PNG inside confined diagrams dir"
+    );
+}
+
+struct NoopSub;
+impl SubmissionPort for NoopSub {
+    fn submit(&mut self, _submission: Submission) -> Result<SubmissionReceipt, SubmissionError> {
+        Err(SubmissionError::QueueFull {
+            lane: InboxLane::Steer,
+            capacity: 1,
+        })
+    }
+    fn queue_depth(&self, _lane: InboxLane) -> QueueDepth {
+        QueueDepth {
+            len: 0,
+            capacity: 1,
+        }
+    }
+}
+
+static OPENED_COUNT: AtomicUsize = AtomicUsize::new(0);
+fn record_open_hook(_path: &Path) {
+    OPENED_COUNT.fetch_add(1, Ordering::SeqCst);
+}
+
+#[test]
+fn live_reflow_2d_spatial_diagram_hover_and_click_open_png_oracle() {
+    let base = std::env::temp_dir().join(format!(
+        "hexcore-tui-spatial-click-oracle-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("create diagrams dir");
+    let _guard = TempDirGuard(base.clone());
+
+    let png_path = base.join("visualrenderfsm-lifecycle_761324d4e558d3d7.png");
+    let sample_fb = FrameBuffer::new(6, 4);
+    let png_bytes =
+        rasterize_framebuffer_png(&sample_fb, &PngRasterConfig::for_theme(HxTheme::Light));
+    fs::write(&png_path, &png_bytes).expect("write valid png");
+
+    let payload = format!(
+        r#"{{"ok":true,"png_path":"{}","spec":{{"title":"VisualRenderFsm lifecycle","direction":"top_down","nodes":[{{"id":"idle","label":"Idle","status":"built"}},{{"id":"valid","label":"SpecValidated","status":"built"}},{{"id":"dot","label":"dot -Tsvg","status":"built"}},{{"id":"rej","label":"Rejected","status":"blocked"}},{{"id":"pres","label":"Present","status":"built"}},{{"id":"kitty","label":"InlineKittyPng","status":"built"}},{{"id":"sixel","label":"InlineSixel","status":"planned"}},{{"id":"plain","label":"Inline2DCanvas","status":"built"}}],"edges":[{{"from":"idle","to":"valid"}},{{"from":"valid","to":"dot","label":"ok"}},{{"from":"valid","to":"rej","label":"bad spec"}},{{"from":"dot","to":"pres"}},{{"from":"pres","to":"kitty","label":"Kitty"}},{{"from":"pres","to":"sixel","label":"Sixel"}},{{"from":"pres","to":"plain","label":"Plain"}}]}},"unicode_lines":["VisualRenderFsm lifecycle"]}}"#,
+        png_path.display()
+    );
+
+    let mut app = TuiApp::new(TuiConfig {
+        work_item_id: 29,
+        provider_label: String::from("fireworks"),
+        model_label: String::from("deepseek-v4p1-flash-1214"),
+        posture_label: String::from("auto-workspace"),
+        show_reasoning: false,
+    });
+    app.set_initial_mode(OperatingMode::Engineer);
+    app.set_diagrams_dir(base.clone());
+    app.set_graphics_cap(TerminalGraphicsCap::Plain);
+    app.set_diagram_open_hook(record_open_hook);
+    app.store_mut().push_card(TimelineCard::ToolCall {
+        turn_id: 1,
+        call_id: String::from("tc-vis-2d"),
+        tool_name: String::from("emit_visual_graph"),
+        args_preview: String::from(r#"{"title":"VisualRenderFsm lifecycle"}"#),
+        running: false,
+        exit_code: Some(0),
+        duration_ms: Some(120),
+        stdout_sha256: None,
+        diff_preview: None,
+        output_preview: payload,
+    });
+
+    let fb = app.render(140, 44);
+    let txt = fb.plain_text();
+    assert!(
+        txt.contains("[VIS]")
+            && txt.contains("VisualRenderFsm lifecycle")
+            && txt.contains("[Open PNG]")
+            && txt.contains('╭')
+            && txt.contains('╰')
+            && txt.contains('▼'),
+        "expected true 2D spatial rounded boxes + [Open PNG] header pill in Plain mode:\n{txt}"
+    );
+    assert!(
+        txt.contains("● Idle") && txt.contains("✕ Rejected") && txt.contains("○ InlineSixel"),
+        "expected semantic status markers inside 2D node cards:\n{txt}"
+    );
+
+    let (_, btn_rect) = app
+        .hit_map()
+        .diagram_open_hits
+        .first()
+        .cloned()
+        .expect("expected [Open PNG] hit rect on header row");
+    assert_eq!(btn_rect.width, 10, "expected exact 10-col [Open PNG] rect");
+
+    let mut sub = NoopSub;
+    // Hover over [Open PNG] -> background cell style must highlight with Primary.
+    let pre_style = fb.cell(btn_rect.x, btn_rect.y).expect("btn cell").style;
+    app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: btn_rect.x + 2,
+            row: btn_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut sub,
+    );
+    let fb_hover = app.render(140, 44);
+    let hover_style = fb_hover
+        .cell(btn_rect.x, btn_rect.y)
+        .expect("hovered cell")
+        .style;
+    assert_ne!(
+        pre_style.bg, hover_style.bg,
+        "hovering [Open PNG] must highlight button background"
+    );
+
+    // Click [Open PNG] -> must invoke confined open hook and update status_notice.
+    let before_clicks = OPENED_COUNT.load(Ordering::SeqCst);
+    app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: btn_rect.x + 2,
+            row: btn_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut sub,
+    );
+    assert_eq!(
+        OPENED_COUNT.load(Ordering::SeqCst),
+        before_clicks + 1,
+        "clicking [Open PNG] must invoke confined diagram opener"
+    );
+    assert!(
+        app.store()
+            .status_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Opened diagram:")),
+        "expected status_notice confirmation after clicking [Open PNG]: {:?}",
+        app.store().status_notice
+    );
+}
+
+#[test]
+fn sixel_placement_and_kitty_aspect_ratio_oracle() {
+    let base =
+        std::env::temp_dir().join(format!("hexcore-tui-sixel-oracle-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("create sixel dir");
+    let _guard = TempDirGuard(base.clone());
+
+    let six_path = base.join("fsm_0123456789abcdef.six");
+    let six_payload = b"\x1bPq#0;2;0;0;0#0~~~\x1b\\";
+    fs::write(&six_path, six_payload).expect("write confined sixel");
+
+    let sample_fb = FrameBuffer::new(10, 20);
+    let png_bytes =
+        rasterize_framebuffer_png(&sample_fb, &PngRasterConfig::for_theme(HxTheme::Dark));
+    assert_eq!(read_png_dimensions(&png_bytes), Some((80, 320)));
+    // Portrait (80x320) inside 80x24 cells must preserve aspect ratio (cols < max_cols).
+    let (p_cols, p_rows) = compute_aspect_cell_dims(80, 320, 80, 24);
+    assert_eq!(p_rows, 24);
+    assert!(
+        p_cols < 80,
+        "portrait PNG must not stretch to full 80 cols: got {p_cols}"
+    );
+    // Landscape (1000x400) inside 80x24 cells must use full width and proportional height.
+    let (l_cols, l_rows) = compute_aspect_cell_dims(1000, 400, 80, 24);
+    assert_eq!(l_cols, 80);
+    assert!(
+        l_rows < 24,
+        "landscape PNG must keep compact height: got {l_rows}"
+    );
+
+    let payload = format!(
+        r#"{{"ok":true,"sixel_path":"{}","unicode_lines":["Sixel FSM","● Idle"]}}"#,
+        six_path.display()
+    );
+    let mut app = TuiApp::new(TuiConfig {
+        work_item_id: 30,
+        provider_label: String::from("local"),
+        model_label: String::from("acumen-edge"),
+        posture_label: String::from("read-only"),
+        show_reasoning: false,
+    });
+    app.set_diagrams_dir(base);
+    app.set_graphics_cap(TerminalGraphicsCap::Sixel);
+    app.store_mut().push_card(TimelineCard::ToolCall {
+        turn_id: 1,
+        call_id: String::from("tc-six-1"),
+        tool_name: String::from("emit_visual_graph"),
+        args_preview: String::from(r#"{"title":"Sixel FSM"}"#),
+        running: false,
+        exit_code: Some(0),
+        duration_ms: Some(12),
+        stdout_sha256: None,
+        diff_preview: None,
+        output_preview: payload,
+    });
+    let ansi = app.render_diff_ansi(140, 36);
+    assert!(
+        ansi.contains("\x1bPq#0;2;0;0;0#0~~~\x1b\\"),
+        "Sixel mode must emit real CUP + DEC Sixel payload rather than falling back silently"
     );
 }
