@@ -10,7 +10,7 @@
 //! Space complexity: `O(V + E + B_svg)` bounded output buffers.
 
 use alloc::borrow::ToOwned;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -38,6 +38,360 @@ pub enum NodeStatus {
     Built,
     Planned,
     Blocked,
+}
+
+/// Vector renderer backend selected by [`VisualRenderFsm`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorBackend {
+    GraphvizDot,
+    PureRustSvg,
+}
+
+impl VectorBackend {
+    /// Canonical lowercase backend identifier (`O(1)`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GraphvizDot => "graphviz-dot",
+            Self::PureRustSvg => "pure-rust-svg",
+        }
+    }
+}
+
+/// Out-of-tree rasterizer backend selected by [`VisualRenderFsm`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RasterBackend {
+    GraphvizPng,
+    RsvgConvert,
+    Resvg,
+    ImageMagick,
+    None,
+}
+
+impl RasterBackend {
+    /// Canonical lowercase rasterizer identifier (`O(1)`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GraphvizPng => "graphviz-png",
+            Self::RsvgConvert => "rsvg-convert",
+            Self::Resvg => "resvg",
+            Self::ImageMagick => "magick",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Terminal inline graphics capability advertised by the active surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalGraphicsProtocol {
+    Kitty,
+    Sixel,
+    Plain,
+}
+
+impl TerminalGraphicsProtocol {
+    /// Canonical lowercase protocol identifier (`O(1)`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Kitty => "kitty",
+            Self::Sixel => "sixel",
+            Self::Plain => "plain",
+        }
+    }
+}
+
+/// Final presentation mode chosen by [`VisualRenderFsm`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentationMode {
+    InlineKittyPng,
+    InlineSixel,
+    WebCanvasSvg,
+    InlineUnicodeSpine,
+}
+
+impl PresentationMode {
+    /// Canonical lowercase presentation mode identifier (`O(1)`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InlineKittyPng => "inline-kitty-png",
+            Self::InlineSixel => "inline-sixel",
+            Self::WebCanvasSvg => "web-canvas-svg",
+            Self::InlineUnicodeSpine => "inline-unicode-spine",
+        }
+    }
+}
+
+/// Rejection reason for [`VisualRenderPhase::Rejected`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisualRejectReason {
+    InvalidSpec,
+    EmptyVectorOutput,
+    WriteFailed,
+    InvalidTransition,
+}
+
+impl VisualRejectReason {
+    /// Canonical lowercase reason identifier (`O(1)`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidSpec => "invalid_spec",
+            Self::EmptyVectorOutput => "empty_vector_output",
+            Self::WriteFailed => "write_failed",
+            Self::InvalidTransition => "invalid_transition",
+        }
+    }
+}
+
+/// Monotonic phase of the pure `#![no_std]` visual rendering lifecycle FSM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisualRenderPhase {
+    Idle,
+    SpecValidated {
+        effective_direction: FlowDirection,
+        layer_count: usize,
+        node_count: usize,
+        edge_count: usize,
+    },
+    VectorReady {
+        backend: VectorBackend,
+        svg_bytes: usize,
+    },
+    RasterReady {
+        rasterizer: RasterBackend,
+        png_bytes: usize,
+    },
+    Presented {
+        mode: PresentationMode,
+        svg_ready: bool,
+        png_ready: bool,
+    },
+    Rejected {
+        reason: VisualRejectReason,
+    },
+}
+
+impl VisualRenderPhase {
+    /// Canonical lowercase phase identifier (`O(1)`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::SpecValidated { .. } => "spec_validated",
+            Self::VectorReady { .. } => "vector_ready",
+            Self::RasterReady { .. } => "raster_ready",
+            Self::Presented { .. } => "presented",
+            Self::Rejected { .. } => "rejected",
+        }
+    }
+
+    /// Returns `true` when this phase is an absorbing terminal state (`O(1)`).
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Presented { .. } | Self::Rejected { .. })
+    }
+
+    /// Monotonic ordinal rank in the lifecycle lattice (`O(1)`).
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Idle => 0,
+            Self::SpecValidated { .. } => 1,
+            Self::VectorReady { .. } => 2,
+            Self::RasterReady { .. } => 3,
+            Self::Presented { .. } => 4,
+            Self::Rejected { .. } => 5,
+        }
+    }
+}
+
+/// Input event driving [`VisualRenderFsm::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisualRenderEvent {
+    ValidateSpec {
+        requested_direction: FlowDirection,
+        layer_count: usize,
+        node_count: usize,
+        edge_count: usize,
+    },
+    Reject {
+        reason: VisualRejectReason,
+    },
+    VectorSucceeded {
+        backend: VectorBackend,
+        svg_bytes: usize,
+    },
+    VectorFallback {
+        svg_bytes: usize,
+    },
+    RasterSucceeded {
+        rasterizer: RasterBackend,
+        png_bytes: usize,
+    },
+    RasterSkippedOrFailed,
+    Present {
+        protocol: TerminalGraphicsProtocol,
+        is_web_surface: bool,
+    },
+}
+
+/// Folds wide `LeftToRight` layouts (`layer_count > 4`) to `TopDown` to avoid
+/// needle-ribbon aspect ratios (`O(1)`).
+#[must_use]
+pub const fn auto_direction(requested: FlowDirection, layer_count: usize) -> FlowDirection {
+    if layer_count > 4 {
+        FlowDirection::TopDown
+    } else {
+        requested
+    }
+}
+
+/// Pure `#![no_std]` finite state machine governing the end-to-end visual
+/// rendering pipeline with monotonic transitions and deterministic fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisualRenderFsm {
+    phase: VisualRenderPhase,
+}
+
+impl Default for VisualRenderFsm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VisualRenderFsm {
+    /// Creates a new state machine in [`VisualRenderPhase::Idle`] (`O(1)`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            phase: VisualRenderPhase::Idle,
+        }
+    }
+
+    /// Returns the current lifecycle phase (`O(1)`).
+    #[must_use]
+    pub const fn phase(&self) -> VisualRenderPhase {
+        self.phase
+    }
+
+    /// Total state transition function enforcing monotonic progression,
+    /// absorbing terminal states, and capability degradation (`O(1)`).
+    pub fn step(&mut self, ev: VisualRenderEvent) -> VisualRenderPhase {
+        self.phase = match (self.phase, ev) {
+            (p @ (VisualRenderPhase::Presented { .. } | VisualRenderPhase::Rejected { .. }), _) => {
+                p
+            }
+            (_, VisualRenderEvent::Reject { reason }) => VisualRenderPhase::Rejected { reason },
+            (
+                VisualRenderPhase::Idle,
+                VisualRenderEvent::ValidateSpec {
+                    requested_direction,
+                    layer_count,
+                    node_count,
+                    edge_count,
+                },
+            ) => {
+                if node_count == 0 || node_count > MAX_FLOW_NODES || edge_count > MAX_FLOW_EDGES {
+                    VisualRenderPhase::Rejected {
+                        reason: VisualRejectReason::InvalidSpec,
+                    }
+                } else {
+                    VisualRenderPhase::SpecValidated {
+                        effective_direction: auto_direction(requested_direction, layer_count),
+                        layer_count,
+                        node_count,
+                        edge_count,
+                    }
+                }
+            }
+            (
+                VisualRenderPhase::SpecValidated { .. },
+                VisualRenderEvent::VectorSucceeded { backend, svg_bytes },
+            ) => {
+                if svg_bytes == 0 {
+                    VisualRenderPhase::Rejected {
+                        reason: VisualRejectReason::EmptyVectorOutput,
+                    }
+                } else {
+                    VisualRenderPhase::VectorReady { backend, svg_bytes }
+                }
+            }
+            (
+                VisualRenderPhase::SpecValidated { .. },
+                VisualRenderEvent::VectorFallback { svg_bytes },
+            ) => {
+                if svg_bytes == 0 {
+                    VisualRenderPhase::Rejected {
+                        reason: VisualRejectReason::EmptyVectorOutput,
+                    }
+                } else {
+                    VisualRenderPhase::VectorReady {
+                        backend: VectorBackend::PureRustSvg,
+                        svg_bytes,
+                    }
+                }
+            }
+            (
+                VisualRenderPhase::VectorReady { .. },
+                VisualRenderEvent::RasterSucceeded {
+                    rasterizer,
+                    png_bytes,
+                },
+            ) => {
+                if matches!(rasterizer, RasterBackend::None) || png_bytes == 0 {
+                    VisualRenderPhase::RasterReady {
+                        rasterizer: RasterBackend::None,
+                        png_bytes: 0,
+                    }
+                } else {
+                    VisualRenderPhase::RasterReady {
+                        rasterizer,
+                        png_bytes,
+                    }
+                }
+            }
+            (
+                VisualRenderPhase::VectorReady { .. },
+                VisualRenderEvent::RasterSkippedOrFailed,
+            ) => VisualRenderPhase::RasterReady {
+                rasterizer: RasterBackend::None,
+                png_bytes: 0,
+            },
+            (
+                VisualRenderPhase::RasterReady {
+                    rasterizer,
+                    png_bytes,
+                },
+                VisualRenderEvent::Present {
+                    protocol,
+                    is_web_surface,
+                },
+            ) => {
+                let png_ready = png_bytes > 0 && !matches!(rasterizer, RasterBackend::None);
+                let mode = if is_web_surface {
+                    PresentationMode::WebCanvasSvg
+                } else if png_ready {
+                    match protocol {
+                        TerminalGraphicsProtocol::Kitty => PresentationMode::InlineKittyPng,
+                        TerminalGraphicsProtocol::Sixel => PresentationMode::InlineSixel,
+                        TerminalGraphicsProtocol::Plain => PresentationMode::InlineUnicodeSpine,
+                    }
+                } else {
+                    PresentationMode::InlineUnicodeSpine
+                };
+                VisualRenderPhase::Presented {
+                    mode,
+                    svg_ready: true,
+                    png_ready,
+                }
+            }
+            (current, _) => current,
+        };
+        self.phase
+    }
 }
 
 impl NodeStatus {
@@ -445,20 +799,123 @@ struct LayeredLayout {
     edges_idx: Vec<(usize, usize, Option<String>)>,
 }
 
-fn compute_layered_layout(spec: &FlowGraphSpec) -> LayeredLayout {
-    let n = spec.nodes.len().min(MAX_FLOW_NODES);
-    let mut id_to_idx = BTreeMap::new();
-    for (idx, node) in spec.nodes.iter().take(n).enumerate() {
-        id_to_idx.entry(node.id.trim()).or_insert(idx);
+/// Pure stack-allocated topological layer solver for bounded graphs (`n <= 16`).
+/// Handles self-loops, back-edges, and skip-edges deterministically without panicking (`O(V^2 + E)`).
+fn solve_layered_topology(
+    n: usize,
+    edges: &[(usize, usize)],
+) -> ([usize; MAX_FLOW_NODES], usize) {
+    let n = n.min(MAX_FLOW_NODES);
+    let mut node_layer = [0usize; MAX_FLOW_NODES];
+    if n == 0 {
+        return (node_layer, 0);
     }
 
+    let mut adj_mask = [0u16; MAX_FLOW_NODES];
+    let mut indeg = [0usize; MAX_FLOW_NODES];
+    for &(u, v) in edges {
+        if u < n && v < n && u != v {
+            let bit = 1u16 << v;
+            if (adj_mask[u] & bit) == 0 {
+                adj_mask[u] |= bit;
+                indeg[v] += 1;
+            }
+        }
+    }
+
+    let mut topo = [0usize; MAX_FLOW_NODES];
+    let mut topo_len = 0usize;
+    let mut visited = [false; MAX_FLOW_NODES];
+    let mut queue = [0usize; MAX_FLOW_NODES];
+    let mut q_head = 0usize;
+    let mut q_tail = 0usize;
+    for idx in 0..n {
+        if indeg[idx] == 0 {
+            queue[q_tail] = idx;
+            q_tail += 1;
+            visited[idx] = true;
+        }
+    }
+    while topo_len < n {
+        if q_head < q_tail {
+            let u = queue[q_head];
+            q_head += 1;
+            topo[topo_len] = u;
+            topo_len += 1;
+            for v in 0..n {
+                if (adj_mask[u] & (1u16 << v)) != 0 && !visited[v] {
+                    indeg[v] = indeg[v].saturating_sub(1);
+                    if indeg[v] == 0 {
+                        visited[v] = true;
+                        queue[q_tail] = v;
+                        q_tail += 1;
+                    }
+                }
+            }
+        } else {
+            let mut found = None;
+            for (i, &vis) in visited.iter().enumerate().take(n) {
+                if !vis {
+                    found = Some(i);
+                    break;
+                }
+            }
+            if let Some(next_unvisited) = found {
+                visited[next_unvisited] = true;
+                queue[q_tail] = next_unvisited;
+                q_tail += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let mut pos_in_topo = [0usize; MAX_FLOW_NODES];
+    for pos in 0..topo_len {
+        pos_in_topo[topo[pos]] = pos;
+    }
+
+    for &u in topo.iter().take(topo_len) {
+        for v in 0..n {
+            if (adj_mask[u] & (1u16 << v)) != 0 && pos_in_topo[u] < pos_in_topo[v] {
+                node_layer[v] = node_layer[v].max(node_layer[u] + 1);
+            }
+        }
+    }
+
+    let mut max_layer = 0usize;
+    for &layer in node_layer.iter().take(n) {
+        max_layer = max_layer.max(layer);
+    }
+    (node_layer, max_layer + 1)
+}
+
+fn sort_layer_by_key(layer: &mut [usize], mut key_fn: impl FnMut(usize) -> (usize, usize)) {
+    for i in 1..layer.len() {
+        let mut j = i;
+        while j > 0 && key_fn(layer[j - 1]) > key_fn(layer[j]) {
+            layer.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+}
+
+fn compute_layered_layout(spec: &FlowGraphSpec) -> LayeredLayout {
+    let n = spec.nodes.len().min(MAX_FLOW_NODES);
+    let find_node_idx = |id: &str| -> Option<usize> {
+        spec.nodes
+            .iter()
+            .take(n)
+            .position(|node| node.id.trim() == id)
+    };
+
     let mut edges_idx = Vec::new();
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut indeg: Vec<usize> = vec![0; n];
+    let mut raw_edges: [(usize, usize); MAX_FLOW_EDGES] = [(0, 0); MAX_FLOW_EDGES];
+    let mut raw_edge_len = 0usize;
     for edge in spec.edges.iter().take(MAX_FLOW_EDGES) {
-        if let (Some(&u), Some(&v)) = (
-            id_to_idx.get(edge.from.trim()),
-            id_to_idx.get(edge.to.trim()),
+        if let (Some(u), Some(v)) = (
+            find_node_idx(edge.from.trim()),
+            find_node_idx(edge.to.trim()),
         ) {
             edges_idx.push((
                 u,
@@ -469,9 +926,9 @@ fn compute_layered_layout(spec: &FlowGraphSpec) -> LayeredLayout {
                     .filter(|s| !s.is_empty())
                     .map(|s| clip_to_display_width(s, MAX_FLOW_LABEL_CHARS)),
             ));
-            if u != v {
-                adj[u].push(v);
-                indeg[v] += 1;
+            if raw_edge_len < MAX_FLOW_EDGES {
+                raw_edges[raw_edge_len] = (u, v);
+                raw_edge_len += 1;
             }
         }
     }
@@ -484,50 +941,10 @@ fn compute_layered_layout(spec: &FlowGraphSpec) -> LayeredLayout {
         };
     }
 
-    // Kahn topological ordering with deterministic cycle-breaking fallback.
-    let mut topo = Vec::with_capacity(n);
-    let mut visited = vec![false; n];
-    let mut queue = VecDeque::new();
-    for (idx, &deg) in indeg.iter().enumerate() {
-        if deg == 0 {
-            queue.push_back(idx);
-            visited[idx] = true;
-        }
-    }
-    while topo.len() < n {
-        if let Some(u) = queue.pop_front() {
-            topo.push(u);
-            for &v in &adj[u] {
-                if !visited[v] {
-                    indeg[v] = indeg[v].saturating_sub(1);
-                    if indeg[v] == 0 {
-                        visited[v] = true;
-                        queue.push_back(v);
-                    }
-                }
-            }
-        } else if let Some(next_unvisited) = (0..n).find(|&i| !visited[i]) {
-            visited[next_unvisited] = true;
-            queue.push_back(next_unvisited);
-        }
-    }
+    let (layer_arr, layer_count) = solve_layered_topology(n, &raw_edges[..raw_edge_len]);
+    let node_layer = layer_arr[..n].to_vec();
 
-    let mut pos_in_topo = vec![0usize; n];
-    for (pos, &u) in topo.iter().enumerate() {
-        pos_in_topo[u] = pos;
-    }
-
-    let mut node_layer = vec![0usize; n];
-    for &u in &topo {
-        for &v in &adj[u] {
-            if pos_in_topo[u] < pos_in_topo[v] {
-                node_layer[v] = node_layer[v].max(node_layer[u] + 1);
-            }
-        }
-    }
-
-    let max_layer = node_layer.iter().copied().max().unwrap_or(0);
-    let mut layers: Vec<Vec<usize>> = vec![Vec::new(); max_layer + 1];
+    let mut layers: Vec<Vec<usize>> = vec![Vec::new(); layer_count.max(1)];
     for (idx, &layer) in node_layer.iter().enumerate() {
         layers[layer].push(idx);
     }
@@ -553,7 +970,7 @@ fn compute_layered_layout(spec: &FlowGraphSpec) -> LayeredLayout {
     }
     for _ in 0..2 {
         for layer in layers.iter_mut().skip(1) {
-            layer.sort_by_key(|&u| {
+            sort_layer_by_key(layer, |u| {
                 let ps = &preds[u];
                 if ps.is_empty() {
                     (node_order[u] * 1024, u)
@@ -567,7 +984,7 @@ fn compute_layered_layout(spec: &FlowGraphSpec) -> LayeredLayout {
             }
         }
         for l in (0..layers.len().saturating_sub(1)).rev() {
-            layers[l].sort_by_key(|&u| {
+            sort_layer_by_key(&mut layers[l], |u| {
                 let ss = &succs[u];
                 if ss.is_empty() {
                     (node_order[u] * 1024, u)
@@ -589,7 +1006,70 @@ fn compute_layered_layout(spec: &FlowGraphSpec) -> LayeredLayout {
     }
 }
 
+/// Returns the computed layered depth for `spec` (`O(V * (V + E))`).
+#[must_use]
+pub fn flow_layer_count(spec: &FlowGraphSpec) -> usize {
+    compute_layered_layout(spec).layers.len()
+}
+
+fn parse_hex_rgb(hex: &str) -> Option<(u16, u16, u16)> {
+    let bytes = hex.trim().as_bytes();
+    if bytes.len() != 7 || bytes[0] != b'#' {
+        return None;
+    }
+    let hex_byte = |hi: u8, lo: u8| -> Option<u16> {
+        let h = match hi {
+            b'0'..=b'9' => hi - b'0',
+            b'a'..=b'f' => hi - b'a' + 10,
+            b'A'..=b'F' => hi - b'A' + 10,
+            _ => return None,
+        };
+        let l = match lo {
+            b'0'..=b'9' => lo - b'0',
+            b'a'..=b'f' => lo - b'a' + 10,
+            b'A'..=b'F' => lo - b'A' + 10,
+            _ => return None,
+        };
+        Some(u16::from((h << 4) | l))
+    };
+    Some((
+        hex_byte(bytes[1], bytes[2])?,
+        hex_byte(bytes[3], bytes[4])?,
+        hex_byte(bytes[5], bytes[6])?,
+    ))
+}
+
+fn push_hex_byte(out: &mut String, byte: u16) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.push(HEX[((byte >> 4) & 0xF) as usize] as char);
+    out.push(HEX[(byte & 0xF) as usize] as char);
+}
+
+fn semantic_tint_hex(p: &SvgThemePalette, accent: &str) -> String {
+    if let (Some((br, bg, bb)), Some((ar, ag, ab))) =
+        (parse_hex_rgb(p.card), parse_hex_rgb(accent))
+    {
+        let is_dark = (br + bg + bb) < 384;
+        let pct = if is_dark { 16u16 } else { 11u16 };
+        let keep = 100 - pct;
+        let r = (br * keep + ar * pct) / 100;
+        let g = (bg * keep + ag * pct) / 100;
+        let b = (bb * keep + ab * pct) / 100;
+        let mut out = String::with_capacity(7);
+        out.push('#');
+        push_hex_byte(&mut out, r);
+        push_hex_byte(&mut out, g);
+        push_hex_byte(&mut out, b);
+        out
+    } else {
+        String::from(p.card)
+    }
+}
+
 fn push_palette_css_vars(out: &mut String, indent: &str, p: &SvgThemePalette) {
+    let ok_bg = semantic_tint_hex(p, p.ok);
+    let warn_bg = semantic_tint_hex(p, p.warn);
+    let crit_bg = semantic_tint_hex(p, p.crit);
     let _ = writeln!(out, "{indent}--bg: {};", p.bg);
     let _ = writeln!(out, "{indent}--card: {};", p.card);
     let _ = writeln!(out, "{indent}--border: {};", p.border);
@@ -600,6 +1080,138 @@ fn push_palette_css_vars(out: &mut String, indent: &str, p: &SvgThemePalette) {
     let _ = writeln!(out, "{indent}--warn: {};", p.warn);
     let _ = writeln!(out, "{indent}--crit: {};", p.crit);
     let _ = writeln!(out, "{indent}--info: {};", p.info);
+    let _ = writeln!(out, "{indent}--ok-bg: {ok_bg};");
+    let _ = writeln!(out, "{indent}--warn-bg: {warn_bg};");
+    let _ = writeln!(out, "{indent}--crit-bg: {crit_bg};");
+}
+
+fn edge_pill_width(lbl: &str) -> usize {
+    (lbl.chars().count() * 7 + 16).max(32)
+}
+
+fn push_dot_escaped(out: &mut String, raw: &str) {
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' | '\t' => out.push(' '),
+            c if (c as u32) < 0x20 => out.push(' '),
+            c => out.push(c),
+        }
+    }
+}
+
+/// Renders [`FlowGraphSpec`] as a deterministic styled Graphviz `.dot` source
+/// (`O(V + E)`).
+#[must_use]
+pub fn render_flow_graph_dot(spec: &FlowGraphSpec, palette: &SvgThemePalette) -> String {
+    let layout = compute_layered_layout(spec);
+    let effective_dir = auto_direction(spec.direction, layout.layers.len());
+    let rankdir = match effective_dir {
+        FlowDirection::LeftToRight => "LR",
+        FlowDirection::TopDown => "TB",
+    };
+    let ok_bg = semantic_tint_hex(palette, palette.ok);
+    let warn_bg = semantic_tint_hex(palette, palette.warn);
+    let crit_bg = semantic_tint_hex(palette, palette.crit);
+    let title = clip_to_display_width(spec.title.trim(), MAX_FLOW_TITLE_CHARS);
+
+    let mut out = String::with_capacity(1024);
+    out.push_str("digraph hexcore_flow {\n");
+    out.push_str("  graph [label=\"");
+    push_dot_escaped(&mut out, &title);
+    let _ = writeln!(
+        out,
+        "\", labelloc=t, fontsize=15, fontname=\"Helvetica,Arial,sans-serif\", rankdir={rankdir}, splines=true, nodesep=0.55, ranksep=0.75, pad=0.35, bgcolor=\"{}\", fontcolor=\"{}\"];",
+        palette.bg, palette.fg
+    );
+    out.push_str("  node [shape=box, style=\"rounded,filled\", fontname=\"Helvetica,Arial,sans-serif\", fontsize=12, margin=\"0.22,0.14\", penwidth=1.5];\n");
+    let _ = writeln!(
+        out,
+        "  edge [fontname=\"Helvetica,Arial,sans-serif\", fontsize=11, color=\"{}\", fontcolor=\"{}\", penwidth=1.4];",
+        palette.muted, palette.muted
+    );
+
+    let n = spec.nodes.len().min(MAX_FLOW_NODES);
+    for node in spec.nodes.iter().take(n) {
+        let lbl = clip_to_display_width(node.label.trim(), MAX_FLOW_LABEL_CHARS);
+        let (fill, stroke, style) = match node.status {
+            NodeStatus::Built => (ok_bg.as_str(), palette.ok, "rounded,filled"),
+            NodeStatus::Planned => (warn_bg.as_str(), palette.warn, "rounded,filled,dashed"),
+            NodeStatus::Blocked => (crit_bg.as_str(), palette.crit, "rounded,filled,dashed"),
+        };
+        out.push_str("  \"");
+        push_dot_escaped(&mut out, node.id.trim());
+        out.push_str("\" [label=\"");
+        out.push(node.status.unicode_glyph());
+        out.push(' ');
+        push_dot_escaped(&mut out, &lbl);
+        let _ = writeln!(
+            out,
+            "\", fillcolor=\"{fill}\", color=\"{stroke}\", fontcolor=\"{}\", style=\"{style}\"];",
+            palette.fg
+        );
+    }
+
+    for &(u, v, ref lbl_opt) in &layout.edges_idx {
+        let from_id = spec.nodes[u].id.trim();
+        let to_id = spec.nodes[v].id.trim();
+        let is_return = layout.node_layer[u] >= layout.node_layer[v];
+        out.push_str("  \"");
+        push_dot_escaped(&mut out, from_id);
+        out.push_str("\" -> \"");
+        push_dot_escaped(&mut out, to_id);
+        out.push('"');
+        if lbl_opt.is_some() || is_return {
+            out.push_str(" [");
+            let mut need_comma = false;
+            if let Some(lbl) = lbl_opt {
+                out.push_str("label=\"");
+                push_dot_escaped(&mut out, lbl);
+                out.push('"');
+                need_comma = true;
+            }
+            if is_return {
+                if need_comma {
+                    out.push_str(", ");
+                }
+                out.push_str("style=dashed");
+            }
+            out.push(']');
+        }
+        out.push_str(";\n");
+    }
+
+    out.push_str("}\n");
+    out
+}
+
+fn compute_channel_headroom(
+    effective_dir: FlowDirection,
+    skip_count: usize,
+    max_skip_span: usize,
+    self_count: usize,
+    max_self_pill_w: usize,
+) -> (usize, usize) {
+    let title_bottom = 42usize;
+    let max_skip_lift = if effective_dir == FlowDirection::LeftToRight && skip_count > 0 {
+        44 + max_skip_span.saturating_sub(2) * 20 + skip_count.saturating_sub(1) * 22
+    } else if effective_dir == FlowDirection::LeftToRight && self_count > 0 {
+        64
+    } else {
+        0
+    };
+    let top_header_h = if max_skip_lift > 0 {
+        title_bottom + max_skip_lift + 32
+    } else {
+        68
+    };
+    let self_loop_headroom = if effective_dir == FlowDirection::TopDown && self_count > 0 {
+        64usize.max(max_self_pill_w + 28)
+    } else {
+        0
+    };
+    (top_header_h, self_loop_headroom)
 }
 
 /// Renders [`FlowGraphSpec`] as a standalone minimalist SVG following
@@ -612,6 +1224,7 @@ pub fn render_flow_graph_svg_with_palette(
     dark_override: Option<&SvgThemePalette>,
 ) -> String {
     let layout = compute_layered_layout(spec);
+    let effective_dir = auto_direction(spec.direction, layout.layers.len());
     let n = spec.nodes.len().min(MAX_FLOW_NODES);
     let title = clip_to_display_width(spec.title.trim(), MAX_FLOW_TITLE_CHARS);
 
@@ -634,38 +1247,82 @@ pub fn render_flow_graph_svg_with_palette(
         return out;
     }
 
-    // Text-fit guarantee: char_count * 7.5 + 36 <= box_width. Using * 8 + 44 preserves extra margin for status dot.
-    let box_h = 44usize;
+    let box_h = 48usize;
     let box_widths: Vec<usize> = spec
         .nodes
         .iter()
         .take(n)
         .map(|node| {
             let lbl = clip_to_display_width(node.label.trim(), MAX_FLOW_LABEL_CHARS);
-            (lbl.chars().count() * 8 + 44).max(116)
+            (lbl.chars().count() * 8 + 48).max(120)
         })
         .collect();
 
+    let mut skip_count = 0usize;
+    let mut max_skip_span = 0usize;
+    let mut back_count = 0usize;
+    let mut self_count = 0usize;
+    let mut max_self_pill_w = 0usize;
+    let mut max_same_layer_pill_w = 0usize;
+    let mut has_same_layer_edge = false;
+
+    for &(u, v, ref lbl_opt) in &layout.edges_idx {
+        let pill_w = lbl_opt.as_deref().map_or(0, edge_pill_width);
+        if u == v {
+            self_count += 1;
+            max_self_pill_w = max_self_pill_w.max(pill_w);
+        } else if layout.node_layer[u] < layout.node_layer[v] {
+            let span = layout.node_layer[v] - layout.node_layer[u];
+            if span > 1 {
+                skip_count += 1;
+                max_skip_span = max_skip_span.max(span);
+            }
+        } else {
+            back_count += 1;
+            if layout.node_layer[u] == layout.node_layer[v] {
+                has_same_layer_edge = true;
+                max_same_layer_pill_w = max_same_layer_pill_w.max(pill_w);
+            }
+        }
+    }
+
     let margin_x = 40usize;
-    let top_header_h = 64usize;
+    let title_y = 34usize;
     let legend_h = 48usize;
-    let has_back_edge = layout
-        .edges_idx
-        .iter()
-        .any(|&(u, v, _)| layout.node_layer[u] >= layout.node_layer[v]);
-    let extra_return_margin = if has_back_edge { 36usize } else { 0usize };
+    let (top_header_h, self_loop_headroom) = compute_channel_headroom(
+        effective_dir,
+        skip_count,
+        max_skip_span,
+        self_count,
+        max_self_pill_w,
+    );
 
     let mut rects: Vec<(usize, usize, usize, usize)> = vec![(0, 0, 0, 0); n];
-    let (canvas_w, canvas_h) = match spec.direction {
+    let (mut canvas_w, mut canvas_h, max_node_bottom, max_box_right) = match effective_dir {
         FlowDirection::LeftToRight => {
-            let col_gap = 64usize;
-            let row_gap = 32usize;
+            let gap_count = layout.layers.len().saturating_sub(1);
+            let mut col_gaps = vec![84usize; gap_count];
+            for &(u, v, ref lbl_opt) in &layout.edges_idx {
+                if layout.node_layer[u] + 1 == layout.node_layer[v]
+                    && let Some(lbl) = lbl_opt.as_deref()
+                {
+                    let g = layout.node_layer[u];
+                    let needed = edge_pill_width(lbl) + 40;
+                    col_gaps[g] = col_gaps[g].max(needed);
+                }
+            }
+
             let col_widths: Vec<usize> = layout
                 .layers
                 .iter()
-                .map(|col| col.iter().map(|&u| box_widths[u]).max().unwrap_or(116))
+                .map(|col| col.iter().map(|&u| box_widths[u]).max().unwrap_or(120))
                 .collect();
             let max_rows_in_col = layout.layers.iter().map(Vec::len).max().unwrap_or(1);
+            let row_gap = if self_count > 0 && max_rows_in_col > 1 {
+                72usize
+            } else {
+                36usize
+            };
             let content_h = max_rows_in_col * box_h + max_rows_in_col.saturating_sub(1) * row_gap;
             let mut x = margin_x;
             for (l_idx, col) in layout.layers.iter().enumerate() {
@@ -678,15 +1335,43 @@ pub fn render_flow_graph_svg_with_palette(
                     rects[u] = (bx, y, w, box_h);
                     y += box_h + row_gap;
                 }
-                x += col_w + col_gap;
+                x += col_w;
+                if l_idx < gap_count {
+                    x += col_gaps[l_idx];
+                }
             }
-            let total_w = x.saturating_sub(col_gap) + margin_x;
-            let total_h = top_header_h + content_h + extra_return_margin + legend_h;
-            (total_w.max(360), total_h.max(180))
+            let max_right = x;
+            let node_bottom = top_header_h + content_h;
+            let back_channel_h = if back_count > 0 {
+                36 + back_count * 34 + 24
+            } else {
+                0
+            };
+            let total_w = max_right + margin_x;
+            let total_h = node_bottom + back_channel_h + legend_h;
+            (total_w.max(360), total_h.max(200), node_bottom, max_right)
         }
         FlowDirection::TopDown => {
-            let col_gap = 32usize;
-            let row_gap = 56usize;
+            let col_gap = if has_same_layer_edge {
+                44usize.max(max_same_layer_pill_w + 36)
+            } else {
+                44usize
+            };
+            let gap_count = layout.layers.len().saturating_sub(1);
+            let mut row_gaps = vec![72usize; gap_count];
+            let mut labeled_per_gap = vec![0usize; gap_count];
+            for &(u, v, ref lbl_opt) in &layout.edges_idx {
+                if layout.node_layer[u] + 1 == layout.node_layer[v] && lbl_opt.is_some() {
+                    let g = layout.node_layer[u];
+                    labeled_per_gap[g] += 1;
+                }
+            }
+            for g in 0..gap_count {
+                if labeled_per_gap[g] > 1 {
+                    row_gaps[g] = 88;
+                }
+            }
+
             let row_widths: Vec<usize> = layout
                 .layers
                 .iter()
@@ -705,15 +1390,212 @@ pub fn render_flow_graph_svg_with_palette(
                     rects[u] = (x, y, w, box_h);
                     x += w + col_gap;
                 }
-                y += box_h + row_gap;
+                y += box_h;
+                if l_idx < gap_count {
+                    y += row_gaps[l_idx];
+                }
             }
-            let total_w = margin_x * 2 + max_row_w + extra_return_margin;
-            let total_h = y.saturating_sub(row_gap) + legend_h;
-            (total_w.max(360), total_h.max(180))
+            let max_right = margin_x + max_row_w;
+            let node_bottom = y;
+            let total_w = max_right + margin_x;
+            let total_h = node_bottom + legend_h;
+            (total_w.max(360), total_h.max(200), node_bottom, max_right)
         }
     };
 
-    let mut out = String::with_capacity(2048);
+    // Route edges first into a buffer so we can expand `canvas_w` if right-side
+    // channels (self-loops, TopDown skip-arcs, or TopDown back-edges) widen it.
+    let skip_channel_start = max_box_right + self_loop_headroom;
+    let skip_channel_w = if effective_dir == FlowDirection::TopDown && skip_count > 0 {
+        36 + skip_count * 34
+    } else {
+        0
+    };
+    let back_channel_start = skip_channel_start + skip_channel_w;
+
+    let mut edge_buf = String::with_capacity(1024);
+    let mut skip_lane = 0usize;
+    let mut back_lane = 0usize;
+    let mut max_right_extent = max_box_right;
+
+    for &(u, v, ref lbl_opt) in &layout.edges_idx {
+        let (x1, y1, w1, h1) = rects[u];
+        let (x2, y2, w2, h2) = rects[v];
+        let pill_w = lbl_opt.as_deref().map_or(0, edge_pill_width);
+
+        let (path_d, lx, ly, dashed) = if u == v {
+            // Teardrop cubic self-loop extending >= 48px out from node box.
+            match effective_dir {
+                FlowDirection::TopDown => {
+                    let sx = x1 + w1;
+                    let sy = y1 + 14;
+                    let tx = x1 + w1;
+                    let ty = y1 + h1 - 14;
+                    let cx = x1 + w1 + 64;
+                    let cy1 = y1.saturating_sub(4);
+                    let cy2 = y1 + h1 + 4;
+                    let label_x = x1 + w1 + 48usize.max(pill_w / 2 + 14);
+                    let label_y = y1 + h1 / 2;
+                    max_right_extent = max_right_extent.max(x1 + w1 + 48);
+                    (
+                        format!("M {sx} {sy} C {cx} {cy1}, {cx} {cy2}, {tx} {ty}"),
+                        label_x,
+                        label_y,
+                        true,
+                    )
+                }
+                FlowDirection::LeftToRight => {
+                    let sx = x1 + w1 / 2 - 14;
+                    let sy = y1;
+                    let tx = x1 + w1 / 2 + 14;
+                    let ty = y1;
+                    let cx1 = sx.saturating_sub(6);
+                    let cx2 = tx + 6;
+                    let cy = y1.saturating_sub(64);
+                    let label_x = x1 + w1 / 2;
+                    let label_y = y1.saturating_sub(48);
+                    (
+                        format!("M {sx} {sy} C {cx1} {cy}, {cx2} {cy}, {tx} {ty}"),
+                        label_x,
+                        label_y,
+                        true,
+                    )
+                }
+            }
+        } else if layout.node_layer[u] < layout.node_layer[v] {
+            let layer_span = layout.node_layer[v] - layout.node_layer[u];
+            match effective_dir {
+                FlowDirection::LeftToRight => {
+                    let sx = x1 + w1;
+                    let sy = y1 + h1 / 2;
+                    let tx = x2;
+                    let ty = y2 + h2 / 2;
+                    let mx = (sx + tx) / 2;
+                    if layer_span > 1 {
+                        let lift = 44 + (layer_span - 2) * 20 + skip_lane * 22;
+                        skip_lane += 1;
+                        let cy = sy.min(ty).saturating_sub(lift);
+                        let y_mid = (sy + ty + 2 * cy) / 4;
+                        (
+                            format!("M {sx} {sy} Q {mx} {cy}, {tx} {ty}"),
+                            mx,
+                            y_mid,
+                            false,
+                        )
+                    } else {
+                        (
+                            format!("M {sx} {sy} C {mx} {sy}, {mx} {ty}, {tx} {ty}"),
+                            mx,
+                            (sy + ty) / 2,
+                            false,
+                        )
+                    }
+                }
+                FlowDirection::TopDown => {
+                    if layer_span > 1 {
+                        let sx = x1 + w1;
+                        let sy = y1 + h1 / 2;
+                        let tx = x2 + w2;
+                        let ty = y2 + h2 / 2;
+                        let target_x = skip_channel_start + 36 + skip_lane * 34;
+                        skip_lane += 1;
+                        let rail_x = target_x.max((8 * target_x).saturating_sub(sx + tx).div_ceil(6));
+                        let apex_x = (sx + tx + 6 * rail_x) / 8;
+                        let label_x = apex_x.max(skip_channel_start + pill_w / 2 + 12);
+                        let label_y = (sy + ty) / 2;
+                        max_right_extent = max_right_extent.max(rail_x);
+                        (
+                            format!("M {sx} {sy} C {rail_x} {sy}, {rail_x} {ty}, {tx} {ty}"),
+                            label_x,
+                            label_y,
+                            false,
+                        )
+                    } else {
+                        let sx = x1 + w1 / 2;
+                        let sy = y1 + h1;
+                        let tx = x2 + w2 / 2;
+                        let ty = y2;
+                        let my = (sy + ty) / 2;
+                        (
+                            format!("M {sx} {sy} C {sx} {my}, {tx} {my}, {tx} {ty}"),
+                            (sx + tx) / 2,
+                            my,
+                            false,
+                        )
+                    }
+                }
+            }
+        } else {
+            let lane = back_lane;
+            back_lane += 1;
+            match effective_dir {
+                FlowDirection::LeftToRight => {
+                    let sx = x1 + w1 / 2;
+                    let sy = y1 + h1;
+                    let tx = x2 + w2 / 2;
+                    let ty = y2 + h2;
+                    let rail_y = max_node_bottom + 36 + lane * 34;
+                    let mx = (sx + tx) / 2;
+                    let y_mid = (sy + ty + 6 * rail_y) / 8;
+                    (
+                        format!("M {sx} {sy} C {sx} {rail_y}, {tx} {rail_y}, {tx} {ty}"),
+                        mx,
+                        y_mid,
+                        true,
+                    )
+                }
+                FlowDirection::TopDown => {
+                    let sx = x1 + w1;
+                    let sy = y1 + h1 / 2;
+                    let tx = x2 + w2;
+                    let ty = y2 + h2 / 2;
+                    let target_x = back_channel_start + 36 + lane * 34;
+                    let rail_x = target_x.max((8 * target_x).saturating_sub(sx + tx).div_ceil(6));
+                    let apex_x = (sx + tx + 6 * rail_x) / 8;
+                    let label_x = apex_x.max(back_channel_start + pill_w / 2 + 12);
+                    let label_y = (sy + ty) / 2;
+                    max_right_extent = max_right_extent.max(rail_x);
+                    (
+                        format!("M {sx} {sy} C {rail_x} {sy}, {rail_x} {ty}, {tx} {ty}"),
+                        label_x,
+                        label_y,
+                        true,
+                    )
+                }
+            }
+        };
+
+        let dash_attr = if dashed {
+            " stroke-dasharray=\"5 3\""
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            edge_buf,
+            "  <path d=\"{path_d}\" fill=\"none\" stroke=\"var(--muted)\" stroke-width=\"1.5\"{dash_attr} marker-end=\"url(#hx-arrow)\" />"
+        );
+        if let Some(lbl) = lbl_opt {
+            let px = lx.saturating_sub(pill_w / 2);
+            let py = ly.saturating_sub(10);
+            max_right_extent = max_right_extent.max(px + pill_w);
+            canvas_h = canvas_h.max(py + 24 + legend_h);
+            let _ = writeln!(
+                edge_buf,
+                "  <rect x=\"{px}\" y=\"{py}\" width=\"{pill_w}\" height=\"20\" rx=\"6\" fill=\"var(--card)\" stroke=\"var(--border)\" stroke-width=\"1\" />"
+            );
+            let _ = write!(
+                edge_buf,
+                "  <text x=\"{lx}\" y=\"{}\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"500\" fill=\"var(--muted)\">",
+                ly + 4
+            );
+            push_xml_escaped(&mut edge_buf, lbl);
+            edge_buf.push_str("</text>\n");
+        }
+    }
+
+    canvas_w = canvas_w.max(max_right_extent + margin_x);
+
+    let mut out = String::with_capacity(2048 + edge_buf.len());
     let _ = write!(
         out,
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {canvas_w} {canvas_h}\" role=\"img\" aria-label=\""
@@ -731,148 +1613,41 @@ pub fn render_flow_graph_svg_with_palette(
     }
     out.push_str("  </style>\n");
     out.push_str(
-        "  <defs>\n    <marker id=\"hx-arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M 0 1.5 L 10 5 L 0 8.5 z\" fill=\"var(--muted)\" />\n    </marker>\n  </defs>\n",
+        "  <defs>\n    <marker id=\"hx-arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M 0 1.5 L 10 5 L 0 8.5 z\" fill=\"var(--muted)\" />\n    </marker>\n    <filter id=\"hx-shadow\" x=\"-8%\" y=\"-12%\" width=\"116%\" height=\"128%\">\n      <feDropShadow dx=\"0\" dy=\"1.5\" stdDeviation=\"2\" flood-color=\"#000000\" flood-opacity=\"0.10\" />\n    </filter>\n  </defs>\n",
     );
     out.push_str("  <rect width=\"100%\" height=\"100%\" rx=\"12\" fill=\"var(--bg)\" />\n");
     let _ = write!(
         out,
-        "  <text x=\"{margin_x}\" y=\"36\" font-size=\"15\" font-weight=\"600\" fill=\"var(--fg)\">"
+        "  <text x=\"{margin_x}\" y=\"{title_y}\" font-size=\"15\" font-weight=\"600\" fill=\"var(--fg)\">"
     );
     push_xml_escaped(&mut out, &title);
     out.push_str("</text>\n");
 
     // Draw edges behind nodes.
-    let mut back_idx = 0usize;
-    for &(u, v, ref lbl_opt) in &layout.edges_idx {
-        let (x1, y1, w1, h1) = rects[u];
-        let (x2, y2, w2, h2) = rects[v];
-        let forward = layout.node_layer[u] < layout.node_layer[v];
-        let (path_d, lx, ly, dashed) = if forward {
-            let layer_span = layout.node_layer[v] - layout.node_layer[u];
-            match spec.direction {
-                FlowDirection::LeftToRight => {
-                    let sx = x1 + w1;
-                    let sy = y1 + h1 / 2;
-                    let tx = x2;
-                    let ty = y2 + h2 / 2;
-                    let mx = (sx + tx) / 2;
-                    if layer_span > 1 {
-                        let lift = 28 + (layer_span - 1) * 14;
-                        let cy = sy.min(ty).saturating_sub(lift);
-                        (
-                            format!("M {sx} {sy} Q {mx} {cy}, {tx} {ty}"),
-                            mx,
-                            (sy + ty) / 2 - lift / 2,
-                            false,
-                        )
-                    } else {
-                        (
-                            format!("M {sx} {sy} C {mx} {sy}, {mx} {ty}, {tx} {ty}"),
-                            mx,
-                            (sy + ty) / 2,
-                            false,
-                        )
-                    }
-                }
-                FlowDirection::TopDown => {
-                    let sx = x1 + w1 / 2;
-                    let sy = y1 + h1;
-                    let tx = x2 + w2 / 2;
-                    let ty = y2;
-                    let my = (sy + ty) / 2;
-                    if layer_span > 1 {
-                        let shift = 28 + (layer_span - 1) * 14;
-                        let cx = sx.max(tx) + shift;
-                        (
-                            format!("M {sx} {sy} Q {cx} {my}, {tx} {ty}"),
-                            (sx + tx) / 2 + shift / 2,
-                            my,
-                            false,
-                        )
-                    } else {
-                        (
-                            format!("M {sx} {sy} C {sx} {my}, {tx} {my}, {tx} {ty}"),
-                            (sx + tx) / 2,
-                            my,
-                            false,
-                        )
-                    }
-                }
-            }
-        } else {
-            back_idx += 1;
-            let offset = 18 + back_idx * 14;
-            match spec.direction {
-                FlowDirection::LeftToRight => {
-                    let sx = x1 + w1 / 2;
-                    let sy = y1 + h1;
-                    let tx = x2 + w2 / 2;
-                    let ty = y2 + h2;
-                    let rail_y = (canvas_h - legend_h).saturating_sub(offset.min(32));
-                    let mx = (sx + tx) / 2;
-                    (
-                        format!("M {sx} {sy} C {sx} {rail_y}, {tx} {rail_y}, {tx} {ty}"),
-                        mx,
-                        rail_y.saturating_sub(6),
-                        true,
-                    )
-                }
-                FlowDirection::TopDown => {
-                    let sx = x1 + w1;
-                    let sy = y1 + h1 / 2;
-                    let tx = x2 + w2;
-                    let ty = y2 + h2 / 2;
-                    let rail_x = canvas_w.saturating_sub(offset.min(32));
-                    let my = (sy + ty) / 2;
-                    (
-                        format!("M {sx} {sy} C {rail_x} {sy}, {rail_x} {ty}, {tx} {ty}"),
-                        rail_x.saturating_sub(14),
-                        my,
-                        true,
-                    )
-                }
-            }
-        };
-
-        let dash_attr = if dashed {
-            " stroke-dasharray=\"5 3\""
-        } else {
-            ""
-        };
-        let _ = writeln!(
-            out,
-            "  <path d=\"{path_d}\" fill=\"none\" stroke=\"var(--muted)\" stroke-width=\"1.5\"{dash_attr} marker-end=\"url(#hx-arrow)\" />"
-        );
-        if let Some(lbl) = lbl_opt {
-            let pill_w = (lbl.chars().count() * 7 + 12).max(28);
-            let px = lx.saturating_sub(pill_w / 2);
-            let py = ly.saturating_sub(10);
-            let _ = writeln!(
-                out,
-                "  <rect x=\"{px}\" y=\"{py}\" width=\"{pill_w}\" height=\"18\" rx=\"4\" fill=\"var(--bg)\" />"
-            );
-            let _ = write!(
-                out,
-                "  <text x=\"{lx}\" y=\"{}\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--muted)\">",
-                ly + 3
-            );
-            push_xml_escaped(&mut out, lbl);
-            out.push_str("</text>\n");
-        }
-    }
+    out.push_str(&edge_buf);
 
     // Draw nodes cleanly above edges.
     for (idx, node) in spec.nodes.iter().take(n).enumerate() {
         let (x, y, w, h) = rects[idx];
         let lbl = clip_to_display_width(node.label.trim(), MAX_FLOW_LABEL_CHARS);
-        let (stroke_var, dash_attr, dot_var) = match node.status {
-            NodeStatus::Built => ("var(--border-strong)", "", "var(--ok)"),
-            NodeStatus::Planned => ("var(--warn)", " stroke-dasharray=\"5 3\"", "var(--warn)"),
-            NodeStatus::Blocked => ("var(--crit)", " stroke-dasharray=\"4 3\"", "var(--crit)"),
+        let (fill_var, stroke_var, dash_attr, dot_var) = match node.status {
+            NodeStatus::Built => ("var(--ok-bg)", "var(--border-strong)", "", "var(--ok)"),
+            NodeStatus::Planned => (
+                "var(--warn-bg)",
+                "var(--warn)",
+                " stroke-dasharray=\"5 3\"",
+                "var(--warn)",
+            ),
+            NodeStatus::Blocked => (
+                "var(--crit-bg)",
+                "var(--crit)",
+                " stroke-dasharray=\"4 3\"",
+                "var(--crit)",
+            ),
         };
         let _ = writeln!(
             out,
-            "  <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"8\" fill=\"var(--card)\" stroke=\"{stroke_var}\" stroke-width=\"1.5\"{dash_attr} />"
+            "  <rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"10\" fill=\"{fill_var}\" stroke=\"{stroke_var}\" stroke-width=\"1.5\"{dash_attr} filter=\"url(#hx-shadow)\" />"
         );
         let dot_cx = x + 16;
         let dot_cy = y + h / 2;
@@ -1020,7 +1795,10 @@ pub fn render_flow_graph_unicode(spec: &FlowGraphSpec, max_width: usize) -> Vec<
     let ltr_total_w =
         col_widths.iter().sum::<usize>() + col_widths.len().saturating_sub(1) * arrow_w;
 
-    if spec.direction == FlowDirection::LeftToRight && ltr_total_w <= max_width {
+    if spec.direction == FlowDirection::LeftToRight
+        && layout.layers.len() <= 3
+        && ltr_total_w <= max_width
+    {
         let max_rows_in_col = layout.layers.iter().map(Vec::len).max().unwrap_or(1);
         for row_idx in 0..max_rows_in_col {
             for line_in_box in [0usize, 1, 2] {
@@ -1050,67 +1828,47 @@ pub fn render_flow_graph_unicode(spec: &FlowGraphSpec, max_width: usize) -> Vec<
                 lines.push(clip_to_display_width(&trimmed_end, max_width));
             }
         }
-    } else {
-        // Layered vertical band layout (TopDown or narrow wrapped LeftToRight).
-        for (l_idx, layer) in layout.layers.iter().enumerate() {
-            if l_idx > 0 {
-                let first_w = layer.first().map(|&u| box_inner_w[u] + 2).unwrap_or(8);
-                let indent = " ".repeat(first_w / 2);
-                let conn = if spec.direction == FlowDirection::LeftToRight {
-                    format!("{indent}└─▶")
+        // Concise edge annotations for labeled, skip-layer, or back edges.
+        let needs_edge_summary = layout.edges_idx.iter().any(|(u, v, lbl)| {
+            lbl.is_some() || layout.node_layer[*v] != layout.node_layer[*u] + 1
+        });
+        if needs_edge_summary && !layout.edges_idx.is_empty() {
+            let mut parts = Vec::with_capacity(layout.edges_idx.len());
+            for (u, v, lbl) in &layout.edges_idx {
+                let from_id = spec.nodes[*u].id.trim();
+                let to_id = spec.nodes[*v].id.trim();
+                if let Some(l) = lbl {
+                    parts.push(format!("{from_id} ─({l})─▶ {to_id}"));
                 } else {
-                    format!("{indent}▼")
-                };
-                lines.push(clip_to_display_width(&conn, max_width));
+                    parts.push(format!("{from_id} ─▶ {to_id}"));
+                }
             }
-            // Pack boxes in this layer into rows fitting within `max_width`.
-            let mut row_start = 0usize;
-            while row_start < layer.len() {
-                let mut row_end = row_start + 1;
-                let mut used_w = box_inner_w[layer[row_start]] + 2;
-                while row_end < layer.len() {
-                    let next_w = box_inner_w[layer[row_end]] + 2;
-                    if used_w + 2 + next_w <= max_width {
-                        used_w += 2 + next_w;
-                        row_end += 1;
-                    } else {
-                        break;
+            let summary = parts.join(" · ");
+            append_wrapped_line(&mut lines, &summary, max_width);
+        }
+    } else {
+        // Scannable vertical state-flow spine for TopDown, >3 layers, or narrow widths.
+        for layer in &layout.layers {
+            for &u in layer {
+                let node = &spec.nodes[u];
+                let node_line = format!("{} {}", node.status.unicode_glyph(), node.label.trim());
+                lines.push(clip_to_display_width(&node_line, max_width));
+                for &(eu, ev, ref lbl_opt) in &layout.edges_idx {
+                    if eu != u {
+                        continue;
                     }
+                    let target = spec.nodes[ev].label.trim();
+                    let is_return = eu == ev || layout.node_layer[ev] <= layout.node_layer[eu];
+                    let edge_line = match (is_return, lbl_opt.as_deref()) {
+                        (true, Some(lbl)) => format!("│  ↺ [{lbl}]─▶ {target}"),
+                        (true, None) => format!("│  ↺ ─▶ {target}"),
+                        (false, Some(lbl)) => format!("│  ├─[{lbl}]─▶ {target}"),
+                        (false, None) => format!("│  ├─▶ {target}"),
+                    };
+                    lines.push(clip_to_display_width(&edge_line, max_width));
                 }
-                for line_in_box in [0usize, 1, 2] {
-                    let mut row_str = String::new();
-                    for (pos, &u) in layer[row_start..row_end].iter().enumerate() {
-                        if pos > 0 {
-                            row_str.push_str("  ");
-                        }
-                        row_str.push_str(&boxes[u][line_in_box]);
-                    }
-                    lines.push(clip_to_display_width(&row_str, max_width));
-                }
-                row_start = row_end;
             }
         }
-    }
-
-    // Concise edge annotations for labeled, skip-layer, or back edges (or when stacked vertically).
-    let needs_edge_summary =
-        !(spec.direction == FlowDirection::LeftToRight && ltr_total_w <= max_width)
-            || layout.edges_idx.iter().any(|(u, v, lbl)| {
-                lbl.is_some() || layout.node_layer[*v] != layout.node_layer[*u] + 1
-            });
-    if needs_edge_summary && !layout.edges_idx.is_empty() {
-        let mut parts = Vec::with_capacity(layout.edges_idx.len());
-        for (u, v, lbl) in &layout.edges_idx {
-            let from_id = spec.nodes[*u].id.trim();
-            let to_id = spec.nodes[*v].id.trim();
-            if let Some(l) = lbl {
-                parts.push(format!("{from_id} ─({l})─▶ {to_id}"));
-            } else {
-                parts.push(format!("{from_id} ─▶ {to_id}"));
-            }
-        }
-        let summary = parts.join(" · ");
-        append_wrapped_line(&mut lines, &summary, max_width);
     }
 
     lines
@@ -1196,4 +1954,561 @@ pub fn render_budget_gauge_lines(spec: &BudgetGaugeSpec, max_width: usize) -> Ve
     }
 
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn six_node_fsm_spec(direction: FlowDirection) -> FlowGraphSpec {
+        FlowGraphSpec {
+            title: String::from("Six-State Agent Render FSM"),
+            direction,
+            nodes: vec![
+                FlowNode {
+                    id: String::from("idle"),
+                    label: String::from("Idle"),
+                    status: NodeStatus::Built,
+                },
+                FlowNode {
+                    id: String::from("validate"),
+                    label: String::from("SpecValidated"),
+                    status: NodeStatus::Built,
+                },
+                FlowNode {
+                    id: String::from("vector"),
+                    label: String::from("VectorReady"),
+                    status: NodeStatus::Built,
+                },
+                FlowNode {
+                    id: String::from("raster"),
+                    label: String::from("RasterReady"),
+                    status: NodeStatus::Planned,
+                },
+                FlowNode {
+                    id: String::from("present"),
+                    label: String::from("Presented"),
+                    status: NodeStatus::Built,
+                },
+                FlowNode {
+                    id: String::from("reject"),
+                    label: String::from("Rejected"),
+                    status: NodeStatus::Blocked,
+                },
+            ],
+            edges: vec![
+                FlowEdge {
+                    from: String::from("idle"),
+                    to: String::from("validate"),
+                    label: Some(String::from("validate_spec")),
+                },
+                FlowEdge {
+                    from: String::from("validate"),
+                    to: String::from("vector"),
+                    label: Some(String::from("dot_or_svg")),
+                },
+                FlowEdge {
+                    from: String::from("vector"),
+                    to: String::from("raster"),
+                    label: Some(String::from("rasterize_png")),
+                },
+                FlowEdge {
+                    from: String::from("raster"),
+                    to: String::from("present"),
+                    label: Some(String::from("emit_surface")),
+                },
+                // Skip arc spanning multiple layers
+                FlowEdge {
+                    from: String::from("validate"),
+                    to: String::from("reject"),
+                    label: Some(String::from("reject_invalid")),
+                },
+                // Back-edge returning to earlier stage
+                FlowEdge {
+                    from: String::from("raster"),
+                    to: String::from("vector"),
+                    label: Some(String::from("fallback_svg")),
+                },
+                // Self-loop
+                FlowEdge {
+                    from: String::from("vector"),
+                    to: String::from("vector"),
+                    label: Some(String::from("retry_render")),
+                },
+            ],
+        }
+    }
+
+    fn parse_viewbox(svg: &str) -> (usize, usize) {
+        let marker = "viewBox=\"0 0 ";
+        let start = svg.find(marker).expect("viewBox") + marker.len();
+        let rest = &svg[start..];
+        let end = rest.find('"').expect("closing quote");
+        let mut parts = rest[..end].split_whitespace();
+        let w = parts.next().unwrap().parse::<usize>().unwrap();
+        let h = parts.next().unwrap().parse::<usize>().unwrap();
+        (w, h)
+    }
+
+    fn parse_attr_usize(tag: &str, attr: &str) -> Option<usize> {
+        let needle = format!("{attr}=\"");
+        let start = tag.find(&needle)? + needle.len();
+        let rest = &tag[start..];
+        let end = rest.find('"')?;
+        rest[..end].parse::<usize>().ok()
+    }
+
+    #[test]
+    fn visual_render_fsm_enforces_monotonic_phases_and_terminal_absorption() {
+        let mut fsm = VisualRenderFsm::new();
+        assert_eq!(fsm.phase(), VisualRenderPhase::Idle);
+
+        // Skipping SpecValidated must not advance from Idle.
+        let skipped = fsm.step(VisualRenderEvent::VectorSucceeded {
+            backend: VectorBackend::GraphvizDot,
+            svg_bytes: 128,
+        });
+        assert_eq!(skipped, VisualRenderPhase::Idle);
+
+        // > 4 layers auto-folds LeftToRight -> TopDown.
+        let validated = fsm.step(VisualRenderEvent::ValidateSpec {
+            requested_direction: FlowDirection::LeftToRight,
+            layer_count: 6,
+            node_count: 6,
+            edge_count: 7,
+        });
+        assert_eq!(
+            validated,
+            VisualRenderPhase::SpecValidated {
+                effective_direction: FlowDirection::TopDown,
+                layer_count: 6,
+                node_count: 6,
+                edge_count: 7,
+            }
+        );
+
+        let vec_ready = fsm.step(VisualRenderEvent::VectorFallback { svg_bytes: 2048 });
+        assert_eq!(
+            vec_ready,
+            VisualRenderPhase::VectorReady {
+                backend: VectorBackend::PureRustSvg,
+                svg_bytes: 2048,
+            }
+        );
+
+        // Raster failure degrades deterministically to RasterBackend::None.
+        let ras_ready = fsm.step(VisualRenderEvent::RasterSkippedOrFailed);
+        assert_eq!(
+            ras_ready,
+            VisualRenderPhase::RasterReady {
+                rasterizer: RasterBackend::None,
+                png_bytes: 0,
+            }
+        );
+
+        // With png_bytes == 0, even Kitty protocol must degrade to InlineUnicodeSpine.
+        let presented = fsm.step(VisualRenderEvent::Present {
+            protocol: TerminalGraphicsProtocol::Kitty,
+            is_web_surface: false,
+        });
+        assert_eq!(
+            presented,
+            VisualRenderPhase::Presented {
+                mode: PresentationMode::InlineUnicodeSpine,
+                svg_ready: true,
+                png_ready: false,
+            }
+        );
+
+        // Absorbing terminal state ignores subsequent Reject or ValidateSpec.
+        assert_eq!(
+            fsm.step(VisualRenderEvent::Reject {
+                reason: VisualRejectReason::WriteFailed
+            }),
+            presented
+        );
+    }
+
+    #[test]
+    fn six_node_fsm_svg_satisfies_all_geometry_invariants() {
+        let spec = six_node_fsm_spec(FlowDirection::LeftToRight);
+        let svg = render_flow_graph_svg_with_palette(
+            &spec,
+            &SvgThemePalette::WARM_PAPER,
+            Some(&SvgThemePalette::OBSIDIAN_DARK),
+        );
+        let (w, h) = parse_viewbox(&svg);
+        let aspect = (w.max(h) as f64) / (w.min(h).max(1) as f64);
+        assert!(
+            aspect <= 4.0,
+            "expected balanced auto-folded aspect_ratio <= 4.0, got {w}x{h} ({aspect:.2})"
+        );
+        assert!(svg.contains("--ok-bg:"));
+        assert!(svg.contains("--warn-bg:"));
+        assert!(svg.contains("--crit-bg:"));
+        assert!(svg.contains("id=\"hx-shadow\""));
+        assert!(svg.contains("rx=\"10\""));
+
+        // Collect node boxes (rx="10") and verify back-edge & self-loop geometry.
+        let mut node_boxes = Vec::new();
+        for line in svg.lines() {
+            if line.contains("<rect ") && line.contains("rx=\"10\"") {
+                let x = parse_attr_usize(line, "x").unwrap();
+                let y = parse_attr_usize(line, "y").unwrap();
+                let bw = parse_attr_usize(line, "width").unwrap();
+                let bh = parse_attr_usize(line, "height").unwrap();
+                assert_eq!(bh, 48);
+                node_boxes.push((x, y, bw, bh));
+            }
+        }
+        assert_eq!(node_boxes.len(), 6);
+        let max_box_right = node_boxes.iter().map(|&(x, _, bw, _)| x + bw).max().unwrap();
+
+        // Check self-loop cubic span >= 36px and dashed back-edge rails >= 24px clear of boxes.
+        let mut saw_self_loop = false;
+        let mut saw_back_edge = false;
+        for line in svg.lines() {
+            if let Some(d_start) = line.find("<path d=\"M ") {
+                let rest = &line[d_start + 9..];
+                let d_end = rest.find('"').unwrap();
+                let d = &rest[..d_end];
+                if line.contains("stroke-dasharray=\"5 3\"")
+                    && let Some(c_idx) = d.find(" C ")
+                {
+                    let start_coords: Vec<usize> = d[2..c_idx]
+                        .split_whitespace()
+                        .filter_map(|s| s.parse().ok())
+                        .collect();
+                    let tail = &d[c_idx + 3..];
+                    let nums: Vec<usize> = tail
+                        .replace(',', " ")
+                        .split_whitespace()
+                        .filter_map(|s| s.parse().ok())
+                        .collect();
+                    // Self-loop starts & ends at same x, curves right in TopDown.
+                    if start_coords.len() == 2 && nums.len() == 6 && start_coords[0] == nums[4] {
+                        saw_self_loop = true;
+                        let span_x = nums[0].saturating_sub(start_coords[0]);
+                        assert!(span_x >= 36, "self-loop span {span_x} < 36");
+                    } else if nums.len() == 6 {
+                        saw_back_edge = true;
+                        let rail_x = nums[0];
+                        assert!(
+                            rail_x >= max_box_right + 24,
+                            "back-edge rail_x={rail_x} not >=24px clear of max_box_right={max_box_right}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(saw_self_loop, "expected self-loop cubic path");
+        assert!(saw_back_edge, "expected dashed back-edge rail");
+    }
+
+    #[test]
+    fn four_layer_ltr_svg_keeps_skip_arcs_below_title_and_wide_col_gaps() {
+        let spec = FlowGraphSpec {
+            title: String::from("Four-Layer LTR Pipeline"),
+            direction: FlowDirection::LeftToRight,
+            nodes: vec![
+                FlowNode {
+                    id: String::from("a"),
+                    label: String::from("Intake"),
+                    status: NodeStatus::Built,
+                },
+                FlowNode {
+                    id: String::from("b"),
+                    label: String::from("Validate"),
+                    status: NodeStatus::Built,
+                },
+                FlowNode {
+                    id: String::from("c"),
+                    label: String::from("Execute"),
+                    status: NodeStatus::Planned,
+                },
+                FlowNode {
+                    id: String::from("d"),
+                    label: String::from("Seal"),
+                    status: NodeStatus::Built,
+                },
+            ],
+            edges: vec![
+                FlowEdge {
+                    from: String::from("a"),
+                    to: String::from("b"),
+                    label: Some(String::from("very_long_adjacent_transition")),
+                },
+                FlowEdge {
+                    from: String::from("b"),
+                    to: String::from("c"),
+                    label: Some(String::from("dispatch")),
+                },
+                FlowEdge {
+                    from: String::from("c"),
+                    to: String::from("d"),
+                    label: None,
+                },
+                FlowEdge {
+                    from: String::from("a"),
+                    to: String::from("d"),
+                    label: Some(String::from("fast_skip")),
+                },
+                FlowEdge {
+                    from: String::from("c"),
+                    to: String::from("a"),
+                    label: Some(String::from("retry")),
+                },
+            ],
+        };
+
+        let svg = render_flow_graph_svg_with_palette(&spec, &SvgThemePalette::WARM_PAPER, None);
+        let mut node_boxes = Vec::new();
+        for line in svg.lines() {
+            if line.contains("<rect ") && line.contains("rx=\"10\"") {
+                let x = parse_attr_usize(line, "x").unwrap();
+                let y = parse_attr_usize(line, "y").unwrap();
+                let bw = parse_attr_usize(line, "width").unwrap();
+                let bh = parse_attr_usize(line, "height").unwrap();
+                node_boxes.push((x, y, bw, bh));
+            }
+        }
+        assert_eq!(node_boxes.len(), 4);
+        let pill_w = edge_pill_width("very_long_adjacent_transition");
+        let gap_ab = node_boxes[1].0.saturating_sub(node_boxes[0].0 + node_boxes[0].2);
+        assert!(
+            gap_ab >= pill_w + 24,
+            "adjacent col_gap={gap_ab} must be >= pill_w+24 ({})",
+            pill_w + 24
+        );
+
+        // Title bottom is 42; skip-arc Q control point y must be >= 42.
+        let mut saw_skip = false;
+        for line in svg.lines() {
+            if let Some(q_idx) = line.find(" Q ") {
+                saw_skip = true;
+                let tail = &line[q_idx + 3..];
+                let end = tail.find(',').unwrap();
+                let coords: Vec<usize> = tail[..end]
+                    .split_whitespace()
+                    .filter_map(|s| s.parse().ok())
+                    .collect();
+                assert!(
+                    coords[1] >= 42,
+                    "skip-arc control point cy={} encroaches on title bottom 42",
+                    coords[1]
+                );
+            }
+        }
+        assert!(saw_skip, "expected quadratic skip-arc path");
+
+        // Back-edge rail_y must be >= max_node_bottom + 24.
+        let max_bottom = node_boxes.iter().map(|&(_, y, _, bh)| y + bh).max().unwrap();
+        let mut saw_back = false;
+        for line in svg.lines() {
+            if line.contains("stroke-dasharray=\"5 3\"")
+                && let Some(c_idx) = line.find(" C ")
+            {
+                saw_back = true;
+                let tail = &line[c_idx + 3..];
+                let end = tail.find('"').unwrap();
+                let nums: Vec<usize> = tail[..end]
+                    .replace(',', " ")
+                    .split_whitespace()
+                    .filter_map(|s| s.parse().ok())
+                    .collect();
+                assert!(
+                    nums[1] >= max_bottom + 24,
+                    "back-edge rail_y={} not >=24px below max_bottom={max_bottom}",
+                    nums[1]
+                );
+            }
+        }
+        assert!(saw_back, "expected LTR back-edge rail");
+    }
+
+    #[test]
+    fn dot_emitter_and_unicode_spine_cover_complex_fsm() {
+        let spec = six_node_fsm_spec(FlowDirection::LeftToRight);
+        let dot = render_flow_graph_dot(&spec, &SvgThemePalette::WARM_PAPER);
+        assert!(dot.starts_with("digraph hexcore_flow {"));
+        assert!(dot.contains("rankdir=TB"));
+        assert!(dot.contains("splines=true"));
+        assert!(dot.contains("\"vector\" -> \"vector\""));
+
+        let spine = render_flow_graph_unicode(&spec, 76);
+        let joined = spine.join("\n");
+        assert!(joined.contains("├─[validate_spec]─▶ SpecValidated"));
+        assert!(joined.contains("↺ [retry_render]─▶ VectorReady"));
+        for line in &spine {
+            assert!(display_width(line) <= 76);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn any_direction() -> FlowDirection {
+        if kani::any::<bool>() {
+            FlowDirection::LeftToRight
+        } else {
+            FlowDirection::TopDown
+        }
+    }
+
+    fn any_protocol() -> TerminalGraphicsProtocol {
+        match kani::any::<u8>() % 3 {
+            0 => TerminalGraphicsProtocol::Kitty,
+            1 => TerminalGraphicsProtocol::Sixel,
+            _ => TerminalGraphicsProtocol::Plain,
+        }
+    }
+
+    fn any_vector_backend() -> VectorBackend {
+        if kani::any::<bool>() {
+            VectorBackend::GraphvizDot
+        } else {
+            VectorBackend::PureRustSvg
+        }
+    }
+
+    fn any_raster_backend() -> RasterBackend {
+        match kani::any::<u8>() % 5 {
+            0 => RasterBackend::GraphvizPng,
+            1 => RasterBackend::RsvgConvert,
+            2 => RasterBackend::Resvg,
+            3 => RasterBackend::ImageMagick,
+            _ => RasterBackend::None,
+        }
+    }
+
+    fn any_reject_reason() -> VisualRejectReason {
+        match kani::any::<u8>() % 4 {
+            0 => VisualRejectReason::InvalidSpec,
+            1 => VisualRejectReason::EmptyVectorOutput,
+            2 => VisualRejectReason::WriteFailed,
+            _ => VisualRejectReason::InvalidTransition,
+        }
+    }
+
+    fn any_event() -> VisualRenderEvent {
+        match kani::any::<u8>() % 7 {
+            0 => VisualRenderEvent::ValidateSpec {
+                requested_direction: any_direction(),
+                layer_count: usize::from(kani::any::<u8>() % 10),
+                node_count: usize::from(kani::any::<u8>() % 20),
+                edge_count: usize::from(kani::any::<u8>() % 36),
+            },
+            1 => VisualRenderEvent::Reject {
+                reason: any_reject_reason(),
+            },
+            2 => VisualRenderEvent::VectorSucceeded {
+                backend: any_vector_backend(),
+                svg_bytes: usize::from(kani::any::<u16>()),
+            },
+            3 => VisualRenderEvent::VectorFallback {
+                svg_bytes: usize::from(kani::any::<u16>()),
+            },
+            4 => VisualRenderEvent::RasterSucceeded {
+                rasterizer: any_raster_backend(),
+                png_bytes: usize::from(kani::any::<u16>()),
+            },
+            5 => VisualRenderEvent::RasterSkippedOrFailed,
+            _ => VisualRenderEvent::Present {
+                protocol: any_protocol(),
+                is_web_surface: kani::any::<bool>(),
+            },
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_fsm_monotonic_and_absorbing_terminal() {
+        let mut fsm = VisualRenderFsm::new();
+        for _ in 0..6 {
+            let prev = fsm.phase();
+            let ev = any_event();
+            let next = fsm.step(ev);
+            assert!(next.rank() >= prev.rank());
+            if prev.is_terminal() {
+                assert_eq!(next, prev);
+            }
+            if !matches!(next, VisualRenderPhase::Rejected { .. }) {
+                assert!(next.rank() <= prev.rank() + 1);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_inline_kitty_and_sixel_require_nonempty_png() {
+        let mut fsm = VisualRenderFsm::new();
+        for _ in 0..5 {
+            let ev = match kani::any::<u8>() % 5 {
+                0 => VisualRenderEvent::ValidateSpec {
+                    requested_direction: any_direction(),
+                    layer_count: usize::from(kani::any::<u8>() % 8) + 1,
+                    node_count: usize::from(kani::any::<u8>() % MAX_FLOW_NODES as u8) + 1,
+                    edge_count: usize::from(kani::any::<u8>() % MAX_FLOW_EDGES as u8),
+                },
+                1 => VisualRenderEvent::VectorSucceeded {
+                    backend: any_vector_backend(),
+                    svg_bytes: usize::from(kani::any::<u16>()),
+                },
+                2 => VisualRenderEvent::RasterSucceeded {
+                    rasterizer: any_raster_backend(),
+                    png_bytes: 0,
+                },
+                3 => VisualRenderEvent::RasterSkippedOrFailed,
+                _ => VisualRenderEvent::Present {
+                    protocol: any_protocol(),
+                    is_web_surface: kani::any::<bool>(),
+                },
+            };
+            let phase = fsm.step(ev);
+            if let VisualRenderPhase::Presented {
+                mode, png_ready, ..
+            } = phase
+            {
+                assert!(!png_ready);
+                assert_ne!(mode, PresentationMode::InlineKittyPng);
+                assert_ne!(mode, PresentationMode::InlineSixel);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn kani_auto_direction_folds_wide_graphs_to_top_down() {
+        let requested = any_direction();
+        let layer_count: usize = kani::any();
+        let effective = auto_direction(requested, layer_count);
+        if layer_count > 4 {
+            assert_eq!(effective, FlowDirection::TopDown);
+        } else {
+            assert_eq!(effective, requested);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn kani_bounded_layout_and_svg_never_panic_on_cycles_and_skips() {
+        let dir = any_direction();
+        const N: usize = 4;
+        let u0 = usize::from(kani::any::<u8>() & 3);
+        let v0 = usize::from(kani::any::<u8>() & 3);
+        // Include forward skip (0 -> 3), back-edge (3 -> 0), self-loop (u0 -> u0), plus symbolic edge.
+        let edges = [(0, 3), (3, 0), (u0, u0), (u0, v0)];
+        let (node_layer, layer_count) = solve_layered_topology(N, &edges);
+        assert!(layer_count >= 1 && layer_count <= N);
+        for i in 0..N {
+            assert!(node_layer[i] < layer_count);
+        }
+        let eff = auto_direction(dir, layer_count);
+        assert!(matches!(eff, FlowDirection::LeftToRight | FlowDirection::TopDown));
+        let (top_header_h, self_headroom) = compute_channel_headroom(eff, 1, layer_count, 1, 48);
+        assert!(top_header_h >= 68);
+        assert!(eff != FlowDirection::TopDown || self_headroom >= 64);
+    }
 }
