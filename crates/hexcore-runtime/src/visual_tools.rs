@@ -271,7 +271,10 @@ fn try_dot_svg(dot_src: &str) -> Option<String> {
 
 fn verify_png_file(png_path: &Path) -> Option<usize> {
     let meta = fs::metadata(png_path).ok()?;
-    if !meta.is_file() || meta.len() < PNG_MAGIC.len() as u64 || meta.len() > MAX_RASTER_PNG_BYTES as u64 {
+    if !meta.is_file()
+        || meta.len() < PNG_MAGIC.len() as u64
+        || meta.len() > MAX_RASTER_PNG_BYTES as u64
+    {
         return None;
     }
     let bytes = fs::read(png_path).ok()?;
@@ -439,7 +442,12 @@ mod tests {
             .and_then(Json::as_str)
             .expect("backend");
         assert!(backend == "graphviz-dot" || backend == "pure-rust-svg");
-        assert!(parsed.field("presentation_mode").and_then(Json::as_str).is_some());
+        assert!(
+            parsed
+                .field("presentation_mode")
+                .and_then(Json::as_str)
+                .is_some()
+        );
         assert!(!out_json.contains("<svg "));
         assert_eq!(parsed.field("node_count").and_then(Json::as_u64), Some(3));
         assert_eq!(parsed.field("edge_count").and_then(Json::as_u64), Some(2));

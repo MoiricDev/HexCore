@@ -925,15 +925,20 @@ mod tests {
 
     #[test]
     fn diagram_handler_serves_confined_svg_with_sandbox_csp_and_caps_size() {
-        let dir = std::env::temp_dir().join(format!("hexcore-http-svg-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("hexcore-http-svg-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         let _cleanup = TempDirCleanup(dir.clone());
 
-        let svg_body = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"10\" height=\"10\"/></svg>";
+        let svg_body =
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"10\" height=\"10\"/></svg>";
         fs::write(dir.join("flow-graph_0123abcd.svg"), svg_body).expect("write valid svg");
-        fs::write(dir.join("oversized_0123abcd.svg"), vec![b'a'; MAX_DIAGRAM_SVG_BYTES + 1])
-            .expect("write oversized svg");
+        fs::write(
+            dir.join("oversized_0123abcd.svg"),
+            vec![b'a'; MAX_DIAGRAM_SVG_BYTES + 1],
+        )
+        .expect("write oversized svg");
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
@@ -967,13 +972,22 @@ mod tests {
         assert!(ok_resp.ends_with(std::str::from_utf8(svg_body).unwrap()));
 
         let big_resp = http_get(addr, "/api/v1/diagrams/oversized_0123abcd.svg");
-        assert!(big_resp.starts_with("HTTP/1.1 413 Payload Too Large"), "{big_resp}");
+        assert!(
+            big_resp.starts_with("HTTP/1.1 413 Payload Too Large"),
+            "{big_resp}"
+        );
 
         let trav_resp = http_get(addr, "/api/v1/diagrams/../escape.svg");
-        assert!(trav_resp.starts_with("HTTP/1.1 400 Bad Request"), "{trav_resp}");
+        assert!(
+            trav_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "{trav_resp}"
+        );
 
         let miss_resp = http_get(addr, "/api/v1/diagrams/missing_0123abcd.svg");
-        assert!(miss_resp.starts_with("HTTP/1.1 404 Not Found"), "{miss_resp}");
+        assert!(
+            miss_resp.starts_with("HTTP/1.1 404 Not Found"),
+            "{miss_resp}"
+        );
 
         handle.join().expect("join server thread");
     }

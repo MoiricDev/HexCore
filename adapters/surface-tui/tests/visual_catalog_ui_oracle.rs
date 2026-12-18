@@ -167,7 +167,8 @@ impl Drop for TempDirGuard {
 
 #[test]
 fn kitty_mode_emits_chunked_png_with_cup_and_clears_on_plain_switch() {
-    let base = std::env::temp_dir().join(format!("hexcore-tui-kitty-oracle-{}", std::process::id()));
+    let base =
+        std::env::temp_dir().join(format!("hexcore-tui-kitty-oracle-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).expect("create temp diagrams dir");
     let _guard = TempDirGuard(base.clone());
@@ -175,9 +176,14 @@ fn kitty_mode_emits_chunked_png_with_cup_and_clears_on_plain_switch() {
     let png_path = base.join("pipeline_abcdef0123456789.png");
     let svg_path = base.join("pipeline_abcdef0123456789.svg");
     let sample_fb = FrameBuffer::new(4, 2);
-    let png_bytes = rasterize_framebuffer_png(&sample_fb, &PngRasterConfig::for_theme(HxTheme::Dark));
+    let png_bytes =
+        rasterize_framebuffer_png(&sample_fb, &PngRasterConfig::for_theme(HxTheme::Dark));
     fs::write(&png_path, &png_bytes).expect("write valid png");
-    fs::write(&svg_path, b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").expect("write svg");
+    fs::write(
+        &svg_path,
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+    )
+    .expect("write svg");
 
     let payload = format!(
         "{{\"ok\":true,\"backend\":\"native_svg\",\"fsm_phase\":\"presented\",\"presentation_mode\":\"kitty_png\",\"svg_path\":\"{}\",\"png_path\":\"{}\",\"unicode_lines\":[\"Tool Pipeline\",\"┌──────────┐ ──▶ ┌──────────┐\",\"│ ● Kernel │     │ ○ Driver │\",\"└──────────┘     └──────────┘\"],\"node_count\":2,\"edge_count\":1}}",
