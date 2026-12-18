@@ -245,8 +245,14 @@ fn kitty_mode_emits_chunked_png_with_cup_and_clears_on_plain_switch() {
     );
     let plain_txt = app.render(140, 36).plain_text();
     assert!(
-        plain_txt.contains("Tool Pipeline") && plain_txt.contains("● Kernel"),
-        "Plain mode must render clean [VIS] Unicode diagram:\n{plain_txt}"
+        plain_txt.contains("Tool Pipeline")
+            && plain_txt.contains("● Kernel")
+            && plain_txt.contains("[Open PNG]"),
+        "Plain mode must render clean [VIS] Unicode diagram + [Open PNG] pill:\n{plain_txt}"
+    );
+    assert!(
+        !app.hit_map().diagram_open_hits.is_empty(),
+        "expected clickable [Open PNG] hit target in UiHitMap"
     );
 
     let mut plain_app = TuiApp::new(TuiConfig {

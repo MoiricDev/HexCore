@@ -24,6 +24,7 @@ pub(crate) struct StyledRow {
     pub tool_group_start: Option<usize>,
     pub think_card_idx: Option<usize>,
     pub image_slot: Option<(u32, String)>,
+    pub diagram_open_path: Option<String>,
 }
 
 impl StyledRow {
@@ -34,6 +35,7 @@ impl StyledRow {
             tool_group_start: None,
             think_card_idx: None,
             image_slot: None,
+            diagram_open_path: None,
         }
     }
 
@@ -44,6 +46,7 @@ impl StyledRow {
             tool_group_start: None,
             think_card_idx: None,
             image_slot: None,
+            diagram_open_path: None,
         }
     }
 }

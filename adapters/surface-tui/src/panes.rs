@@ -410,6 +410,15 @@ pub(crate) fn render_fenwick_transcript_with_graphics(
                 .think_card_hits
                 .push((card_idx, Rect::new(inner.x, row, inner.width, 1)));
         }
+        if let Some(diag_path) = srow.diagram_open_path.as_ref() {
+            let btn_w = 10u16.min(inner.width.saturating_sub(pad.saturating_mul(2) + 6));
+            if btn_w > 0 {
+                hit_map.diagram_open_hits.push((
+                    diag_path.clone(),
+                    Rect::new(inner.x + pad + 6, row, btn_w, 1),
+                ));
+            }
+        }
         if srow.badge.is_none() && srow.spans.is_empty() {
             continue;
         }
@@ -579,6 +588,7 @@ fn render_tool_group_header<'a>(
         tool_group_start: Some(group_start),
         think_card_idx: None,
         image_slot: None,
+        diagram_open_path: None,
     };
     if expanded {
         for (_, st) in &mut header_row.spans {
