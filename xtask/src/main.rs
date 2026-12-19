@@ -12,7 +12,7 @@
 //! - `cargo xtask preflight-tag <tag>`: Validate SemVer release tag channel (`alpha`/`beta`/`rc`/`stable`) and version parity.
 //! - `cargo xtask package <tag> [--out <dir>]`: Build stripped release binary, scan for host-path leaks, emit `SHA256SUMS` and `RELEASE-MANIFEST.json`.
 //! - `cargo xtask bench [iters]`: Run release-profile offline 7-scenario state-machine profiler & benchmark (`$0` spend).
-//! - `cargo xtask prove [--skip-kani | --only-kani] [--harness <name>]`: Run `proptest` suites and `Kani` bounded model-checking proofs.
+//! - `cargo xtask prove [--skip-kani | --only-kani | --skip-verus | --only-verus] [--harness <name>]`: Run `proptest` suites, `Kani` bounded model-checking proofs, and `Verus` SMT proofs.
 //! - `cargo xtask profile [--iters <n>] [--out <dir>] [--cpu]`: Run profiling benchmarks, DHAT heap audit, and optional `perf` sampling.
 //! - `cargo xtask eval <suite|soak|verify-cohort>`: Run evaluation suites, 50-task A/B soak harness, and verification cohort sweeps.
 //!

@@ -315,11 +315,33 @@ fn contains_code_pattern(code: &str, needle: &str) -> bool {
     false
 }
 
-/// Executes `proptest` suites, `Kani` bounded model-checking harnesses, and `Verus` SMT specs.
-pub(crate) fn run_prove(
-    root: &Path,
-    args: &mut impl Iterator<Item = String>,
-) -> Result<(), String> {
+/// Scope of a `cargo xtask prove` invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProveScope {
+    All,
+    OnlyKani,
+    OnlyVerus,
+}
+
+impl ProveScope {
+    fn receipt_title(self) -> &'static str {
+        match self {
+            Self::All => "HexCore Formal & Property Verification Receipt",
+            Self::OnlyKani => "HexCore Kani Bounded Verification Receipt",
+            Self::OnlyVerus => "HexCore Verus SMT Verification Receipt",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ProveOptions {
+    scope: ProveScope,
+    skip_kani: bool,
+    skip_verus: bool,
+    harnesses: Vec<String>,
+}
+
+fn parse_prove_args(args: &mut impl Iterator<Item = String>) -> Result<ProveOptions, String> {
     let mut skip_kani = false;
     let mut only_kani = false;
     let mut skip_verus = false;
@@ -359,94 +381,181 @@ pub(crate) fn run_prove(
             "cannot pass both `--only-kani` and `--only-verus`",
         ));
     }
+    let scope = if only_kani {
+        ProveScope::OnlyKani
+    } else if only_verus {
+        ProveScope::OnlyVerus
+    } else {
+        ProveScope::All
+    };
+    Ok(ProveOptions {
+        scope,
+        skip_kani,
+        skip_verus,
+        harnesses,
+    })
+}
 
-    let mut results = Vec::new();
-    let audit_scope = verify_formal_mirror_and_anticheat(root)?;
-    results.push(CheckResult {
+fn missing_prover_result(
+    check_name: &'static str,
+    binary: &str,
+    require_installed: bool,
+) -> CheckResult {
+    if require_installed {
+        CheckResult {
+            name: check_name,
+            status: Status::Failed,
+            scope: format!("required formal verifier `{binary}` is not installed on PATH"),
+        }
+    } else {
+        CheckResult {
+            name: check_name,
+            status: Status::NotRun,
+            scope: format!("{binary} not installed in environment"),
+        }
+    }
+}
+
+fn collect_prove_results<FTool, FProp, FKani, FVerus>(
+    opts: &ProveOptions,
+    in_ci: bool,
+    audit_scope: String,
+    mut has_tool: FTool,
+    mut run_proptests: FProp,
+    mut run_kani: FKani,
+    mut run_verus: FVerus,
+) -> Result<Vec<CheckResult>, String>
+where
+    FTool: FnMut(&str) -> bool,
+    FProp: FnMut(&mut Vec<CheckResult>) -> Result<(), String>,
+    FKani: FnMut(&[String]) -> Result<String, String>,
+    FVerus: FnMut() -> Result<String, String>,
+{
+    let mut results = vec![CheckResult {
         name: "formal_mirror_and_anticheat",
         status: Status::Passed,
         scope: audit_scope,
-    });
-    if only_kani || only_verus {
-        results.push(CheckResult {
-            name: "proptest_suites",
-            status: Status::Skipped,
-            scope: String::from(if only_kani {
-                "skipped via --only-kani"
+    }];
+
+    if opts.scope == ProveScope::All {
+        run_proptests(&mut results)?;
+    }
+
+    match opts.scope {
+        ProveScope::OnlyVerus => {}
+        ProveScope::OnlyKani => {
+            if !has_tool("cargo-kani") {
+                results.push(missing_prover_result(
+                    "kani_bounded_proofs",
+                    "cargo-kani",
+                    true,
+                ));
             } else {
-                "skipped via --only-verus"
-            }),
-        });
-    } else {
-        for (name, pkg, target) in [
-            (
-                "proptest_kernel_and_gates",
-                "hexcore-runtime",
-                "prop_kernel_and_gates",
-            ),
-            ("proptest_workspace", "hexcore-workspace", "prop_workspace"),
-            ("proptest_arena", "hexcore-arena", "prop_arena"),
-        ] {
-            run_cargo(root, &["test", "-p", pkg, "--test", target])?;
-            results.push(CheckResult {
-                name: Box::leak(name.to_owned().into_boxed_str()),
-                status: Status::Passed,
-                scope: format!("cargo test -p {pkg} --test {target}"),
-            });
+                let kani_scope = run_kani(&opts.harnesses)?;
+                results.push(CheckResult {
+                    name: "kani_bounded_proofs",
+                    status: Status::Passed,
+                    scope: kani_scope,
+                });
+            }
+        }
+        ProveScope::All => {
+            if opts.skip_kani {
+                results.push(CheckResult {
+                    name: "kani_bounded_proofs",
+                    status: Status::Skipped,
+                    scope: String::from("skipped via --skip-kani"),
+                });
+            } else if !has_tool("cargo-kani") {
+                results.push(missing_prover_result(
+                    "kani_bounded_proofs",
+                    "cargo-kani",
+                    in_ci,
+                ));
+            } else {
+                let kani_scope = run_kani(&opts.harnesses)?;
+                results.push(CheckResult {
+                    name: "kani_bounded_proofs",
+                    status: Status::Passed,
+                    scope: kani_scope,
+                });
+            }
         }
     }
 
-    if skip_kani || only_verus {
-        results.push(CheckResult {
-            name: "kani_bounded_proofs",
-            status: Status::Skipped,
-            scope: String::from(if only_verus {
-                "skipped via --only-verus"
+    match opts.scope {
+        ProveScope::OnlyKani => {}
+        ProveScope::OnlyVerus => {
+            if !has_tool("verus") {
+                results.push(missing_prover_result("verus_smt_proofs", "verus", true));
             } else {
-                "skipped via --skip-kani"
-            }),
-        });
-    } else if !tool_available("cargo-kani") {
-        results.push(CheckResult {
-            name: "kani_bounded_proofs",
-            status: Status::NotRun,
-            scope: String::from("cargo-kani not installed in environment"),
-        });
-    } else {
-        let kani_scope = run_kani_staged(root, &harnesses)?;
-        results.push(CheckResult {
-            name: "kani_bounded_proofs",
-            status: Status::Passed,
-            scope: kani_scope,
-        });
+                let verus_scope = run_verus()?;
+                results.push(CheckResult {
+                    name: "verus_smt_proofs",
+                    status: Status::Passed,
+                    scope: verus_scope,
+                });
+            }
+        }
+        ProveScope::All => {
+            if opts.skip_verus {
+                results.push(CheckResult {
+                    name: "verus_smt_proofs",
+                    status: Status::Skipped,
+                    scope: String::from("skipped via --skip-verus"),
+                });
+            } else if !has_tool("verus") {
+                results.push(missing_prover_result("verus_smt_proofs", "verus", in_ci));
+            } else {
+                let verus_scope = run_verus()?;
+                results.push(CheckResult {
+                    name: "verus_smt_proofs",
+                    status: Status::Passed,
+                    scope: verus_scope,
+                });
+            }
+        }
     }
 
-    if skip_verus || only_kani {
-        results.push(CheckResult {
-            name: "verus_smt_proofs",
-            status: Status::Skipped,
-            scope: String::from(if only_kani {
-                "skipped via --only-kani"
-            } else {
-                "skipped via --skip-verus"
-            }),
-        });
-    } else if !tool_available("verus") {
-        results.push(CheckResult {
-            name: "verus_smt_proofs",
-            status: Status::NotRun,
-            scope: String::from("verus not installed in environment"),
-        });
-    } else {
-        let verus_scope = run_verus_suite(root)?;
-        results.push(CheckResult {
-            name: "verus_smt_proofs",
-            status: Status::Passed,
-            scope: verus_scope,
-        });
-    }
+    Ok(results)
+}
 
-    report_results("HexCore Formal & Property Verification Receipt", &results)
+/// Executes `proptest` suites, `Kani` bounded model-checking harnesses, and `Verus` SMT specs.
+pub(crate) fn run_prove(
+    root: &Path,
+    args: &mut impl Iterator<Item = String>,
+) -> Result<(), String> {
+    let opts = parse_prove_args(args)?;
+    let in_ci = std::env::var_os("CI").is_some();
+    let audit_scope = verify_formal_mirror_and_anticheat(root)?;
+    let results = collect_prove_results(
+        &opts,
+        in_ci,
+        audit_scope,
+        tool_available,
+        |out| {
+            for (name, pkg, target) in [
+                (
+                    "proptest_kernel_and_gates",
+                    "hexcore-runtime",
+                    "prop_kernel_and_gates",
+                ),
+                ("proptest_workspace", "hexcore-workspace", "prop_workspace"),
+                ("proptest_arena", "hexcore-arena", "prop_arena"),
+            ] {
+                run_cargo(root, &["test", "-p", pkg, "--test", target])?;
+                out.push(CheckResult {
+                    name,
+                    status: Status::Passed,
+                    scope: format!("cargo test -p {pkg} --test {target}"),
+                });
+            }
+            Ok(())
+        },
+        |harnesses| run_kani_staged(root, harnesses),
+        || run_verus_suite(root),
+    )?;
+    report_results(opts.scope.receipt_title(), &results)
 }
 
 fn run_verus_suite(root: &Path) -> Result<String, String> {
@@ -781,5 +890,116 @@ mod tests {
             audit_kani_source(Path::new("good.rs"), good).expect("valid harness passes"),
             1
         );
+    }
+
+    #[test]
+    fn scoped_prove_fails_closed_when_requested_prover_is_missing_and_omits_sibling_skips() {
+        let verus_opts = parse_prove_args(&mut ["--only-verus".to_owned()].into_iter())
+            .expect("parse --only-verus");
+        assert_eq!(verus_opts.scope, ProveScope::OnlyVerus);
+        assert_eq!(
+            verus_opts.scope.receipt_title(),
+            "HexCore Verus SMT Verification Receipt"
+        );
+        let missing_verus = collect_prove_results(
+            &verus_opts,
+            false,
+            String::from("audit ok"),
+            |_| false,
+            |_| panic!("proptest must not run under --only-verus"),
+            |_| panic!("kani must not run under --only-verus"),
+            || panic!("verus must not run when missing"),
+        )
+        .expect("collect results");
+        assert_eq!(missing_verus.len(), 2);
+        assert_eq!(missing_verus[1].name, "verus_smt_proofs");
+        assert_eq!(missing_verus[1].status, Status::Failed);
+        assert!(missing_verus.iter().all(|r| r.status != Status::Skipped));
+
+        let passed_verus = collect_prove_results(
+            &verus_opts,
+            true,
+            String::from("audit ok"),
+            |tool| tool == "verus",
+            |_| panic!("proptest must not run under --only-verus"),
+            |_| panic!("kani must not run under --only-verus"),
+            || Ok(String::from("68 total obligations verified")),
+        )
+        .expect("collect passed verus");
+        assert_eq!(passed_verus.len(), 2);
+        assert_eq!(passed_verus[1].name, "verus_smt_proofs");
+        assert_eq!(passed_verus[1].status, Status::Passed);
+        assert!(passed_verus.iter().all(|r| r.status != Status::Skipped));
+
+        let kani_opts = parse_prove_args(&mut ["--only-kani".to_owned()].into_iter())
+            .expect("parse --only-kani");
+        assert_eq!(kani_opts.scope, ProveScope::OnlyKani);
+        assert_eq!(
+            kani_opts.scope.receipt_title(),
+            "HexCore Kani Bounded Verification Receipt"
+        );
+        let missing_kani = collect_prove_results(
+            &kani_opts,
+            false,
+            String::from("audit ok"),
+            |_| false,
+            |_| panic!("proptest must not run under --only-kani"),
+            |_| panic!("kani must not run when missing"),
+            || panic!("verus must not run under --only-kani"),
+        )
+        .expect("collect missing kani");
+        assert_eq!(missing_kani.len(), 2);
+        assert_eq!(missing_kani[1].name, "kani_bounded_proofs");
+        assert_eq!(missing_kani[1].status, Status::Failed);
+        assert!(missing_kani.iter().all(|r| r.status != Status::Skipped));
+    }
+
+    #[test]
+    fn full_prove_fails_closed_in_ci_and_reports_not_run_locally() {
+        let opts = parse_prove_args(&mut std::iter::empty()).expect("parse default prove");
+        assert_eq!(opts.scope, ProveScope::All);
+
+        let ci_missing = collect_prove_results(
+            &opts,
+            true,
+            String::from("audit ok"),
+            |_| false,
+            |_| Ok(()),
+            |_| panic!("kani missing"),
+            || panic!("verus missing"),
+        )
+        .expect("ci missing");
+        assert_eq!(ci_missing[1].status, Status::Failed);
+        assert_eq!(ci_missing[2].status, Status::Failed);
+
+        let local_missing = collect_prove_results(
+            &opts,
+            false,
+            String::from("audit ok"),
+            |_| false,
+            |_| Ok(()),
+            |_| panic!("kani missing"),
+            || panic!("verus missing"),
+        )
+        .expect("local missing");
+        assert_eq!(local_missing[1].status, Status::NotRun);
+        assert_eq!(local_missing[2].status, Status::NotRun);
+
+        let explicit_skips = parse_prove_args(
+            &mut ["--skip-kani".to_owned(), "--skip-verus".to_owned()].into_iter(),
+        )
+        .expect("parse explicit skips");
+        let skipped = collect_prove_results(
+            &explicit_skips,
+            true,
+            String::from("audit ok"),
+            |_| false,
+            |_| Ok(()),
+            |_| panic!("kani skipped"),
+            || panic!("verus skipped"),
+        )
+        .expect("explicit skip");
+        assert_eq!(skipped[1].status, Status::Skipped);
+        assert_eq!(skipped[2].status, Status::Skipped);
     }
 }
