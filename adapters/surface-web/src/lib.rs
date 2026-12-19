@@ -67,492 +67,11 @@ self.addEventListener('fetch', (e) => {
 });
 "##;
 
-/// Complete semantic stylesheet built over `--hx-*` custom properties (`docs/01..06`, zero glow, `>= 44px` hit targets).
-pub const APP_STYLES_CSS: &str = r##"*, *::before, *::after { box-sizing: border-box; }
-html { font-size: calc(15px * var(--hx-scale, 1)); }
-body {
-  margin: 0;
-  font: 400 1rem/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
-  background: var(--hx-canvas);
-  color: var(--hx-text);
-}
-[data-density="compact"] { --hx-pad: 8px 10px; --hx-gap: 6px; }
-:root { --hx-pad: 12px 14px; --hx-gap: 10px; }
+mod client_js;
+mod styles_css;
 
-/* Focus & Comfort States (docs/06-states-and-accessibility.md) */
-button, input, select { font: inherit; color: inherit; }
-button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focus-visible {
-  outline: 3px solid var(--hx-primary-text);
-  outline-offset: 2px;
-}
-button:hover:not(:disabled) { background: var(--hx-elev); }
-button:active:not(:disabled) { background: var(--hx-elev); transform: translateY(1px); }
-button:disabled, [aria-disabled="true"] {
-  color: var(--hx-muted);
-  border-color: var(--hx-border);
-  cursor: not-allowed;
-}
-
-.hx-shell {
-  min-height: 100dvh;
-  display: grid;
-  grid-template-rows: 56px 1fr;
-}
-.hx-appbar {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 0 20px;
-  background: var(--hx-surface);
-  border-bottom: 1px solid var(--hx-border);
-}
-.hx-wordmark { font-size: 1.13rem; font-weight: 600; }
-.hx-spacer { flex: 1; }
-.hx-search {
-  width: 230px;
-  min-height: 44px;
-  border-radius: 10px;
-  border: 1.5px solid var(--hx-border-strong);
-  background: var(--hx-canvas);
-  padding: 0 12px;
-  font-size: 0.93rem;
-}
-.hx-grid {
-  display: grid;
-  grid-template-columns: 210px minmax(0, 1fr) 300px;
-  min-height: 0;
-}
-.hx-sidebar {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 14px 10px;
-  background: var(--hx-surface);
-  border-right: 1px solid var(--hx-border);
-}
-.hx-stage {
-  display: flex;
-  flex-direction: column;
-  gap: var(--hx-gap);
-  padding: 16px;
-  min-width: 0;
-}
-.hx-timeline {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: var(--hx-gap);
-  overflow-y: auto;
-  min-height: 240px;
-}
-.hx-inspector {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 12px 16px;
-  background: var(--hx-surface);
-  border-left: 1px solid var(--hx-border);
-}
-
-/* 14 Canonical Components (docs/03-components.md) */
-.sf {
-  background: var(--hx-surface);
-  border: 1px solid var(--hx-border);
-  border-radius: 12px;
-  padding: var(--hx-pad);
-}
-.pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 30px;
-  padding: 0 12px;
-  border: 1.5px solid var(--hx-border-strong);
-  border-radius: 15px;
-  font-size: 0.87rem;
-  background: var(--hx-surface);
-  white-space: nowrap;
-}
-.pill-accent { color: var(--hx-primary-text); font-weight: 600; }
-.btn {
-  min-height: 44px;
-  padding: 0 16px;
-  border-radius: 10px;
-  border: 1.5px solid var(--hx-border-strong);
-  background: var(--hx-surface);
-  font-weight: 600;
-  cursor: pointer;
-}
-.btn-pri {
-  background: var(--hx-primary);
-  border-color: var(--hx-primary);
-  color: var(--hx-on-primary);
-}
-.nav-item {
-  min-height: 44px;
-  border: 0;
-  border-radius: 10px;
-  background: transparent;
-  text-align: left;
-  padding: 0 12px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  cursor: pointer;
-}
-.nav-item.is-selected {
-  background: var(--hx-soft);
-  color: var(--hx-primary-text);
-  font-weight: 600;
-}
-.tab-row {
-  display: flex;
-  align-items: center;
-  border-bottom: 1px solid var(--hx-border);
-  overflow-x: auto;
-}
-.tab-btn {
-  min-height: 44px;
-  border: 0;
-  background: transparent;
-  color: var(--hx-muted);
-  padding: 0 14px;
-  cursor: pointer;
-}
-.tab-btn.is-selected {
-  color: var(--hx-primary-text);
-  font-weight: 600;
-  box-shadow: inset 0 -3px 0 var(--hx-primary);
-}
-.bar {
-  height: 8px;
-  border-radius: 4px;
-  background: var(--hx-elev);
-  overflow: hidden;
-}
-.bar > i {
-  display: block;
-  height: 100%;
-  background: var(--hx-primary);
-}
-.bar.is-amber > i { background: var(--hx-amber); }
-.stepper { display: flex; flex-wrap: wrap; gap: 8px; }
-.step-chip {
-  flex: 1 1 92px;
-  min-height: 44px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  border: 1.5px solid var(--hx-border);
-  border-radius: 10px;
-  background: var(--hx-canvas);
-  font-size: 0.87rem;
-  padding: 0 8px;
-}
-.step-chip.is-active {
-  border-color: var(--hx-primary);
-  background: var(--hx-soft);
-  font-weight: 600;
-}
-.approval-card {
-  background: var(--hx-soft);
-  border: 1.5px solid var(--hx-primary);
-}
-.dag-vert { display: flex; flex-direction: column; gap: 6px; }
-.dag-node {
-  min-height: 38px;
-  padding: 6px 10px;
-  border-radius: 10px;
-  border: 1.5px solid var(--hx-border);
-  background: var(--hx-canvas);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 0.87rem;
-}
-.dag-node.is-active {
-  border-color: var(--hx-primary);
-  background: var(--hx-soft);
-  font-weight: 600;
-}
-.kv-row, .ev-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 0.9rem;
-  padding: 4px 0;
-}
-.mut { color: var(--hx-muted); }
-.pt { color: var(--hx-primary-text); }
-.b { font-weight: 600; }
-.ok-txt { color: var(--hx-ok); }
-.warn-txt { color: var(--hx-warn); }
-.crit-txt { color: var(--hx-crit); }
-
-@keyframes hx-spin { to { transform: rotate(360deg); } }
-.ring-spin { animation: hx-spin 1.8s linear infinite; transform-origin: 8px 8px; }
-[data-reduced-motion="true"] .ring-spin { animation: none; }
-@media (prefers-reduced-motion: reduce) { .ring-spin { animation: none; } }
-
-/* Mobile & Narrow Viewport (< 900px — docs/04-screens.md) */
-.hx-mobile-chips, .hx-bottom-nav, .hx-sheet-backdrop { display: none; }
-@media (max-width: 900px) {
-  .hx-grid { grid-template-columns: 1fr; }
-  .hx-sidebar, .hx-search, .hx-desktop-only { display: none; }
-  .hx-mobile-chips {
-    display: flex;
-    gap: 8px;
-    padding: 8px 16px 0;
-    overflow-x: auto;
-  }
-  .hx-bottom-nav {
-    display: flex;
-    justify-content: space-around;
-    border-top: 1px solid var(--hx-border);
-    background: var(--hx-surface);
-    position: sticky;
-    bottom: 0;
-    z-index: 20;
-  }
-  .hx-bnav-btn {
-    flex: 1;
-    min-height: 48px;
-    border: 0;
-    background: transparent;
-    color: var(--hx-muted);
-    font-size: 0.87rem;
-  }
-  .hx-bnav-btn.is-selected {
-    color: var(--hx-primary-text);
-    font-weight: 600;
-    box-shadow: inset 0 3px 0 var(--hx-primary);
-  }
-  /* Swipe-up Mobile Inspector Sheet */
-  .hx-inspector {
-    position: fixed;
-    left: 0;
-    right: 0;
-    bottom: 48px;
-    max-height: 72dvh;
-    overflow-y: auto;
-    border-left: 0;
-    border-top: 1.5px solid var(--hx-border-strong);
-    border-radius: 16px 16px 0 0;
-    transform: translateY(105%);
-    z-index: 30;
-  }
-  .hx-inspector.is-sheet-open { transform: translateY(0); }
-}
-"##;
-
-/// Client-side `EventSource` (`Last-Event-ID` delta resync) + `requestAnimationFrame` 60 Hz
-/// streaming hydration script (`app.js`). Zero external libraries.
-pub const APP_CLIENT_JS: &str = r##"(() => {
-  const WORK_ITEM_ID = "1";
-  let lastSeq = Number(document.documentElement.dataset.cursorSeq || "0");
-  let activeLane = "auto";
-  let activeWorkflow = "generalist";
-  let turnStatus = document.documentElement.dataset.turnStatus || "idle";
-  let activeTurnId = 0;
-  let pendingTextDelta = "";
-  let pendingReasoningDelta = "";
-  let rafScheduled = false;
-  let lastEventAt = Date.now();
-
-  const $ = (id) => document.getElementById(id);
-
-  function scheduleTailFlush() {
-    if (rafScheduled) return;
-    rafScheduled = true;
-    requestAnimationFrame(() => {
-      rafScheduled = false;
-      if (!pendingTextDelta && !pendingReasoningDelta) return;
-      let streamCard = document.querySelector('[data-streaming="true"]');
-      const tl = $("hx-timeline");
-      if (!streamCard && tl) {
-        streamCard = document.createElement("article");
-        streamCard.className = "sf";
-        streamCard.dataset.streaming = "true";
-        streamCard.innerHTML = '<header><span class="b pt">HexCore</span> <span class="mut">· now</span></header><div class="mut" data-role="reasoning" style="font-size:0.87rem"></div><div data-role="body"></div>';
-        tl.appendChild(streamCard);
-      }
-      if (streamCard) {
-        if (pendingReasoningDelta) {
-          const r = streamCard.querySelector('[data-role="reasoning"]');
-          if (r) r.textContent += pendingReasoningDelta;
-          pendingReasoningDelta = "";
-        }
-        if (pendingTextDelta) {
-          const b = streamCard.querySelector('[data-role="body"]');
-          if (b) b.textContent += pendingTextDelta;
-          pendingTextDelta = "";
-        }
-        if (tl) tl.scrollTop = tl.scrollHeight;
-      }
-    });
-  }
-
-  async function submitPayload(payload) {
-    const reqId = String(Date.now()) + String(Math.floor(Math.random() * 1000));
-    const res = await fetch("/api/v1/submit", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ request_id: reqId, work_item_id: WORK_ITEM_ID, ...payload })
-    });
-    return res.json();
-  }
-
-  function appendCard(html) {
-    const tl = $("hx-timeline");
-    if (!tl) return;
-    const wrap = document.createElement("div");
-    wrap.innerHTML = html;
-    if (wrap.firstElementChild) tl.appendChild(wrap.firstElementChild);
-    tl.scrollTop = tl.scrollHeight;
-  }
-
-  function escapeHtml(s) {
-    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  }
-
-  function handleSurfaceEvent(ev) {
-    lastEventAt = Date.now();
-    lastSeq = Math.max(lastSeq, Number(ev.seq || 0));
-    const conn = $("hx-conn-pill");
-    if (conn) { conn.textContent = "● Connected"; conn.className = "pill ok-txt b"; }
-
-    if (ev.type === "turn_started") {
-      turnStatus = "active";
-      activeTurnId = Number(ev.turn_id || 0);
-      const badge = $("hx-run-status");
-      if (badge) badge.textContent = "Running";
-    } else if (ev.type === "reasoning_delta") {
-      pendingReasoningDelta += ev.delta || "";
-      scheduleTailFlush();
-    } else if (ev.type === "text_delta") {
-      pendingTextDelta += ev.delta || "";
-      scheduleTailFlush();
-    } else if (ev.type === "workflow_progress") {
-      const pct = ev.total_steps ? Math.round((ev.completed_steps * 100) / ev.total_steps) : 100;
-      const bar = $("hx-insp-bar");
-      if (bar) bar.style.width = pct + "%";
-      const chips = (ev.steps || []).map((s) =>
-        `<div class="step-chip ${s.state === "active" ? "is-active" : ""}">${s.state === "done" ? "✓" : s.state === "active" ? "◔" : "○"} ${escapeHtml(s.label)}</div>`
-      ).join("");
-      let wfCard = document.querySelector(`[data-wf-turn="${ev.turn_id}"]`);
-      const inner = `<div style="display:flex;justify-content:space-between"><span class="b">Workflow execution · ${escapeHtml(ev.label)}</span><span class="pill pill-accent">${pct}%</span></div><div class="bar" style="margin:8px 0 10px"><i style="width:${pct}%"></i></div><div class="stepper">${chips}</div>`;
-      if (wfCard) { wfCard.innerHTML = inner; }
-      else { appendCard(`<section class="sf" data-wf-turn="${ev.turn_id}">${inner}</section>`); }
-    } else if (ev.type === "runtime_telemetry") {
-      const tok = $("hx-kv-tokens");
-      if (tok) tok.textContent = `${typeof ev.input_tokens === "number" ? `${ev.input_tokens} in / ${ev.output_tokens || 0} out` : ev.total_tokens} · ${ev.tokens_per_sec}/s`;
-      const kv = $("hx-kv-pct");
-      const z2Ctx = typeof ev.zone2_ctx_pct === "number" ? ` · Ctx ${ev.zone2_ctx_pct}%` : "";
-      if (kv) kv.textContent = `${ev.kv_total_pct}% (${typeof ev.cached_tokens === "number" ? `${ev.cached_tokens} hit · ` : ""}Z1 ${ev.kv_z1_pct}% · Z2 ${ev.kv_z2_pct}% · Z3 ${ev.kv_z3_pct}%${z2Ctx})`;
-      const kvBar = $("hx-kv-bar");
-      if (kvBar) kvBar.style.width = `${ev.kv_total_pct}%`;
-    } else if (ev.type === "evidence_published") {
-      appendCard(`<section class="sf" style="display:flex;justify-content:space-between;align-items:center"><div><span class="b">Evidence</span> · ${escapeHtml(ev.title)} <span class="mut">· ${escapeHtml(ev.summary)}</span></div><button type="button" class="btn" onclick="document.getElementById('hx-inspector').classList.toggle('is-sheet-open')">View</button></section>`);
-    } else if (ev.type === "turn_parked") {
-      turnStatus = "parked";
-      activeTurnId = Number(ev.turn_id || activeTurnId || 0);
-      const d = ev.prompt_digest || "";
-      const ap = ev.approval || null;
-      const detailHtml = ap ? `<pre class="mut" style="font-size:0.82rem;margin:6px 0;white-space:pre-wrap">${escapeHtml([ap.target_path ? "path: " + ap.target_path : "", ap.command_preview ? "cmd: " + ap.command_preview : "", ap.unified_diff || ""].filter(Boolean).join("\n"))}</pre>` : "";
-      appendCard(`<section class="sf approval-card" data-park-turn="${ev.turn_id}"><div class="b pt">Approval required</div><div>${escapeHtml(ev.reason_summary)}</div>${detailHtml}<div class="mut" style="font-size:0.87rem">${d ? "SHA-256 " + d.slice(0, 10) + "…" : "Execution paused pending confirmation."}</div><div style="display:flex;gap:8px;margin-top:10px"><button type="button" class="btn btn-pri" data-approve="${ev.turn_id}" data-digest="${d}">Approve ✓</button><button type="button" class="btn" data-reject="${ev.turn_id}" data-digest="${d}">Reject ✕</button><button type="button" class="btn" data-review="${ev.turn_id}">Review</button></div></section>`);
-      if ("Notification" in window && Notification.permission === "granted") {
-        new Notification("HexCore Approval Required", { body: ev.reason_summary });
-      }
-    } else if (ev.type === "control_applied") {
-      const tone = ev.ok === false ? "warn-txt" : "mut";
-      appendCard(`<section class="sf"><span class="b">Control</span> <span class="${tone}">· ${escapeHtml(ev.summary || "")}</span></section>`);
-    } else if (ev.type === "turn_finished") {
-      turnStatus = ev.status || "sealed";
-      activeTurnId = 0;
-      const s = document.querySelector('[data-streaming="true"]');
-      if (s) s.removeAttribute("data-streaming");
-      const p = document.querySelector(`[data-park-turn="${ev.turn_id}"]`);
-      if (p) p.remove();
-      const badge = $("hx-run-status");
-      if (badge) badge.textContent = turnStatus === "interrupted" ? "Stopped" : "Idle";
-    }
-  }
-
-  function connectSse() {
-    const es = new EventSource(`/api/v1/events?work_item_id=${WORK_ITEM_ID}&since_seq=${lastSeq}`);
-    es.addEventListener("surface", (msg) => {
-      try { handleSurfaceEvent(JSON.parse(msg.data)); } catch (_) {}
-    });
-    es.onerror = () => {
-      es.close();
-      const age = Math.max(1, Math.round((Date.now() - lastEventAt) / 1000));
-      const conn = $("hx-conn-pill");
-      if (conn) { conn.textContent = `Stale (${age}s) · Retry`; conn.className = "pill warn-txt"; }
-      setTimeout(connectSse, 1500);
-    };
-  }
-
-  document.addEventListener("click", async (e) => {
-    const t = e.target.closest("button");
-    if (!t) return;
-    if (t.dataset.lane) {
-      activeLane = t.dataset.lane;
-      document.querySelectorAll("[data-lane]").forEach((b) => b.classList.toggle("pill-accent", b.dataset.lane === activeLane));
-    } else if (t.id === "hx-send-btn") {
-      const inp = $("hx-composer-input");
-      if (!inp || !inp.value.trim()) return;
-      const text = inp.value.trim();
-      inp.value = "";
-      appendCard(`<article class="sf"><span class="b">You</span> <span class="mut">· just now</span><div>${escapeHtml(text)}</div></article>`);
-      const busy = turnStatus === "active" || turnStatus === "parked";
-      if (busy && activeLane === "followup") await submitPayload({ kind: "followup", text });
-      else if (busy) await submitPayload({ kind: "steer", text });
-      else await submitPayload({ kind: "new_turn", text, workflow: activeWorkflow });
-    } else if (t.id === "hx-stop-btn") {
-      if (activeTurnId > 0) await submitPayload({ kind: "abort_turn", turn_id: activeTurnId });
-    } else if (t.dataset.approve) {
-      t.disabled = true;
-      t.textContent = "Applying…";
-      await submitPayload({ kind: "resolve_park", turn_id: Number(t.dataset.approve), approved: true, approved_digest: t.dataset.digest || undefined });
-    } else if (t.dataset.reject) {
-      t.disabled = true;
-      await submitPayload({ kind: "resolve_park", turn_id: Number(t.dataset.reject), approved: false, approved_digest: t.dataset.digest || undefined });
-    } else if (t.dataset.review || t.dataset.mobileNav === "system") {
-      const insp = $("hx-inspector");
-      if (insp) insp.classList.toggle("is-sheet-open");
-    } else if (t.dataset.themeToggle) {
-      const root = document.documentElement;
-      root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark";
-    } else if (t.dataset.motionToggle) {
-      const root = document.documentElement;
-      root.dataset.reducedMotion = root.dataset.reducedMotion === "true" ? "false" : "true";
-    } else if (t.dataset.scaleStep) {
-      const cur = Number(document.documentElement.style.getPropertyValue("--hx-scale") || "1");
-      const next = cur >= 1.5 ? 1.0 : Number((cur + 0.15).toFixed(2));
-      document.documentElement.style.setProperty("--hx-scale", String(next));
-    }
-  });
-
-  const wfSel = $("hx-workflow-select");
-  if (wfSel) wfSel.addEventListener("change", () => { activeWorkflow = wfSel.value; });
-
-  const inp = $("hx-composer-input");
-  if (inp) inp.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && (e.ctrlKey || !e.shiftKey)) {
-      e.preventDefault();
-      const btn = $("hx-send-btn");
-      if (btn) btn.click();
-    }
-  });
-
-  if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/sw.js").catch(() => {});
-  }
-  connectSse();
-})();
-"##;
+pub use client_js::APP_CLIENT_JS;
+pub use styles_css::APP_STYLES_CSS;
 
 /// Static asset bundle served by `adapters/surface-http` without lateral adapter coupling.
 #[derive(Clone, Debug)]
@@ -1045,7 +564,91 @@ mod tests {
         assert_eq!(store.inspector_tab, InspectorTab::Execution);
 
         let bundle = build_static_bundle();
+        assert!(bundle.app_js.contains("parseSlashControl"));
+        assert!(bundle.app_js.contains("resyncTimelineFromSnapshot"));
+        assert!(bundle.app_js.contains("Number.isFinite(parsed)"));
+        assert!(bundle.app_js.contains("head === \"/mode\""));
+        assert!(bundle.app_js.contains("preservedApproval"));
+        assert!(bundle.app_js.contains("resyncChain"));
+        assert!(bundle.app_js.contains("snap.turn_status === \"parked\""));
+        assert!(bundle.app_js.contains("ev.cached_tokens"));
+        assert!(bundle.app_js.contains("command: ctrl.command"));
+        assert!(bundle.app_js.contains("ev.command.op"));
+        assert!(!bundle.app_js.contains("control_op"));
         assert!(bundle.tokens_css.contains("--hx-primary-text: #9A5329;"));
         assert!(bundle.manifest_json.contains("\"display\": \"standalone\""));
+    }
+
+    #[test]
+    fn client_js_control_payloads_match_surface_wire_codec() {
+        use hexcore_ports::surface::{
+            ControlCommand, SequencedEvent, SubmissionKind, WorkItemId, wire,
+        };
+
+        for (raw, expected) in [
+            (
+                r#"{"request_id":"1","work_item_id":"1","kind":"control","command":{"op":"session_new","name":"s2"}}"#,
+                ControlCommand::SessionNew {
+                    name: String::from("s2"),
+                },
+            ),
+            (
+                r#"{"request_id":"2","work_item_id":"1","kind":"control","command":{"op":"session_switch","name":"default"}}"#,
+                ControlCommand::SessionSwitch {
+                    name: String::from("default"),
+                },
+            ),
+            (
+                r#"{"request_id":"3","work_item_id":"1","kind":"control","command":{"op":"compact_zone2","target_pct":10}}"#,
+                ControlCommand::CompactZone2 { target_pct: 10 },
+            ),
+            (
+                r#"{"request_id":"4","work_item_id":"1","kind":"control","command":{"op":"set_posture","posture":"no-bars","confirmed_nobars":true}}"#,
+                ControlCommand::SetPosture {
+                    posture: String::from("no-bars"),
+                    confirmed_nobars: true,
+                },
+            ),
+            (
+                r#"{"request_id":"5","work_item_id":"1","kind":"control","command":{"op":"pin_fact","pin_kind":"fact","value":"k=v"}}"#,
+                ControlCommand::PinFact {
+                    kind: String::from("fact"),
+                    value: String::from("k=v"),
+                },
+            ),
+            (
+                r#"{"request_id":"6","work_item_id":"1","kind":"control","command":{"op":"undo_turn"}}"#,
+                ControlCommand::UndoTurn,
+            ),
+        ] {
+            let sub = wire::decode_submission(raw).expect("control submission must decode");
+            assert_eq!(sub.kind, SubmissionKind::Control(expected));
+        }
+
+        // Verify flat `control_op` payload is rejected by the wire codec.
+        assert!(
+            wire::decode_submission(
+                r#"{"request_id":"9","work_item_id":"1","kind":"control","control_op":"undo_turn"}"#
+            )
+            .is_err()
+        );
+
+        let ev_json = wire::encode_sequenced_event(&SequencedEvent {
+            seq: 7,
+            work_item_id: WorkItemId(1),
+            payload: SurfaceEvent::ControlApplied {
+                command: ControlCommand::SessionSwitch {
+                    name: String::from("s2"),
+                },
+                ok: true,
+                active_session: String::from("s2"),
+                sessions: vec![String::from("default"), String::from("s2")],
+                session_cards: vec![(String::from("default"), 1), (String::from("s2"), 0)],
+                summary: String::from("switched"),
+                zone2_pct: Some(0),
+                reasoning_effort: None,
+            },
+        });
+        assert!(ev_json.contains("\"command\":{\"op\":\"session_switch\""));
     }
 }

@@ -8,9 +8,11 @@
 //! Space complexity: `O(B_out + E_env)` bounded by `256 KiB` pipe caps and `32` env entries.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Instant;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::sync_channel;
+use std::time::{Duration, Instant};
 
 use hexcore_arena::SessionSpillStore;
 use hexcore_kernel::json::{Json, push_json_escaped};
@@ -327,6 +329,7 @@ fn exec_shell_exec_host_nobars(
     for (k, v) in &shell_state.env {
         cmd.env(k, v);
     }
+    hexcore_sandbox::configure_isolated_process_group(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -468,16 +471,11 @@ fn finalize_shell_receipt(
 /// Runs an optional read-only host CLI (`realms` plane helper) under a strict wall-clock timeout
 /// and bounded output cap, reaping the process tree on timeout.
 pub(crate) fn run_host_cli_bounded(
-    bin: &std::path::Path,
+    bin: &Path,
     args: &[&str],
     timeout_ms: u64,
     max_bytes: usize,
 ) -> Option<String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    use std::sync::mpsc::sync_channel;
-    use std::time::{Duration, Instant};
-
     fn drain_pipe<R: Read>(mut r: R, cap: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(cap.min(8_192));
         let mut buf = [0u8; 8_192];
@@ -497,44 +495,43 @@ pub(crate) fn run_host_cli_bounded(
         out
     }
 
-    let mut child = Command::new(bin)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut child = hexcore_sandbox::configure_isolated_process_group(
+        Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .spawn()
+    .ok()?;
     let out_pipe = child.stdout.take();
     let (tx, rx) = sync_channel(1);
     std::thread::spawn(move || {
         let bytes = out_pipe.map_or_else(Vec::new, |p| drain_pipe(p, max_bytes));
-        let _ = tx.send(bytes);
+        tx.send(bytes).is_ok()
     });
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(50));
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    hexcore_sandbox::reap_process_tree(child.id());
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
+            Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => {
+            Ok(None) | Err(_) => {
                 hexcore_sandbox::reap_process_tree(child.id());
-                let _ = child.kill();
-                let _ = child.wait();
+                let bad_kill = child
+                    .kill()
+                    .is_err_and(|e| e.kind() != std::io::ErrorKind::InvalidInput);
+                if bad_kill || child.wait().is_err() {
+                    return None;
+                }
                 return None;
             }
         }
     };
-    if !status.success() {
-        return None;
-    }
-    let raw = rx.recv_timeout(Duration::from_millis(250)).ok()?;
+    let raw = status
+        .success()
+        .then(|| rx.recv_timeout(Duration::from_millis(250)).ok())??;
     Some(String::from_utf8_lossy(&raw).into_owned())
 }
 

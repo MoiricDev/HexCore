@@ -454,13 +454,13 @@ fn strict_json_rejects_duplicate_keys_and_capabilities_list_all_14() {
             .iter()
             .any(|c| c.id == "cows-warrant-speculation"
                 && c.api_surface == "hexcore_app::gate_speculative_tree"
-                && c.cli_command == "hexcore cows gate")
+                && c.cli_command == "library-only (hexcore-app)")
     );
     assert!(
         CAPABILITY_DESCRIPTORS
             .iter()
             .any(|c| c.id == "nocturnal-trace-harvest"
                 && c.api_surface == "hexcore_app::harvest_rejection_trace"
-                && c.cli_command == "hexcore cows harvest")
+                && c.cli_command == "library-only (hexcore-app)")
     );
 }

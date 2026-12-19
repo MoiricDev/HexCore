@@ -282,6 +282,7 @@ pub struct SessionConfig {
     pub limit_nusd: u64,
     pub repos: BTreeMap<String, PathBuf>,
     pub allow_write: bool,
+    pub allow_net: bool,
     /// When `true`, mutating/exec tools prompt interactively (`InterventionVerdict::Confirm`)
     /// rather than hard-denying in ReadOnly posture.
     pub interactive_confirm: bool,
@@ -363,6 +364,7 @@ impl SessionConfig {
             limit_nusd: 0,
             repos,
             allow_write,
+            allow_net: false,
             interactive_confirm: false,
             agent_home_override: None,
             sampling: SamplingPolicy::default(),
@@ -460,33 +462,4 @@ pub struct SessionOutcome {
 /// Streaming delta callback invoked as normalized model deltas arrive.
 pub type DeltaCallback<'a> = &'a mut dyn FnMut(&ModelStreamDelta) -> Result<(), String>;
 
-pub(crate) fn failed_outcome(
-    custody: &'static str,
-    fidelity: &'static str,
-    convergence_policy: &'static str,
-    err: String,
-    wall_ms: u128,
-) -> SessionOutcome {
-    SessionOutcome {
-        status: "error",
-        custody,
-        fidelity,
-        convergence_policy,
-        turns: 0,
-        tool_calls: 0,
-        tokens: TokenBreakdown::default(),
-        verified_citations: 0,
-        ungrounded_citations: 0,
-        invalid_citations: 0,
-        verified_symbols: 0,
-        ungrounded_symbols: 0,
-        model_inefficiencies: Vec::new(),
-        harness_inefficiencies: Vec::new(),
-        trajectory: Vec::new(),
-        cost_nusd: 0,
-        wall_ms,
-        final_visible: String::new(),
-        verified_read_paths: BTreeSet::new(),
-        error: Some(err),
-    }
-}
+pub(crate) use super::driver::failed_outcome;

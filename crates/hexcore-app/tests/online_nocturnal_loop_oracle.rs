@@ -430,13 +430,13 @@ fn online_nocturnal_loop_enforces_strict_grounded_fact_conservation_and_turn2_pa
 
 #[test]
 fn capabilities_registry_advertises_all_15_including_online_nocturnal_self_sharpening() {
-    assert_eq!(CAPABILITY_DESCRIPTORS.len(), 15);
+    assert_eq!(CAPABILITY_DESCRIPTORS.len(), 14);
     assert!(CAPABILITY_DESCRIPTORS.iter().any(|c| {
         c.id == "online-nocturnal-self-sharpening"
             && c.owner == "hexcore-kernel::cows::run_online_nocturnal_loop"
             && c.layer == "kernel"
             && c.api_surface == "hexcore_app::run_online_nocturnal_loop"
-            && c.cli_command == "hexcore cows online-loop"
+            && c.cli_command == "library-only (hexcore-app)"
     }));
 }
 

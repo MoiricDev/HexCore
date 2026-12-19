@@ -99,6 +99,9 @@ pub enum HomeCommand {
     BootstrapSpec { dir: Option<String> },
 }
 
+pub use crate::cli_help::{ToolbeltCliOptions, ToolbeltCliPreset, usage_text};
+use crate::cli_help::{is_shorthand_session_flag, parse_repo_arg};
+
 /// Options for `hexcore run` (or shorthand `hexcore "<prompt>"`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunOptions {
@@ -138,11 +141,13 @@ pub struct RunOptions {
     pub enable_cloud: bool,
     pub enable_planes: bool,
     pub enable_profiling: bool,
+    pub toolbelt: ToolbeltCliOptions,
 }
 
-/// Options for interactive multi-turn `hexcore tui` (or bare `hexcore`).
+/// Options for interactive multi-turn `hexcore` / `hexcore tui`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TuiOptions {
+    pub initial_prompt: Option<String>,
     pub llm_fake: bool,
     pub profile: Option<String>,
     pub provider: Option<ProviderPreset>,
@@ -178,11 +183,13 @@ pub struct TuiOptions {
     pub enable_cloud: bool,
     pub enable_planes: bool,
     pub enable_profiling: bool,
+    pub toolbelt: ToolbeltCliOptions,
 }
 
 impl Default for TuiOptions {
     fn default() -> Self {
         Self {
+            initial_prompt: None,
             llm_fake: false,
             profile: None,
             provider: None,
@@ -218,6 +225,7 @@ impl Default for TuiOptions {
             enable_cloud: false,
             enable_planes: false,
             enable_profiling: false,
+            toolbelt: ToolbeltCliOptions::default(),
         }
     }
 }
@@ -242,22 +250,6 @@ impl Default for DaemonOptions {
     }
 }
 
-/// Options for `hexcore wave8-eval --exp s1|s2|s3 ...`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Wave8EvalCliOptions {
-    pub exp: String,
-    pub acumen_socket: Option<String>,
-    pub dev_url: Option<String>,
-    pub spindle_socket: Option<String>,
-    pub e20v1: Option<String>,
-    pub out: String,
-    pub model: Option<String>,
-    pub base_sha256: Option<String>,
-    pub tier_sha256: Option<String>,
-    pub max_cases: usize,
-    pub allow_ephemeral_dev: bool,
-}
-
 /// Driving surface, auth/config/models/context command, or internal sandbox re-exec mode.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliMode {
@@ -279,7 +271,6 @@ pub enum CliMode {
         url: String,
     },
     Run(Box<RunOptions>),
-    Wave8Eval(Box<Wave8EvalCliOptions>),
     Ci {
         work_item: String,
         llm_fake: bool,
@@ -347,47 +338,43 @@ where
         "context" => parse_context(iter),
         "home" => parse_home(iter),
         "models" => parse_models(iter),
-        "run" => parse_run(iter, None),
-        "eval" | "wave8-eval" => parse_wave8_eval(iter),
-        "capabilities" | "dialect" | "council" | "warrant" | "reasoning" | "voc" | "prefix"
-        | "cows" => Ok(CliAction::Execute(CliMode::Composable {
+        "run" => parse_session_invocation(iter, None, SessionSurfaceTarget::ExplicitRun),
+        "capabilities" => Ok(CliAction::Execute(CliMode::Composable {
             subcommand: first,
             args: iter.collect(),
         })),
+        "eval" | "wave8-eval" | "dialect" | "council" | "warrant" | "reasoning" | "voc"
+        | "prefix" | "cows" => Err(format!(
+            "subcommand `{first}` has been retired from `hexcore`; use `hexcore_app` library APIs or `hexcore --help`"
+        )),
         "ci" => parse_ci(iter),
         "ui" => parse_ui(iter),
         "--internal-sandbox-reexec" => parse_reexec(iter),
-        flag if is_shorthand_run_flag(flag) => parse_run(std::iter::once(first).chain(iter), None),
-        flag if flag.starts_with('-') => Err(format!("unknown flag `{flag}` (use --help)")),
-        shorthand_prompt => parse_run(iter, Some(shorthand_prompt.to_owned())),
+        flag if is_shorthand_session_flag(flag) => parse_session_invocation(
+            std::iter::once(first).chain(iter),
+            None,
+            SessionSurfaceTarget::Auto,
+        ),
+        flag if flag.starts_with('-') => {
+            Err(format!("unknown flag `{flag}` (use `hexcore --help`)"))
+        }
+        shorthand_prompt => parse_session_invocation(
+            iter,
+            Some(shorthand_prompt.to_owned()),
+            SessionSurfaceTarget::Auto,
+        ),
     }
 }
 
-fn is_shorthand_run_flag(flag: &str) -> bool {
-    matches!(
-        flag,
-        "--profile"
-            | "--provider"
-            | "--model"
-            | "--base-url"
-            | "--llm-fake"
-            | "--no-fabric"
-            | "--no-hierarchy"
-            | "--show-reasoning"
-            | "--no-reasoning"
-            | "--system"
-            | "--max-tokens"
-            | "--service-tier"
-            | "--spot-fallback"
-            | "--allow-write"
-            | "--allow-net"
-            | "--edit-mode"
-            | "--no-bars"
-            | "--phase"
-            | "--budget-usd"
-            | "--mode"
-            | "--improve"
-    )
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionSurfaceTarget {
+    /// Bare `hexcore [flags] [prompt]`: launches `Tui` when `<prompt>` is omitted or `-i`/`--interactive` is set;
+    /// executes one-shot `Run` when `<prompt>` is supplied without `-i`.
+    Auto,
+    /// Explicit `hexcore run [flags] <prompt>`: requires `<prompt>`.
+    ExplicitRun,
+    /// Explicit `hexcore tui [flags] [initial_prompt]`: always launches `Tui`.
+    ExplicitTui,
 }
 
 fn parse_ui<I>(mut iter: I) -> Result<CliAction, String>
@@ -1242,9 +1229,22 @@ where
             _ => passthrough.push(arg),
         }
     }
+    if passthrough
+        .iter()
+        .any(|a| a == "-i" || a == "--interactive")
+    {
+        return Err(String::from(
+            "`--interactive` is not supported on `hexcore daemon`",
+        ));
+    }
     let CliAction::Execute(CliMode::Tui(tui)) = parse_tui(passthrough.into_iter())? else {
         return Err(String::from("internal error parsing `daemon` options"));
     };
+    if let Some(unexpected) = &tui.initial_prompt {
+        return Err(format!(
+            "unexpected positional argument for `daemon`: `{unexpected}`"
+        ));
+    }
     Ok(CliAction::Execute(CliMode::Daemon(Box::new(
         DaemonOptions {
             bind_addr: bind_addr.unwrap_or_else(|| String::from("127.0.0.1:7420")),
@@ -1263,66 +1263,22 @@ where
     if vec_args.first().map(String::as_str) == Some("--attach") {
         return parse_attach(vec_args.into_iter().skip(1));
     }
-    let explicit_max_turns = vec_args
-        .iter()
-        .any(|a| a == "--max-turns" || a.starts_with("--max-turns="));
-    let CliAction::Execute(CliMode::Run(mut run)) =
-        parse_run(vec_args.into_iter(), Some(String::new()))?
-    else {
-        return Err(String::from("internal error parsing `tui` options"));
-    };
-    if !explicit_max_turns {
-        run.max_turns = 51;
-    }
-    if !run.prompt.is_empty() {
-        return Err(format!(
-            "unexpected positional argument for `tui`: {}",
-            run.prompt
-        ));
-    }
-    Ok(CliAction::Execute(CliMode::Tui(Box::new(TuiOptions {
-        llm_fake: run.llm_fake,
-        profile: run.profile,
-        provider: run.provider,
-        base_url: run.base_url,
-        model: run.model,
-        service_tier: run.service_tier,
-        spot_fallback: run.spot_fallback,
-        max_retries: run.max_retries,
-        system: run.system,
-        max_tokens: run.max_tokens,
-        ask_key: run.ask_key,
-        save_key: run.save_key,
-        show_reasoning: run.show_reasoning,
-        repos: run.repos,
-        max_turns: run.max_turns,
-        allow_write: run.allow_write,
-        allow_net: run.allow_net,
-        edit_mode: run.edit_mode,
-        phase: run.phase,
-        budget_usd: run.budget_usd,
-        fabric_socket: run.fabric_socket,
-        acumen_socket: run.acumen_socket,
-        allow_ephemeral_dev: run.allow_ephemeral_dev,
-        no_fabric: run.no_fabric,
-        context_dir: run.context_dir,
-        no_hierarchy: run.no_hierarchy,
-        mode: run.mode,
-        improve: run.improve,
-        reasoning_effort: run.reasoning_effort,
-        confined_home: run.confined_home,
-        enable_forge: run.enable_forge,
-        allow_forge_write: run.allow_forge_write,
-        enable_cloud: run.enable_cloud,
-        enable_planes: run.enable_planes,
-        enable_profiling: run.enable_profiling,
-    }))))
+    parse_session_invocation(
+        vec_args.into_iter(),
+        None,
+        SessionSurfaceTarget::ExplicitTui,
+    )
 }
 
-fn parse_run<I>(mut iter: I, initial_prompt: Option<String>) -> Result<CliAction, String>
+fn parse_session_invocation<I>(
+    mut iter: I,
+    initial_prompt: Option<String>,
+    target: SessionSurfaceTarget,
+) -> Result<CliAction, String>
 where
     I: Iterator<Item = String>,
 {
+    let mut force_interactive = target == SessionSurfaceTarget::ExplicitTui;
     let mut llm_fake = false;
     let mut profile = None;
     let mut provider = None;
@@ -1358,14 +1314,23 @@ where
     let mut enable_cloud = false;
     let mut enable_planes = false;
     let mut enable_profiling = false;
+    let mut toolbelt = ToolbeltCliOptions::default();
     let mut prompt = initial_prompt;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "-i" | "--interactive" => {
+                if target == SessionSurfaceTarget::ExplicitRun {
+                    return Err(String::from(
+                        "cannot combine `--interactive` with `hexcore run`; use `hexcore -i` or `hexcore tui`",
+                    ));
+                }
+                force_interactive = true;
+            }
             "--llm-fake" => set_bool_flag_once(&mut llm_fake, "--llm-fake")?,
             "--ask-key" => set_bool_flag_once(&mut ask_key, "--ask-key")?,
             "--save-key" => set_bool_flag_once(&mut save_key, "--save-key")?,
-            "--reasoning" | "--reasoning-effort" => {
+            "-r" | "--reasoning" | "--reasoning-effort" => {
                 let raw = next_flag_value(
                     &mut iter,
                     "--reasoning",
@@ -1378,6 +1343,26 @@ where
                 )?;
             }
             "--confined-home" => set_bool_flag_once(&mut confined_home, "--confined-home")?,
+            "--full-tools" => {
+                if toolbelt.preset != ToolbeltCliPreset::Auto {
+                    return Err(String::from(
+                        "conflicting or duplicate toolbelt preset (`--full-tools` vs `--minimal-tools`)",
+                    ));
+                }
+                toolbelt.preset = ToolbeltCliPreset::Full;
+            }
+            "--minimal-tools" => {
+                if toolbelt.preset != ToolbeltCliPreset::Auto {
+                    return Err(String::from(
+                        "conflicting or duplicate toolbelt preset (`--full-tools` vs `--minimal-tools`)",
+                    ));
+                }
+                toolbelt.preset = ToolbeltCliPreset::Minimal;
+            }
+            "--no-forge" => set_bool_flag_once(&mut toolbelt.no_forge, "--no-forge")?,
+            "--no-cloud" => set_bool_flag_once(&mut toolbelt.no_cloud, "--no-cloud")?,
+            "--no-planes" => set_bool_flag_once(&mut toolbelt.no_planes, "--no-planes")?,
+            "--no-profiling" => set_bool_flag_once(&mut toolbelt.no_profiling, "--no-profiling")?,
             "--enable-forge" | "--enable-forge-write" => {
                 set_bool_flag_once(&mut enable_forge, "--enable-forge")?;
             }
@@ -1403,6 +1388,9 @@ where
                 let parsed = EditPosture::parse(&raw)?;
                 set_once_opt(&mut edit_mode, parsed, "--edit-mode")?;
             }
+            "--read-only" => set_once_opt(&mut edit_mode, EditPosture::ReadOnly, "--read-only")?,
+            "--ask" => set_once_opt(&mut edit_mode, EditPosture::AskEdits, "--ask")?,
+            "--auto" => set_once_opt(&mut edit_mode, EditPosture::AutoWorkspace, "--auto")?,
             "--no-bars" => set_once_opt(&mut edit_mode, EditPosture::NoBars, "--no-bars")?,
             "--phase" => {
                 let raw = next_flag_value(
@@ -1423,7 +1411,7 @@ where
                 )?;
                 set_once_opt(&mut context_dir, raw, "--context-dir")?;
             }
-            "--profile" => {
+            "-p" | "--profile" => {
                 let raw =
                     next_flag_value(&mut iter, "--profile", "--profile requires a profile name")?;
                 validate_profile_name(&raw)?;
@@ -1441,16 +1429,16 @@ where
                 let raw = next_flag_value(&mut iter, "--base-url", "--base-url requires a URL")?;
                 set_once_opt(&mut base_url, raw, "--base-url")?;
             }
-            "--model" => {
+            "-m" | "--model" => {
                 let raw =
                     next_flag_value(&mut iter, "--model", "--model requires a model identifier")?;
                 set_once_opt(&mut model, raw, "--model")?;
             }
-            "--service-tier" => {
+            "-t" | "--tier" | "--service-tier" => {
                 let raw = next_flag_value(
                     &mut iter,
                     "--service-tier",
-                    "--service-tier requires `standard`, `spot`, or `priority`",
+                    "--service-tier requires `standard`, `flex`, `spot`, `flex-spot`, `priority`, or `ultrafast`",
                 )?;
                 set_once_opt(
                     &mut service_tier,
@@ -1496,18 +1484,19 @@ where
                 }
                 set_once_opt(&mut max_tokens, n, "--max-tokens")?;
             }
-            "--repo" => {
-                let spec =
-                    next_flag_value(&mut iter, "--repo", "--repo requires `<alias>=<directory>`")?;
-                let (alias, dir) = spec
-                    .split_once('=')
-                    .ok_or_else(|| format!("invalid --repo `{spec}`; expected `<alias>=<dir>`"))?;
-                if alias.trim().is_empty() || dir.trim().is_empty() {
+            "-C" | "--cd" | "--repo" => {
+                let spec = next_flag_value(
+                    &mut iter,
+                    "--repo",
+                    "--repo requires `<dir>` or `<alias>=<dir>`",
+                )?;
+                let (alias, dir) = parse_repo_arg(&spec)?;
+                if repos.iter().any(|(existing, _)| existing == &alias) {
                     return Err(format!(
-                        "invalid --repo `{spec}`; alias and directory must be non-empty"
+                        "duplicate workspace alias `{alias}` across `-C`/`--repo` arguments; pass `<alias>=<dir>` to disambiguate"
                     ));
                 }
-                repos.push((alias.trim().to_owned(), dir.trim().to_owned()));
+                repos.push((alias, dir));
             }
             "--max-turns" => {
                 let raw = next_flag_value(
@@ -1570,6 +1559,26 @@ where
                 return Err(format!("unknown flag `{flag}`"));
             }
             positional => {
+                if target == SessionSurfaceTarget::Auto
+                    && prompt.is_none()
+                    && matches!(
+                        positional,
+                        "eval"
+                            | "wave8-eval"
+                            | "dialect"
+                            | "council"
+                            | "warrant"
+                            | "reasoning"
+                            | "voc"
+                            | "prefix"
+                            | "cows"
+                            | "ui"
+                    )
+                {
+                    return Err(format!(
+                        "subcommand `{positional}` cannot follow shorthand session flags (use `hexcore --help`)"
+                    ));
+                }
                 if prompt.is_some() {
                     return Err(format!(
                         "unexpected extra positional argument `{positional}`"
@@ -1578,6 +1587,48 @@ where
                 prompt = Some(positional.to_owned());
             }
         }
+    }
+
+    if force_interactive || (target == SessionSurfaceTarget::Auto && prompt.is_none()) {
+        return Ok(CliAction::Execute(CliMode::Tui(Box::new(TuiOptions {
+            initial_prompt: prompt.filter(|s| !s.is_empty()),
+            llm_fake,
+            profile,
+            provider,
+            base_url,
+            model,
+            service_tier,
+            spot_fallback,
+            max_retries,
+            system,
+            max_tokens,
+            ask_key,
+            save_key,
+            show_reasoning,
+            repos,
+            max_turns: max_turns.unwrap_or(51),
+            allow_write,
+            allow_net,
+            edit_mode,
+            phase,
+            budget_usd: budget_usd.unwrap_or(1.00),
+            fabric_socket,
+            acumen_socket,
+            allow_ephemeral_dev,
+            no_fabric,
+            context_dir,
+            no_hierarchy,
+            mode,
+            improve,
+            reasoning_effort,
+            confined_home,
+            enable_forge,
+            allow_forge_write,
+            enable_cloud,
+            enable_planes,
+            enable_profiling,
+            toolbelt,
+        }))));
     }
 
     let Some(prompt) = prompt else {
@@ -1625,114 +1676,8 @@ where
         enable_cloud,
         enable_planes,
         enable_profiling,
+        toolbelt,
     }))))
-}
-
-fn parse_wave8_eval<I>(mut iter: I) -> Result<CliAction, String>
-where
-    I: Iterator<Item = String>,
-{
-    let mut exp: Option<String> = None;
-    let mut acumen_socket = None;
-    let mut dev_url = None;
-    let mut spindle_socket = None;
-    let mut e20v1 = None;
-    let mut out: Option<String> = None;
-    let mut model = None;
-    let mut base_sha256 = None;
-    let mut tier_sha256 = None;
-    let mut max_cases: Option<usize> = None;
-    let mut allow_ephemeral_dev = false;
-
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--exp" => {
-                let raw =
-                    next_flag_value(&mut iter, "--exp", "--exp requires `s1`, `s2`, or `s3`")?;
-                set_once_opt(&mut exp, raw, "--exp")?;
-            }
-            "--acumen-socket" => {
-                let raw = next_flag_value(
-                    &mut iter,
-                    "--acumen-socket",
-                    "--acumen-socket requires a path",
-                )?;
-                set_once_opt(&mut acumen_socket, raw, "--acumen-socket")?;
-            }
-            "--dev-url" => {
-                let raw = next_flag_value(
-                    &mut iter,
-                    "--dev-url",
-                    "--dev-url requires `127.0.0.1:<port>`",
-                )?;
-                set_once_opt(&mut dev_url, raw, "--dev-url")?;
-            }
-            "--spindle-socket" | "--fabric-socket" => {
-                let raw = next_flag_value(
-                    &mut iter,
-                    "--spindle-socket",
-                    "--spindle-socket requires a path",
-                )?;
-                set_once_opt(&mut spindle_socket, raw, "--spindle-socket")?;
-            }
-            "--e20v1" => {
-                let raw = next_flag_value(&mut iter, "--e20v1", "--e20v1 requires a JSONL path")?;
-                set_once_opt(&mut e20v1, raw, "--e20v1")?;
-            }
-            "--out" => {
-                let raw = next_flag_value(&mut iter, "--out", "--out requires a directory path")?;
-                set_once_opt(&mut out, raw, "--out")?;
-            }
-            "--model" => {
-                let raw = next_flag_value(&mut iter, "--model", "--model requires a model id")?;
-                set_once_opt(&mut model, raw, "--model")?;
-            }
-            "--base-sha256" => {
-                let raw = next_flag_value(
-                    &mut iter,
-                    "--base-sha256",
-                    "--base-sha256 requires a 64-hex digest",
-                )?;
-                set_once_opt(&mut base_sha256, raw, "--base-sha256")?;
-            }
-            "--tier-sha256" => {
-                let raw = next_flag_value(
-                    &mut iter,
-                    "--tier-sha256",
-                    "--tier-sha256 requires a 64-hex digest",
-                )?;
-                set_once_opt(&mut tier_sha256, raw, "--tier-sha256")?;
-            }
-            "--max-cases" => {
-                let raw =
-                    next_flag_value(&mut iter, "--max-cases", "--max-cases requires an integer")?;
-                let n = parse_canonical_usize(&raw, "--max-cases")?;
-                set_once_opt(&mut max_cases, n, "--max-cases")?;
-            }
-            "--allow-ephemeral-dev" => {
-                set_bool_flag_once(&mut allow_ephemeral_dev, "--allow-ephemeral-dev")?;
-            }
-            other => return Err(format!("unknown wave8-eval argument `{other}`")),
-        }
-    }
-    let Some(exp) = exp else {
-        return Err(String::from("wave8-eval requires --exp s1|s2|s3"));
-    };
-    Ok(CliAction::Execute(CliMode::Wave8Eval(Box::new(
-        Wave8EvalCliOptions {
-            exp,
-            acumen_socket,
-            dev_url,
-            spindle_socket,
-            e20v1,
-            out: out.unwrap_or_else(|| String::from("./wave8-eval-out")),
-            model,
-            base_sha256,
-            tier_sha256,
-            max_cases: max_cases.unwrap_or(0),
-            allow_ephemeral_dev,
-        },
-    ))))
 }
 
 fn parse_ci<I>(iter: I) -> Result<CliAction, String>
@@ -1814,63 +1759,9 @@ where
 }
 
 /// Returns concise usage text for `hexcore`.
-#[must_use]
-pub const fn usage_text() -> &'static str {
-    concat!(
-        "Usage:\n",
-        "  hexcore \"<prompt>\"                                  # shorthand using saved defaults\n",
-        "  hexcore auth <set [fireworks|local|acumen] | status | clear [fireworks|local|acumen]>\n",
-        "  hexcore models [--provider fireworks|local|acumen] [--base-url <url>] [--filter <substr>]\n",
-        "  hexcore config <show | set [--provider ...] [--model ...] [--service-tier ...] ... | clear>\n",
-        "  hexcore config profile <list | show [name] | use <name> | set <name> [...] | remove <name>>\n",
-        "  hexcore context <init [--dir <path>] [--initiative <slug>] | status [--dir <path>]>\n",
-        "  hexcore home <init | status | bootstrap-spec> [--dir <path>]\n",
-        "  hexcore run [--llm-fake] [--profile <name>] [--provider fireworks|local|acumen] [--base-url <url>]\n",
-        "              [--model <id>] [--service-tier standard|spot|priority|flex|flex-spot|ultrafast]\n",
-        "              [--reasoning auto|none|low|medium|high|xhigh|max|1..100|>=1024]\n",
-        "              [--spot-fallback none|standard] [--max-retries <n>]\n",
-        "              [--repo <alias>=<dir> | --confined-home]... [--max-turns <n>] [--allow-write]\n",
-        "              [--enable-forge] [--allow-forge-write] [--enable-cloud] [--enable-planes] [--enable-profiling]\n",
-        "              [--edit-mode read-only|ask-edits|auto-workspace|no-bars] [--no-bars]\n",
-        "              [--phase open|spec-lock|synthesize]\n",
-        "              [--context-dir <dir> | --no-hierarchy]\n",
-        "              [--budget-usd <usd>] [--fabric-socket <sock> | --no-fabric]\n",
-        "              [--acumen-socket <sock>] [--allow-ephemeral-dev]\n",
-        "              [--system <text>] [--mode chat|research|engineer] [--improve <plane|repo>]\n",
-        "              [--max-tokens <n>] [--ask-key] [--save-key]\n",
-        "              [--show-reasoning | --no-reasoning] <prompt>\n",
-        "  hexcore wave8-eval --exp <s1|s2|s3> [--acumen-socket <sock>] [--dev-url <url>]\n",
-        "                     [--spindle-socket <sock>] [--e20v1 <path>] --out <dir>\n",
-        "                     [--model <id>] [--base-sha256 <hex>] [--tier-sha256 <hex>]\n",
-        "                     [--max-cases <n>] [--allow-ephemeral-dev]\n",
-        "  hexcore ci [--llm-fake] <work_item>\n",
-        "  hexcore tui [--llm-fake] [--profile <name>] [--provider fireworks|local|acumen] [--model <id>]\n",
-        "              [--repo <alias>=<dir>]... [--max-turns <n>] [--allow-write]\n",
-        "              [--edit-mode read-only|ask-edits|auto-workspace|no-bars] [--no-bars]\n",
-        "              [--phase open|spec-lock|synthesize]\n",
-        "              [--context-dir <dir> | --no-hierarchy] [--budget-usd <usd>]\n",
-        "              [--show-reasoning | --no-reasoning]\n",
-        "  hexcore daemon [--bind <ip:port>] [--socket <path>] [--llm-fake | --profile <name> | --provider ...]\n",
-        "  hexcore attach [--socket <path>] [--profile <name>] # attach 3-col TUI to resident daemon\n",
-        "  hexcore attach --verify [--profile <name>] [--base-url <url>] [--format json|text]\n",
-        "  hexcore pair [--socket <path>] [--url <lan-url>]    # mint one-time mobile PWA pairing code\n",
-        "  hexcore desktop [--install] [--url <url>]           # Linux XDG desktop launcher & window\n",
-        "  hexcore capabilities [--format json|ndjson|text] [--output <path|->]\n",
-        "  hexcore dialect <list|resolve|parse-tools> [--dialect qwen4|lfm|json] [--input <path|->]\n",
-        "  hexcore council grade --input <path|-> [--output <path|->] [--dialect qwen4|lfm|json] [--binary-sgnt|--format json]\n",
-        "  hexcore warrant assess --input <path|-> [--output <path|->] [--format json|ndjson|text]\n",
-        "  hexcore reasoning step --input <path|-> [--output <path|->] [--format json|ndjson|text]\n",
-        "  hexcore voc evaluate --input <path|-> [--output <path|->] [--format json|ndjson|text]\n",
-        "  hexcore prefix plan --input <path|-> [--output <path|->] [--format json|ndjson|text]\n",
-        "  hexcore cows gate [--dialect qwen4|lfm|json] --input <path|-> [--output <path|->] [--format json|ndjson|text]\n",
-        "  hexcore cows harvest --input <path|-> [--seed <u64>] [--output <path|->] [--format json|ndjson|text]\n",
-        "  hexcore cows online-loop [--dialect qwen4|lfm|json] [--seed <u64>] --input <path|-> [--output <path|->] [--format json|ndjson|text]\n",
-        "  hexcore <rpc | mcp>"
-    )
-}
-
 #[cfg(test)]
 mod tests {
+    use crate::cli_help::{ToolbeltCliOptions, ToolbeltCliPreset};
     use hexcore_ports::provider::{ProviderPreset, ServiceTier, SpotFallback};
 
     use super::{
@@ -1935,6 +1826,7 @@ mod tests {
                 enable_cloud: false,
                 enable_planes: false,
                 enable_profiling: false,
+                toolbelt: ToolbeltCliOptions::default(),
             }))))
         );
         assert_eq!(
@@ -1994,6 +1886,7 @@ mod tests {
                 enable_cloud: false,
                 enable_planes: false,
                 enable_profiling: false,
+                toolbelt: ToolbeltCliOptions::default(),
             }))))
         );
         assert_eq!(
@@ -2061,37 +1954,37 @@ mod tests {
         );
         assert_eq!(
             parse_args(
+                ["-r", "max", "-t", "flex", "-C", "/tmp/demo-repo"]
+                    .into_iter()
+                    .map(str::to_owned)
+            ),
+            Ok(CliAction::Execute(CliMode::Tui(Box::new(TuiOptions {
+                service_tier: Some(ServiceTier::Flex),
+                reasoning_effort: Some(hexcore_ports::provider::ReasoningEffort::Max),
+                repos: vec![(String::from("demo-repo"), String::from("/tmp/demo-repo"))],
+                ..TuiOptions::default()
+            }))))
+        );
+        assert_eq!(
+            parse_args(
                 [
-                    "wave8-eval",
-                    "--exp",
-                    "s3",
-                    "--acumen-socket",
-                    "/run/acumen/acumen.sock",
-                    "--spindle-socket",
-                    "/run/spindle/spindle.sock",
-                    "--out",
-                    "/data/tmp/out",
-                    "--max-cases",
-                    "20"
+                    "-i",
+                    "--minimal-tools",
+                    "--no-cloud",
+                    "Start interactive audit"
                 ]
                 .into_iter()
                 .map(str::to_owned)
             ),
-            Ok(CliAction::Execute(CliMode::Wave8Eval(Box::new(
-                super::Wave8EvalCliOptions {
-                    exp: String::from("s3"),
-                    acumen_socket: Some(String::from("/run/acumen/acumen.sock")),
-                    dev_url: None,
-                    spindle_socket: Some(String::from("/run/spindle/spindle.sock")),
-                    e20v1: None,
-                    out: String::from("/data/tmp/out"),
-                    model: None,
-                    base_sha256: None,
-                    tier_sha256: None,
-                    max_cases: 20,
-                    allow_ephemeral_dev: false,
-                }
-            ))))
+            Ok(CliAction::Execute(CliMode::Tui(Box::new(TuiOptions {
+                initial_prompt: Some(String::from("Start interactive audit")),
+                toolbelt: ToolbeltCliOptions {
+                    preset: ToolbeltCliPreset::Minimal,
+                    no_cloud: true,
+                    ..ToolbeltCliOptions::default()
+                },
+                ..TuiOptions::default()
+            }))))
         );
     }
 
@@ -2115,12 +2008,44 @@ mod tests {
         );
         assert!(
             parse_args(
-                ["run", "--repo", "missing_equals", "hi"]
+                ["run", "--repo", "=empty_alias", "hi"]
                     .into_iter()
                     .map(str::to_owned)
             )
             .is_err()
         );
+        // Duplicate basename / alias across `-C` fails closed (`exit 2`).
+        assert!(
+            parse_args(
+                ["-C", "/tmp/a/dup", "-C", "/tmp/b/dup", "hi"]
+                    .into_iter()
+                    .map(str::to_owned)
+            )
+            .is_err()
+        );
+        // Retired single-word subcommands and `daemon "<prompt>"` fail closed (`exit 2`).
+        for retired in [
+            &["wave8-eval"][..],
+            &["eval"][..],
+            &["cows"][..],
+            &["dialect"][..],
+            &["council"][..],
+            &["warrant"][..],
+            &["reasoning"][..],
+            &["voc"][..],
+            &["prefix"][..],
+            &["ui"][..],
+            &["--llm-fake", "cows"][..],
+            &["--llm-fake", "ui"][..],
+            &["daemon", "unexpected prompt"][..],
+            &["daemon", "-i"][..],
+            &["--full-tools", "--minimal-tools", "hi"][..],
+        ] {
+            assert!(
+                parse_args(retired.iter().map(|s| (*s).to_owned())).is_err(),
+                "expected parse error on {retired:?}"
+            );
+        }
         assert!(
             parse_args(
                 ["run", "--max-turns", "0", "hi"]

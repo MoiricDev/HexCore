@@ -32,7 +32,6 @@ use self::graphics::{
 };
 use self::input::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind, TerminalEvent,
-    parse_input_events,
 };
 use self::layout::{
     FocusPane, SettingsAction, TuiViewState, UiHitMap, render_workspace_frame_with_state,
@@ -80,7 +79,7 @@ pub struct TuiApp {
     hover_pos: Option<(u16, u16)>,
     graphics_cap: TerminalGraphicsCap,
     diagrams_dir: Option<PathBuf>,
-    last_image_placements: Vec<ImagePlacement>,
+    pub(crate) last_image_placements: Vec<ImagePlacement>,
     on_diagram_open: Option<fn(&std::path::Path)>,
 }
 
@@ -1097,7 +1096,7 @@ fn placement_rect_changed(cur: &FrameBuffer, prev: &FrameBuffer, p: &ImagePlacem
     false
 }
 
-trait TuiBackend {
+pub(crate) trait TuiBackend {
     fn terminal_size(&self) -> (u16, u16);
     fn write_frame(&mut self, ansi: &str) -> io::Result<()>;
     fn poll_read(&mut self, timeout_ms: i32) -> io::Result<PollReadResult>;
@@ -1115,125 +1114,8 @@ impl TuiBackend for TerminalGuard {
     }
 }
 
-/// Runs the interactive raw-TTY TUI loop over [`SubmissionPort`] and [`EventStreamPort`].
-pub fn run_tui<S, E>(cfg: TuiConfig, sub: &mut S, stream: &mut E) -> io::Result<()>
-where
-    S: SubmissionPort,
-    E: EventStreamPort,
-{
-    run_tui_with_files(cfg, Vec::new(), sub, stream)
-}
-
-/// Runs the interactive raw-TTY TUI loop pre-seeded with `@file` autocomplete paths.
-pub fn run_tui_with_files<S, E>(
-    cfg: TuiConfig,
-    workspace_files: Vec<String>,
-    sub: &mut S,
-    stream: &mut E,
-) -> io::Result<()>
-where
-    S: SubmissionPort,
-    E: EventStreamPort,
-{
-    run_tui_with_files_and_posture_hook(
-        cfg,
-        workspace_files,
-        hexcore_ui::daily_driver::OperatingMode::Chat,
-        None,
-        sub,
-        stream,
-    )
-}
-
-/// Runs the interactive raw-TTY TUI loop with `@file` autocomplete paths, initial operating mode,
-/// and a live [`hexcore_ports::containment::EditPosture`] synchronization callback (`O(1)` per change).
-pub fn run_tui_with_files_and_posture_hook<S, E>(
-    cfg: TuiConfig,
-    workspace_files: Vec<String>,
-    initial_mode: hexcore_ui::daily_driver::OperatingMode,
-    _posture_hook: Option<fn(hexcore_ports::containment::EditPosture)>,
-    sub: &mut S,
-    stream: &mut E,
-) -> io::Result<()>
-where
-    S: SubmissionPort,
-    E: EventStreamPort,
-{
-    run_tui_with_hooks(cfg, workspace_files, initial_mode, "open", sub, stream)
-}
-
-/// Runs the interactive raw-TTY TUI loop with live `EditPosture` and `/phase` callbacks (`O(1)`).
-#[allow(clippy::too_many_arguments)]
-pub fn run_tui_with_hooks<S, E>(
-    cfg: TuiConfig,
-    workspace_files: Vec<String>,
-    initial_mode: hexcore_ui::daily_driver::OperatingMode,
-    initial_phase: &str,
-    sub: &mut S,
-    stream: &mut E,
-) -> io::Result<()>
-where
-    S: SubmissionPort,
-    E: EventStreamPort,
-{
-    let mut guard = TerminalGuard::enter()?;
-    run_tui_loop_with(
-        cfg,
-        workspace_files,
-        initial_mode,
-        initial_phase,
-        sub,
-        stream,
-        &mut guard,
-    )
-}
-
-fn run_tui_loop_with<S, E, B>(
-    cfg: TuiConfig,
-    workspace_files: Vec<String>,
-    initial_mode: hexcore_ui::daily_driver::OperatingMode,
-    initial_phase: &str,
-    sub: &mut S,
-    stream: &mut E,
-    backend: &mut B,
-) -> io::Result<()>
-where
-    S: SubmissionPort,
-    E: EventStreamPort,
-    B: TuiBackend,
-{
-    let mut app = TuiApp::new(cfg);
-    app.set_initial_mode(initial_mode);
-    app.set_initial_phase(initial_phase);
-    if !workspace_files.is_empty() {
-        app.store_mut().set_workspace_files(workspace_files);
-    }
-    loop {
-        app.poll_events(stream, 64);
-        app.tick();
-        let (w, h) = backend.terminal_size();
-        let ansi = app.render_diff_ansi(w, h);
-        backend.write_frame(&ansi)?;
-
-        match backend.poll_read(40)? {
-            PollReadResult::Timeout => {}
-            PollReadResult::Eof => {
-                if !app.last_image_placements.is_empty() {
-                    let _ = backend.write_frame(KITTY_CLEAR_ALL);
-                }
-                break;
-            }
-            PollReadResult::Bytes(bytes) => {
-                for ev in parse_input_events(&bytes) {
-                    if app.handle_terminal_event(ev, sub) == TuiAction::Quit {
-                        if !app.last_image_placements.is_empty() {
-                            let _ = backend.write_frame(KITTY_CLEAR_ALL);
-                        }
-                        return Ok(());
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
+mod runner;
+pub use runner::{
+    TuiLaunchSpec, run_tui, run_tui_with_files, run_tui_with_files_and_posture_hook,
+    run_tui_with_hooks, run_tui_with_spec,
+};

@@ -36,159 +36,20 @@ use crate::cloud_tools::{cloud_tool_specs, exec_cloud_tool};
 use crate::fs_tools::exec_fs_tool;
 use crate::github_tools::{exec_github_tool, github_tool_specs};
 use crate::hierarchy::{ContextHierarchy, HierarchyPolicyEvaluator};
-use crate::knowledge_tools::{exec_web_verify_fact_runtime, process_allow_net};
+use crate::knowledge_tools::exec_web_verify_fact_runtime;
 use crate::plane_tools::exec_plane_tool;
 use crate::probes::{
     exec_profile_probe, exec_verify_probe, profile_probe_tool_spec, verify_probe_tool_spec,
 };
 use crate::shell_tools::{ExecutionReceipt, PersistentShellState, exec_shell_exec};
 use crate::verify_tools::{exec_cargo_verify, exec_diff_status};
-use crate::visual_tools::{exec_visual_tool, visual_tool_specs};
+use crate::visual_tools::exec_visual_tool;
 
-/// Process-wide fallback [`EditPosture`] (defaults to [`EditPosture::AskEdits`]).
-static PROCESS_EDIT_POSTURE: AtomicU8 = AtomicU8::new(EditPosture::AskEdits.to_u8());
-
-std::thread_local! {
-    static SCOPED_SESSION_POSTURE: std::cell::RefCell<Option<(Arc<AtomicU8>, Arc<AtomicU8>)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// RAII guard binding thread-local [`EditPosture`] and [`EngineeringPhase`] handles during
-/// [`crate::PersistentSession`] turn execution so concurrent or switched sessions never leak posture (`HX-SPEC-07`).
-pub(crate) struct ScopedSessionPostureGuard {
-    prev: Option<(Arc<AtomicU8>, Arc<AtomicU8>)>,
-}
-
-impl ScopedSessionPostureGuard {
-    pub(crate) fn enter(posture: Arc<AtomicU8>, phase: Arc<AtomicU8>) -> Self {
-        let prev = SCOPED_SESSION_POSTURE.with(|slot| slot.borrow_mut().replace((posture, phase)));
-        Self { prev }
-    }
-}
-
-impl Drop for ScopedSessionPostureGuard {
-    fn drop(&mut self) {
-        let prev = self.prev.take();
-        SCOPED_SESSION_POSTURE.with(|slot| {
-            *slot.borrow_mut() = prev;
-        });
-    }
-}
-
-/// Sets the process-wide fallback [`EditPosture`] (`O(1)`).
-pub fn set_process_edit_posture(posture: EditPosture) {
-    PROCESS_EDIT_POSTURE.store(posture.to_u8(), Ordering::Release);
-}
-
-/// Reads the active session's [`EditPosture`] if scoped, falling back to the process default (`O(1)`).
-#[must_use]
-pub fn process_edit_posture() -> EditPosture {
-    if let Some(code) = SCOPED_SESSION_POSTURE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|(p, _)| p.load(Ordering::Acquire))
-    }) {
-        return EditPosture::from_u8(code);
-    }
-    EditPosture::from_u8(PROCESS_EDIT_POSTURE.load(Ordering::Acquire))
-}
-
-/// Two-phase Engineer Mode filesystem capability lock enforcing Frozen-Proof Spec -> Impl
-/// separation (`O(1)` atomic storage).
-///
-/// - [`Self::Open`]: standard `EditPosture` rules apply with no phase restriction.
-/// - [`Self::SpecLock`]: allows file writes ONLY under verification spec/test paths
-///   (`tests/**`, `*/tests/**`, `formal/verus/**`, `*_oracle.rs`, `*_verus.rs`) while denying
-///   edits to production `src/` until a probe falsifies the spec.
-/// - [`Self::Synthesize`]: locks verification spec/test paths read-only (including staged
-///   `verify_probe` hunks) so implementation turns must satisfy the oracle rather than
-///   weakening assertions or proof obligations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum EngineeringPhase {
-    #[default]
-    Open,
-    SpecLock,
-    Synthesize,
-}
-
-impl EngineeringPhase {
-    /// Parses `open`, `spec-lock`, or `synthesize` (`O(|raw|)`).
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "open" => Ok(Self::Open),
-            "spec-lock" | "speclock" | "spec" => Ok(Self::SpecLock),
-            "synthesize" | "impl" | "implementation" => Ok(Self::Synthesize),
-            other => Err(format!(
-                "invalid engineering phase `{other}`; expected `open`, `spec-lock`, or `synthesize`"
-            )),
-        }
-    }
-
-    /// Canonical lowercase identifier (`O(1)`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::SpecLock => "spec-lock",
-            Self::Synthesize => "synthesize",
-        }
-    }
-
-    /// Compact `u8` encoding for lock-free atomic storage (`O(1)`).
-    #[must_use]
-    pub const fn to_u8(self) -> u8 {
-        match self {
-            Self::Open => 0,
-            Self::SpecLock => 1,
-            Self::Synthesize => 2,
-        }
-    }
-
-    /// Decodes a `u8` into [`EngineeringPhase`], defaulting to [`Self::Open`] (`O(1)`).
-    #[must_use]
-    pub const fn from_u8(raw: u8) -> Self {
-        match raw {
-            1 => Self::SpecLock,
-            2 => Self::Synthesize,
-            _ => Self::Open,
-        }
-    }
-}
-
-/// Process-wide [`EngineeringPhase`] (defaults to [`EngineeringPhase::Open`]).
-static PROCESS_ENGINEERING_PHASE: AtomicU8 = AtomicU8::new(EngineeringPhase::Open.to_u8());
-
-/// Sets the process-wide [`EngineeringPhase`] (`O(1)`).
-pub fn set_process_engineering_phase(phase: EngineeringPhase) {
-    PROCESS_ENGINEERING_PHASE.store(phase.to_u8(), Ordering::Release);
-}
-
-/// Reads the active session's [`EngineeringPhase`] if scoped, falling back to the process default (`O(1)`).
-#[must_use]
-pub fn process_engineering_phase() -> EngineeringPhase {
-    if let Some(code) = SCOPED_SESSION_POSTURE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|(_, ph)| ph.load(Ordering::Acquire))
-    }) {
-        return EngineeringPhase::from_u8(code);
-    }
-    EngineeringPhase::from_u8(PROCESS_ENGINEERING_PHASE.load(Ordering::Acquire))
-}
-
-/// Returns `true` when `rel_path` belongs to a verification spec, formal proof, or test oracle
-/// (`tests/**`, `*/tests/**`, `formal/verus/**`, `*/formal/verus/**`, `*_oracle.rs`, `*_verus.rs`)
-/// (`O(|rel_path|)`).
-#[must_use]
-pub fn is_verification_spec_path(rel_path: &str) -> bool {
-    let clean = rel_path.trim().trim_start_matches("./");
-    clean.starts_with("tests/")
-        || clean.contains("/tests/")
-        || clean.starts_with("formal/verus/")
-        || clean.contains("/formal/verus/")
-        || clean.ends_with("_oracle.rs")
-        || clean.ends_with("_verus.rs")
-}
+pub(crate) use crate::posture::ScopedSessionPostureGuard;
+pub use crate::posture::{
+    EngineeringPhase, is_verification_spec_path, process_edit_posture, process_engineering_phase,
+    scoped_or_process_allow_net, set_process_edit_posture, set_process_engineering_phase,
+};
 
 /// Redacts common credential token shapes in unconfined host output (`O(|text|)`).
 #[must_use]
@@ -267,6 +128,20 @@ pub struct ToolbeltProfile {
     pub enable_cloud: bool,
     pub enable_planes: bool,
     pub enable_profiling: bool,
+}
+
+impl ToolbeltProfile {
+    /// Full 27-tool single-brain capability profile (workspace, verification, knowledge, visual,
+    /// GitHub Forge, Nomos Cloud, Sovereign Planes, and profiling), governed at Tier 0 by `EditPosture`.
+    #[must_use]
+    pub const fn full() -> Self {
+        Self {
+            enable_forge: true,
+            enable_cloud: true,
+            enable_planes: true,
+            enable_profiling: true,
+        }
+    }
 }
 
 /// Returns the 14-tool canonical default Zone-1 toolbelt (`<= 12 KiB` serialized schema budget,
@@ -472,24 +347,6 @@ pub fn workspace_tool_specs_with_profile(
         specs.push(profile_probe_tool_spec());
     }
     let mut seen = BTreeSet::new();
-    specs.retain(|t| seen.insert(t.name.clone()));
-    specs
-}
-
-/// Optional plane, cloud, GitHub Forge, and profiling `ToolSpec`s attachable via [`ToolbeltProfile`]
-/// or [`crate::ExtraToolHandler`] (`HX-SPEC-09`).
-#[must_use]
-pub fn plane_and_legacy_tool_specs(allow_write: bool) -> Vec<ToolSpec> {
-    let mut specs = plane_tool_specs();
-    specs.extend(github_tool_specs());
-    if allow_write {
-        specs.push(profile_probe_tool_spec());
-    }
-    specs.extend(cloud_tool_specs());
-    let mut seen = BTreeSet::new();
-    for s in visual_tool_specs() {
-        specs.push(s);
-    }
     specs.retain(|t| seen.insert(t.name.clone()));
     specs
 }
@@ -841,7 +698,7 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
                 }
                 let net_unlocked = posture == EditPosture::NoBars
                     || (posture != EditPosture::ReadOnly
-                        && (process_allow_net()
+                        && (scoped_or_process_allow_net()
                             || self.session_net_approved.load(Ordering::Acquire)));
                 if !net_unlocked {
                     if posture != EditPosture::ReadOnly && self.interactive_confirm {
@@ -1087,8 +944,22 @@ fn touches_protected_metadata(rel: &str) -> bool {
         || clean.ends_with("/credentials.env")
 }
 
-/// Canonicalizes `--repo <alias>=<dir>` pairs into a deterministic `BTreeMap` (`O(R log R)`).
+/// Canonicalizes `--repo <alias>=<dir>` pairs using the active [`process_edit_posture`] (`O(R log R)`).
 pub fn canonicalize_repos(repos: &[(String, String)]) -> Result<BTreeMap<String, PathBuf>, String> {
+    canonicalize_repos_with_posture(repos, process_edit_posture())
+}
+
+/// Canonicalizes `--repo <alias>=<dir>` pairs under an explicit [`EditPosture`], rejecting duplicate
+/// aliases and refusing `/` or bare `$HOME` unless `posture == EditPosture::NoBars` (`O(R log R)`).
+pub fn canonicalize_repos_with_posture(
+    repos: &[(String, String)],
+    posture: EditPosture,
+) -> Result<BTreeMap<String, PathBuf>, String> {
+    let canon_home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(|h| fs::canonicalize(&h).unwrap_or(h));
+    let allow_unconfined_root = posture == EditPosture::NoBars;
     let mut map = BTreeMap::new();
     for (alias, raw_dir) in repos {
         let canon = fs::canonicalize(raw_dir)
@@ -1098,7 +969,21 @@ pub fn canonicalize_repos(repos: &[(String, String)]) -> Result<BTreeMap<String,
                 "--repo `{alias}={raw_dir}` does not point to a directory"
             ));
         }
-        map.insert(alias.clone(), canon);
+        if !allow_unconfined_root
+            && (canon == Path::new("/") || canon_home.as_ref() == Some(&canon))
+        {
+            return Err(format!(
+                "refusing unconfined workspace root `{}` for `{alias}`; pass a project subdirectory or `--no-bars`",
+                canon.display()
+            ));
+        }
+        if let Some(prev) = map.insert(alias.clone(), canon.clone()) {
+            return Err(format!(
+                "duplicate workspace alias `{alias}` (`{}` vs `{}`); pass distinct `--repo <alias>=<dir>` names",
+                prev.display(),
+                canon.display()
+            ));
+        }
     }
     Ok(map)
 }
@@ -1364,7 +1249,7 @@ where
     }
     if name == "web_verify_fact" {
         let net_ok = allow_net_or_session
-            || process_allow_net()
+            || scoped_or_process_allow_net()
             || process_edit_posture() == EditPosture::NoBars;
         return exec_web_verify_fact_runtime(args_json, repos, net_ok, true);
     }

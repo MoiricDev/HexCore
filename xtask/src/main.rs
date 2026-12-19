@@ -350,7 +350,7 @@ fn collect_policy_checks(
     });
 
     results.extend(run_workflow_audits(root, require_workflow_linters)?);
-    results.push(check_pr_complexity_gate()?);
+    results.push(check_pr_complexity_gate(root)?);
 
     Ok(results)
 }
@@ -626,15 +626,24 @@ fn run_governance(root: &Path) -> Result<Vec<CheckResult>, String> {
     Ok(results)
 }
 
-fn check_pr_complexity_gate() -> Result<CheckResult, String> {
+fn check_pr_complexity_gate(root: &Path) -> Result<CheckResult, String> {
     let event_name = env::var("EVENT_NAME").unwrap_or_default();
     if event_name == "pull_request" {
         let pr_body = env::var("PR_BODY").unwrap_or_default();
-        check_pr_complexity(&pr_body)?;
+        let net_loc = resolve_pr_net_prod_loc(root)?;
+        let epic_approved = env::var("PR_EPIC_APPROVED")
+            .map(|v| v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        check_pr_complexity_with_limits(&pr_body, net_loc, epic_approved)?;
         Ok(CheckResult {
             name: "pr_complexity_gate",
             status: Status::Passed,
-            scope: "PR Time and Space Complexity section verified".into(),
+            scope: match net_loc {
+                Some(loc) => {
+                    format!("PR Time and Space Complexity verified (non-test net prod LOC = {loc})")
+                }
+                None => "PR Time and Space Complexity section verified".into(),
+            },
         })
     } else {
         let scope = if event_name.is_empty() {
@@ -823,7 +832,34 @@ fn check_zero_scripts(root: &Path) -> Result<usize, String> {
     Ok(scanned)
 }
 
+fn resolve_pr_net_prod_loc(root: &Path) -> Result<Option<isize>, String> {
+    let base = env::var("PR_BASE_SHA").unwrap_or_default();
+    let head = env::var("PR_HEAD_SHA").unwrap_or_default();
+    if !base.trim().is_empty() && !head.trim().is_empty() {
+        return ratchet::compute_git_non_test_prod_loc_delta(root, base.trim(), head.trim())
+            .map(Some);
+    }
+    Ok(env::var("PR_NET_PROD_LOC")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<isize>().ok()))
+}
+
+#[cfg(test)]
 fn check_pr_complexity(pr_body: &str) -> Result<(), String> {
+    let epic_approved = env::var("PR_EPIC_APPROVED")
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let net_prod_loc = env::var("PR_NET_PROD_LOC")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<isize>().ok());
+    check_pr_complexity_with_limits(pr_body, net_prod_loc, epic_approved)
+}
+
+fn check_pr_complexity_with_limits(
+    pr_body: &str,
+    net_prod_loc: Option<isize>,
+    epic_approved: bool,
+) -> Result<(), String> {
     const HEADING: &str = "## Time and Space Complexity";
     const MAX_PR_NET_PROD_LOC: isize = 400;
     let Some((_, after)) = pr_body.split_once(HEADING) else {
@@ -847,13 +883,12 @@ fn check_pr_complexity(pr_body: &str) -> Result<(), String> {
             ));
         }
     }
-    if !pr_body.contains("[EPIC-APPROVED]")
-        && let Ok(raw_loc) = env::var("PR_NET_PROD_LOC")
-        && let Ok(net_loc) = raw_loc.trim().parse::<isize>()
+    if !epic_approved
+        && let Some(net_loc) = net_prod_loc
         && net_loc > MAX_PR_NET_PROD_LOC
     {
         return Err(format!(
-            "PR net production LOC ({net_loc}) exceeds {MAX_PR_NET_PROD_LOC} line swarm cap without `[EPIC-APPROVED]`"
+            "PR net production LOC ({net_loc}) exceeds {MAX_PR_NET_PROD_LOC} line swarm cap without maintainer `epic-approved` GitHub label"
         ));
     }
     Ok(())
@@ -1057,5 +1092,15 @@ mod tests {
         );
         let valid = "## Time and Space Complexity\n- Time: O(N)\n- Space: O(1)\n- Live Call Path: SubmissionPort -> InteractiveSurfaceDriver -> PersistentSession\n- Reused / Deleted: consolidated shell reaper into adapters/sandbox\n";
         assert!(check_pr_complexity(valid).is_ok());
+    }
+
+    #[test]
+    fn pr_complexity_gate_enforces_400_loc_cap_and_rejects_body_self_stamp() {
+        let body_with_self_stamp = "[EPIC-APPROVED]\n## Time and Space Complexity\n- Time: O(N)\n- Space: O(1)\n- Live Call Path: SubmissionPort -> InteractiveSurfaceDriver -> PersistentSession\n- Reused / Deleted: evicted swarm gutter\n";
+        let err = check_pr_complexity_with_limits(body_with_self_stamp, Some(401), false)
+            .expect_err("body text [EPIC-APPROVED] must not bypass PR_EPIC_APPROVED label");
+        assert!(err.contains("epic-approved"), "{err}");
+        assert!(check_pr_complexity_with_limits(body_with_self_stamp, Some(400), false).is_ok());
+        assert!(check_pr_complexity_with_limits(body_with_self_stamp, Some(950), true).is_ok());
     }
 }

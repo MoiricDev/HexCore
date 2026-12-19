@@ -8,11 +8,9 @@
 pub mod agent_home;
 pub mod catalog;
 pub mod cloud_tools;
-pub mod composite;
 pub mod config;
 pub mod credentials;
 pub mod dialect_registry;
-pub mod eval_harness;
 pub mod fs_tools;
 pub mod github_tools;
 pub mod hierarchy;
@@ -20,6 +18,7 @@ mod home_path_guard;
 pub mod knowledge_tools;
 pub mod plane_tools;
 pub mod platonic;
+mod posture;
 pub mod pricing;
 pub mod probes;
 pub mod session;
@@ -36,7 +35,6 @@ pub use agent_home::{
     AgentHomeInfo, CANONICAL_AGENT_HOME, collect_confined_files, is_forbidden_operator_path,
     render_declarative_bootstrap_spec, resolve_or_bootstrap_agent_home,
 };
-pub use composite::{CompositeOutcome, CompositeRunner, CompositeStatus};
 pub use config::{
     ProfileConfig, ResolvedUserConfig, UserConfig, default_config_path, load_config, save_config,
     validate_profile_name,
@@ -90,10 +88,10 @@ pub use warrant_gate::{
 pub use workspace_tools::{
     ArenaSpillBridge, EngineeringPhase, ToolbeltProfile, build_workspace_policy_gate,
     build_workspace_policy_gate_session, build_workspace_policy_gate_with_phase,
-    canonicalize_repos, is_safe_rel_path, is_verification_spec_path, plane_and_legacy_tool_specs,
-    process_engineering_phase, resolve_confined_path, set_process_engineering_phase,
-    verify_citations, verify_grounded_citations, workspace_tool_specs,
-    workspace_tool_specs_with_profile,
+    canonicalize_repos, canonicalize_repos_with_posture, is_safe_rel_path,
+    is_verification_spec_path, process_engineering_phase, resolve_confined_path,
+    set_process_engineering_phase, verify_citations, verify_grounded_citations,
+    workspace_tool_specs, workspace_tool_specs_with_profile,
 };
 
 #[cfg(feature = "cloud-openai")]
