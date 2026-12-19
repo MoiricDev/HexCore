@@ -16,13 +16,15 @@ use std::sync::atomic::AtomicU64;
 use std::thread;
 use std::time::Duration;
 
+use hexcore_ports::containment::EditPosture;
 use hexcore_ports::provider::ReasoningEffort;
-use hexcore_ports::surface::{SurfaceEvent, TurnId, WorkItemId};
+use hexcore_ports::surface::{SurfaceEvent, TurnId, TurnStatus, WorkItemId};
 use hexcore_ports::telemetry::NoopTelemetryPort;
 use hexcore_runtime::{InteractiveSurfaceDriver, ModelRouter, SessionConfig, SurfaceChannel};
+use hexcore_surface_tui::input::{KeyCode, KeyEvent, KeyModifiers};
 use hexcore_surface_tui::{TuiApp, TuiConfig};
 use hexcore_ui::store::TimelineCard;
-use llm_fake::{FakeLlmAdapter, FakeTurnScript};
+use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("hx-cli-cqrs-{}-{tag}", std::process::id()));
@@ -216,6 +218,198 @@ fn cli_accepts_reasoning_max_service_tier_flex_and_confined_home_flags() {
         Some(0),
         "CLI execution failed: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cold_wal_restart_under_auto_reasoning_and_session_switch_preserve_tui_parked_approval_and_key_resolution()
+ {
+    let dir = temp_dir("parked-cold-restart");
+    let wal_dir = dir.join("wal");
+    let home_dir = dir.join("home");
+    let repo_dir = dir.join("repo");
+    fs::create_dir_all(&home_dir).expect("mkdir home");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+
+    let mut base_cfg = SessionConfig::new(
+        "default",
+        "You are HexCore.",
+        "",
+        "fireworks",
+        "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+        4,
+        256,
+        BTreeMap::from([(String::from("repo"), repo_dir.clone())]),
+        false,
+        true,
+    );
+    base_cfg.interactive_confirm = true;
+    base_cfg.edit_posture = Some(EditPosture::AskEdits);
+    base_cfg.reasoning_effort = ReasoningEffort::Auto;
+    base_cfg.agent_home_override = Some(home_dir);
+    base_cfg.wal_dir = Some(wal_dir);
+
+    let spent = AtomicU64::new(0);
+    let telemetry = NoopTelemetryPort;
+    let cfg_ref = &base_cfg;
+    let spent_ref = &spent;
+    let tel_ref = &telemetry;
+    let wi = WorkItemId(1);
+
+    // Phase 1: Park `default` on `write_file` under default ReasoningEffort::Auto and exit cleanly.
+    {
+        let channel = SurfaceChannel::new(wi, 64, 256);
+        let mut sub_port = channel.clone();
+        let mut evt_port = channel.clone();
+        thread::scope(|scope| {
+            let _guard = channel.shutdown_guard();
+            let worker_chan = channel.clone();
+            scope.spawn(move || {
+                let mut fake = FakeLlmAdapter::new(8);
+                fake.push_script(FakeTurnScript::reasoning_with_tools(
+                    "Proposing write_file under AskEdits posture.",
+                    None,
+                    vec![FakeToolCall {
+                        call_id: String::from("call_write_1"),
+                        tool_name: String::from("write_file"),
+                        args_json: String::from(
+                            r#"{"repo":"repo","rel_path":"parked.txt","content":"hello parked wal\n"}"#,
+                        ),
+                    }],
+                ));
+                let mut router = ModelRouter::from_backend(&mut fake);
+                InteractiveSurfaceDriver::run_loop(
+                    &worker_chan,
+                    &mut router,
+                    cfg_ref,
+                    spent_ref,
+                    tel_ref,
+                );
+            });
+
+            let mut app = TuiApp::new(TuiConfig {
+                work_item_id: wi.0,
+                provider_label: String::from("fireworks"),
+                model_label: String::from("deepseek-v4p1-flash-1214"),
+                posture_label: String::from("ASK"),
+                show_reasoning: true,
+            });
+            app.store_mut().composer_input = String::from("Write parked.txt");
+            app.store_mut().submit_composer(&mut sub_port, None);
+            for _ in 0..100 {
+                app.store_mut().poll_events(&mut evt_port, 64);
+                if app.store().turn_status == TurnStatus::Parked {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(app.store().turn_status, TurnStatus::Parked);
+            assert!(app.store().active_approval().is_some());
+        });
+    }
+    assert!(
+        !repo_dir.join("parked.txt").exists(),
+        "parked write_file must not execute before human approval"
+    );
+
+    // Phase 2 & 3: Cold restart under ReasoningEffort::Auto, switch away & back, then press `y`.
+    {
+        let channel = SurfaceChannel::new(wi, 64, 256);
+        let mut sub_port = channel.clone();
+        let mut evt_port = channel.clone();
+        thread::scope(|scope| {
+            let _guard = channel.shutdown_guard();
+            let worker_chan = channel.clone();
+            scope.spawn(move || {
+                let mut fake = FakeLlmAdapter::new(8);
+                fake.push_script(FakeTurnScript::text(
+                    "Parked write_file applied and sealed.",
+                ));
+                let mut router = ModelRouter::from_backend(&mut fake);
+                InteractiveSurfaceDriver::run_loop(
+                    &worker_chan,
+                    &mut router,
+                    cfg_ref,
+                    spent_ref,
+                    tel_ref,
+                );
+            });
+
+            let mut app = TuiApp::new(TuiConfig {
+                work_item_id: wi.0,
+                provider_label: String::from("fireworks"),
+                model_label: String::from("deepseek-v4p1-flash-1214"),
+                posture_label: String::from("ASK"),
+                show_reasoning: true,
+            });
+
+            // Wait until both startup events (ControlApplied(SessionSwitch) + TurnParked) land in queue,
+            // then poll them together in a single batch (`max_batch = 64`).
+            thread::sleep(Duration::from_millis(60));
+            for _ in 0..80 {
+                app.store_mut().poll_events(&mut evt_port, 64);
+                if app.store().turn_status == TurnStatus::Parked {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(app.store().turn_status, TurnStatus::Parked);
+            assert!(
+                app.store().active_approval().is_some(),
+                "cold WAL restart under Auto reasoning must preserve ApprovalRequired card"
+            );
+            let frame_cold = app.render(140, 36).plain_text();
+            assert!(
+                frame_cold.contains("hello parked wal"),
+                "TUI diff modal must render unified_diff after cold restart:\n{frame_cold}"
+            );
+
+            // Switch to a clean session (`scratch`) and confirm approval modal clears.
+            submit_text(
+                &mut app,
+                &mut sub_port,
+                &mut evt_port,
+                "/session new scratch",
+            );
+            assert_eq!(app.store().daily.active_session_name, "scratch");
+            assert_eq!(app.store().turn_status, TurnStatus::Idle);
+            assert!(app.store().active_approval().is_none());
+
+            // Switch back to `default` and confirm parked ApprovalRequired card + diff modal return!
+            submit_text(
+                &mut app,
+                &mut sub_port,
+                &mut evt_port,
+                "/session switch default",
+            );
+            assert_eq!(app.store().daily.active_session_name, "default");
+            assert_eq!(app.store().turn_status, TurnStatus::Parked);
+            assert!(
+                app.store().active_approval().is_some(),
+                "`/session switch default` must re-hydrate ApprovalRequired card for parked session"
+            );
+
+            // Press `'y'` in TuiApp to approve with SHA-256 digest binding and seal the turn!
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                &mut sub_port,
+            );
+            for _ in 0..100 {
+                app.store_mut().poll_events(&mut evt_port, 64);
+                if app.store().turn_status == TurnStatus::Sealed {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(app.store().turn_status, TurnStatus::Sealed);
+            assert!(app.store().active_approval().is_none());
+        });
+    }
+
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("parked.txt")).expect("parked.txt written after approval"),
+        "hello parked wal\n"
     );
     let _ = fs::remove_dir_all(&dir);
 }

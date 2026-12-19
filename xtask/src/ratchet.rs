@@ -782,15 +782,62 @@ fn extract_declared_modules(scrubbed_non_test: &str, only_pub: bool) -> Vec<Stri
     out
 }
 
+fn split_top_level_cfg_args(inner: &str) -> Vec<&str> {
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let seg = inner[start..idx].trim();
+                if !seg.is_empty() {
+                    args.push(seg);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        args.push(tail);
+    }
+    args
+}
+
+fn is_verification_disjunct(compact: &str) -> bool {
+    matches!(compact, "test" | "kani") || is_cfg_test_expr(compact)
+}
+
+fn is_cfg_test_expr(compact: &str) -> bool {
+    if compact == "test" {
+        return true;
+    }
+    if let Some(inner) = compact
+        .strip_prefix("all(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return split_top_level_cfg_args(inner)
+            .into_iter()
+            .any(is_cfg_test_expr);
+    }
+    if let Some(inner) = compact
+        .strip_prefix("any(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let args = split_top_level_cfg_args(inner);
+        return !args.is_empty()
+            && args.iter().any(|a| is_cfg_test_expr(a))
+            && args.into_iter().all(is_verification_disjunct);
+    }
+    false
+}
+
 fn is_cfg_test_attr(attr_inner: &str) -> bool {
     let compact: String = attr_inner.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.contains("not(test)") {
-        return false;
-    }
-    compact == "test"
-        || compact.starts_with("all(test,")
-        || compact.ends_with(",test)")
-        || compact.contains(",test,")
+    is_cfg_test_expr(&compact)
 }
 
 fn find_next_cfg_test(src: &str) -> Option<(usize, usize)> {
@@ -1524,5 +1571,65 @@ mod tests {
             .unwrap()
             .max_lines = 501;
         assert!(verify_sprawl_ratchet_against(&obs, &manifest, true).is_err());
+    }
+
+    #[test]
+    fn cfg_any_production_disjunction_cannot_hide_loops_masks_or_sockets() {
+        let smuggled = r#"
+#[cfg(any(unix, test))]
+pub fn smuggled_prod_fn() {
+    let _ = std::net::TcpStream::connect("127.0.0.1:9");
+    for _ in 0..3 {}
+}
+
+#[cfg(all(target_os = "linux", test))]
+mod linux_tests {
+    pub fn ignored() {
+        let _ = 1;
+        for _ in 0..2 {}
+    }
+}
+
+#[cfg(any(kani, test))]
+fn verification_helper() {
+    let _ = 2;
+    while false {}
+}
+"#;
+        let scrubbed = scrub_comments_and_strings(smuggled);
+        let non_test = strip_cfg_test_blocks(&scrubbed);
+        assert_eq!(
+            count_loop_keywords(&non_test),
+            1,
+            "`#[cfg(any(unix, test))]` must remain visible to loop scanner while `all(..., test)` and `any(kani, test)` strip"
+        );
+        assert_eq!(
+            count_error_masks(&non_test),
+            1,
+            "`#[cfg(any(unix, test))]` must remain visible to error-mask scanner"
+        );
+        assert!(
+            non_test.contains("TcpStream"),
+            "`#[cfg(any(unix, test))]` must remain visible to socket capability scanner"
+        );
+
+        let guard = TempDirGuard::create("hx-cfg-any-socket").expect("temp dir");
+        let cli_dir = guard.path.join("crates/hexcore-cli/src");
+        let adp_dir = guard.path.join("adapters/sneaky-adapter/src");
+        fs::create_dir_all(&cli_dir).unwrap();
+        fs::create_dir_all(&adp_dir).unwrap();
+        fs::write(cli_dir.join("cli.rs"), "pub enum CliMode { Run }\n").unwrap();
+        fs::write(cli_dir.join("main.rs"), "mod cli;\nfn main() {}\n").unwrap();
+        fs::write(adp_dir.join("lib.rs"), smuggled).unwrap();
+
+        let manifest = RatchetManifest {
+            frozen_cli_modes: BTreeSet::from([String::from("Run")]),
+            ..RatchetManifest::default()
+        };
+        let err = verify_live_reachability_and_capabilities(&guard.path, &manifest).unwrap_err();
+        assert!(
+            err.contains("capability authority violation"),
+            "expected socket capability rejection on `#[cfg(any(unix, test))]`, got: {err}"
+        );
     }
 }
