@@ -102,6 +102,13 @@ fn composer_shows_blinking_hardware_cursor_and_supports_midline_editing() {
 #[test]
 fn split_workbench_alt_routes_tabs_and_palette_without_wiping_transcript() {
     let mut app = TuiApp::new(sample_cfg());
+    app.store_mut()
+        .upsert_realms_record(hexcore_ui::daily_driver::RealmsRecord {
+            id: String::from("HX-REALMS-01"),
+            title: String::from("Fireworks V4.1 Prefix Cache Contract"),
+            visibility: String::from("PRIVATE"),
+            summary: String::from("Tools-enabled turns preserve thinking across user boundaries."),
+        });
     app.store_mut().push_card(TimelineCard::Message {
         is_user: false,
         author_label: String::from("HexCore"),
@@ -146,8 +153,27 @@ fn split_workbench_alt_routes_tabs_and_palette_without_wiping_transcript() {
         &mut sub,
     );
     assert!(
+        app.store().pinned_warranted_facts().is_empty(),
+        "CQRS must await ControlApplied before mutating pinned_warranted_facts"
+    );
+    let last_sub = sub.submissions.last().expect("PinFact submission queued");
+    let hexcore_ports::surface::SubmissionKind::Control(pin_cmd) = last_sub.kind.clone() else {
+        panic!("expected ControlCommand::PinFact submission");
+    };
+    app.store_mut()
+        .apply_surface_event(hexcore_ports::surface::SurfaceEvent::ControlApplied {
+            command: pin_cmd,
+            ok: true,
+            active_session: String::from("default"),
+            sessions: vec![String::from("default")],
+            session_cards: vec![(String::from("default"), 1)],
+            summary: String::from("Pinned fact"),
+            zone2_pct: None,
+            reasoning_effort: None,
+        });
+    assert!(
         !app.store().pinned_warranted_facts().is_empty(),
-        "clicking [+ Pin] must pin a WarrantedFact"
+        "ControlApplied (ok=true) must pin the WarrantedFact"
     );
 
     // Alt+6 switches Right Workbench to Settings with interactive toggles.
@@ -360,7 +386,7 @@ fn ctrl_t_toggles_light_and_dark_theme_cleanly() {
 }
 
 #[test]
-fn w17_oracle_short_model_name_and_wrapped_tables_never_truncate() {
+fn usability_oracle_short_model_name_and_wrapped_tables_never_truncate() {
     let mut app = TuiApp::new(TuiConfig {
         work_item_id: 179,
         provider_label: String::from("fireworks"),

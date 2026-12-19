@@ -411,14 +411,15 @@ pub fn search_local_realms(
         return hits;
     }
 
-    if let Some(bin) = find_realms_bin() {
-        let mut cmd = Command::new(&bin);
-        cmd.args(["claim", "search", "--query", query.trim()]);
-        cmd.stdin(Stdio::null());
-        if let Ok(out) = cmd.output()
-            && out.status.success()
+    if let Some(bin) = find_realms_bin()
+        && let Some(text) = crate::shell_tools::run_host_cli_bounded(
+            &bin,
+            &["claim", "search", "--query", query.trim()],
+            5_000,
+            262_144,
+        )
+    {
         {
-            let text = String::from_utf8_lossy(&out.stdout);
             let trimmed = text.trim();
             if let Some(parsed_hits) =
                 parse_realms_cli_search_output(trimmed, query.trim(), subject_opt, pred_opt)

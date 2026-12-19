@@ -266,6 +266,13 @@ fn mode_adaptive_layout_adapts_drawers_per_mode_with_zero_collisions() {
     );
 
     // Research mode: opens Right Workbench on Realms.
+    app.store_mut()
+        .upsert_realms_record(hexcore_ui::daily_driver::RealmsRecord {
+            id: String::from("RLM-01"),
+            title: String::from("Fireworks DeepSeek V4.1 Flash 1214 Cache Physics"),
+            visibility: String::from("PRIVATE"),
+            summary: String::from("Preserve reasoning_content across multi-turn tool calls."),
+        });
     app.store_mut().set_operating_mode(OperatingMode::Research);
     assert_eq!(app.store().daily.workbench_tab, WorkbenchTab::Realms);
     let research_160 = app.render(160, 40).plain_text();

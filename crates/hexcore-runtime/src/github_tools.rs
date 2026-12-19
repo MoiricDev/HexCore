@@ -350,21 +350,25 @@ mod tests {
     use hexcore_vcs_github::FakeGitHubForgeAdapter;
 
     use super::*;
-    use crate::workspace_tools::build_workspace_policy_gate_with_posture;
+    use crate::workspace_tools::build_workspace_policy_gate_session;
 
     fn gate_with_posture(
         posture: EditPosture,
-        allow_write: bool,
+        allow_forge_write: bool,
         interactive_confirm: bool,
     ) -> PolicyGate {
         let repos = BTreeMap::from([(String::from("hexcore"), PathBuf::from("."))]);
-        build_workspace_policy_gate_with_posture(
+        build_workspace_policy_gate_session(
             &repos,
-            allow_write,
+            false,
             interactive_confirm,
             Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(allow_forge_write)),
+            None,
+            None,
             None,
             Some(posture),
+            None,
         )
     }
 

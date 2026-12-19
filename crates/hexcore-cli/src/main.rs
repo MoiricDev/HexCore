@@ -5,8 +5,8 @@ mod cli;
 mod cmd_composable;
 mod cmd_cows;
 mod cmd_home;
-mod cmd_w16_walkthrough;
 mod cmd_walkthrough;
+mod cmd_walkthrough_frames;
 mod cmd_workflows;
 mod config;
 mod credentials;
@@ -28,8 +28,8 @@ use hexcore_app::push_json_escaped;
 use hexcore_dialect_lfm::LfmDialectAdapter;
 use hexcore_dialect_qwen4::Qwen4DialectAdapter;
 use hexcore_ports::containment::{EditPosture, SandboxBootstrapPort};
-use hexcore_ports::model::{ModelStreamDelta, StopReason};
-use hexcore_ports::provider::{ProviderPreset, ServiceTier, SpotFallback};
+use hexcore_ports::model::{ModelBackendPort as _, ModelStreamDelta, StopReason};
+use hexcore_ports::provider::{ProviderPreset, ReasoningEffort, ServiceTier, SpotFallback};
 use hexcore_ports::surface::WorkItemId;
 use hexcore_ports::telemetry::{NoopTelemetryPort, TelemetryPort};
 use hexcore_runtime::eval_harness::{
@@ -37,9 +37,10 @@ use hexcore_runtime::eval_harness::{
 };
 use hexcore_runtime::{
     AcumenClient, AcumenConfig, AcumenEdgeStatusReport, AcumenTransportMode, ContextHierarchy,
-    DialectRegistry, InteractiveSurfaceDriver, ModelRouter, OperatingPosture, SessionConfig,
-    SessionDriver, SurfaceChannel, canonicalize_repos, mode_system_prompt,
-    resolve_or_bootstrap_agent_home, scaffold_context_dir,
+    DialectRegistry, InteractiveSurfaceDriver, ModelRouter, NeurosymbolicArm, OperatingPosture,
+    SessionConfig, SessionDriver, SurfaceChannel, ToolbeltProfile, WalLedgerStore,
+    canonicalize_repos, mode_system_prompt_for_profile, resolve_or_bootstrap_agent_home,
+    scaffold_context_dir,
 };
 use hexcore_surface_tui::TuiConfig;
 use hexcore_ui::build_improve_prompt;
@@ -54,12 +55,44 @@ use crate::cli::{
     ProfileCommand, RunOptions, TuiOptions, Wave8EvalCliOptions,
 };
 
+fn build_toolbelt_profile(
+    mode: Option<OperatingPosture>,
+    enable_forge: bool,
+    allow_forge_write: bool,
+    enable_cloud: bool,
+    enable_planes: bool,
+    enable_profiling: bool,
+) -> ToolbeltProfile {
+    ToolbeltProfile {
+        enable_forge: enable_forge || allow_forge_write,
+        enable_cloud,
+        enable_planes: enable_planes || mode == Some(OperatingPosture::Research),
+        enable_profiling,
+    }
+}
+
+fn resolve_reasoning_effort(
+    cli_effort: Option<ReasoningEffort>,
+    cfg_effort: Option<ReasoningEffort>,
+) -> Result<ReasoningEffort, String> {
+    if let Some(explicit) = cli_effort {
+        return Ok(explicit);
+    }
+    if let Ok(env_raw) = env::var("HEXCORE_REASONING_EFFORT")
+        && !env_raw.trim().is_empty()
+    {
+        return ReasoningEffort::parse(&env_raw);
+    }
+    Ok(cfg_effort.unwrap_or(ReasoningEffort::Auto))
+}
+
 fn resolve_grounded_system_prompt(
     explicit: Option<&str>,
     mode: Option<OperatingPosture>,
     repos: &BTreeMap<String, std::path::PathBuf>,
     improve: Option<&str>,
     max_turns: usize,
+    profile: ToolbeltProfile,
 ) -> String {
     if let Some(s) = explicit {
         return s.to_owned();
@@ -77,7 +110,7 @@ fn resolve_grounded_system_prompt(
         Some(imp) => format!("{imp}\n{budget_note}"),
         None => budget_note,
     };
-    mode_system_prompt(posture, Some(&extra))
+    mode_system_prompt_for_profile(posture, profile, Some(&extra))
 }
 
 fn resolve_initial_tui_mode(
@@ -106,6 +139,94 @@ fn build_default_dialect_registry() -> DialectRegistry {
 
 /// Constructs a [`SessionConfig`] and applies registered outer dialect adapters
 /// (`dialect` + `usable_input_tokens`) for all live (non-`llm_fake`) sessions (`O(A)`).
+/// Walks upward from `start` to locate an enclosing Jujutsu (`.jj`) or Git (`.git`) workspace root (`HX-SPEC-05`).
+fn detect_enclosing_vcs_root(start: &Path) -> Option<(String, std::path::PathBuf)> {
+    let canon_home = env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .map(|h| std::fs::canonicalize(&h).unwrap_or(h));
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        if dir.join(".jj").exists() || dir.join(".git").exists() {
+            let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            if canon == Path::new("/") || canon_home.as_ref() == Some(&canon) {
+                return None;
+            }
+            let raw_alias = canon
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("workspace");
+            let alias: String = raw_alias
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let clean_alias = if alias.is_empty() {
+                String::from("workspace")
+            } else {
+                alias
+            };
+            return Some((clean_alias, canon));
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// Enforces 4-tier workspace root precedence (`HX-SPEC-05`):
+/// `(1) explicit --repo` > `(2) --confined-home or HEXCORE_AGENT_HOME` >
+/// `(3) enclosing .jj/.git root iff != $HOME and != /` > `(4) confined hexagent home`.
+fn resolve_repos_or_detect_vcs(
+    explicit_repos: &[(String, String)],
+    confined_home: bool,
+) -> Result<BTreeMap<String, std::path::PathBuf>, String> {
+    if !explicit_repos.is_empty() {
+        return canonicalize_repos(explicit_repos);
+    }
+    let has_agent_home_env =
+        env::var_os("HEXCORE_AGENT_HOME").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    if confined_home || has_agent_home_env {
+        return Ok(BTreeMap::new());
+    }
+    if let Ok(cwd) = env::current_dir()
+        && let Some((alias, root)) = detect_enclosing_vcs_root(&cwd)
+    {
+        return Ok(BTreeMap::from([(alias, root)]));
+    }
+    Ok(BTreeMap::new())
+}
+
+fn default_sessions_wal_dir() -> Option<std::path::PathBuf> {
+    let base = env::var_os("HEXCORE_STATE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            env::var_os("XDG_STATE_HOME")
+                .filter(|v| !v.is_empty())
+                .map(|p| std::path::PathBuf::from(p).join("hexcore"))
+        })
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".local/state/hexcore"))
+        })?;
+    let dir = base.join("sessions");
+    let _ = std::fs::create_dir_all(&dir);
+    // Probe WalLedgerStore health on bootstrap directory creation.
+    let probe = dir.join(".bootstrap.wal");
+    if WalLedgerStore::open(&probe).is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        Some(dir)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_session_config(
     work_item_label: &str,
@@ -120,6 +241,7 @@ fn build_session_config(
     llm_fake: bool,
     dialects: &DialectRegistry,
 ) -> SessionConfig {
+    let has_repos = !repos.is_empty();
     let mut session_cfg = SessionConfig::new(
         work_item_label,
         system_prompt,
@@ -132,6 +254,10 @@ fn build_session_config(
         allow_write,
         llm_fake,
     );
+    if has_repos {
+        session_cfg.neurosymbolic_arm =
+            NeurosymbolicArm::RELATIONAL_BLACKBOARD | NeurosymbolicArm::CEGIS_ORACLE;
+    }
     if !llm_fake {
         session_cfg.apply_dialect_registry(dialects);
     }
@@ -420,6 +546,12 @@ fn dispatch_config(cmd: ConfigCommand) -> Result<(), String> {
             }
             println!("  max_retries    = {}", cfg.max_retries.unwrap_or(3));
             println!("  show_reasoning = {}", cfg.show_reasoning.unwrap_or(false));
+            println!(
+                "  reasoning      = {}",
+                cfg.reasoning_effort
+                    .unwrap_or(ReasoningEffort::Auto)
+                    .as_config_string()
+            );
             if let Some(ref active) = cfg.active_profile {
                 println!("  active_profile = {active}");
             }
@@ -448,6 +580,7 @@ fn dispatch_config(cmd: ConfigCommand) -> Result<(), String> {
             max_tokens,
             max_retries,
             show_reasoning,
+            reasoning_effort,
         } => {
             let mut cfg = config::load_config(&cfg_path)?;
             if let Some(v) = provider {
@@ -473,6 +606,9 @@ fn dispatch_config(cmd: ConfigCommand) -> Result<(), String> {
             }
             if let Some(v) = show_reasoning {
                 cfg.show_reasoning = Some(v);
+            }
+            if let Some(v) = reasoning_effort {
+                cfg.reasoning_effort = Some(v);
             }
             config::save_config(&cfg_path, &cfg)?;
             println!("Saved defaults to {}.", cfg_path.display());
@@ -730,6 +866,10 @@ fn dispatch_config_profile(cfg_path: &Path, cmd: ProfileCommand) -> Result<(), S
                 if let Some(b) = prof.show_reasoning {
                     let _ = write!(&mut out, ",\"show_reasoning\":{b}");
                 }
+                if let Some(r) = prof.reasoning_effort {
+                    out.push_str(",\"reasoning_effort\":");
+                    push_json_escaped(&mut out, &r.as_config_string());
+                }
                 out.push('}');
                 println!("{out}");
             } else {
@@ -754,6 +894,9 @@ fn dispatch_config_profile(cfg_path: &Path, cmd: ProfileCommand) -> Result<(), S
                 }
                 if let Some(b) = prof.show_reasoning {
                     println!("  show_reasoning = {b}");
+                }
+                if let Some(r) = prof.reasoning_effort {
+                    println!("  reasoning      = {}", r.as_config_string());
                 }
             }
             Ok(())
@@ -783,6 +926,7 @@ fn dispatch_config_profile(cfg_path: &Path, cmd: ProfileCommand) -> Result<(), S
             max_tokens,
             max_retries,
             show_reasoning,
+            reasoning_effort,
         } => {
             let entry = cfg.profiles.entry(name.clone()).or_default();
             if let Some(v) = provider {
@@ -808,6 +952,9 @@ fn dispatch_config_profile(cfg_path: &Path, cmd: ProfileCommand) -> Result<(), S
             }
             if let Some(v) = show_reasoning {
                 entry.show_reasoning = Some(v);
+            }
+            if let Some(v) = reasoning_effort {
+                entry.reasoning_effort = Some(v);
             }
             config::save_config(cfg_path, &cfg)?;
             println!(
@@ -998,8 +1145,7 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         EditPosture::NoBars => true,
         EditPosture::AskEdits | EditPosture::AutoWorkspace => opts.allow_net,
     };
-    hexcore_runtime::workspace_tools::set_process_edit_posture(edit_posture);
-    hexcore_runtime::workspace_tools::set_process_engineering_phase(opts.phase.unwrap_or_default());
+    let active_phase = opts.phase.unwrap_or_default();
     hexcore_runtime::knowledge_tools::set_process_allow_net(effective_allow_net);
     emit_edit_posture_warning(edit_posture);
     let saved = load_user_config_fail_closed(opts.profile.is_some())?;
@@ -1028,7 +1174,21 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         Arc::new(NoopTelemetryPort)
     };
 
-    let repos = canonicalize_repos(&opts.repos)?;
+    let repos = resolve_repos_or_detect_vcs(&opts.repos, opts.confined_home)?;
+    let toolbelt_profile = build_toolbelt_profile(
+        opts.mode,
+        opts.enable_forge,
+        opts.allow_forge_write,
+        opts.enable_cloud,
+        opts.enable_planes,
+        opts.enable_profiling,
+    );
+    let reasoning_effort =
+        resolve_reasoning_effort(opts.reasoning_effort, effective.reasoning_effort)?;
+    let resolved_tier = opts
+        .service_tier
+        .or(effective.service_tier)
+        .unwrap_or(ServiceTier::Standard);
     let hierarchy = if opts.no_hierarchy {
         None
     } else {
@@ -1046,6 +1206,7 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         &repos,
         opts.improve.as_deref(),
         opts.max_turns,
+        toolbelt_profile,
     );
     let effective_prompt = match &opts.improve {
         Some(target) => format!("{}\n\n{}", build_improve_prompt(target), opts.prompt),
@@ -1072,9 +1233,19 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
             true,
             dialects,
         );
+        let _ = fake.set_reasoning_effort(reasoning_effort);
+        cfg.set_service_tier(resolved_tier, true);
+        cfg.reasoning_effort = reasoning_effort;
+        cfg.toolbelt_profile = toolbelt_profile;
+        if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
+            cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
+        }
+        cfg.preapprove_forge_writes = opts.allow_forge_write;
         cfg.limit_nusd = limit_nusd;
         cfg.hierarchy = hierarchy;
-        let mut router = ModelRouter::new(&mut fake);
+        cfg.edit_posture = Some(edit_posture);
+        cfg.engineering_phase = Some(active_phase);
+        let mut router = ModelRouter::from_backend(&mut fake);
         let res = drive_and_render(&mut router, &cfg, &*telemetry, show_reasoning);
         let _ = telemetry.flush();
         return res;
@@ -1107,9 +1278,19 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
             false,
             dialects,
         );
+        let _ = client.set_reasoning_effort(reasoning_effort);
+        session_cfg.set_service_tier(resolved_tier, false);
+        session_cfg.reasoning_effort = reasoning_effort;
+        session_cfg.toolbelt_profile = toolbelt_profile;
+        if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
+            session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
+        }
+        session_cfg.preapprove_forge_writes = opts.allow_forge_write;
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
-        let mut router = ModelRouter::new(&mut client);
+        session_cfg.edit_posture = Some(edit_posture);
+        session_cfg.engineering_phase = Some(active_phase);
+        let mut router = ModelRouter::from_backend(&mut client);
         let res = drive_and_render(&mut router, &session_cfg, &*telemetry, show_reasoning);
         let _ = telemetry.flush();
         return res;
@@ -1161,9 +1342,19 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
             false,
             dialects,
         );
+        let _ = client.set_reasoning_effort(reasoning_effort);
+        session_cfg.set_service_tier(resolved_tier, false);
+        session_cfg.reasoning_effort = reasoning_effort;
+        session_cfg.toolbelt_profile = toolbelt_profile;
+        if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
+            session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
+        }
+        session_cfg.preapprove_forge_writes = opts.allow_forge_write;
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
-        let mut router = ModelRouter::new(&mut client);
+        session_cfg.edit_posture = Some(edit_posture);
+        session_cfg.engineering_phase = Some(active_phase);
+        let mut router = ModelRouter::from_backend(&mut client);
         let res = drive_and_render(&mut router, &session_cfg, &*telemetry, show_reasoning);
         let _ = telemetry.flush();
         return res;
@@ -1179,10 +1370,8 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         if let Some(model) = opts.model.or(effective.model) {
             cfg.model = model;
         }
-        cfg.service_tier = opts
-            .service_tier
-            .or(effective.service_tier)
-            .unwrap_or(ServiceTier::Standard);
+        cfg.service_tier = resolved_tier;
+        cfg.reasoning_effort = reasoning_effort;
         cfg.retry_policy = RetryPolicy {
             max_capacity_retries: opts.max_retries.or(effective.max_retries).unwrap_or(3),
             spot_fallback: opts
@@ -1193,11 +1382,6 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         };
         let requested_model = cfg.model.clone();
         let provider_url = cfg.base_url.clone();
-        let tier_label = cfg
-            .service_tier
-            .wire_value()
-            .unwrap_or("standard")
-            .to_owned();
 
         let mut adapter =
             OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
@@ -1214,11 +1398,19 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
             false,
             dialects,
         );
-        session_cfg.service_tier_label = tier_label;
+        session_cfg.set_service_tier(resolved_tier, false);
+        session_cfg.reasoning_effort = reasoning_effort;
+        session_cfg.toolbelt_profile = toolbelt_profile;
+        if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
+            session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
+        }
+        session_cfg.preapprove_forge_writes = opts.allow_forge_write;
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
+        session_cfg.edit_posture = Some(edit_posture);
+        session_cfg.engineering_phase = Some(active_phase);
 
-        let mut router = ModelRouter::new(&mut adapter);
+        let mut router = ModelRouter::from_backend(&mut adapter);
         let res = drive_and_render(&mut router, &session_cfg, &*telemetry, show_reasoning);
         let _ = telemetry.flush();
 
@@ -1252,11 +1444,11 @@ fn build_fake_run_adapter(
     if !repos.is_empty() && opts.max_turns > 1 {
         let first_alias = repos.keys().next().map(String::as_str).unwrap_or("repo");
         fake.push_script(FakeTurnScript::reasoning_with_tools(
-            "Listing workspace files via search_files.",
+            "Listing workspace files via find_files.",
             None,
             vec![FakeToolCall {
-                call_id: String::from("fake_search_0"),
-                tool_name: String::from("search_files"),
+                call_id: String::from("fake_find_0"),
+                tool_name: String::from("find_files"),
                 args_json: format!("{{\"repo\":\"{first_alias}\",\"glob\":\"*\",\"max_hits\":10}}"),
             }],
         ));
@@ -1408,8 +1600,8 @@ fn dispatch_interactive_surface(
         EditPosture::NoBars => true,
         EditPosture::AskEdits | EditPosture::AutoWorkspace => opts.allow_net,
     };
-    hexcore_runtime::workspace_tools::set_process_edit_posture(edit_posture);
-    hexcore_runtime::workspace_tools::set_process_engineering_phase(opts.phase.unwrap_or_default());
+    let active_phase = opts.phase.unwrap_or_default();
+    let wal_dir = default_sessions_wal_dir();
     hexcore_runtime::knowledge_tools::set_process_allow_net(effective_allow_net);
     emit_edit_posture_warning(edit_posture);
     let saved = load_user_config_fail_closed(opts.profile.is_some())?;
@@ -1436,7 +1628,21 @@ fn dispatch_interactive_surface(
         Arc::new(NoopTelemetryPort)
     };
 
-    let repos = canonicalize_repos(&opts.repos)?;
+    let repos = resolve_repos_or_detect_vcs(&opts.repos, opts.confined_home)?;
+    let toolbelt_profile = build_toolbelt_profile(
+        opts.mode,
+        opts.enable_forge,
+        opts.allow_forge_write,
+        opts.enable_cloud,
+        opts.enable_planes,
+        opts.enable_profiling,
+    );
+    let reasoning_effort =
+        resolve_reasoning_effort(opts.reasoning_effort, effective.reasoning_effort)?;
+    let resolved_tier = opts
+        .service_tier
+        .or(effective.service_tier)
+        .unwrap_or(ServiceTier::Standard);
     let hierarchy = if opts.no_hierarchy {
         None
     } else {
@@ -1454,6 +1660,7 @@ fn dispatch_interactive_surface(
         &repos,
         opts.improve.as_deref(),
         opts.max_turns,
+        toolbelt_profile,
     );
     let initial_ui_mode = resolve_initial_tui_mode(opts.mode, &repos);
     let workspace_files = collect_autocomplete_files_for_surface(&repos);
@@ -1489,8 +1696,18 @@ fn dispatch_interactive_surface(
             dialects,
         );
         session_cfg.interactive_confirm = true;
+        session_cfg.set_service_tier(resolved_tier, opts.llm_fake);
+        session_cfg.reasoning_effort = reasoning_effort;
+        session_cfg.toolbelt_profile = toolbelt_profile;
+        if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
+            session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
+        }
+        session_cfg.preapprove_forge_writes = opts.allow_forge_write;
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
+        session_cfg.edit_posture = Some(edit_posture);
+        session_cfg.engineering_phase = Some(active_phase);
+        session_cfg.wal_dir = wal_dir.clone();
 
         let res = if let Some((bind_addr, sock_path, req_auth)) = daemon_bind {
             surfaces::run_resident_daemon(
@@ -1556,8 +1773,18 @@ fn dispatch_interactive_surface(
             dialects,
         );
         session_cfg.interactive_confirm = true;
+        session_cfg.set_service_tier(resolved_tier, opts.llm_fake);
+        session_cfg.reasoning_effort = reasoning_effort;
+        session_cfg.toolbelt_profile = toolbelt_profile;
+        if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
+            session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
+        }
+        session_cfg.preapprove_forge_writes = opts.allow_forge_write;
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
+        session_cfg.edit_posture = Some(edit_posture);
+        session_cfg.engineering_phase = Some(active_phase);
+        session_cfg.wal_dir = wal_dir.clone();
         let tui_cfg = TuiConfig {
             work_item_id: work_item_id.0,
             provider_label: String::from("acumen-uds"),
@@ -1626,8 +1853,18 @@ fn dispatch_interactive_surface(
             dialects,
         );
         session_cfg.interactive_confirm = true;
+        session_cfg.set_service_tier(resolved_tier, opts.llm_fake);
+        session_cfg.reasoning_effort = reasoning_effort;
+        session_cfg.toolbelt_profile = toolbelt_profile;
+        if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
+            session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
+        }
+        session_cfg.preapprove_forge_writes = opts.allow_forge_write;
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
+        session_cfg.edit_posture = Some(edit_posture);
+        session_cfg.engineering_phase = Some(active_phase);
+        session_cfg.wal_dir = wal_dir.clone();
         let res = if let Some((bind_addr, sock_path, req_auth)) = daemon_bind {
             surfaces::run_resident_daemon(
                 bind_addr,
@@ -1674,10 +1911,8 @@ fn dispatch_interactive_surface(
         if let Some(model) = opts.model.or(effective.model) {
             cfg.model = model;
         }
-        cfg.service_tier = opts
-            .service_tier
-            .or(effective.service_tier)
-            .unwrap_or(ServiceTier::Standard);
+        cfg.service_tier = resolved_tier;
+        cfg.reasoning_effort = reasoning_effort;
         cfg.retry_policy = RetryPolicy {
             max_capacity_retries: opts.max_retries.or(effective.max_retries).unwrap_or(3),
             spot_fallback: opts
@@ -1688,11 +1923,6 @@ fn dispatch_interactive_surface(
         };
         let requested_model = cfg.model.clone();
         let provider_url = cfg.base_url.clone();
-        let tier_label = cfg
-            .service_tier
-            .wire_value()
-            .unwrap_or("standard")
-            .to_owned();
 
         let mut adapter =
             OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
@@ -1710,9 +1940,18 @@ fn dispatch_interactive_surface(
             dialects,
         );
         session_cfg.interactive_confirm = true;
-        session_cfg.service_tier_label = tier_label;
+        session_cfg.set_service_tier(resolved_tier, false);
+        session_cfg.reasoning_effort = reasoning_effort;
+        session_cfg.toolbelt_profile = toolbelt_profile;
+        if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
+            session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
+        }
+        session_cfg.preapprove_forge_writes = opts.allow_forge_write;
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
+        session_cfg.edit_posture = Some(edit_posture);
+        session_cfg.engineering_phase = Some(active_phase);
+        session_cfg.wal_dir = wal_dir;
 
         let res = if let Some((bind_addr, sock_path, req_auth)) = daemon_bind {
             surfaces::run_resident_daemon(
@@ -1770,14 +2009,19 @@ fn run_tui_with_worker<M>(
     model_port: &mut M,
 ) -> Result<(), String>
 where
-    M: hexcore_ports::model::DynDeliberativePort + Send,
+    M: hexcore_ports::model::ModelBackendPort + Send,
 {
     let mut ui_result = Ok(());
+    let initial_phase = session_cfg
+        .engineering_phase
+        .unwrap_or_default()
+        .as_str()
+        .to_owned();
     thread::scope(|scope| {
         let _shutdown = channel.shutdown_guard();
         let worker_chan = channel.clone();
         scope.spawn(move || {
-            let mut router = ModelRouter::new(model_port);
+            let mut router = ModelRouter::from_backend(model_port);
             InteractiveSurfaceDriver::run_loop(
                 &worker_chan,
                 &mut router,
@@ -1789,18 +2033,11 @@ where
 
         let mut sub_handle = channel.clone();
         let mut evt_handle = channel.clone();
-        let initial_phase = hexcore_runtime::workspace_tools::process_engineering_phase().as_str();
         ui_result = hexcore_surface_tui::run_tui_with_hooks(
             tui_cfg,
             workspace_files,
             initial_mode,
-            initial_phase,
-            Some(hexcore_runtime::workspace_tools::set_process_edit_posture),
-            Some(|raw| {
-                if let Ok(p) = hexcore_runtime::EngineeringPhase::parse(raw) {
-                    hexcore_runtime::workspace_tools::set_process_engineering_phase(p);
-                }
-            }),
+            &initial_phase,
             &mut sub_handle,
             &mut evt_handle,
         )
@@ -1823,6 +2060,8 @@ fn dispatch_unimplemented_surface(mode: CliMode) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use hexcore_runtime::mode_system_prompt;
+
     use super::*;
 
     #[test]
@@ -1868,6 +2107,13 @@ mod tests {
                 no_hierarchy: true,
                 mode: None,
                 improve: None,
+                reasoning_effort: None,
+                confined_home: false,
+                enable_forge: false,
+                allow_forge_write: false,
+                enable_cloud: false,
+                enable_planes: false,
+                enable_profiling: false,
             },
             &dialects,
         )
@@ -1908,6 +2154,13 @@ mod tests {
                 no_hierarchy: true,
                 mode: None,
                 improve: None,
+                reasoning_effort: None,
+                confined_home: false,
+                enable_forge: false,
+                allow_forge_write: false,
+                enable_cloud: false,
+                enable_planes: false,
+                enable_profiling: false,
             },
             &dialects,
         )
@@ -1953,6 +2206,13 @@ mod tests {
                 no_hierarchy: false,
                 mode: None,
                 improve: None,
+                reasoning_effort: None,
+                confined_home: false,
+                enable_forge: false,
+                allow_forge_write: false,
+                enable_cloud: false,
+                enable_planes: false,
+                enable_profiling: false,
             },
             &dialects,
         )

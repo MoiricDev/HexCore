@@ -327,6 +327,7 @@ pub enum TimelineCard {
         consequence: String,
         digest_hex: Option<String>,
         raw_digest: Option<[u8; 32]>,
+        approval_detail: Option<hexcore_ports::surface::ApprovalPayload>,
         pending: bool,
     },
     SystemNotice {
@@ -632,6 +633,19 @@ impl UiWorkspaceStore {
         })
     }
 
+    /// Returns the concrete [`hexcore_ports::surface::ApprovalPayload`] on the active parked approval card (`O(K)`).
+    #[must_use]
+    pub fn active_approval_payload(&self) -> Option<&hexcore_ports::surface::ApprovalPayload> {
+        self.cards.iter().rev().find_map(|c| match c {
+            TimelineCard::ApprovalRequired {
+                approval_detail: Some(detail),
+                pending: false,
+                ..
+            } => Some(detail),
+            _ => None,
+        })
+    }
+
     fn bump_dirty(&mut self) {
         self.dirty_generation = self.dirty_generation.wrapping_add(1);
     }
@@ -892,13 +906,45 @@ impl UiWorkspaceStore {
     /// Polls up to `max_batch` deltas from `stream`, falling back to `snapshot()` on cursor lag (`O(max_batch)`).
     pub fn poll_events(&mut self, stream: &mut dyn EventStreamPort, max_batch: usize) {
         let wi = self.work_item_id();
+        let cold_connect = self.cursor_seq == 0;
         match stream.poll_deltas(wi, self.cursor_seq, max_batch) {
             Ok(DeltaBatch::Events { events, head_seq }) => {
+                if cold_connect
+                    && let Ok(snap) = stream.snapshot(wi)
+                    && (!snap.visible_records.is_empty() || snap.turn_status != TurnStatus::Idle)
+                {
+                    self.apply_snapshot(snap);
+                }
                 self.cursor_seq = head_seq;
                 self.runtime.connected = true;
                 self.runtime.stale_secs = None;
+                let mut needs_snapshot_resync = false;
                 for ev in events {
+                    if let SurfaceEvent::ControlApplied {
+                        ok: true,
+                        ref command,
+                        ..
+                    } = ev.payload
+                        && matches!(
+                            command,
+                            hexcore_ports::surface::ControlCommand::SessionNew { .. }
+                                | hexcore_ports::surface::ControlCommand::SessionSwitch { .. }
+                                | hexcore_ports::surface::ControlCommand::SessionFork { .. }
+                                | hexcore_ports::surface::ControlCommand::UndoTurn
+                        )
+                    {
+                        needs_snapshot_resync = true;
+                    }
                     self.apply_surface_event(ev.payload);
+                }
+                if needs_snapshot_resync && let Ok(snap) = stream.snapshot(wi) {
+                    let saved_notice = self.status_notice.clone();
+                    let max_seq = snap.snapshot_seq.max(self.cursor_seq);
+                    self.apply_snapshot(snap);
+                    self.cursor_seq = max_seq;
+                    if saved_notice.is_some() {
+                        self.status_notice = saved_notice;
+                    }
                 }
             }
             Ok(DeltaBatch::SnapshotRequired { head_seq, .. }) => {
@@ -1107,6 +1153,7 @@ impl UiWorkspaceStore {
                 kv_z2_pct,
                 kv_z3_pct,
                 kv_total_pct,
+                zone2_ctx_pct,
             } => {
                 self.runtime.turn_number = turn_id.0;
                 self.runtime.total_tokens = total_tokens;
@@ -1115,12 +1162,14 @@ impl UiWorkspaceStore {
                 self.runtime.kv_z2_pct = kv_z2_pct;
                 self.runtime.kv_z3_pct = kv_z3_pct;
                 self.runtime.kv_total_pct = kv_total_pct;
+                self.daily.zone2_usage_pct = zone2_ctx_pct.min(100);
                 self.bump_dirty();
             }
             SurfaceEvent::TurnParked {
                 turn_id,
                 reason_summary,
                 prompt_digest,
+                approval,
             } => {
                 self.seal_streaming_messages();
                 self.turn_status = TurnStatus::Parked;
@@ -1145,11 +1194,94 @@ impl UiWorkspaceStore {
                     consequence,
                     digest_hex,
                     raw_digest: prompt_digest,
+                    approval_detail: approval,
                     pending: false,
                 });
                 self.status_notice = Some(String::from(
                     "Approval required · [y] allow / [a] session / [n] deny",
                 ));
+            }
+            SurfaceEvent::ControlApplied {
+                command,
+                ok,
+                active_session,
+                sessions,
+                session_cards,
+                summary,
+                zone2_pct,
+                reasoning_effort,
+            } => {
+                self.daily.active_session_name = active_session.clone();
+                if !sessions.is_empty() {
+                    self.daily.sessions = sessions
+                        .into_iter()
+                        .map(|name| {
+                            let card_count = session_cards
+                                .iter()
+                                .find(|(s, _)| s == &name)
+                                .map_or(0, |(_, c)| *c);
+                            crate::daily_driver::SessionCheckpoint {
+                                card_count,
+                                mode: self.daily.mode,
+                                summary: format!("WAL session `{name}`"),
+                                name,
+                            }
+                        })
+                        .collect();
+                    self.conversation_count = self.daily.sessions.len() as u32;
+                }
+                if ok {
+                    if let Some(z2) = zone2_pct {
+                        self.daily.zone2_usage_pct = z2.min(100);
+                    }
+                    if let Some(badge) = reasoning_effort {
+                        self.daily.reasoning_effort_badge = badge;
+                    }
+                    match &command {
+                        hexcore_ports::surface::ControlCommand::CompactZone2 { .. } => {
+                            self.daily.compaction_count =
+                                self.daily.compaction_count.saturating_add(1);
+                        }
+                        hexcore_ports::surface::ControlCommand::SwitchModel { model_id } => {
+                            self.cfg.model_label = model_id.clone();
+                        }
+                        hexcore_ports::surface::ControlCommand::SetReasoning { effort } => {
+                            if let Ok(parsed) =
+                                hexcore_ports::provider::ReasoningEffort::parse(effort)
+                            {
+                                self.daily.reasoning_effort_badge = parsed.badge_label();
+                            }
+                        }
+                        hexcore_ports::surface::ControlCommand::SetPosture {
+                            posture,
+                            confirmed_nobars,
+                        } => {
+                            if let Some(p) = EditPosture::parse(posture)
+                                && (p != EditPosture::NoBars || *confirmed_nobars)
+                            {
+                                self.set_edit_posture(p);
+                            }
+                        }
+                        hexcore_ports::surface::ControlCommand::SetPhase { phase } => {
+                            self.daily.engineering_phase = phase.clone();
+                        }
+                        hexcore_ports::surface::ControlCommand::PinFact { kind, value } => {
+                            if kind == "file" {
+                                self.daily.pin_active_file(value.clone());
+                            } else {
+                                self.daily.pin_warranted_fact(value.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.last_error = None;
+                    self.push_recent_event(StatusTone::Info, summary.clone(), "now");
+                } else {
+                    self.last_error = Some(summary.clone());
+                    self.push_recent_event(StatusTone::Warn, summary.clone(), "now");
+                }
+                self.status_notice = Some(summary);
+                self.bump_dirty();
             }
             SurfaceEvent::TurnFinished { turn_id, status } => {
                 self.seal_streaming_messages();
@@ -1345,6 +1477,30 @@ impl UiWorkspaceStore {
                 self.bump_dirty();
                 true
             }
+            "/reasoning" | "/effort" => {
+                if let Some(arg) = parts.next() {
+                    match hexcore_ports::provider::ReasoningEffort::parse(arg) {
+                        Ok(parsed) => {
+                            let badge = parsed.badge_label();
+                            self.daily.reasoning_effort_badge = badge.clone();
+                            self.status_notice = Some(format!(
+                                "Reasoning strength: {} ({badge})",
+                                parsed.as_config_string()
+                            ));
+                        }
+                        Err(err) => {
+                            self.status_notice = Some(err);
+                        }
+                    }
+                } else {
+                    self.status_notice = Some(format!(
+                        "Active reasoning strength: {} (options: auto, none, low, medium, high, xhigh, max, 1..100, >=1024)",
+                        self.daily.reasoning_effort_badge
+                    ));
+                }
+                self.bump_dirty();
+                true
+            }
             "/compact" => {
                 let pct = parts
                     .next()
@@ -1354,6 +1510,175 @@ impl UiWorkspaceStore {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Parses authoritative runtime control slash commands (`/session`, `/compact`, `/model`,
+    /// `/posture`, `/phase`, `/pin`, `/undo`) into [`hexcore_ports::surface::ControlCommand`] (`HX-SPEC-02`).
+    pub fn parse_control_slash_command(
+        raw: &str,
+        next_session_idx: usize,
+    ) -> Result<Option<hexcore_ports::surface::ControlCommand>, String> {
+        use hexcore_ports::surface::ControlCommand;
+
+        let trimmed = raw.trim();
+        if !trimmed.starts_with('/') {
+            return Ok(None);
+        }
+        let mut parts = trimmed.split_whitespace();
+        let cmd = parts.next().unwrap_or("");
+        match cmd {
+            "/session" => {
+                let sub_cmd = parts.next().unwrap_or("list");
+                let name_opt = parts.next();
+                match sub_cmd {
+                    "new" => Ok(Some(ControlCommand::SessionNew {
+                        name: name_opt
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| format!("session-{next_session_idx}")),
+                    })),
+                    "switch" | "resume" => {
+                        let Some(name) = name_opt else {
+                            return Err(String::from("Usage: /session switch <name>"));
+                        };
+                        Ok(Some(ControlCommand::SessionSwitch {
+                            name: name.to_owned(),
+                        }))
+                    }
+                    "fork" => Ok(Some(ControlCommand::SessionFork {
+                        name: name_opt
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| format!("fork-{next_session_idx}")),
+                        from_event: None,
+                    })),
+                    _ => Ok(None),
+                }
+            }
+            "/compact" => {
+                let target_pct = parts
+                    .next()
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .unwrap_or(45)
+                    .clamp(10, 90);
+                Ok(Some(ControlCommand::CompactZone2 { target_pct }))
+            }
+            "/model" => {
+                let Some(model_id) = parts.next() else {
+                    return Err(String::from("Usage: /model <model_id>"));
+                };
+                Ok(Some(ControlCommand::SwitchModel {
+                    model_id: model_id.to_owned(),
+                }))
+            }
+            "/posture" => {
+                let Some(arg) = parts.next() else {
+                    return Ok(None);
+                };
+                let Some(posture) = EditPosture::parse(arg) else {
+                    return Err(format!(
+                        "Unknown posture `{arg}` (expected: read-only, ask-edits, auto-workspace, no-bars)"
+                    ));
+                };
+                let confirmed_nobars = parts.next().is_some_and(|flag| {
+                    matches!(
+                        flag.to_ascii_lowercase().as_str(),
+                        "--confirm" | "confirm" | "yes"
+                    )
+                });
+                Ok(Some(ControlCommand::SetPosture {
+                    posture: posture.as_str().to_owned(),
+                    confirmed_nobars,
+                }))
+            }
+            "/phase" => {
+                let Some(arg) = parts.next() else {
+                    return Ok(None);
+                };
+                let norm = match arg.trim().to_ascii_lowercase().as_str() {
+                    "open" => "open",
+                    "spec-lock" | "speclock" | "spec" => "spec-lock",
+                    "synthesize" | "impl" | "implementation" => "synthesize",
+                    _ => {
+                        return Err(format!(
+                            "Unknown phase `{arg}` (expected: open, spec-lock, synthesize)"
+                        ));
+                    }
+                };
+                Ok(Some(ControlCommand::SetPhase {
+                    phase: String::from(norm),
+                }))
+            }
+            "/pin" => {
+                let first = parts.next().unwrap_or("");
+                if first.is_empty() {
+                    return Err(String::from("Usage: /pin <fact|file> <value>"));
+                }
+                let (kind, rest) = if matches!(first, "fact" | "file") {
+                    let val: Vec<&str> = parts.collect();
+                    if val.is_empty() {
+                        return Err(format!("Usage: /pin {first} <value>"));
+                    }
+                    (first.to_owned(), val.join(" "))
+                } else {
+                    let mut all = vec![first];
+                    all.extend(parts);
+                    (String::from("fact"), all.join(" "))
+                };
+                Ok(Some(ControlCommand::PinFact { kind, value: rest }))
+            }
+            "/reasoning" | "/effort" => {
+                let Some(arg) = parts.next() else {
+                    return Ok(None);
+                };
+                let parsed = hexcore_ports::provider::ReasoningEffort::parse(arg)?;
+                Ok(Some(ControlCommand::SetReasoning {
+                    effort: parsed.as_config_string(),
+                }))
+            }
+            "/undo" => Ok(Some(ControlCommand::UndoTurn)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Dispatches an authoritative [`hexcore_ports::surface::ControlCommand`] across [`SubmissionPort`] (`InboxLane::Control`).
+    pub fn submit_control(
+        &mut self,
+        sub: &mut dyn SubmissionPort,
+        mut command: hexcore_ports::surface::ControlCommand,
+    ) {
+        if let hexcore_ports::surface::ControlCommand::SetPosture {
+            ref posture,
+            ref mut confirmed_nobars,
+        } = command
+            && EditPosture::parse(posture) == Some(EditPosture::NoBars)
+        {
+            if !*confirmed_nobars && !self.daily.no_bars_warning_pending {
+                self.daily.no_bars_warning_pending = true;
+                self.status_notice = Some(String::from(
+                    "⚠ Confirm NO_BARS: run `/posture no-bars --confirm` or click again",
+                ));
+                self.bump_dirty();
+                return;
+            }
+            *confirmed_nobars = true;
+            self.daily.no_bars_warning_pending = false;
+        }
+        let req = Submission {
+            request_id: self.next_request_id(),
+            work_item_id: self.work_item_id(),
+            kind: SubmissionKind::Control(command),
+        };
+        match sub.submit(req) {
+            Ok(_) => {
+                self.status_notice = Some(String::from("Control command queued…"));
+                self.last_error = None;
+                self.bump_dirty();
+            }
+            Err(err) => {
+                self.last_error = Some(format!("Control rejected: {err:?}"));
+                self.status_notice = self.last_error.clone();
+                self.bump_dirty();
+            }
         }
     }
 
@@ -1380,10 +1705,28 @@ impl UiWorkspaceStore {
             self.set_operating_mode(OperatingMode::Engineer);
             self.active_workflow = WorkflowKind::BoundedRsi;
             self.composer_input = build_improve_prompt(target);
-        } else if self.try_handle_slash_command(&raw_text) {
-            self.daily.history.record(&raw_text);
-            self.composer_input.clear();
-            return;
+        } else {
+            match Self::parse_control_slash_command(&raw_text, self.daily.sessions.len() + 1) {
+                Ok(Some(ctrl_cmd)) => {
+                    self.daily.history.record(&raw_text);
+                    self.composer_input.clear();
+                    self.submit_control(sub, ctrl_cmd);
+                    return;
+                }
+                Err(msg) => {
+                    self.daily.history.record(&raw_text);
+                    self.composer_input.clear();
+                    self.status_notice = Some(msg);
+                    self.bump_dirty();
+                    return;
+                }
+                Ok(None) => {}
+            }
+            if self.try_handle_slash_command(&raw_text) {
+                self.daily.history.record(&raw_text);
+                self.composer_input.clear();
+                return;
+            }
         }
         let text = self.composer_input.trim().to_owned();
         self.daily.history.record(&raw_text);
@@ -1630,6 +1973,7 @@ mod tests {
             turn_id: TurnId(1),
             reason_summary: String::from("Apply the proposed scheduler optimizations?"),
             prompt_digest: Some(digest),
+            approval: None,
         });
 
         store.poll_events(&mut queue, 16);

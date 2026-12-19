@@ -221,7 +221,7 @@ fn base_cfg(
 }
 
 #[test]
-fn wave8_eval_runs_exp_s1_s2_and_s3_end_to_end_offline() {
+fn eval_harness_runs_exp_s1_s2_and_s3_end_to_end_offline() {
     let pid = std::process::id();
     let base = sovereign_test_dir();
     let out = base.join(format!("hexcore-wave8-eval-test-{pid}"));
@@ -273,30 +273,33 @@ fn wave8_eval_runs_exp_s1_s2_and_s3_end_to_end_offline() {
     assert_eq!(dn.field("hexcore_pass").and_then(Json::as_u64), Some(3));
 
     // 3. Exp S2: real --base-sha256 / --tier-sha256 propagated into SleepDistillBatch v1 JSONL
-    let real_base = "65a78407".repeat(8);
-    let real_tier = "cc4b43c7".repeat(8);
-    let s2_sock = base.join(format!("hexcore-w8-s2-{pid}.sock"));
-    let s2_srv = spawn_fake_acumen_uds(
-        s2_sock.clone(),
-        4,
-        FakeAcumenMode::S1ToolCalls,
-        Arc::new(AtomicBool::new(false)),
-    );
-    let mut c2 = base_cfg(EvalExperiment::S2, s2_sock, &out, 5);
-    c2.base_sha256 = Some(real_base.clone());
-    c2.tier_sha256 = Some(real_tier.clone());
-    let d2 = Json::parse(&run_eval_harness(&c2).expect("s2 ok")).unwrap();
-    s2_srv.join().unwrap();
-    assert_eq!(
-        d2.field("base_sha256").and_then(Json::as_str),
-        Some(real_base.as_str())
-    );
-    assert_eq!(
-        d2.field("tier_sha256").and_then(Json::as_str),
-        Some(real_tier.as_str())
-    );
-    let batch = std::fs::read_to_string(out.join("sleep-distill-batch.v1.jsonl")).unwrap();
-    assert!(batch.contains(&real_base) && batch.contains(&real_tier));
+    #[cfg(feature = "experimental-world-model")]
+    {
+        let real_base = "65a78407".repeat(8);
+        let real_tier = "cc4b43c7".repeat(8);
+        let s2_sock = base.join(format!("hexcore-w8-s2-{pid}.sock"));
+        let s2_srv = spawn_fake_acumen_uds(
+            s2_sock.clone(),
+            4,
+            FakeAcumenMode::S1ToolCalls,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut c2 = base_cfg(EvalExperiment::S2, s2_sock, &out, 5);
+        c2.base_sha256 = Some(real_base.clone());
+        c2.tier_sha256 = Some(real_tier.clone());
+        let d2 = Json::parse(&run_eval_harness(&c2).expect("s2 ok")).unwrap();
+        s2_srv.join().unwrap();
+        assert_eq!(
+            d2.field("base_sha256").and_then(Json::as_str),
+            Some(real_base.as_str())
+        );
+        assert_eq!(
+            d2.field("tier_sha256").and_then(Json::as_str),
+            Some(real_tier.as_str())
+        );
+        let batch = std::fs::read_to_string(out.join("sleep-distill-batch.v1.jsonl")).unwrap();
+        assert!(batch.contains(&real_base) && batch.contains(&real_tier));
+    }
 
     // 4. Exp S3: strict think_closed (zero inflation on cap128) + live voc_force_close_think + Spindle
     let s3_sock = base.join(format!("hexcore-w8-s3-{pid}.sock"));

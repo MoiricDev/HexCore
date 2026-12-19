@@ -470,6 +470,54 @@ pub trait DynEmbeddingPort: StochasticModelPort {
     ) -> Result<StochasticReceipt<usize>, ModelPortError>;
 }
 
+/// Unified multi-capability model backend seam allowing a single adapter instance
+/// (e.g., `OpenAiCompatAdapter` or `FakeLlmAdapter`) to serve deliberation, structured
+/// decisions, span compression, embeddings, and mid-session `/model` swaps without
+/// holding 4 conflicting `&mut dyn` borrows (`HX-SPEC-05`).
+pub trait ModelBackendPort: StochasticModelPort {
+    /// Shared deliberative view (`O(1)`).
+    fn as_deliberative(&self) -> &dyn DynDeliberativePort;
+
+    /// Required deliberative streaming view (`O(1)`).
+    fn as_deliberative_mut(&mut self) -> &mut dyn DynDeliberativePort;
+
+    /// Optional structured JSON Schema decision view (`O(1)`).
+    fn as_decider_mut(&mut self) -> Option<&mut dyn DynDecisionPort> {
+        None
+    }
+
+    /// Optional Phase-2 span-compression view (`O(1)`).
+    fn as_compressor_mut(&mut self) -> Option<&mut dyn DynCompressionPort> {
+        None
+    }
+
+    /// Optional embedding view (`O(1)`).
+    fn as_embedder_mut(&mut self) -> Option<&mut dyn DynEmbeddingPort> {
+        None
+    }
+
+    /// Epoch-safe mid-session `/model` switch (`O(|model_id|)`).
+    fn switch_model(&mut self, _model_id: &str) -> Result<(), ModelPortError> {
+        Err(ModelPortError::UnsupportedCapability("switch_model"))
+    }
+
+    /// Reads the active [`crate::provider::ReasoningEffort`] configured on this backend (`O(1)`).
+    fn reasoning_effort(&self) -> crate::provider::ReasoningEffort {
+        crate::provider::ReasoningEffort::Auto
+    }
+
+    /// Updates the target [`crate::provider::ReasoningEffort`] (e.g., `Max`, `Scale(1..=100)`,
+    /// `BudgetTokens`, `None`) for subsequent inference turns (`O(1)`).
+    fn set_reasoning_effort(
+        &mut self,
+        _effort: crate::provider::ReasoningEffort,
+    ) -> Result<(), ModelPortError> {
+        Err(ModelPortError::UnsupportedCapability(
+            "set_reasoning_effort",
+        ))
+    }
+}
+
 impl<T> DynEmbeddingPort for T
 where
     T: EmbeddingPort,

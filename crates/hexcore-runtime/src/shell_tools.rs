@@ -182,7 +182,13 @@ pub(crate) fn exec_shell_exec<S: OsSandboxPort>(
     let Ok(confined) = attest_sandbox_confined(&att) else {
         return (json_error("sandbox attestation failed"), false, false);
     };
-    let spec = build_toolchain_shell_spec(
+    let timeout_ms = parsed
+        .field("timeout_ms")
+        .and_then(Json::as_u64_lenient)
+        .unwrap_or(60_000)
+        .clamp(25, 300_000);
+    let cpu_secs = timeout_ms.div_ceil(1_000).max(1);
+    let mut spec = build_toolchain_shell_spec(
         ConfinedCommand {
             program: String::from("/bin/sh"),
             args: vec![String::from("-c"), cmd_raw.to_owned()],
@@ -198,8 +204,9 @@ pub(crate) fn exec_shell_exec<S: OsSandboxPort>(
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
         4 * 1024 * 1024 * 1024,
-        60,
+        cpu_secs,
     );
+    spec.wall_timeout_ms = timeout_ms;
     run_and_emit_receipt(
         alias,
         cmd_raw,
@@ -282,14 +289,46 @@ fn exec_shell_exec_host_nobars(
         }
     };
 
+    let timeout_ms = parsed
+        .field("timeout_ms")
+        .and_then(Json::as_u64_lenient)
+        .unwrap_or(60_000)
+        .clamp(25, 300_000);
+    let timeout = std::time::Duration::from_millis(timeout_ms);
+    const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+
+    fn drain_pipe_to_eof<R: std::io::Read>(mut r: R, cap: usize) -> Vec<u8> {
+        let mut captured = Vec::with_capacity(cap.min(8_192));
+        let mut scratch = [0u8; 8_192];
+        loop {
+            match r.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let rem = cap.saturating_sub(captured.len());
+                    if rem > 0 {
+                        captured.extend_from_slice(&scratch[..n.min(rem)]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        captured
+    }
+
     let t0 = Instant::now();
     let mut cmd = Command::new("sh");
-    cmd.arg("-c").arg(cmd_raw).current_dir(&work_dir);
+    cmd.arg("-c")
+        .arg(cmd_raw)
+        .current_dir(&work_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     for (k, v) in &shell_state.env {
         cmd.env(k, v);
     }
-    let output = match cmd.output() {
-        Ok(o) => o,
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
         Err(e) => {
             return (
                 json_error(&format!("host sh spawn failed: {e}")),
@@ -298,10 +337,49 @@ fn exec_shell_exec_host_nobars(
             );
         }
     };
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (out_tx, out_rx) = std::sync::mpsc::sync_channel(1);
+    let (err_tx, err_rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let buf = stdout_pipe.map_or_else(Vec::new, |p| drain_pipe_to_eof(p, MAX_CAPTURE_BYTES));
+        let _ = out_tx.send(buf);
+    });
+    std::thread::spawn(move || {
+        let buf = stderr_pipe.map_or_else(Vec::new, |p| drain_pipe_to_eof(p, MAX_CAPTURE_BYTES));
+        let _ = err_tx.send(buf);
+    });
+    let mut timed_out = false;
+    let exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(-1),
+            Ok(None) => {
+                if t0.elapsed() >= timeout {
+                    timed_out = true;
+                    hexcore_sandbox::reap_process_tree(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break 124;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break -1;
+            }
+        }
+    };
+    let drain_wait = std::time::Duration::from_millis(if timed_out { 25 } else { 500 });
+    let raw_out = out_rx.recv_timeout(drain_wait).unwrap_or_default();
+    let mut raw_err = err_rx.recv_timeout(drain_wait).unwrap_or_default();
+    if timed_out {
+        let msg = format!("\n[timeout] host shell_exec exceeded {timeout_ms} ms");
+        raw_err.extend_from_slice(msg.as_bytes());
+    }
     let duration_ms = t0.elapsed().as_millis().max(1) as u64;
-    let exit_code = output.status.code().unwrap_or(-1);
-    let stdout = redact_host_secrets(&String::from_utf8_lossy(&output.stdout));
-    let stderr = redact_host_secrets(&String::from_utf8_lossy(&output.stderr));
+    let stdout = redact_host_secrets(&String::from_utf8_lossy(&raw_out));
+    let stderr = redact_host_secrets(&String::from_utf8_lossy(&raw_err));
     let redacted_cmd = redact_host_secrets(cmd_raw);
     finalize_shell_receipt(
         alias,
@@ -385,6 +463,79 @@ fn finalize_shell_receipt(
     push_json_escaped(&mut json, &summary);
     json.push('}');
     (json, exit_code == 0, false)
+}
+
+/// Runs an optional read-only host CLI (`realms` plane helper) under a strict wall-clock timeout
+/// and bounded output cap, reaping the process tree on timeout.
+pub(crate) fn run_host_cli_bounded(
+    bin: &std::path::Path,
+    args: &[&str],
+    timeout_ms: u64,
+    max_bytes: usize,
+) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc::sync_channel;
+    use std::time::{Duration, Instant};
+
+    fn drain_pipe<R: Read>(mut r: R, cap: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(cap.min(8_192));
+        let mut buf = [0u8; 8_192];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let rem = cap.saturating_sub(out.len());
+                    if rem > 0 {
+                        out.extend_from_slice(&buf[..n.min(rem)]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        out
+    }
+
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let out_pipe = child.stdout.take();
+    let (tx, rx) = sync_channel(1);
+    std::thread::spawn(move || {
+        let bytes = out_pipe.map_or_else(Vec::new, |p| drain_pipe(p, max_bytes));
+        let _ = tx.send(bytes);
+    });
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(50));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    hexcore_sandbox::reap_process_tree(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                hexcore_sandbox::reap_process_tree(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let raw = rx.recv_timeout(Duration::from_millis(250)).ok()?;
+    Some(String::from_utf8_lossy(&raw).into_owned())
 }
 
 #[cfg(test)]

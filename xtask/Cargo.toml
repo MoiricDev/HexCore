@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 hexcore-arena.workspace = true
 hexcore-kernel.workspace = true
-hexcore-memory.workspace = true
+hexcore-memory = { workspace = true, features = ["experimental-world-model"] }
 hexcore-ports.workspace = true
 hexcore-runtime.workspace = true
 hexcore-topology.workspace = true

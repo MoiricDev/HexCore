@@ -44,6 +44,7 @@ fn non_destructive_named_profiles_preserve_top_level_defaults_and_resolve_cleanl
             max_tokens: Some(2048),
             max_retries: None,
             show_reasoning: Some(false),
+            reasoning_effort: None,
         },
     );
     profiles.insert(
@@ -57,6 +58,7 @@ fn non_destructive_named_profiles_preserve_top_level_defaults_and_resolve_cleanl
             max_tokens: None,
             max_retries: None,
             show_reasoning: None,
+            reasoning_effort: None,
         },
     );
 
@@ -72,6 +74,7 @@ fn non_destructive_named_profiles_preserve_top_level_defaults_and_resolve_cleanl
         max_tokens: Some(4096),
         max_retries: Some(3),
         show_reasoning: Some(true),
+        reasoning_effort: Some(hexcore_ports::provider::ReasoningEffort::Max),
         profiles,
     };
 

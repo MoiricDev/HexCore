@@ -7,6 +7,7 @@
 
 mod cases;
 pub mod s1;
+#[cfg(feature = "experimental-world-model")]
 pub mod s2;
 pub mod s3;
 pub(crate) mod tool_extract;
@@ -105,7 +106,12 @@ pub fn run_eval_harness_with_parser(
         .map_err(|e| format!("create --out dir `{}`: {e}", cfg.out_dir.display()))?;
     match cfg.exp {
         EvalExperiment::S1 => s1::run_exp_s1_with_parser(cfg, dialect_parser),
+        #[cfg(feature = "experimental-world-model")]
         EvalExperiment::S2 => s2::run_exp_s2(cfg),
+        #[cfg(not(feature = "experimental-world-model"))]
+        EvalExperiment::S2 => Err(String::from(
+            "Exp S2 requires `--features experimental-world-model`",
+        )),
         EvalExperiment::S3 => s3::run_exp_s3(cfg),
     }
 }

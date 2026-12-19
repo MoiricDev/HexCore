@@ -19,33 +19,44 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
+#[cfg(feature = "experimental-world-model")]
 pub mod bitemporal_replay;
+#[cfg(feature = "experimental-world-model")]
 pub mod fast_weight;
+#[cfg(feature = "experimental-world-model")]
 pub mod imprint_export;
 pub mod ledger_wal;
+#[cfg(feature = "experimental-world-model")]
 pub mod noisy_do;
 pub mod store;
+#[cfg(feature = "experimental-world-model")]
 pub mod transition_store;
+#[cfg(feature = "experimental-world-model")]
 pub mod wake_sleep;
 pub mod world_model;
+#[cfg(feature = "experimental-world-model")]
 pub use bitemporal_replay::{
     BiTemporalPremise, BiTemporalReplayJournal, ObservationRevisionEvent, PremiseId, ReplayError,
     RevisionReceipt,
 };
+#[cfg(feature = "experimental-world-model")]
 pub use fast_weight::{
     FastWeightWorldModel, LATENT_DIM, MAX_FAST_WEIGHT_CHECKPOINTS, MAX_PROTOTYPES, digest_to_latent,
 };
+#[cfg(feature = "experimental-world-model")]
 pub use imprint_export::{
     GROUNDED_CANARY_MANIFEST_SCHEMA_V1, GroundedCanaryManifest, ImprintExportBundle,
     ImprintExportError, SLEEP_DISTILL_BATCH_SCHEMA_V1,
 };
 pub use ledger_wal::WalLedgerStore;
+#[cfg(feature = "experimental-world-model")]
 pub use noisy_do::{CausalStructure, NoisyDoDisambiguator, NoisyDoError, NoisyInterventionReceipt};
 pub use store::{
     BiTemporalTriple, EpisodicRecord, MAX_EPISODIC_RECORDS, MAX_TRIPLES, ManageConsolidationReport,
     MemoryStoreError, PersistentMemoryStore, RecallHit, VECTOR_DIM, cosine_q16,
     project_text_vector_256,
 };
+#[cfg(feature = "experimental-world-model")]
 pub use wake_sleep::{SLEEP_ADAPTER_RANK, SleepConsolidationReport, WakeSleepWorldModel};
 pub use world_model::{
     CausalRuleHypothesis, HypothesisWorldModel, LocusProbeSpec, MAX_CHECKPOINTS,

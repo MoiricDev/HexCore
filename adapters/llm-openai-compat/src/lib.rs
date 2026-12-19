@@ -36,7 +36,8 @@ use hexcore_ports::model::{
 pub use hexcore_ports::model::{ToolCallRecord, ToolChoiceMode, ToolSpec};
 pub use hexcore_ports::provider::{
     FIREWORKS_BASE_URL, FIREWORKS_DEFAULT_MODEL, LOCAL_BASE_URL, LOCAL_DEFAULT_MODEL,
-    ProviderPreset, RetryPolicy, ServiceTier, SpotFallback,
+    ProviderPreset, ReasoningEffort, ReasoningWireValue, RetryPolicy, ServiceTier, SpotFallback,
+    is_fireworks_endpoint, resolve_provider_wire_target,
 };
 
 use hexcore_ports::json::{Json, push_json_escaped as push_json_str};
@@ -55,6 +56,7 @@ pub struct OpenAiCompatConfig {
     pub model: String,
     pub api_key: Option<SecretLeaseMaterial>,
     pub service_tier: ServiceTier,
+    pub reasoning_effort: ReasoningEffort,
     pub retry_policy: RetryPolicy,
     pub timeout_secs: u64,
 }
@@ -67,6 +69,7 @@ impl OpenAiCompatConfig {
             model: preset.default_model().to_owned(),
             api_key,
             service_tier: ServiceTier::Standard,
+            reasoning_effort: ReasoningEffort::Auto,
             retry_policy: RetryPolicy::default(),
             timeout_secs: 120,
         }
@@ -383,20 +386,20 @@ impl OpenAiCompatAdapter {
                         attempt += 1;
                         continue;
                     }
-                    if active_tier == ServiceTier::Spot
+                    if active_tier.is_spot_family()
                         && policy.spot_fallback == SpotFallback::Standard
                     {
-                        active_tier = ServiceTier::Standard;
+                        active_tier = active_tier.without_spot();
                         attempt = 0;
                         continue;
                     }
                     return Err(ModelPortError::RateLimited { retry_after_ms });
                 }
                 Err(ModelPortError::ProviderFault { status: 403, .. })
-                    if active_tier == ServiceTier::Spot
+                    if active_tier.is_spot_family()
                         && policy.spot_fallback == SpotFallback::Standard =>
                 {
-                    active_tier = ServiceTier::Standard;
+                    active_tier = active_tier.without_spot();
                     attempt = 0;
                     continue;
                 }
@@ -541,22 +544,32 @@ impl DeliberativeStreamPort for OpenAiCompatAdapter {
             true,
             cache_hit_bytes,
             |tier| {
+                let (wire_model, wire_tier) =
+                    resolve_provider_wire_target(&self.config.base_url, &self.config.model, tier);
+                let cache_key = (is_fireworks_endpoint(&self.config.base_url)
+                    || self.config.model.trim().starts_with("accounts/fireworks/"))
+                .then_some(affinity)
+                .flatten();
                 if let Some(view) = &prompt.structured {
-                    build_structured_payload_with_options(
-                        &self.config.model,
+                    build_structured_payload_with_wire(
+                        &wire_model,
+                        wire_tier,
+                        self.config.reasoning_effort,
+                        cache_key,
                         view,
                         &prompt.dialect,
                         prompt.max_output_tokens,
-                        tier,
                         tool_grammar,
                         sampling,
                         supports_logit_subset,
                     )
                 } else {
-                    build_chat_completions_payload_with_sampling(
-                        &self.config.model,
+                    build_chat_completions_payload_with_wire(
+                        &wire_model,
+                        wire_tier,
+                        self.config.reasoning_effort,
+                        cache_key,
                         prompt,
-                        tier,
                         sampling,
                     )
                 }
@@ -598,7 +611,21 @@ impl StructuredDecisionPort for OpenAiCompatAdapter {
         };
         let (raw_json, usage, timing) =
             self.send_json_completion(&endpoint, prompt.attempt_id, affinity, |tier| {
-                build_decision_payload(&self.config.model, prompt, schema, sampling, tier)
+                let (wire_model, wire_tier) =
+                    resolve_provider_wire_target(&self.config.base_url, &self.config.model, tier);
+                let cache_key = (is_fireworks_endpoint(&self.config.base_url)
+                    || self.config.model.trim().starts_with("accounts/fireworks/"))
+                .then_some(affinity)
+                .flatten();
+                build_decision_payload_with_wire(
+                    &wire_model,
+                    wire_tier,
+                    self.config.reasoning_effort,
+                    cache_key,
+                    prompt,
+                    schema,
+                    sampling,
+                )
             })?;
         Json::parse(&raw_json).map_err(ModelPortError::InvalidSchema)?;
         Ok(StochasticReceipt {
@@ -631,7 +658,14 @@ impl SpanCompressionPort for OpenAiCompatAdapter {
             normalize_and_validate_endpoint(&self.config.base_url, self.config.api_key.is_some())?;
         let (summary_utf8, usage, timing) =
             self.send_json_completion(&endpoint, req.epoch, None, |tier| {
-                build_compression_payload(&self.config.model, &self.descriptor.dialect, req, tier)
+                let (wire_model, wire_tier) =
+                    resolve_provider_wire_target(&self.config.base_url, &self.config.model, tier);
+                build_compression_payload_with_wire(
+                    &wire_model,
+                    wire_tier,
+                    &self.descriptor.dialect,
+                    req,
+                )
             })?;
         let summary_tokens_estimate = if usage.visible_output_tokens > 0 {
             usage.visible_output_tokens
@@ -651,6 +685,54 @@ impl SpanCompressionPort for OpenAiCompatAdapter {
             cache_hit_bytes: 0,
             model_fingerprint: self.fingerprint.clone(),
         })
+    }
+}
+
+impl hexcore_ports::model::ModelBackendPort for OpenAiCompatAdapter {
+    fn as_deliberative(&self) -> &dyn hexcore_ports::model::DynDeliberativePort {
+        self
+    }
+
+    fn as_deliberative_mut(&mut self) -> &mut dyn hexcore_ports::model::DynDeliberativePort {
+        self
+    }
+
+    fn as_decider_mut(&mut self) -> Option<&mut dyn hexcore_ports::model::DynDecisionPort> {
+        Some(self)
+    }
+
+    fn as_compressor_mut(&mut self) -> Option<&mut dyn hexcore_ports::model::DynCompressionPort> {
+        Some(self)
+    }
+
+    fn switch_model(&mut self, model_id: &str) -> Result<(), ModelPortError> {
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() {
+            return Err(ModelPortError::InvalidSchema(String::from(
+                "model_id must be non-empty",
+            )));
+        }
+        self.config.model = trimmed.to_owned();
+        let (_, is_loopback, host) =
+            validate_endpoint_parts(&self.config.base_url, self.config.api_key.is_some())?;
+        let is_pinned_local =
+            is_loopback || (self.config.api_key.is_none() && is_private_or_local_host(host));
+        self.descriptor =
+            infer_openai_descriptor(&self.config.base_url, &self.config.model, is_pinned_local);
+        self.fingerprint =
+            format!("{}@{}", self.config.model, self.config.base_url).into_boxed_str();
+        self.committed_zone1 = None;
+        self.committed_zone2.clear();
+        Ok(())
+    }
+
+    fn reasoning_effort(&self) -> ReasoningEffort {
+        self.config.reasoning_effort
+    }
+
+    fn set_reasoning_effort(&mut self, effort: ReasoningEffort) -> Result<(), ModelPortError> {
+        self.config.reasoning_effort = effort;
+        Ok(())
     }
 }
 
@@ -674,16 +756,34 @@ impl ModelStreamPort for OpenAiCompatAdapter {
             false,
             cache_hit_bytes,
             |tier| {
+                let (wire_model, wire_tier) =
+                    resolve_provider_wire_target(&self.config.base_url, &self.config.model, tier);
+                let cache_key = (is_fireworks_endpoint(&self.config.base_url)
+                    || self.config.model.trim().starts_with("accounts/fireworks/"))
+                .then_some(affinity)
+                .flatten();
                 if let Some(view) = &prompt.structured {
-                    build_structured_payload(
-                        &self.config.model,
+                    build_structured_payload_with_wire(
+                        &wire_model,
+                        wire_tier,
+                        self.config.reasoning_effort,
+                        cache_key,
                         view,
                         &prompt.dialect,
                         prompt.max_output_tokens,
-                        tier,
+                        ToolGrammarMode::from(view.tool_choice),
+                        SamplingPolicy::default(),
+                        false,
                     )
                 } else {
-                    build_chat_completions_payload(&self.config.model, prompt, tier)
+                    build_chat_completions_payload_with_wire(
+                        &wire_model,
+                        wire_tier,
+                        self.config.reasoning_effort,
+                        cache_key,
+                        prompt,
+                        SamplingPolicy::default(),
+                    )
                 }
             },
         )
@@ -1162,6 +1262,7 @@ fn push_sampling_fields(out: &mut String, sampling: SamplingPolicy, omit_tempera
     }
 }
 
+#[allow(dead_code)]
 fn build_chat_completions_payload(
     model: &str,
     prompt: &StratifiedPrompt,
@@ -1175,10 +1276,59 @@ fn build_chat_completions_payload(
     )
 }
 
+fn push_wire_tier_effort_and_cache(
+    out: &mut String,
+    wire_model: &str,
+    wire_tier: Option<&str>,
+    effort: ReasoningEffort,
+    prompt_cache_key: Option<&str>,
+) {
+    if let Some(tier) = wire_tier {
+        out.push_str(",\"service_tier\":");
+        push_json_str(out, tier);
+    }
+    match effort.wire_value_for_model(wire_model) {
+        ReasoningWireValue::Omit => {}
+        ReasoningWireValue::Str(level) => {
+            out.push_str(",\"reasoning_effort\":");
+            push_json_str(out, level);
+        }
+        ReasoningWireValue::Int(num) => {
+            out.push_str(",\"reasoning_effort\":");
+            out.push_str(&num.to_string());
+        }
+    }
+    if let Some(key) = prompt_cache_key
+        && !key.is_empty()
+    {
+        out.push_str(",\"prompt_cache_key\":");
+        push_json_str(out, key);
+    }
+}
+
+#[allow(dead_code)]
 fn build_chat_completions_payload_with_sampling(
     model: &str,
     prompt: &StratifiedPrompt,
     service_tier: ServiceTier,
+    sampling: SamplingPolicy,
+) -> String {
+    build_chat_completions_payload_with_wire(
+        model,
+        service_tier.wire_value(),
+        ReasoningEffort::Auto,
+        None,
+        prompt,
+        sampling,
+    )
+}
+
+fn build_chat_completions_payload_with_wire(
+    model: &str,
+    wire_tier: Option<&str>,
+    reasoning_effort: ReasoningEffort,
+    prompt_cache_key: Option<&str>,
+    prompt: &StratifiedPrompt,
     sampling: SamplingPolicy,
 ) -> String {
     let z1 = String::from_utf8_lossy(&prompt.zone1_immutable_prefix);
@@ -1192,13 +1342,16 @@ fn build_chat_completions_payload_with_sampling(
     }
     user_content.push_str(&z3);
 
-    let mut out = String::with_capacity(288 + z1.len() + user_content.len());
+    let mut out = String::with_capacity(320 + z1.len() + user_content.len());
     out.push_str("{\"model\":");
     push_json_str(&mut out, model);
-    if let Some(tier) = service_tier.wire_value() {
-        out.push_str(",\"service_tier\":");
-        push_json_str(&mut out, tier);
-    }
+    push_wire_tier_effort_and_cache(
+        &mut out,
+        model,
+        wire_tier,
+        reasoning_effort,
+        prompt_cache_key,
+    );
     out.push_str(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
     if prompt.max_output_tokens > 0 {
         out.push_str(",\"max_tokens\":");
@@ -1228,6 +1381,7 @@ fn build_chat_completions_payload_with_sampling(
 
 pub use hexcore_ports::json::push_json_escaped;
 
+#[allow(dead_code)]
 fn build_structured_payload(
     model: &str,
     view: &StructuredPromptView,
@@ -1247,7 +1401,7 @@ fn build_structured_payload(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 fn build_structured_payload_with_options(
     model: &str,
     view: &StructuredPromptView,
@@ -1258,13 +1412,43 @@ fn build_structured_payload_with_options(
     sampling: SamplingPolicy,
     supports_logit_tool_subset: bool,
 ) -> String {
+    build_structured_payload_with_wire(
+        model,
+        service_tier.wire_value(),
+        ReasoningEffort::Auto,
+        None,
+        view,
+        dialect,
+        max_output_tokens,
+        tool_grammar,
+        sampling,
+        supports_logit_tool_subset,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_structured_payload_with_wire(
+    model: &str,
+    wire_tier: Option<&str>,
+    reasoning_effort: ReasoningEffort,
+    prompt_cache_key: Option<&str>,
+    view: &StructuredPromptView,
+    dialect: &ModelDialect,
+    max_output_tokens: u32,
+    tool_grammar: ToolGrammarMode<'_>,
+    sampling: SamplingPolicy,
+    supports_logit_tool_subset: bool,
+) -> String {
     let mut out = String::with_capacity(1024);
     out.push_str("{\"model\":");
     push_json_str(&mut out, model);
-    if let Some(tier) = service_tier.wire_value() {
-        out.push_str(",\"service_tier\":");
-        push_json_str(&mut out, tier);
-    }
+    push_wire_tier_effort_and_cache(
+        &mut out,
+        model,
+        wire_tier,
+        reasoning_effort,
+        prompt_cache_key,
+    );
     out.push_str(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
     if max_output_tokens > 0 {
         out.push_str(",\"max_tokens\":");
@@ -1398,6 +1582,7 @@ fn append_projected_messages(
     }
 }
 
+#[allow(dead_code)]
 fn build_decision_payload(
     model: &str,
     prompt: &StratifiedPrompt,
@@ -1405,13 +1590,37 @@ fn build_decision_payload(
     sampling: SamplingPolicy,
     service_tier: ServiceTier,
 ) -> String {
+    build_decision_payload_with_wire(
+        model,
+        service_tier.wire_value(),
+        ReasoningEffort::Auto,
+        None,
+        prompt,
+        schema,
+        sampling,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_decision_payload_with_wire(
+    model: &str,
+    wire_tier: Option<&str>,
+    reasoning_effort: ReasoningEffort,
+    prompt_cache_key: Option<&str>,
+    prompt: &StratifiedPrompt,
+    schema: &CanonicalJsonSchema,
+    sampling: SamplingPolicy,
+) -> String {
     let mut out = String::with_capacity(512 + schema.schema_json.len());
     out.push_str("{\"model\":");
     push_json_str(&mut out, model);
-    if let Some(tier) = service_tier.wire_value() {
-        out.push_str(",\"service_tier\":");
-        push_json_str(&mut out, tier);
-    }
+    push_wire_tier_effort_and_cache(
+        &mut out,
+        model,
+        wire_tier,
+        reasoning_effort,
+        prompt_cache_key,
+    );
     out.push_str(",\"stream\":false");
     if prompt.max_output_tokens > 0 {
         out.push_str(",\"max_tokens\":");
@@ -1461,11 +1670,21 @@ fn build_decision_payload(
     out
 }
 
+#[allow(dead_code)]
 fn build_compression_payload(
     model: &str,
     dialect: &ModelDialect,
     req: CompactionRequest<'_>,
     service_tier: ServiceTier,
+) -> String {
+    build_compression_payload_with_wire(model, service_tier.wire_value(), dialect, req)
+}
+
+fn build_compression_payload_with_wire(
+    model: &str,
+    wire_tier: Option<&str>,
+    dialect: &ModelDialect,
+    req: CompactionRequest<'_>,
 ) -> String {
     let mut user_text = String::with_capacity(512);
     if let Some(prior) = req.prior_summary {
@@ -1509,7 +1728,7 @@ fn build_compression_payload(
     let mut out = String::with_capacity(384 + user_text.len());
     out.push_str("{\"model\":");
     push_json_str(&mut out, model);
-    if let Some(tier) = service_tier.wire_value() {
+    if let Some(tier) = wire_tier {
         out.push_str(",\"service_tier\":");
         push_json_str(&mut out, tier);
     }
@@ -1651,6 +1870,7 @@ mod tests {
             model: FIREWORKS_DEFAULT_MODEL.to_owned(),
             api_key: Some(OpenAiCompatConfig::bearer_secret("fw_test_secret")),
             service_tier: ServiceTier::Standard,
+            reasoning_effort: ReasoningEffort::Auto,
             retry_policy: no_retry_policy(),
             timeout_secs: 5,
         })
@@ -1708,6 +1928,7 @@ mod tests {
             model: String::from("m"),
             api_key: None,
             service_tier: ServiceTier::Standard,
+            reasoning_effort: ReasoningEffort::Auto,
             retry_policy: no_retry_policy(),
             timeout_secs: 5,
         })
@@ -1732,6 +1953,7 @@ mod tests {
             model: String::from("m"),
             api_key: None,
             service_tier: ServiceTier::Standard,
+            reasoning_effort: ReasoningEffort::Auto,
             retry_policy: no_retry_policy(),
             timeout_secs: 5,
         })
@@ -1759,6 +1981,7 @@ mod tests {
             model: String::from("m"),
             api_key: None,
             service_tier: ServiceTier::Standard,
+            reasoning_effort: ReasoningEffort::Auto,
             retry_policy: no_retry_policy(),
             timeout_secs: 5,
         })
@@ -1778,6 +2001,7 @@ mod tests {
             model: FIREWORKS_DEFAULT_MODEL.to_owned(),
             api_key: Some(OpenAiCompatConfig::bearer_secret("fw_live_key")),
             service_tier: ServiceTier::Standard,
+            reasoning_effort: ReasoningEffort::Auto,
             retry_policy: no_retry_policy(),
             timeout_secs: 5,
         })
@@ -1799,6 +2023,7 @@ mod tests {
             model: String::from("m"),
             api_key: None,
             service_tier: ServiceTier::Standard,
+            reasoning_effort: ReasoningEffort::Auto,
             retry_policy: no_retry_policy(),
             timeout_secs: 5,
         })
@@ -1837,6 +2062,7 @@ mod tests {
             model: String::from("m"),
             api_key: Some(OpenAiCompatConfig::bearer_secret("fw_key")),
             service_tier: ServiceTier::Standard,
+            reasoning_effort: ReasoningEffort::Auto,
             retry_policy: no_retry_policy(),
             timeout_secs: 5,
         })
@@ -1877,6 +2103,7 @@ mod tests {
             model: String::from("m"),
             api_key: None,
             service_tier: ServiceTier::Spot,
+            reasoning_effort: ReasoningEffort::Auto,
             retry_policy: RetryPolicy {
                 max_capacity_retries: 2,
                 base_backoff_ms: 1,
@@ -1907,6 +2134,7 @@ mod tests {
             model: String::from("m"),
             api_key: None,
             service_tier: ServiceTier::Spot,
+            reasoning_effort: ReasoningEffort::Auto,
             retry_policy: RetryPolicy {
                 max_capacity_retries: 0,
                 base_backoff_ms: 1,
@@ -1937,6 +2165,7 @@ mod tests {
                 model: String::from("m"),
                 api_key: None,
                 service_tier: ServiceTier::Spot,
+                reasoning_effort: ReasoningEffort::Auto,
                 retry_policy: RetryPolicy {
                     max_capacity_retries: 1,
                     base_backoff_ms: 0,
@@ -2010,7 +2239,7 @@ mod tests {
         )
         .to_owned();
         let err_429 =
-            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n"
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 .to_owned();
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -2035,6 +2264,7 @@ mod tests {
             model: String::from("nemotron-lightning"),
             api_key: None,
             service_tier: ServiceTier::Standard,
+            reasoning_effort: ReasoningEffort::Auto,
             retry_policy: RetryPolicy {
                 max_capacity_retries: 1,
                 base_backoff_ms: 1,
@@ -2088,6 +2318,7 @@ mod tests {
             model: String::from("nemotron-lightning-3p5"),
             api_key: None,
             service_tier: ServiceTier::Standard,
+            reasoning_effort: ReasoningEffort::Auto,
             retry_policy: no_retry_policy(),
             timeout_secs: 5,
         })
@@ -2165,6 +2396,7 @@ mod tests {
             model: String::from("Qwen/Qwen3-32B-AWQ"),
             api_key: None,
             service_tier: ServiceTier::Standard,
+            reasoning_effort: ReasoningEffort::Auto,
             retry_policy: no_retry_policy(),
             timeout_secs: 5,
         })
@@ -2330,6 +2562,7 @@ mod tests {
             model: String::from("qwen3-4b-instruct-2507-q4k"),
             api_key: None,
             service_tier: ServiceTier::Standard,
+            reasoning_effort: ReasoningEffort::Auto,
             retry_policy: no_retry_policy(),
             timeout_secs: 5,
         })
@@ -2348,5 +2581,41 @@ mod tests {
             ModelStreamError::CredentialBoundaryViolation(msg)
                 if msg.contains("refusing to transmit bearer credential over plaintext http:// to non-loopback host")
         ));
+    }
+
+    #[test]
+    fn fireworks_payload_serializes_router_flex_max_reasoning_scale_and_prompt_cache_key() {
+        let prompt =
+            StratifiedPrompt::flat(b"sys".to_vec(), b"hello".to_vec(), 1, Vec::new(), 512, 1);
+        let (flex_model, flex_tier) = resolve_provider_wire_target(
+            FIREWORKS_BASE_URL,
+            FIREWORKS_DEFAULT_MODEL,
+            ServiceTier::Flex,
+        );
+        let max_json = build_chat_completions_payload_with_wire(
+            &flex_model,
+            flex_tier,
+            ReasoningEffort::Max,
+            Some("sess-42"),
+            &prompt,
+            SamplingPolicy::default(),
+        );
+        assert!(
+            max_json
+                .contains("\"model\":\"accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex\"")
+        );
+        assert!(!max_json.contains("\"service_tier\""));
+        assert!(max_json.contains("\"reasoning_effort\":\"max\""));
+        assert!(max_json.contains("\"prompt_cache_key\":\"sess-42\""));
+
+        let scale_json = build_chat_completions_payload_with_wire(
+            FIREWORKS_DEFAULT_MODEL,
+            None,
+            ReasoningEffort::Scale(85),
+            Some("sess-42"),
+            &prompt,
+            SamplingPolicy::default(),
+        );
+        assert!(scale_json.contains("\"reasoning_effort\":85"));
     }
 }

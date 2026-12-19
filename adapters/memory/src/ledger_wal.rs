@@ -40,6 +40,7 @@ struct WorkItemWalState {
     claims: BTreeMap<CompositeEntryId, PreExecClaimRecord>,
     claim_slot_by_tool: BTreeMap<ToolCallId, Vec<CompositeEntryId>>,
     parked: Option<ParkedTurnCheckpoint>,
+    checked_out_head: Option<Option<EventId>>,
 }
 
 /// Crash-safe zero-FFI WAL store implementing [`LedgerStorePort`].
@@ -131,6 +132,20 @@ impl WalLedgerStore {
             "event" => {
                 let rec = decode_event_record(&root, seq)?;
                 state.events.push(rec);
+                state.checked_out_head = None;
+            }
+            "head_checkout" => {
+                let head = match root.field("head") {
+                    None | Some(Json::Null) => None,
+                    Some(v) => Some(EventId(v.as_u64_lenient().ok_or_else(|| {
+                        LedgerStoreError::CorruptRecord {
+                            seq,
+                            detail: String::from("invalid `head` in head_checkout"),
+                        }
+                    })?)),
+                };
+                state.checked_out_head = Some(head);
+                state.parked = None;
             }
             "claim" => {
                 let claim = decode_claim(&root, work_item_id, seq)?;
@@ -199,9 +214,34 @@ impl LedgerStorePort for WalLedgerStore {
         for line in &frames {
             self.write_frame(line)?;
         }
+        let newly_appended = already < records.len();
         let state = self.items.entry(work_item_id).or_default();
         state.events.extend_from_slice(&records[already..]);
+        if newly_appended {
+            state.checked_out_head = None;
+        }
         Ok(state.events.last().map(|r| r.id))
+    }
+
+    fn record_head_checkout(
+        &mut self,
+        work_item_id: WorkItemId,
+        target_head: Option<EventId>,
+    ) -> Result<(), LedgerStoreError> {
+        let mut out = String::with_capacity(96);
+        out.push_str(r#"{"frame":"head_checkout","work_item":"#);
+        push_json_escaped(&mut out, &work_item_id.0.to_string());
+        out.push_str(r#","head":"#);
+        match target_head {
+            Some(id) => out.push_str(&id.0.to_string()),
+            None => out.push_str("null"),
+        }
+        out.push('}');
+        self.write_frame(&out)?;
+        let state = self.items.entry(work_item_id).or_default();
+        state.checked_out_head = Some(target_head);
+        state.parked = None;
+        Ok(())
     }
 
     fn persist_pre_exec_claim(
@@ -299,6 +339,7 @@ impl LedgerStorePort for WalLedgerStore {
             events: state.events.clone(),
             open_claims,
             parked_checkpoint: state.parked.clone(),
+            checked_out_head: state.checked_out_head,
         })
     }
 }

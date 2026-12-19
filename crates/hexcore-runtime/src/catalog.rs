@@ -11,6 +11,102 @@ pub use hexcore_app::catalog::{
 
 use crate::pricing::PricingSchedule;
 
+/// Returns the nano-USD token pricing schedule for `(model_id, tier)` (`O(|model_id|)`).
+///
+/// Honors Fireworks Serverless mode pricing for DeepSeek V4.1 Flash 1214:
+/// - `Standard`: `150 / 3 / 600` nUSD/tok (`$0.15 / $0.003 / $0.60` per 1M)
+/// - `Priority`: `188 / 4 / 750` nUSD/tok (`$0.1875 / $0.00375 / $0.75` per 1M)
+/// - `Flex`: `75 / 0 / 600` nUSD/tok (`$0.075 / $0.00 / $0.60` per 1M — `$0.00` cached reads)
+/// - `Spot`: `75 / 2 / 300` nUSD/tok (`$0.075 / $0.0015 / $0.30` per 1M)
+/// - `FlexSpot`: `38 / 0 / 300` nUSD/tok (`$0.0375 / $0.00 / $0.30` per 1M)
+/// - `Ultrafast`: `375 / 8 / 1_500` nUSD/tok (`$0.375 / $0.0075 / $1.50` per 1M)
+#[must_use]
+pub fn default_pricing_for_model_and_tier(
+    model_id: &str,
+    tier: hexcore_ports::provider::ServiceTier,
+) -> PricingSchedule {
+    use hexcore_ports::provider::ServiceTier;
+    let lower = model_id.to_ascii_lowercase();
+    let is_1214 = lower.contains("deepseek-v4p1-flash-1214")
+        || lower.contains("deepseek-v4.1-flash-1214")
+        || lower.contains("deepseek-v4-1-flash-1214");
+    if is_1214 {
+        let model_has_flex = lower.contains("flex");
+        let model_has_spot = lower.contains("spot");
+        let model_has_ultrafast = lower.contains("ultrafast");
+        return match tier {
+            ServiceTier::FlexSpot => PricingSchedule {
+                input_nusd_per_token: 38,
+                cached_input_nusd_per_token: 0,
+                output_nusd_per_token: 300,
+            },
+            ServiceTier::Spot if model_has_flex => PricingSchedule {
+                input_nusd_per_token: 38,
+                cached_input_nusd_per_token: 0,
+                output_nusd_per_token: 300,
+            },
+            ServiceTier::Flex => PricingSchedule {
+                input_nusd_per_token: 75,
+                cached_input_nusd_per_token: 0,
+                output_nusd_per_token: 600,
+            },
+            ServiceTier::Spot => PricingSchedule {
+                input_nusd_per_token: 75,
+                cached_input_nusd_per_token: 2,
+                output_nusd_per_token: 300,
+            },
+            ServiceTier::Priority => PricingSchedule {
+                input_nusd_per_token: 188,
+                cached_input_nusd_per_token: 4,
+                output_nusd_per_token: 750,
+            },
+            ServiceTier::Ultrafast => PricingSchedule {
+                input_nusd_per_token: 375,
+                cached_input_nusd_per_token: 8,
+                output_nusd_per_token: 1_500,
+            },
+            ServiceTier::Standard if model_has_flex && model_has_spot => PricingSchedule {
+                input_nusd_per_token: 38,
+                cached_input_nusd_per_token: 0,
+                output_nusd_per_token: 300,
+            },
+            ServiceTier::Standard if model_has_flex => PricingSchedule {
+                input_nusd_per_token: 75,
+                cached_input_nusd_per_token: 0,
+                output_nusd_per_token: 600,
+            },
+            ServiceTier::Standard if model_has_spot => PricingSchedule {
+                input_nusd_per_token: 75,
+                cached_input_nusd_per_token: 2,
+                output_nusd_per_token: 300,
+            },
+            ServiceTier::Standard if model_has_ultrafast => PricingSchedule {
+                input_nusd_per_token: 375,
+                cached_input_nusd_per_token: 8,
+                output_nusd_per_token: 1_500,
+            },
+            ServiceTier::Standard => PricingSchedule {
+                input_nusd_per_token: 150,
+                cached_input_nusd_per_token: 3,
+                output_nusd_per_token: 600,
+            },
+        };
+    }
+    let base = default_pricing_for_model(model_id);
+    match tier {
+        ServiceTier::Spot | ServiceTier::Flex | ServiceTier::FlexSpot
+            if !lower.contains("flex") && !lower.contains("spot") =>
+        {
+            PricingSchedule {
+                input_nusd_per_token: base.input_nusd_per_token / 2,
+                cached_input_nusd_per_token: base.cached_input_nusd_per_token / 2,
+                output_nusd_per_token: base.output_nusd_per_token / 2,
+            }
+        }
+        _ => base,
+    }
+}
+
 /// Returns the default nano-USD token pricing schedule for known serverless SKUs,
 /// defaulting to [`PricingSchedule::zero`] for unknown or local models (`O(|model_id|)`).
 #[must_use]
@@ -40,7 +136,52 @@ pub fn default_pricing_for_model(model_id: &str) -> PricingSchedule {
             cached_input_nusd_per_token: 30,
             output_nusd_per_token: 500,
         }
-    } else if lower.contains("deepseek-v4p1-flash") && lower.contains("flex") {
+    } else if (lower.contains("deepseek-v4p1-flash-1214")
+        || lower.contains("deepseek-v4.1-flash-1214")
+        || lower.contains("deepseek-v4-1-flash-1214"))
+        && lower.contains("spot")
+        && lower.contains("flex")
+    {
+        PricingSchedule {
+            input_nusd_per_token: 38,
+            cached_input_nusd_per_token: 0,
+            output_nusd_per_token: 300,
+        }
+    } else if (lower.contains("deepseek-v4p1-flash-1214")
+        || lower.contains("deepseek-v4.1-flash-1214")
+        || lower.contains("deepseek-v4-1-flash-1214"))
+        && lower.contains("flex")
+    {
+        PricingSchedule {
+            input_nusd_per_token: 75,
+            cached_input_nusd_per_token: 0,
+            output_nusd_per_token: 600,
+        }
+    } else if (lower.contains("deepseek-v4p1-flash-1214")
+        || lower.contains("deepseek-v4.1-flash-1214")
+        || lower.contains("deepseek-v4-1-flash-1214"))
+        && lower.contains("spot")
+    {
+        PricingSchedule {
+            input_nusd_per_token: 75,
+            cached_input_nusd_per_token: 2,
+            output_nusd_per_token: 300,
+        }
+    } else if (lower.contains("deepseek-v4p1-flash-1214")
+        || lower.contains("deepseek-v4.1-flash-1214")
+        || lower.contains("deepseek-v4-1-flash-1214"))
+        && lower.contains("ultrafast")
+    {
+        PricingSchedule {
+            input_nusd_per_token: 375,
+            cached_input_nusd_per_token: 8,
+            output_nusd_per_token: 1_500,
+        }
+    } else if lower.contains("deepseek-v4p1-flash-1214")
+        || lower.contains("deepseek-v4.1-flash-1214")
+        || lower.contains("deepseek-v4-1-flash-1214")
+        || (lower.contains("deepseek-v4p1-flash") && lower.contains("flex"))
+    {
         PricingSchedule {
             input_nusd_per_token: 150,
             cached_input_nusd_per_token: 3,

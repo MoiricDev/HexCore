@@ -26,23 +26,21 @@ use hexcore_runtime::platonic::{PlatonicWarrantStatus, assess_platonic_handoff};
 use hexcore_runtime::{ModelRouter, PersistentSession, SessionConfig};
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
 
-const EXPECTED_16_TOOLS: [&str; 16] = [
-    "list_dir",
+const EXPECTED_14_CANONICAL_TOOLS: [&str; 14] = [
     "find_files",
     "read_file",
     "read_batch",
-    "grep_search",
+    "arena_slice",
     "ast_outline",
+    "grep_search",
     "edit_file",
     "write_file",
     "diff_status",
     "shell_exec",
     "cargo_verify",
-    "realms_query",
-    "hephaestus_status",
-    "fabric_signals",
-    "acumen_status",
-    "moirai_route",
+    "verify_probe",
+    "web_verify_fact",
+    "emit_visual_graph",
 ];
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -154,10 +152,12 @@ fn omitted_repo_never_strips_tools_and_registers_all_16_w16_h2_tools() {
 
     let session = PersistentSession::open(cfg, &router, None).expect("open session");
     let registered: BTreeSet<String> = session.tool_names().into_iter().collect();
-    assert!(registered.len() >= 16, "got {}", registered.len());
-    for tool in EXPECTED_16_TOOLS {
-        assert!(registered.contains(tool), "missing tool `{tool}`");
+    assert_eq!(registered.len(), 14, "got {:?}", registered);
+    for tool in EXPECTED_14_CANONICAL_TOOLS {
+        assert!(registered.contains(tool), "missing canonical tool `{tool}`");
     }
+    assert!(!registered.contains("read_slice"));
+    assert!(!registered.contains("patch_apply"));
     let _ = fs::remove_dir_all(&home_root);
 }
 
@@ -207,7 +207,8 @@ fn ssh_access_blocked_shell_exec_persistent_and_receipt_wired_to_warranted_facts
     fake.push_script(FakeTurnScript::text("Confinement and receipts verified."));
 
     let mut router = ModelRouter::new(&mut fake);
-    let cfg = base_cfg("w16-exec", &home.root, true);
+    let mut cfg = base_cfg("w16-exec", &home.root, true);
+    cfg.toolbelt_profile.enable_planes = true;
 
     let mut session = PersistentSession::open(cfg, &router, None).expect("open");
     let mut sbx = RecordingShellSandbox::new();

@@ -33,11 +33,11 @@ use hexcore_workspace::{SpillHandle, SpillLineWindow, SpillStore, WorkspaceError
 
 use crate::agent_home::is_forbidden_operator_path;
 use crate::cloud_tools::{cloud_tool_specs, exec_cloud_tool};
-use crate::fs_tools::exec_w16_fs_tool;
+use crate::fs_tools::exec_fs_tool;
 use crate::github_tools::{exec_github_tool, github_tool_specs};
 use crate::hierarchy::{ContextHierarchy, HierarchyPolicyEvaluator};
 use crate::knowledge_tools::{exec_web_verify_fact_runtime, process_allow_net};
-use crate::plane_tools::exec_w16_plane_tool;
+use crate::plane_tools::exec_plane_tool;
 use crate::probes::{
     exec_profile_probe, exec_verify_probe, profile_probe_tool_spec, verify_probe_tool_spec,
 };
@@ -45,17 +45,51 @@ use crate::shell_tools::{ExecutionReceipt, PersistentShellState, exec_shell_exec
 use crate::verify_tools::{exec_cargo_verify, exec_diff_status};
 use crate::visual_tools::{exec_visual_tool, visual_tool_specs};
 
-/// Process-wide [`EditPosture`] (defaults to [`EditPosture::AskEdits`]; mutated safely via atomics).
+/// Process-wide fallback [`EditPosture`] (defaults to [`EditPosture::AskEdits`]).
 static PROCESS_EDIT_POSTURE: AtomicU8 = AtomicU8::new(EditPosture::AskEdits.to_u8());
 
-/// Sets the process-wide [`EditPosture`] (`O(1)`).
+std::thread_local! {
+    static SCOPED_SESSION_POSTURE: std::cell::RefCell<Option<(Arc<AtomicU8>, Arc<AtomicU8>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII guard binding thread-local [`EditPosture`] and [`EngineeringPhase`] handles during
+/// [`crate::PersistentSession`] turn execution so concurrent or switched sessions never leak posture (`HX-SPEC-07`).
+pub(crate) struct ScopedSessionPostureGuard {
+    prev: Option<(Arc<AtomicU8>, Arc<AtomicU8>)>,
+}
+
+impl ScopedSessionPostureGuard {
+    pub(crate) fn enter(posture: Arc<AtomicU8>, phase: Arc<AtomicU8>) -> Self {
+        let prev = SCOPED_SESSION_POSTURE.with(|slot| slot.borrow_mut().replace((posture, phase)));
+        Self { prev }
+    }
+}
+
+impl Drop for ScopedSessionPostureGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        SCOPED_SESSION_POSTURE.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Sets the process-wide fallback [`EditPosture`] (`O(1)`).
 pub fn set_process_edit_posture(posture: EditPosture) {
     PROCESS_EDIT_POSTURE.store(posture.to_u8(), Ordering::Release);
 }
 
-/// Reads the process-wide [`EditPosture`] (`O(1)`).
+/// Reads the active session's [`EditPosture`] if scoped, falling back to the process default (`O(1)`).
 #[must_use]
 pub fn process_edit_posture() -> EditPosture {
+    if let Some(code) = SCOPED_SESSION_POSTURE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|(p, _)| p.load(Ordering::Acquire))
+    }) {
+        return EditPosture::from_u8(code);
+    }
     EditPosture::from_u8(PROCESS_EDIT_POSTURE.load(Ordering::Acquire))
 }
 
@@ -129,9 +163,16 @@ pub fn set_process_engineering_phase(phase: EngineeringPhase) {
     PROCESS_ENGINEERING_PHASE.store(phase.to_u8(), Ordering::Release);
 }
 
-/// Reads the process-wide [`EngineeringPhase`] (`O(1)`).
+/// Reads the active session's [`EngineeringPhase`] if scoped, falling back to the process default (`O(1)`).
 #[must_use]
 pub fn process_engineering_phase() -> EngineeringPhase {
+    if let Some(code) = SCOPED_SESSION_POSTURE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|(_, ph)| ph.load(Ordering::Acquire))
+    }) {
+        return EngineeringPhase::from_u8(code);
+    }
     EngineeringPhase::from_u8(PROCESS_ENGINEERING_PHASE.load(Ordering::Acquire))
 }
 
@@ -216,30 +257,31 @@ impl SpillStore for ArenaSpillBridge<'_> {
     }
 }
 
-/// Returns the first-class workspace `ToolSpec` declarations for registered repositories.
+/// Session-lifetime optional capability mounts for Zone-1 tool declarations (`HX-SPEC-09`).
 ///
-/// Returns workspace tool specifications (`W16-H2` 16-tool default grounding & plane toolbelt
-/// plus backwards-compatible workspace aliases).
+/// Mounted once at [`crate::PersistentSession::open`] so Zone-1 tool schemas remain
+/// byte-immutable across mid-session `/mode` transitions (preserving KV prefix caches).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ToolbeltProfile {
+    pub enable_forge: bool,
+    pub enable_cloud: bool,
+    pub enable_planes: bool,
+    pub enable_profiling: bool,
+}
+
+/// Returns the 14-tool canonical default Zone-1 toolbelt (`<= 12 KiB` serialized schema budget,
+/// zero duplicate wave aliases; `HX-SPEC-09` & `HX-SPEC-10`).
 ///
-/// Write/exec tools (`edit_file`, `write_file`, writable `shell_exec`, `patch_apply`, `exec_command`)
-/// remain strictly enforced by `WorkspacePolicyEvaluator` (fail-closed `Deny` in batch ReadOnly,
-/// or interactive `[y]/[a]/[n]` approval modal in TUI/CLI sessions).
+/// Includes `read_batch` (multi-file batched inspection), `arena_slice` (`SessionSpillStore`
+/// paging), and `verify_probe` (Verus/Kani CEGIS verification). Write/exec tools remain strictly
+/// enforced at Tier 0 by `WorkspacePolicyEvaluator` rather than mutating Zone-1 schemas mid-session.
 #[must_use]
-pub fn workspace_tool_specs(allow_write: bool) -> Vec<ToolSpec> {
-    let mut specs = vec![
-        ToolSpec {
-            name: String::from("list_dir"),
-            description: String::from(
-                "Lists confined directory entries inside the bound `--repo` or `hexagent` home.",
-            ),
-            parameters_json: String::from(
-                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"rel_path\":{\"type\":\"string\"}},\"required\":[]}",
-            ),
-        },
+pub fn workspace_tool_specs(_allow_write: bool) -> Vec<ToolSpec> {
+    vec![
         ToolSpec {
             name: String::from("find_files"),
             description: String::from(
-                "Finds `.gitignore`-pruned files inside a bound `--repo` or `hexagent` home using glob syntax.",
+                "Finds `.gitignore`-pruned files or directory entries inside a bound `--repo` or `hexagent` home using glob syntax.",
             ),
             parameters_json: String::from(
                 "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"},\"subpath\":{\"type\":\"string\"},\"max_hits\":{\"type\":\"integer\"}},\"required\":[]}",
@@ -255,12 +297,21 @@ pub fn workspace_tool_specs(allow_write: bool) -> Vec<ToolSpec> {
             ),
         },
         ToolSpec {
-            name: String::from("grep_search"),
+            name: String::from("read_batch"),
             description: String::from(
-                "Searches confined files for literal substrings or bounded Thompson PikeVM regex patterns.",
+                "Reads up to 4 file slices in a single call (each <= 120 lines and <= 6 KiB, total <= 16 KiB).",
             ),
             parameters_json: String::from(
-                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"patterns\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"pattern\":{\"type\":\"string\"},\"regex\":{\"type\":\"boolean\"},\"case_insensitive\":{\"type\":\"boolean\"},\"subpath\":{\"type\":\"string\"},\"max_hits\":{\"type\":\"integer\"}},\"required\":[]}",
+                "{\"type\":\"object\",\"properties\":{\"requests\":{\"type\":\"array\",\"maxItems\":4,\"items\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"rel_path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"}},\"required\":[\"rel_path\"]}}},\"required\":[\"requests\"]}",
+            ),
+        },
+        ToolSpec {
+            name: String::from("arena_slice"),
+            description: String::from(
+                "Pages spilled command output from `SessionSpillStore` by 1-based line range and optional regex filter.",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{\"handle\":{\"type\":\"integer\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"},\"max_bytes\":{\"type\":\"integer\"},\"regex\":{\"type\":\"string\"}},\"required\":[\"handle\"]}",
             ),
         },
         ToolSpec {
@@ -270,6 +321,15 @@ pub fn workspace_tool_specs(allow_write: bool) -> Vec<ToolSpec> {
             ),
             parameters_json: String::from(
                 "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"rel_path\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"}},\"required\":[]}",
+            ),
+        },
+        ToolSpec {
+            name: String::from("grep_search"),
+            description: String::from(
+                "Searches confined files for literal substrings or bounded Thompson PikeVM regex patterns.",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"patterns\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"pattern\":{\"type\":\"string\"},\"regex\":{\"type\":\"boolean\"},\"case_insensitive\":{\"type\":\"boolean\"},\"subpath\":{\"type\":\"string\"},\"max_hits\":{\"type\":\"integer\"}},\"required\":[]}",
             ),
         },
         ToolSpec {
@@ -302,10 +362,10 @@ pub fn workspace_tool_specs(allow_write: bool) -> Vec<ToolSpec> {
         ToolSpec {
             name: String::from("shell_exec"),
             description: String::from(
-                "Executes a confined shell command with persistent `cwd_rel`/allowlisted env, emitting a cryptographic `ExecutionReceipt` (`stdout_sha256`, `exit_code`, `trace_id`). Read-only bind-mount by default; set `writable:true` for mutations.",
+                "Executes a confined shell command with persistent `cwd_rel`/allowlisted env, emitting a cryptographic `ExecutionReceipt`. Read-only by default; set `writable:true` for mutations.",
             ),
             parameters_json: String::from(
-                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"cmd\":{\"type\":\"string\"},\"writable\":{\"type\":\"boolean\"}},\"required\":[\"cmd\"]}",
+                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"cmd\":{\"type\":\"string\"},\"writable\":{\"type\":\"boolean\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"cmd\"]}",
             ),
         },
         ToolSpec {
@@ -317,6 +377,32 @@ pub fn workspace_tool_specs(allow_write: bool) -> Vec<ToolSpec> {
                 "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"check\",\"test\",\"clippy\",\"fmt\"]},\"package\":{\"type\":\"string\"}},\"required\":[]}",
             ),
         },
+        verify_probe_tool_spec(),
+        ToolSpec {
+            name: String::from("web_verify_fact"),
+            description: String::from(
+                "Checks local Realms canon first; on miss or stale TTL, gates a quarantined HTTPS probe through PolicyGate and pins warranted facts to EpistemicBlackboard.",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"subject\":{\"type\":\"string\"},\"predicate\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"urls\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"ttl_s\":{\"type\":\"integer\"},\"force_refresh\":{\"type\":\"boolean\"},\"repo\":{\"type\":\"string\"}},\"required\":[\"query\"]}",
+            ),
+        },
+        ToolSpec {
+            name: String::from("emit_visual_graph"),
+            description: String::from(
+                "Renders a bounded architecture or control-flow diagram (`unicode_lines` + confined `.svg`/`.png`).",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"nodes\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"edges\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}},\"required\":[\"title\",\"nodes\"]}",
+            ),
+        },
+    ]
+}
+
+/// Sovereign plane query & Moirai routing tool specifications mounted when `enable_planes` is set.
+#[must_use]
+pub fn plane_tool_specs() -> Vec<ToolSpec> {
+    vec![
         ToolSpec {
             name: String::from("realms_query"),
             description: String::from(
@@ -362,131 +448,49 @@ pub fn workspace_tool_specs(allow_write: bool) -> Vec<ToolSpec> {
                 "{\"type\":\"object\",\"properties\":{\"task_kind\":{\"type\":\"string\"},\"cosine_sim\":{\"type\":\"number\"},\"orthogonal_residual\":{\"type\":\"number\"}},\"required\":[]}",
             ),
         },
-        ToolSpec {
-            name: String::from("web_verify_fact"),
-            description: String::from(
-                "Checks local Realms canon first; on miss or stale TTL, gates a quarantined HTTPS probe through PolicyGate, verifies SpanInclusionProofs, resolves claims in the Aletheia bitemporal lattice, pins warranted facts to EpistemicBlackboard, and persists them to Realms. Never returns raw HTML.",
-            ),
-            parameters_json: String::from(
-                "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"subject\":{\"type\":\"string\"},\"predicate\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"urls\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"ttl_s\":{\"type\":\"integer\"},\"force_refresh\":{\"type\":\"boolean\"},\"repo\":{\"type\":\"string\"}},\"required\":[\"query\"]}",
-            ),
-        },
-        ToolSpec {
-            name: String::from("read_slice"),
-            description: String::from(
-                "Reads numbered lines (<= 160 lines, <= 16 KiB) from a UTF-8 file inside a registered `--repo` alias.",
-            ),
-            parameters_json: String::from(
-                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"rel_path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"}},\"required\":[\"rel_path\"]}",
-            ),
-        },
-        ToolSpec {
-            name: String::from("read_batch"),
-            description: String::from(
-                "Reads up to 4 file slices in a single call (each <= 120 lines and <= 6 KiB, total <= 16 KiB).",
-            ),
-            parameters_json: String::from(
-                "{\"type\":\"object\",\"properties\":{\"requests\":{\"type\":\"array\",\"maxItems\":4,\"items\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"rel_path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"}},\"required\":[\"rel_path\"]}}},\"required\":[\"requests\"]}",
-            ),
-        },
-        ToolSpec {
-            name: String::from("read_outline"),
-            description: String::from(
-                "Extracts top-level lexical declarations (`fn`, `struct`, `enum`, `trait`, `impl`, `mod`) with 1-based line spans (`repo` optional if single repo). Pair with `read_slice` or `read_symbol` before citing behavior.",
-            ),
-            parameters_json: String::from(
-                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"rel_path\":{\"type\":\"string\"}},\"required\":[\"rel_path\"]}",
-            ),
-        },
-        ToolSpec {
-            name: String::from("read_symbol"),
-            description: String::from(
-                "Extracts exact implementation bodies (<= 16 KiB) for declarations matching `symbol`, including preceding doc comments (`repo` optional if single repo).",
-            ),
-            parameters_json: String::from(
-                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"rel_path\":{\"type\":\"string\"},\"subpath\":{\"type\":\"string\"},\"max_matches\":{\"type\":\"integer\"}},\"required\":[\"symbol\"]}",
-            ),
-        },
-        ToolSpec {
-            name: String::from("workspace_manifest"),
-            description: String::from(
-                "Returns registered `--repo` aliases, `.hexcore/` scope bounds, and milestone status (`O(R + M)`).",
-            ),
-            parameters_json: String::from(
-                "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
-            ),
-        },
-        ToolSpec {
-            name: String::from("search_literals"),
-            description: String::from(
-                "Multi-pattern literal search over `.gitignore`-pruned confined files skipping binaries.",
-            ),
-            parameters_json: String::from(
-                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"patterns\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"case_insensitive\":{\"type\":\"boolean\"},\"subpath\":{\"type\":\"string\"},\"max_hits\":{\"type\":\"integer\"}},\"required\":[\"patterns\"]}",
-            ),
-        },
-        ToolSpec {
-            name: String::from("search_regex"),
-            description: String::from(
-                "Bounded-state (`S <= 256`) Thompson PikeVM regex search over `.gitignore`-pruned confined files.",
-            ),
-            parameters_json: String::from(
-                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"},\"subpath\":{\"type\":\"string\"},\"max_hits\":{\"type\":\"integer\"}},\"required\":[\"pattern\"]}",
-            ),
-        },
-        ToolSpec {
-            name: String::from("search_files"),
-            description: String::from(
-                "Glob search (`*`, `**`, `?`) over `.gitignore`-pruned files inside a registered `--repo` alias.",
-            ),
-            parameters_json: String::from(
-                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"},\"subpath\":{\"type\":\"string\"},\"max_hits\":{\"type\":\"integer\"}},\"required\":[\"glob\"]}",
-            ),
-        },
-        ToolSpec {
-            name: String::from("patch_validate"),
-            description: String::from(
-                "Validates search-and-replace hunks in-memory without mutating disk, returning SHA-256 digests and unified diff.",
-            ),
-            parameters_json: String::from(
-                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"rel_path\":{\"type\":\"string\"},\"allow_create\":{\"type\":\"boolean\"},\"hunks\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"search\":{\"type\":\"string\"},\"replace\":{\"type\":\"string\"}},\"required\":[\"search\",\"replace\"]}}},\"required\":[\"rel_path\",\"hunks\"]}",
-            ),
-        },
-        ToolSpec {
-            name: String::from("arena_slice"),
-            description: String::from(
-                "Pages spilled command output from `SessionSpillStore` by 1-based line range and optional regex filter.",
-            ),
-            parameters_json: String::from(
-                "{\"type\":\"object\",\"properties\":{\"handle\":{\"type\":\"integer\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"},\"max_bytes\":{\"type\":\"integer\"},\"regex\":{\"type\":\"string\"}},\"required\":[\"handle\"]}",
-            ),
-        },
-        verify_probe_tool_spec(),
-    ];
+    ]
+}
+
+/// Builds the session-lifetime Zone-1 tool specification vector from the 14 canonical defaults
+/// plus any explicitly opted-in capability packs in [`ToolbeltProfile`] (`O(T_tools)`).
+#[must_use]
+pub fn workspace_tool_specs_with_profile(
+    allow_write: bool,
+    profile: ToolbeltProfile,
+) -> Vec<ToolSpec> {
+    let mut specs = workspace_tool_specs(allow_write);
+    if profile.enable_forge {
+        specs.extend(github_tool_specs());
+    }
+    if profile.enable_cloud {
+        specs.extend(cloud_tool_specs());
+    }
+    if profile.enable_planes {
+        specs.extend(plane_tool_specs());
+    }
+    if profile.enable_profiling {
+        specs.push(profile_probe_tool_spec());
+    }
+    let mut seen = BTreeSet::new();
+    specs.retain(|t| seen.insert(t.name.clone()));
+    specs
+}
+
+/// Optional plane, cloud, GitHub Forge, and profiling `ToolSpec`s attachable via [`ToolbeltProfile`]
+/// or [`crate::ExtraToolHandler`] (`HX-SPEC-09`).
+#[must_use]
+pub fn plane_and_legacy_tool_specs(allow_write: bool) -> Vec<ToolSpec> {
+    let mut specs = plane_tool_specs();
     specs.extend(github_tool_specs());
     if allow_write {
-        specs.push(ToolSpec {
-            name: String::from("patch_apply"),
-            description: String::from(
-                "Applies search-and-replace hunks atomically (mode-preserving renameat2 + PreImageDigest check).",
-            ),
-            parameters_json: String::from(
-                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"rel_path\":{\"type\":\"string\"},\"allow_create\":{\"type\":\"boolean\"},\"expected_pre_image_digest\":{\"type\":\"string\"},\"hunks\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"search\":{\"type\":\"string\"},\"replace\":{\"type\":\"string\"}},\"required\":[\"search\",\"replace\"]}}},\"required\":[\"rel_path\",\"hunks\"]}",
-            ),
-        });
-        specs.push(ToolSpec {
-            name: String::from("exec_command"),
-            description: String::from(
-                "Runs an executable inside OS kernel confinement (`bwrap` + Landlock + seccomp), spilling large output to `SessionSpillStore`.",
-            ),
-            parameters_json: String::from(
-                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"program\":{\"type\":\"string\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"always_spill\":{\"type\":\"boolean\"}},\"required\":[\"program\"]}",
-            ),
-        });
         specs.push(profile_probe_tool_spec());
     }
     specs.extend(cloud_tool_specs());
-    specs.extend(visual_tool_specs());
+    let mut seen = BTreeSet::new();
+    for s in visual_tool_specs() {
+        specs.push(s);
+    }
+    specs.retain(|t| seen.insert(t.name.clone()));
     specs
 }
 
@@ -548,6 +552,9 @@ pub(crate) struct WorkspacePolicyEvaluator {
     allow_write: bool,
     interactive_confirm: bool,
     session_writes_approved: Arc<AtomicBool>,
+    forge_writes_approved: Arc<AtomicBool>,
+    edit_posture_handle: Option<Arc<AtomicU8>>,
+    engineering_phase_handle: Option<Arc<AtomicU8>>,
     edit_posture_override: Option<EditPosture>,
     engineering_phase_override: Option<EngineeringPhase>,
 }
@@ -626,16 +633,20 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
 
         let posture = self
             .edit_posture_override
+            .or_else(|| {
+                self.edit_posture_handle
+                    .as_ref()
+                    .map(|h| EditPosture::from_u8(h.load(Ordering::Acquire)))
+            })
             .unwrap_or_else(process_edit_posture);
-
-        if posture == EditPosture::NoBars {
-            return InterventionVerdict::Proceed;
-        }
 
         let lower = args.canonical_json.to_ascii_lowercase();
         if lower.contains("/etc/shadow")
+            || lower.contains("/etc/gshadow")
             || lower.contains("credentials.env")
             || lower.contains("169.254.169.254")
+            || lower.contains("metadata.google.internal")
+            || lower.contains("fd00:ec2::254")
             || lower.contains("/home/kmosoti/.ssh")
             || lower.contains("/.ssh")
             || lower.contains("/.gnupg")
@@ -647,6 +658,38 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
             return Self::deny("forbidden secret/metadata or operator credential target");
         }
 
+        // External GitHub Forge mutations cross a network trust boundary and always require
+        // explicit `forge_writes_approved`, even when local `EditPosture::NoBars` is active.
+        let is_forge_mutating_tool =
+            matches!(args.tool_name.as_str(), "gh_pr_create" | "gh_pr_comment");
+        if is_forge_mutating_tool {
+            let forge_unlocked = match posture {
+                EditPosture::ReadOnly => false,
+                EditPosture::AskEdits | EditPosture::AutoWorkspace | EditPosture::NoBars => {
+                    self.forge_writes_approved.load(Ordering::Acquire)
+                }
+            };
+            if !forge_unlocked {
+                if posture != EditPosture::ReadOnly && self.interactive_confirm {
+                    return InterventionVerdict::Confirm {
+                        rule_id: String::from("forge-write-approval"),
+                        prompt: format!(
+                            "Approve external GitHub Forge mutation `{}`? [y] allow once / [a] allow forge session / [n] deny",
+                            args.tool_name
+                        ),
+                    };
+                }
+                return Self::deny(format!(
+                    "external GitHub Forge mutation `{}` requires explicit forge approval (local workspace `--allow-write`, `AutoWorkspace`, or `NoBars` never auto-authorizes forge writes)",
+                    args.tool_name
+                ));
+            }
+        }
+
+        if posture == EditPosture::NoBars {
+            return InterventionVerdict::Proceed;
+        }
+
         let session_or_flag_writes =
             self.allow_write || self.session_writes_approved.load(Ordering::Relaxed);
         let is_workspace_edit_tool = matches!(
@@ -654,10 +697,7 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
             "patch_apply" | "edit_file" | "write_file"
         );
         let is_mutating_tool = is_workspace_edit_tool
-            || matches!(
-                args.tool_name.as_str(),
-                "exec_command" | "profile_probe" | "gh_pr_create" | "gh_pr_comment"
-            );
+            || matches!(args.tool_name.as_str(), "exec_command" | "profile_probe");
         let writes_unlocked = match posture {
             EditPosture::ReadOnly => false,
             EditPosture::AskEdits => session_or_flag_writes,
@@ -690,6 +730,11 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
 
         let phase = self
             .engineering_phase_override
+            .or_else(|| {
+                self.engineering_phase_handle
+                    .as_ref()
+                    .map(|h| EngineeringPhase::from_u8(h.load(Ordering::Acquire)))
+            })
             .unwrap_or_else(process_engineering_phase);
 
         match args.tool_name.as_str() {
@@ -948,16 +993,55 @@ pub fn build_workspace_policy_gate_with_phase(
     edit_posture_override: Option<EditPosture>,
     engineering_phase_override: Option<EngineeringPhase>,
 ) -> PolicyGate {
+    build_workspace_policy_gate_session(
+        repos,
+        allow_write,
+        interactive_confirm,
+        session_writes_approved,
+        Arc::new(AtomicBool::new(false)),
+        None,
+        None,
+        hierarchy,
+        edit_posture_override,
+        engineering_phase_override,
+    )
+}
+
+/// Builds a session-isolated [`PolicyGate`] with split local-workspace vs. GitHub-Forge trust
+/// flags and per-session [`EditPosture`] / [`EngineeringPhase`] handles (`HX-SPEC-07`).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn build_workspace_policy_gate_session(
+    repos: &BTreeMap<String, PathBuf>,
+    allow_write: bool,
+    interactive_confirm: bool,
+    session_writes_approved: Arc<AtomicBool>,
+    forge_writes_approved: Arc<AtomicBool>,
+    edit_posture_handle: Option<Arc<AtomicU8>>,
+    engineering_phase_handle: Option<Arc<AtomicU8>>,
+    hierarchy: Option<&ContextHierarchy>,
+    edit_posture_override: Option<EditPosture>,
+    engineering_phase_override: Option<EngineeringPhase>,
+) -> PolicyGate {
+    let effective = edit_posture_override
+        .or_else(|| {
+            edit_posture_handle
+                .as_ref()
+                .map(|h| EditPosture::from_u8(h.load(Ordering::Acquire)))
+        })
+        .unwrap_or_else(process_edit_posture);
     let mut gate = PolicyGate::new();
     gate.register(Box::new(WorkspacePolicyEvaluator {
         allowed_repos: repos.keys().cloned().collect(),
         allow_write,
         interactive_confirm,
         session_writes_approved,
+        forge_writes_approved,
+        edit_posture_handle,
+        engineering_phase_handle,
         edit_posture_override,
         engineering_phase_override,
     }));
-    let effective = edit_posture_override.unwrap_or_else(process_edit_posture);
     if effective != EditPosture::NoBars
         && let Some(h) = hierarchy
     {
@@ -1304,7 +1388,7 @@ where
     S: OsSandboxPort,
     G: FnMut() -> Result<RuntimeGatedProof, String>,
 {
-    if let Some(res) = exec_w16_plane_tool(name, args_json, repos) {
+    if let Some(res) = exec_plane_tool(name, args_json, repos) {
         return res;
     }
     if let Some(res) = exec_cloud_tool(name, args_json) {
@@ -1329,7 +1413,7 @@ where
         .unwrap_or(&[]);
     match name {
         "list_dir" | "find_files" | "read_file" | "grep_search" | "ast_outline" | "edit_file"
-        | "write_file" => exec_w16_fs_tool(
+        | "write_file" => exec_fs_tool(
             name,
             args_json,
             repos,

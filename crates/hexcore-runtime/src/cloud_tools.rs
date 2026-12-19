@@ -195,10 +195,19 @@ fn exec_cloud_offload_plan(
         Ok(s) => s,
         Err(e) => return (json_error(&e.to_string()), false, false),
     };
-    if let Ok(audit) = port.audit_leases() {
-        snap.suspect_unreaped_count = snap
-            .suspect_unreaped_count
-            .max(audit.suspect_unreaped_count);
+    match port.audit_leases() {
+        Ok(audit) => {
+            snap.suspect_unreaped_count = snap
+                .suspect_unreaped_count
+                .max(audit.suspect_unreaped_count);
+        }
+        Err(e) => {
+            return (
+                json_error(&format!("orphan lease audit failed (fail-closed): {e}")),
+                false,
+                false,
+            );
+        }
     }
 
     let worst_case_uusd = profile.worst_case_uusd(mins);

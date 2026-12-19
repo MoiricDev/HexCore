@@ -503,6 +503,10 @@ pub fn project_workspace(
                         String::from("KV Zone 3 (Tail)"),
                         format!("{}%", store.runtime.kv_z3_pct),
                     ),
+                    (
+                        String::from("Zone 2 Context Occupancy"),
+                        format!("{}%", store.daily.zone2_usage_pct),
+                    ),
                     (String::from("VRAM"), store.runtime.vram_label.clone()),
                     (String::from("Uptime"), store.runtime.uptime_label.clone()),
                 ],

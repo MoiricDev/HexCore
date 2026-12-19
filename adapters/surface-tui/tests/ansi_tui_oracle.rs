@@ -150,6 +150,12 @@ fn tui_app_multi_turn_submit_ansi_render_and_policy_gate_confirm_modal() {
             turn_id: TurnId(1),
             reason_summary: String::from("Confirm write to Cargo.lock"),
             prompt_digest: None,
+            approval: Some(hexcore_ports::surface::ApprovalPayload {
+                tool_name: String::from("edit_file"),
+                target_path: Some(String::from("Cargo.lock")),
+                unified_diff: None,
+                command_preview: None,
+            }),
         },
     );
     app.poll_events(&mut surface, 16);

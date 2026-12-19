@@ -6,6 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = []
+experimental-world-model = []
+
+[[test]]
+name = "metron_replay_and_imprint_oracle"
+path = "tests/metron_replay_and_imprint_oracle.rs"
+required-features = ["experimental-world-model"]
+
 [dependencies]
 hexcore-kernel.workspace = true
 hexcore-ports.workspace = true

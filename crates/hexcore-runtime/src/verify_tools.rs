@@ -359,6 +359,7 @@ pub(crate) fn build_toolchain_shell_spec(
         env_overrides,
         max_memory_bytes,
         max_cpu_secs,
+        wall_timeout_ms: max_cpu_secs.saturating_mul(1_000),
         extra_ro_binds: ro_binds,
     }
 }

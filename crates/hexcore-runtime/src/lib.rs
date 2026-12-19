@@ -55,6 +55,7 @@ pub use hexcore_app::{
     plan_prefix_slots, step_kernel_session, step_reasoning_budget,
 };
 pub use hexcore_kernel::context::{ConvergencePolicy, ModelDialect};
+pub use hexcore_memory::WalLedgerStore;
 pub use hierarchy::{
     ContextHierarchy, MAX_HANDOFF_WORDS, MAX_MISSION_BYTES, MilestoneItem,
     build_deterministic_handoff, enforce_handoff_word_limit, scaffold_context_dir,
@@ -65,7 +66,7 @@ pub use llm_acumen::{
 };
 pub use platonic::{
     OperatingPosture, PlatonicHandoffAssessment, PlatonicWarrantStatus, assess_platonic_handoff,
-    mode_system_prompt,
+    mode_system_prompt, mode_system_prompt_for_profile,
 };
 pub use pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nusd};
 pub use probes::{profile_probe_tool_spec, verify_probe_tool_spec};
@@ -74,7 +75,7 @@ pub use session::{
     SessionConfig, SessionDriver, SessionOutcome, ToolExecTrace, TurnTrace,
 };
 pub use shell_tools::{ExecutionReceipt, PersistentShellState};
-pub use surface_driver::{InteractiveSurfaceDriver, SurfaceChannel};
+pub use surface_driver::{InteractiveSurfaceDriver, SessionSupervisor, SurfaceChannel};
 pub use transducer::{
     CegisReportOutcome, ClaimEpistemicStatus, GroundedClaim, GroundedReport,
     MAX_CEGIS_REPORT_REPAIR_STEPS, QueryPlan, TransducerIntent, detect_output_integrity_fault,
@@ -87,9 +88,13 @@ pub use warrant_gate::{
     enforce_tool_slot_warrants,
 };
 pub use workspace_tools::{
-    ArenaSpillBridge, EngineeringPhase, build_workspace_policy_gate,
-    build_workspace_policy_gate_with_phase, canonicalize_repos, is_safe_rel_path,
-    is_verification_spec_path, process_engineering_phase, resolve_confined_path,
-    set_process_engineering_phase, verify_citations, verify_grounded_citations,
-    workspace_tool_specs,
+    ArenaSpillBridge, EngineeringPhase, ToolbeltProfile, build_workspace_policy_gate,
+    build_workspace_policy_gate_session, build_workspace_policy_gate_with_phase,
+    canonicalize_repos, is_safe_rel_path, is_verification_spec_path, plane_and_legacy_tool_specs,
+    process_engineering_phase, resolve_confined_path, set_process_engineering_phase,
+    verify_citations, verify_grounded_citations, workspace_tool_specs,
+    workspace_tool_specs_with_profile,
 };
+
+#[cfg(feature = "cloud-openai")]
+pub use llm_openai_compat;

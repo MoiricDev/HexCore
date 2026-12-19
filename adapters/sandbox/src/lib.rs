@@ -194,6 +194,8 @@ mod imp {
         filter: *const SockFilter,
     }
 
+    const SIGKILL_NUM: c_int = 9;
+
     unsafe extern "C" {
         fn syscall(number: c_long, ...) -> c_long;
         fn prctl(option: c_int, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> c_int;
@@ -201,6 +203,46 @@ mod imp {
         fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
         fn setrlimit(resource: c_int, rlim: *const Rlimit) -> c_int;
         fn getrlimit(resource: c_int, rlim: *mut Rlimit) -> c_int;
+        fn kill(pid: c_int, sig: c_int) -> c_int;
+    }
+
+    pub fn reap_process_tree(root_pid: u32) {
+        let self_pid = std::process::id();
+        if root_pid <= 1 || root_pid == self_pid {
+            return;
+        }
+        let mut queue = std::collections::VecDeque::from([root_pid]);
+        let mut seen = std::collections::BTreeSet::from([root_pid]);
+        let mut descendants = Vec::new();
+        while let Some(pid) = queue.pop_front() {
+            let Ok(entries) = fs::read_dir(format!("/proc/{pid}/task")) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(raw) = fs::read_to_string(entry.path().join("children")) else {
+                    continue;
+                };
+                for tok in raw.split_whitespace() {
+                    if let Ok(cpid) = tok.parse::<u32>()
+                        && cpid > 1
+                        && cpid != self_pid
+                        && cpid <= i32::MAX as u32
+                        && seen.insert(cpid)
+                    {
+                        descendants.push(cpid);
+                        queue.push_back(cpid);
+                    }
+                }
+            }
+        }
+        for pid in descendants.into_iter().rev() {
+            // SAFETY: `pid > 1` is a live descendant PID discovered under `/proc` and `SIGKILL` is valid.
+            let _ = unsafe { kill(pid as c_int, SIGKILL_NUM) };
+        }
+        if root_pid <= i32::MAX as u32 {
+            // SAFETY: `root_pid > 1` is not `self_pid` and fits in `pid_t` (`c_int`).
+            let _ = unsafe { kill(root_pid as c_int, SIGKILL_NUM) };
+        }
     }
 
     pub fn is_valid_open_fd(fd: i32) -> bool {
@@ -701,13 +743,44 @@ mod imp {
         })
     }
 
-    fn read_capped<R: Read + Send>(mut reader: R, cap: usize) -> std::io::Result<(Vec<u8>, bool)> {
+    fn read_capped<R: Read + Send>(
+        mut reader: R,
+        cap: usize,
+        drain_overflow_to_eof: bool,
+        overflow_signal: &std::sync::atomic::AtomicBool,
+    ) -> std::io::Result<(Vec<u8>, bool)> {
+        if !drain_overflow_to_eof {
+            let mut buf = Vec::with_capacity(cap.min(8192));
+            let mut handle = reader.by_ref().take((cap as u64).saturating_add(1));
+            handle.read_to_end(&mut buf)?;
+            let exceeded = buf.len() > cap;
+            if exceeded {
+                overflow_signal.store(true, std::sync::atomic::Ordering::Release);
+                buf.truncate(cap);
+            }
+            return Ok((buf, exceeded));
+        }
         let mut buf = Vec::with_capacity(cap.min(8192));
-        let mut handle = reader.by_ref().take((cap as u64).saturating_add(1));
-        handle.read_to_end(&mut buf)?;
-        let exceeded = buf.len() > cap;
-        if exceeded {
-            buf.truncate(cap);
+        let mut exceeded = false;
+        let mut scratch = [0u8; 8192];
+        loop {
+            match reader.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let rem = cap.saturating_sub(buf.len());
+                    if rem > 0 {
+                        let copy_n = n.min(rem);
+                        buf.extend_from_slice(&scratch[..copy_n]);
+                        if n > copy_n {
+                            exceeded = true;
+                        }
+                    } else {
+                        exceeded = true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
         }
         Ok((buf, exceeded))
     }
@@ -753,13 +826,14 @@ mod imp {
         max_output_bytes: usize,
         cmd_spec: &ConfinedCommand,
     ) -> Result<ConfinedOutput, SandboxError> {
-        spawn_bwrap_shell_confined(
+        spawn_bwrap_shell_confined_inner(
             bwrap_path,
             max_output_bytes,
             &ConfinedShellSpec {
                 command: cmd_spec.clone(),
                 ..ConfinedShellSpec::default()
             },
+            true,
         )
     }
 
@@ -767,6 +841,15 @@ mod imp {
         bwrap_path: &Path,
         max_output_bytes: usize,
         shell_spec: &ConfinedShellSpec,
+    ) -> Result<ConfinedOutput, SandboxError> {
+        spawn_bwrap_shell_confined_inner(bwrap_path, max_output_bytes, shell_spec, false)
+    }
+
+    fn spawn_bwrap_shell_confined_inner(
+        bwrap_path: &Path,
+        max_output_bytes: usize,
+        shell_spec: &ConfinedShellSpec,
+        fail_on_overflow: bool,
     ) -> Result<ConfinedOutput, SandboxError> {
         let cmd_spec = &shell_spec.command;
         let canon_ws = fs::canonicalize(&cmd_spec.workspace_root).map_err(|e| {
@@ -909,40 +992,87 @@ mod imp {
             .take()
             .ok_or_else(|| SandboxError::SpawnFailed(String::from("missing stderr pipe")))?;
 
-        let (out_res, err_res) = std::thread::scope(|s| {
-            let h_out = s.spawn(|| read_capped(stdout, max_output_bytes));
-            let h_err = s.spawn(|| read_capped(stderr, max_output_bytes));
+        let effective_timeout_ms = if shell_spec.wall_timeout_ms > 0 {
+            shell_spec.wall_timeout_ms
+        } else if shell_spec.max_cpu_secs > 0 {
+            shell_spec.max_cpu_secs.saturating_mul(1_000)
+        } else {
+            60_000
+        };
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(effective_timeout_ms.clamp(25, 600_000));
+        let drain_overflow = !fail_on_overflow;
+        let overflow_signal = std::sync::atomic::AtomicBool::new(false);
+
+        let (out_res, err_res, wait_res, timed_out) = std::thread::scope(|s| {
+            let h_out =
+                s.spawn(|| read_capped(stdout, max_output_bytes, drain_overflow, &overflow_signal));
+            let h_err =
+                s.spawn(|| read_capped(stderr, max_output_bytes, drain_overflow, &overflow_signal));
+            let mut did_timeout = false;
+            let status_res = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break Ok(Some(st)),
+                    Ok(None) => {
+                        if fail_on_overflow
+                            && overflow_signal.load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break Ok(None);
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            did_timeout = true;
+                            // `bwrap --die-with-parent` kills the entire unshared PID namespace on SIGKILL.
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break Ok(None);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(e);
+                    }
+                }
+            };
             let o = h_out
                 .join()
                 .map_err(|_| std::io::Error::other("stdout reader panicked"));
             let e = h_err
                 .join()
                 .map_err(|_| std::io::Error::other("stderr reader panicked"));
-            (o, e)
+            (o, e, status_res, did_timeout)
         });
 
         let (stdout_bytes, out_exceeded) = out_res
             .and_then(|r| r)
             .map_err(|e| SandboxError::SpawnFailed(format!("stdout pipe read failed: {e}")))?;
-        let (stderr_bytes, err_exceeded) = err_res
+        let (mut stderr_bytes, err_exceeded) = err_res
             .and_then(|r| r)
             .map_err(|e| SandboxError::SpawnFailed(format!("stderr pipe read failed: {e}")))?;
 
-        if out_exceeded || err_exceeded {
-            let _ = child.kill();
-            let _ = child.wait();
+        if fail_on_overflow && (out_exceeded || err_exceeded) {
             return Err(SandboxError::OutputLimitExceeded {
                 observed_bytes: max_output_bytes.saturating_add(1),
                 limit_bytes: max_output_bytes,
             });
         }
 
-        let status = child
-            .wait()
-            .map_err(|e| SandboxError::SpawnFailed(format!("child wait failed: {e}")))?;
+        let maybe_status =
+            wait_res.map_err(|e| SandboxError::SpawnFailed(format!("child wait failed: {e}")))?;
+        let exit_code = if timed_out {
+            let note =
+                format!("\n[timeout] confined shell_exec exceeded {effective_timeout_ms} ms");
+            stderr_bytes.extend_from_slice(note.as_bytes());
+            124
+        } else {
+            maybe_status.and_then(|st| st.code()).unwrap_or(-1)
+        };
 
         Ok(ConfinedOutput {
-            exit_code: status.code().unwrap_or(-1),
+            exit_code,
             stdout_preview: String::from_utf8_lossy(&stdout_bytes).into_owned(),
             stderr_preview: String::from_utf8_lossy(&stderr_bytes).into_owned(),
             spilled_handle_id: None,
@@ -981,6 +1111,14 @@ mod imp {
         fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
         fn getrlimit(resource: i32, rlim: *mut Rlimit) -> i32;
         fn ptrace(request: i32, pid: i32, addr: *mut u8, data: i32) -> i32;
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    pub fn reap_process_tree(root_pid: u32) {
+        if root_pid > 1 && root_pid != std::process::id() && root_pid <= i32::MAX as u32 {
+            // SAFETY: `root_pid > 1` is not the current process and `9` is `SIGKILL`.
+            let _ = unsafe { kill(root_pid as i32, 9) };
+        }
     }
 
     pub fn is_valid_open_fd(_fd: i32) -> bool {
@@ -1140,6 +1278,14 @@ mod imp {
     pub fn resolve_default_bwrap() -> PathBuf {
         PathBuf::from("bwrap")
     }
+
+    pub fn reap_process_tree(_root_pid: u32) {}
+}
+
+/// Reaps `root_pid` and all `/proc/<pid>/task/<tid>/children` descendants via `SIGKILL`
+/// without invoking `/bin/kill` (portable across NixOS, Fedora, and Debian).
+pub fn reap_process_tree(root_pid: u32) {
+    imp::reap_process_tree(root_pid);
 }
 
 /// Checks that `fd >= 3` refers to a currently open OS file descriptor (`O(1)`).

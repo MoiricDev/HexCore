@@ -24,6 +24,7 @@ mod arch;
 mod eval;
 mod profile;
 mod prove;
+mod ratchet;
 mod release;
 
 use std::env;
@@ -64,12 +65,14 @@ pub(crate) struct CheckResult {
 const REQUIRED_DOCS: &[&str] = &[
     "README.md",
     "AGENTS.md",
+    "CLAUDE.md",
     "CONTRIBUTING.md",
     "SECURITY.md",
     ".agents/README.md",
     ".agents/skills/jj-stack-and-pr/SKILL.md",
     ".agents/skills/fakes-and-verification/SKILL.md",
     ".agents/skills/boundary-review/SKILL.md",
+    ".agents/skills/swarm-reaper/SKILL.md",
     "assets/logo/README.md",
     "docs/philosophy.md",
     "docs/emergence/README.md",
@@ -148,7 +151,7 @@ fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let raw_cmd = args.next();
     let result = match Subcommand::parse(raw_cmd.as_deref()) {
-        Some(Subcommand::Arch) => run_arch_cmd(),
+        Some(Subcommand::Arch) => run_arch_cmd(&mut args),
         Some(Subcommand::Capabilities) => run_capabilities_cmd(&mut args),
         Some(Subcommand::Policy) => run_policy_cmd(),
         Some(Subcommand::LintDoc) => run_lint_doc_cmd(),
@@ -177,9 +180,20 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_arch_cmd() -> Result<(), String> {
+fn run_arch_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut tighten_baseline = false;
+    for arg in args {
+        match arg.as_str() {
+            "--tighten-baseline" => tighten_baseline = true,
+            other => {
+                return Err(format!(
+                    "unexpected argument `{other}` for `xtask arch` (supported: `--tighten-baseline`)"
+                ));
+            }
+        }
+    }
     let root = repo_root()?;
-    let scope = arch::run_arch(&root)?;
+    let scope = arch::run_arch_with_options(&root, tighten_baseline)?;
     let results = vec![CheckResult {
         name: "arch",
         status: Status::Passed,
@@ -811,6 +825,7 @@ fn check_zero_scripts(root: &Path) -> Result<usize, String> {
 
 fn check_pr_complexity(pr_body: &str) -> Result<(), String> {
     const HEADING: &str = "## Time and Space Complexity";
+    const MAX_PR_NET_PROD_LOC: isize = 400;
     let Some((_, after)) = pr_body.split_once(HEADING) else {
         return Err(format!("PR description must include a '{HEADING}' section"));
     };
@@ -823,6 +838,22 @@ fn check_pr_complexity(pr_body: &str) -> Result<(), String> {
     if section.contains("State worst-case and amortized bounds") {
         return Err(format!(
             "replace template placeholder text in '{HEADING}' with concrete bounds or 'N/A (documentation-only)'"
+        ));
+    }
+    for required_field in ["Live Call Path:", "Reused / Deleted:"] {
+        if !section.contains(required_field) {
+            return Err(format!(
+                "'{HEADING}' section must include `{required_field}` proving live reachability and sprawl control"
+            ));
+        }
+    }
+    if !pr_body.contains("[EPIC-APPROVED]")
+        && let Ok(raw_loc) = env::var("PR_NET_PROD_LOC")
+        && let Ok(net_loc) = raw_loc.trim().parse::<isize>()
+        && net_loc > MAX_PR_NET_PROD_LOC
+    {
+        return Err(format!(
+            "PR net production LOC ({net_loc}) exceeds {MAX_PR_NET_PROD_LOC} line swarm cap without `[EPIC-APPROVED]`"
         ));
     }
     Ok(())
@@ -1014,5 +1045,17 @@ mod tests {
         let ci_err = missing_workflow_tool_result("actionlint", true)
             .expect_err("CI run must fail closed when workflow linter is missing");
         assert!(ci_err.contains("actionlint"), "{ci_err}");
+    }
+
+    #[test]
+    fn pr_complexity_gate_requires_live_call_path_and_reused_deleted_fields() {
+        let missing = "## Time and Space Complexity\n- Time: O(N)\n- Space: O(1)\n";
+        assert!(
+            check_pr_complexity(missing)
+                .unwrap_err()
+                .contains("Live Call Path:")
+        );
+        let valid = "## Time and Space Complexity\n- Time: O(N)\n- Space: O(1)\n- Live Call Path: SubmissionPort -> InteractiveSurfaceDriver -> PersistentSession\n- Reused / Deleted: consolidated shell reaper into adapters/sandbox\n";
+        assert!(check_pr_complexity(valid).is_ok());
     }
 }

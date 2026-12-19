@@ -497,6 +497,45 @@ impl DeliberativeStreamPort for AcumenClient {
     }
 }
 
+impl hexcore_ports::model::ModelBackendPort for AcumenClient {
+    fn as_deliberative(&self) -> &dyn hexcore_ports::model::DynDeliberativePort {
+        self
+    }
+
+    fn as_deliberative_mut(&mut self) -> &mut dyn hexcore_ports::model::DynDeliberativePort {
+        self
+    }
+
+    fn as_decider_mut(&mut self) -> Option<&mut dyn hexcore_ports::model::DynDecisionPort> {
+        Some(self)
+    }
+
+    fn switch_model(&mut self, model_id: &str) -> Result<(), hexcore_ports::model::ModelPortError> {
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() {
+            return Err(hexcore_ports::model::ModelPortError::InvalidSchema(
+                String::from("model_id must be non-empty"),
+            ));
+        }
+        self.config.model_id = trimmed.to_owned();
+        self.last_prefix_keys = None;
+        Ok(())
+    }
+
+    fn set_reasoning_effort(
+        &mut self,
+        effort: hexcore_ports::provider::ReasoningEffort,
+    ) -> Result<(), hexcore_ports::model::ModelPortError> {
+        if effort == hexcore_ports::provider::ReasoningEffort::Auto {
+            Ok(())
+        } else {
+            Err(hexcore_ports::model::ModelPortError::UnsupportedCapability(
+                "Acumen edge transport does not support remote reasoning_effort overrides",
+            ))
+        }
+    }
+}
+
 impl ModelStreamPort for AcumenClient {
     type Err = ModelPortError;
     type Stream = AcumenDeltaStream;

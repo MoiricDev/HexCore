@@ -99,6 +99,16 @@ pub(crate) const PALETTE_ENTRIES: &[PaletteEntry] = &[
         action: PaletteAction::Slash("/session new"),
     },
     PaletteEntry {
+        label: "/reasoning max",
+        desc: "Target maximum model reasoning strength (e.g. V4.1 100/MAX)",
+        action: PaletteAction::Slash("/reasoning max"),
+    },
+    PaletteEntry {
+        label: "/undo",
+        desc: "Rewind most recent sealed turn on WAL ledger",
+        action: PaletteAction::Slash("/undo"),
+    },
+    PaletteEntry {
         label: "/compact",
         desc: "Run Zone 2 KV compaction (preserving WarrantedFacts)",
         action: PaletteAction::Slash("/compact"),
@@ -426,8 +436,29 @@ pub(crate) fn render_approval_modal(
     let fg_warn = tok_color(theme, HxToken::Warn);
     let fg_crit = tok_color(theme, HxToken::Crit);
 
-    let modal_w = stage_rect.width.saturating_sub(4).min(72);
-    let modal_h = stage_rect.height.saturating_sub(2).clamp(5, 7);
+    let approval_detail = store.active_approval_payload();
+    let mut detail_lines: Vec<String> = Vec::new();
+    if let Some(detail) = approval_detail {
+        if let Some(ref target_path) = detail.target_path {
+            detail_lines.push(format!("path: {target_path}"));
+        }
+        if let Some(ref cmd_prev) = detail.command_preview {
+            detail_lines.push(format!("cmd : {cmd_prev}"));
+        }
+        if let Some(ref diff) = detail.unified_diff {
+            for line in diff.lines().take(2) {
+                detail_lines.push(line.to_owned());
+            }
+        }
+    }
+    let desired_h = (5u16)
+        .saturating_add(detail_lines.len().min(4) as u16)
+        .max(6);
+    let modal_w = stage_rect.width.saturating_sub(4).min(78);
+    let modal_h = stage_rect
+        .height
+        .saturating_sub(2)
+        .clamp(5, desired_h.min(10));
     let mx = stage_rect.x + stage_rect.width.saturating_sub(modal_w) / 2;
     let my = stage_rect.y + stage_rect.height.saturating_sub(modal_h) / 2;
     let modal = Rect::new(mx, my, modal_w, modal_h);
@@ -455,6 +486,20 @@ pub(crate) fn render_approval_modal(
             Style::new().fg(fg_text).bg(bg_elev),
         );
         let btn_y = inner.y + inner.height.saturating_sub(1);
+        let fg_muted = tok_color(theme, HxToken::Muted);
+        for (idx, dline) in detail_lines.iter().enumerate() {
+            let dy = inner.y + 2 + idx as u16;
+            if dy >= btn_y {
+                break;
+            }
+            fb.draw_text(
+                inner.x + 1,
+                dy,
+                inner.width.saturating_sub(2),
+                &ellipsize(dline, usize::from(inner.width.saturating_sub(2))),
+                Style::new().fg(fg_muted).bg(bg_elev),
+            );
+        }
         let (app_lbl, ses_lbl, den_lbl) = ("[y] allow", "[a] session", "[n] deny");
         let mut bx = inner.x + 1;
         fb.draw_text(

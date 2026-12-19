@@ -196,6 +196,7 @@ fn status_from_code(code: u8) -> EpistemicStatus {
 }
 
 #[derive(Debug, Clone)]
+#[cfg(feature = "experimental-world-model")]
 pub(crate) struct MemoryInMemorySnapshot {
     next_seq: u64,
     next_triple_id: u64,
@@ -400,6 +401,7 @@ impl PersistentMemoryStore {
         Ok(store)
     }
 
+    #[cfg(feature = "experimental-world-model")]
     pub(crate) fn snapshot_in_memory(&self) -> MemoryInMemorySnapshot {
         MemoryInMemorySnapshot {
             next_seq: self.next_seq,
@@ -409,6 +411,7 @@ impl PersistentMemoryStore {
         }
     }
 
+    #[cfg(feature = "experimental-world-model")]
     pub(crate) fn restore_in_memory(&mut self, snap: MemoryInMemorySnapshot) {
         self.next_seq = snap.next_seq;
         self.next_triple_id = snap.next_triple_id;

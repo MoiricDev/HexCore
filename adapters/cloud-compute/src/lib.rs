@@ -86,24 +86,98 @@ impl NomosCloudComputeAdapter {
     }
 
     fn run_nomos(&self, args: &[&str]) -> Result<String, CloudComputeError> {
+        use std::io::Read;
+        use std::sync::mpsc::sync_channel;
+        use std::time::{Duration, Instant};
+
+        const NOMOS_TIMEOUT: Duration = Duration::from_secs(30);
+        const NOMOS_MAX_CAPTURE_BYTES: usize = 1_048_576;
+
+        fn drain_bounded<R: Read>(mut r: R, cap: usize) -> Vec<u8> {
+            let mut captured = Vec::with_capacity(cap.min(8_192));
+            let mut chunk = [0u8; 8_192];
+            loop {
+                match r.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let rem = cap.saturating_sub(captured.len());
+                        if rem > 0 {
+                            captured.extend_from_slice(&chunk[..n.min(rem)]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            captured
+        }
+
         validate_db_path(&self.db_path)?;
-        let out = Command::new(&self.bin_path)
+        let mut child = Command::new(&self.bin_path)
             .args(args)
             .stdin(Stdio::null())
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| {
                 CloudComputeError::Io(format!(
                     "failed to execute `{}`: {e}",
                     self.bin_path.display()
                 ))
             })?;
-        if !out.status.success() {
+
+        let out_pipe = child.stdout.take();
+        let err_pipe = child.stderr.take();
+        let (out_tx, out_rx) = sync_channel(1);
+        let (err_tx, err_rx) = sync_channel(1);
+        std::thread::spawn(move || {
+            let buf = out_pipe.map_or_else(Vec::new, |r| drain_bounded(r, NOMOS_MAX_CAPTURE_BYTES));
+            let _ = out_tx.send(buf);
+        });
+        std::thread::spawn(move || {
+            let buf = err_pipe.map_or_else(Vec::new, |r| drain_bounded(r, NOMOS_MAX_CAPTURE_BYTES));
+            let _ = err_tx.send(buf);
+        });
+
+        let deadline = Instant::now() + NOMOS_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = out_rx.recv_timeout(Duration::from_millis(50));
+                        let _ = err_rx.recv_timeout(Duration::from_millis(50));
+                        return Err(CloudComputeError::Io(String::from(
+                            "`nomos-ctl` subprocess timed out after 30s (fail-closed)",
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(CloudComputeError::Io(format!(
+                        "`nomos-ctl` wait failed: {e}"
+                    )));
+                }
+            }
+        };
+
+        let raw_out = out_rx
+            .recv_timeout(Duration::from_millis(500))
+            .unwrap_or_default();
+        let raw_err = err_rx
+            .recv_timeout(Duration::from_millis(500))
+            .unwrap_or_default();
+        if !status.success() {
             return Err(CloudComputeError::CommandFailed {
-                code: out.status.code(),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+                code: status.code(),
+                stderr: String::from_utf8_lossy(&raw_err).trim().to_owned(),
             });
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(String::from_utf8_lossy(&raw_out).into_owned())
     }
 }
 
@@ -301,29 +375,44 @@ pub fn parse_budget_output(raw: &str) -> Result<BudgetSnapshot, CloudComputeErro
     let trimmed = raw.trim();
     if trimmed.starts_with('{') {
         let doc = Json::parse(trimmed).map_err(CloudComputeError::Parse)?;
+        let today_spend_uusd = json_uusd(&doc, &["today_spend_uusd", "today_uusd", "today_spend"])
+            .ok_or_else(|| {
+                CloudComputeError::Parse(String::from(
+                    "missing required `today_spend_uusd` in budget JSON (fail-closed)",
+                ))
+            })?;
+        let month_spot_spend_uusd = json_uusd(
+            &doc,
+            &[
+                "month_spot_spend_uusd",
+                "month_spend_uusd",
+                "mtd_spot_uusd",
+                "month_spot_spend",
+            ],
+        )
+        .ok_or_else(|| {
+            CloudComputeError::Parse(String::from(
+                "missing required `month_spot_spend_uusd` in budget JSON (fail-closed)",
+            ))
+        })?;
+        let remaining_headroom_uusd = json_uusd(
+            &doc,
+            &[
+                "remaining_headroom_uusd",
+                "headroom_uusd",
+                "remaining_uusd",
+                "remaining_headroom",
+            ],
+        )
+        .ok_or_else(|| {
+            CloudComputeError::Parse(String::from(
+                "missing required `remaining_headroom_uusd` in budget JSON (fail-closed)",
+            ))
+        })?;
         return Ok(BudgetSnapshot {
-            today_spend_uusd: json_uusd(&doc, &["today_spend_uusd", "today_uusd", "today_spend"])
-                .unwrap_or(0),
-            month_spot_spend_uusd: json_uusd(
-                &doc,
-                &[
-                    "month_spot_spend_uusd",
-                    "month_spend_uusd",
-                    "mtd_spot_uusd",
-                    "month_spot_spend",
-                ],
-            )
-            .unwrap_or(0),
-            remaining_headroom_uusd: json_uusd(
-                &doc,
-                &[
-                    "remaining_headroom_uusd",
-                    "headroom_uusd",
-                    "remaining_uusd",
-                    "remaining_headroom",
-                ],
-            )
-            .unwrap_or(0),
+            today_spend_uusd,
+            month_spot_spend_uusd,
+            remaining_headroom_uusd,
             day_of_month: doc
                 .field("day_of_month")
                 .and_then(Json::as_u64)
@@ -339,11 +428,11 @@ pub fn parse_budget_output(raw: &str) -> Result<BudgetSnapshot, CloudComputeErro
         });
     }
 
-    let mut snap = BudgetSnapshot {
-        day_of_month: 1,
-        ..BudgetSnapshot::default()
-    };
-    let mut matched_any = false;
+    let mut day_of_month: u32 = 1;
+    let mut suspect_unreaped_count: u32 = 0;
+    let mut today_opt: Option<u64> = None;
+    let mut month_opt: Option<u64> = None;
+    let mut headroom_opt: Option<u64> = None;
     for line in trimmed.lines() {
         let Some((k, v)) = split_kv(line) else {
             continue;
@@ -352,44 +441,57 @@ pub fn parse_budget_output(raw: &str) -> Result<BudgetSnapshot, CloudComputeErro
         let val = v.trim();
         if key.contains("day_of_month") || key == "day" {
             if let Some(d) = parse_leading_u64(val).and_then(|n| u32::try_from(n).ok()) {
-                snap.day_of_month = d.max(1);
-                matched_any = true;
+                day_of_month = d.max(1);
             }
         } else if key.contains("today") {
             if let Some(u) = parse_amount_uusd(val) {
-                snap.today_spend_uusd = u;
-                matched_any = true;
+                today_opt = Some(u);
             }
         } else if key.contains("month") || key.contains("mtd") {
             if let Some(u) = parse_amount_uusd(val) {
-                snap.month_spot_spend_uusd = u;
-                matched_any = true;
+                month_opt = Some(u);
             }
         } else if key.contains("headroom") || key.contains("remaining") {
             if let Some(u) = parse_amount_uusd(val) {
-                snap.remaining_headroom_uusd = u;
-                matched_any = true;
+                headroom_opt = Some(u);
             }
         } else if (key.contains("suspect") || key.contains("orphan") || key.contains("unreaped"))
             && let Some(c) = parse_leading_u64(val).and_then(|n| u32::try_from(n).ok())
         {
-            snap.suspect_unreaped_count = c;
-            matched_any = true;
+            suspect_unreaped_count = c;
         }
     }
-    if !matched_any {
-        return Err(CloudComputeError::Parse(String::from(
-            "unrecognized `nomos-ctl budget` output",
-        )));
-    }
-    Ok(snap)
+    let today_spend_uusd = today_opt.ok_or_else(|| {
+        CloudComputeError::Parse(String::from(
+            "missing required `today_spend` in `nomos-ctl budget` output (fail-closed)",
+        ))
+    })?;
+    let month_spot_spend_uusd = month_opt.ok_or_else(|| {
+        CloudComputeError::Parse(String::from(
+            "missing required `month_spot_spend` in `nomos-ctl budget` output (fail-closed)",
+        ))
+    })?;
+    let remaining_headroom_uusd = headroom_opt.ok_or_else(|| {
+        CloudComputeError::Parse(String::from(
+            "missing required `remaining_headroom` in `nomos-ctl budget` output (fail-closed)",
+        ))
+    })?;
+    Ok(BudgetSnapshot {
+        today_spend_uusd,
+        month_spot_spend_uusd,
+        remaining_headroom_uusd,
+        day_of_month,
+        suspect_unreaped_count,
+    })
 }
 
 /// Parses `nomos-ctl audit --db <db>` output from JSON or key-value text (`O(B)`).
 pub fn parse_audit_output(raw: &str) -> Result<LeaseAudit, CloudComputeError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(LeaseAudit::default());
+        return Err(CloudComputeError::Parse(String::from(
+            "empty `nomos-ctl audit` output (fail-closed)",
+        )));
     }
     if trimmed.starts_with('{') {
         let doc = Json::parse(trimmed).map_err(CloudComputeError::Parse)?;
@@ -741,11 +843,13 @@ mod tests {
         assert_eq!(snap_txt.remaining_headroom_uusd, 26_800_000);
         assert_eq!(snap_txt.day_of_month, 14);
         assert_eq!(snap_txt.suspect_unreaped_count, 1);
-        assert_eq!(
-            parse_budget_output("today_spend: $0.10\n")
-                .expect("minimal text budget")
-                .day_of_month,
-            1
+        assert!(
+            parse_budget_output("today_spend: $0.10\n").is_err(),
+            "missing month_spot_spend / remaining_headroom must fail closed"
+        );
+        assert!(
+            parse_audit_output("   ").is_err(),
+            "empty audit stdout must fail closed"
         );
     }
 

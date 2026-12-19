@@ -19,8 +19,13 @@ use hexcore_ports::telemetry::{SessionObservation, TelemetryPort, ToolObservatio
 use hexcore_ports::verification::sha256_bytes;
 use hexcore_sandbox::LinuxConfinedFs;
 
+use hexcore_kernel::json::Json;
+use hexcore_ports::surface::ApprovalPayload;
+
 use crate::hierarchy::execute_verify_milestone;
-use crate::workspace_tools::{execute_workspace_tool_with_shell, json_error};
+use crate::workspace_tools::{
+    ScopedSessionPostureGuard, execute_workspace_tool_with_shell, json_error,
+};
 
 use super::PersistentSession;
 use super::effects::{
@@ -108,6 +113,100 @@ impl PersistentSession {
         }
     }
 
+    /// Extracts a concrete [`ApprovalPayload`] (`tool_name`, `target_path`, `unified_diff`,
+    /// `command_preview`) from the parked checkpoint so operators never approve blind (`HX-SPEC-03`).
+    #[must_use]
+    pub fn build_parked_approval_payload(&self) -> Option<ApprovalPayload> {
+        let pending = self
+            .state
+            .parked_checkpoint
+            .as_ref()
+            .and_then(|cp| cp.pending_tool.as_ref())?;
+        let parsed = Json::parse(&pending.args_json).ok();
+        let target_path = parsed
+            .as_ref()
+            .and_then(|j| {
+                j.field("rel_path")
+                    .or_else(|| j.field("url"))
+                    .or_else(|| j.field("repo"))
+            })
+            .and_then(Json::as_str)
+            .map(ToOwned::to_owned);
+        let command_preview = parsed
+            .as_ref()
+            .and_then(|j| {
+                j.field("cmd")
+                    .or_else(|| j.field("program"))
+                    .or_else(|| j.field("title"))
+            })
+            .and_then(Json::as_str)
+            .map(|s| s.chars().take(160).collect());
+        let unified_diff = parsed.as_ref().and_then(|j| {
+            const MAX_DIFF_LINES: usize = 24;
+            const MAX_DIFF_BYTES: usize = 2_048;
+
+            let mut preview = String::new();
+            let mut emitted_lines = 0usize;
+            let mut truncated = false;
+            let mut push_diff_line = |prefix: &str, line: &str| -> bool {
+                if emitted_lines >= MAX_DIFF_LINES || preview.len() >= MAX_DIFF_BYTES {
+                    truncated = true;
+                    return false;
+                }
+                let room = MAX_DIFF_BYTES.saturating_sub(preview.len());
+                let entry = format!("{prefix}{line}\n");
+                if entry.len() > room {
+                    let safe_end = entry.floor_char_boundary(room);
+                    preview.push_str(&entry[..safe_end]);
+                    truncated = true;
+                    return false;
+                }
+                preview.push_str(&entry);
+                emitted_lines += 1;
+                true
+            };
+
+            if let Some(hunks) = j.field("hunks").and_then(Json::as_array) {
+                'outer: for (idx, h) in hunks.iter().enumerate() {
+                    if !push_diff_line("@@ ", &format!("hunk {} @@", idx + 1)) {
+                        break;
+                    }
+                    if let Some(s) = h.field("search").and_then(Json::as_str) {
+                        for line in s.lines() {
+                            if !push_diff_line("- ", line) {
+                                break 'outer;
+                            }
+                        }
+                    }
+                    if let Some(r) = h.field("replace").and_then(Json::as_str) {
+                        for line in r.lines() {
+                            if !push_diff_line("+ ", line) {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            } else if let Some(content) = j.field("content").and_then(Json::as_str) {
+                for line in content.lines() {
+                    if !push_diff_line("+ ", line) {
+                        break;
+                    }
+                }
+            }
+            if truncated {
+                preview.push_str("... (diff preview truncated)");
+            }
+            let trimmed = preview.trim_end();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        Some(ApprovalPayload {
+            tool_name: pending.tool_name.clone(),
+            target_path,
+            unified_diff,
+            command_preview,
+        })
+    }
+
     /// Resumes a parked turn after human `Confirm` approval or denial, enforcing `S1` epoch,
     /// SHA-256 `approved_digest`, and `now_ms <= expires_at_ms` invariants inside `hexcore-kernel`.
     #[allow(clippy::too_many_arguments)]
@@ -121,6 +220,10 @@ impl PersistentSession {
         extra_tools: Option<&mut dyn ExtraToolHandler>,
         sandbox: &mut S,
     ) -> SessionOutcome {
+        let _posture_scope = ScopedSessionPostureGuard::enter(
+            std::sync::Arc::clone(&self.session_edit_posture),
+            std::sync::Arc::clone(&self.session_engineering_phase),
+        );
         let t_start = Instant::now();
         let custody_str = self.dialect.custody.as_str();
         let fidelity_str = self.dialect.fidelity.as_str();
@@ -203,8 +306,17 @@ impl PersistentSession {
             .neurosymbolic_arm
             .contains(NeurosymbolicArm::RELATIONAL_BLACKBOARD);
 
+        let resumed_tool_name = cp_snapshot
+            .pending_tool
+            .as_ref()
+            .map(|t| t.tool_name.as_str())
+            .unwrap_or("");
         if approved && note_is_session {
-            self.session_writes_approved.store(true, Ordering::Release);
+            if matches!(resumed_tool_name, "gh_pr_create" | "gh_pr_comment") {
+                self.forge_writes_approved.store(true, Ordering::Release);
+            } else {
+                self.session_writes_approved.store(true, Ordering::Release);
+            }
         }
         let allow_write_or_session =
             self.cfg.allow_write || self.session_writes_approved.load(Ordering::Relaxed);

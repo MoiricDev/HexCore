@@ -24,7 +24,7 @@ use hexcore_ui::{
 
 /// Constructs the Wave 16 populated [`TuiApp`] showcasing `W16-H2` capabilities (`O(1)`).
 #[must_use]
-pub fn build_w16_walkthrough_app() -> TuiApp {
+pub fn build_walkthrough_app() -> TuiApp {
     let mut app = TuiApp::new(TuiConfig {
         work_item_id: 16,
         provider_label: String::from("fireworks"),
@@ -124,7 +124,7 @@ pub fn build_w16_walkthrough_app() -> TuiApp {
 }
 
 /// Renders additional Wave 16 TUI walkthrough PNGs (`tool_diff`, `approval`, `research_realms`).
-pub fn render_w16_extra_frames(
+pub fn render_walkthrough_extra_frames(
     app: &mut TuiApp,
     prefix: &str,
     out_dir: &Path,
@@ -155,6 +155,12 @@ pub fn render_w16_extra_frames(
                 "Approve writable shell_exec? `cargo test -p hexcore-runtime --locked`",
             ),
             prompt_digest: Some([0xa4; 32]),
+            approval: Some(hexcore_ports::surface::ApprovalPayload {
+                tool_name: String::from("shell_exec"),
+                target_path: None,
+                unified_diff: None,
+                command_preview: Some(String::from("cargo test -p hexcore-runtime --locked")),
+            }),
         });
     let approval_path = out_dir.join(format!("{prefix}_160x45_approval.png"));
     fs::write(
