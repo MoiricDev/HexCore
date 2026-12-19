@@ -820,6 +820,55 @@ impl SessionSupervisor {
     }
 }
 
+fn emit_recovered_park_if_any(
+    channel: &SurfaceChannel,
+    session: &PersistentSession,
+    turn_counter: &mut u64,
+) {
+    let st = session.core_state();
+    if st.turn_status == TurnStatus::Parked || session.parked_checkpoint().is_some() {
+        let tid = st
+            .active_turn
+            .unwrap_or_else(|| TurnId((*turn_counter).max(1)));
+        *turn_counter = (*turn_counter).max(tid.0);
+        emit_parked_turn(
+            channel,
+            session,
+            tid,
+            ("Apply", "action"),
+            "Approval required for recovered parked turn",
+        );
+    }
+}
+
+fn emit_parked_turn(
+    channel: &SurfaceChannel,
+    session: &PersistentSession,
+    turn_id: TurnId,
+    verb_noun: (&str, &str),
+    fallback_reason: &str,
+) {
+    let (verb, noun) = verb_noun;
+    let reason_summary = session
+        .parked_checkpoint()
+        .and_then(|cp| cp.pending_tool.as_ref())
+        .map_or_else(
+            || String::from(fallback_reason),
+            |t| format!("{verb} `{}` {noun}?", t.tool_name),
+        );
+    channel.sync_turn_state(
+        TurnStatus::Parked,
+        Some(turn_id),
+        &session.core_state().ledger,
+    );
+    channel.push_event(SurfaceEvent::TurnParked {
+        turn_id,
+        reason_summary,
+        prompt_digest: session.parked_confirm_digest(),
+        approval: session.build_parked_approval_payload(),
+    });
+}
+
 /// Interactive multi-turn runtime driver consuming [`SurfaceChannel`] submissions
 /// and dispatching every turn through [`PersistentSession`] (single-brain invariant).
 pub struct InteractiveSurfaceDriver;
@@ -923,30 +972,7 @@ impl InteractiveSurfaceDriver {
                 reasoning_effort: None,
             });
         }
-        if startup_status == TurnStatus::Parked || supervisor.active().parked_checkpoint().is_some()
-        {
-            let parked_tid = startup_active_turn.unwrap_or_else(|| TurnId(turn_counter.max(1)));
-            turn_counter = turn_counter.max(parked_tid.0);
-            let reason_summary = supervisor
-                .active()
-                .parked_checkpoint()
-                .and_then(|cp| cp.pending_tool.as_ref())
-                .map(|t| format!("Apply `{}` action?", t.tool_name))
-                .unwrap_or_else(|| String::from("Approval required for recovered parked turn"));
-            let prompt_digest = supervisor.active().parked_confirm_digest();
-            let approval = supervisor.active().build_parked_approval_payload();
-            channel.sync_turn_state(
-                TurnStatus::Parked,
-                Some(parked_tid),
-                &supervisor.active().core_state().ledger,
-            );
-            channel.push_event(SurfaceEvent::TurnParked {
-                turn_id: parked_tid,
-                reason_summary,
-                prompt_digest,
-                approval,
-            });
-        }
+        emit_recovered_park_if_any(channel, supervisor.active(), &mut turn_counter);
         let mut last_aborted_turn: Option<TurnId> = None;
         let mut active_workflow = WorkflowKind::Generalist;
 
@@ -955,28 +981,15 @@ impl InteractiveSurfaceDriver {
                 SubmissionKind::NewTurn { text, workflow } => {
                     let prev_workflow = active_workflow;
                     active_workflow = workflow.unwrap_or(WorkflowKind::Generalist);
-                    let effective_text = if active_workflow != prev_workflow {
-                        let cue = match active_workflow {
-                            WorkflowKind::Generalist => {
-                                "[Mode switched to CHAT: respond naturally to unstructured input; only use tools if needed, and ask 1-2 brief clarifying questions if intent is ambiguous.]\n"
-                            }
-                            WorkflowKind::Research | WorkflowKind::Planning => {
-                                if base_cfg.toolbelt_profile.enable_planes {
-                                    "[Mode switched to RESEARCH: ground empirical claims via realms_query/web_verify_fact/workspace tools; prompt the user briefly if scope or source is ambiguous.]\n"
-                                } else {
-                                    "[Mode switched to RESEARCH: ground empirical claims via web_verify_fact/read_batch/grep_search/arena_slice; prompt the user briefly if scope or source is ambiguous.]\n"
-                                }
-                            }
-                            WorkflowKind::BoundedRsi | WorkflowKind::Engineering => {
-                                "[Mode switched to ENGINEER: before editing or building on an underspecified request, prompt the user for missing target repo/crate/file, expected behavior, or constraints; then verify edits with cargo_verify.]\n"
-                            }
-                        };
-                        format!("{cue}{text}")
-                    } else {
-                        text
-                    };
+                    let cue = (active_workflow != prev_workflow).then_some(match active_workflow {
+                        WorkflowKind::Generalist => "[Mode switched to CHAT: respond naturally to unstructured input; only use tools if needed, and ask 1-2 brief clarifying questions if intent is ambiguous.]\n",
+                        WorkflowKind::Research | WorkflowKind::Planning if base_cfg.toolbelt_profile.enable_planes => "[Mode switched to RESEARCH: ground empirical claims via realms_query/web_verify_fact/workspace tools; prompt the user briefly if scope or source is ambiguous.]\n",
+                        WorkflowKind::Research | WorkflowKind::Planning => "[Mode switched to RESEARCH: ground empirical claims via web_verify_fact/read_batch/grep_search/arena_slice; prompt the user briefly if scope or source is ambiguous.]\n",
+                        WorkflowKind::BoundedRsi | WorkflowKind::Engineering => "[Mode switched to ENGINEER: before editing or building on an underspecified request, prompt the user for missing target repo/crate/file, expected behavior, or constraints; then verify edits with cargo_verify.]\n",
+                    });
+                    let effective_text = cue.map_or_else(|| text.clone(), |c| format!("{c}{text}"));
                     let usable_in = supervisor.usable_input_tokens();
-                    if let Some(aborted_tid) = Self::execute_prompt_loop(
+                    last_aborted_turn = Self::execute_prompt_loop(
                         channel,
                         supervisor.active_mut(),
                         usable_in,
@@ -987,13 +1000,12 @@ impl InteractiveSurfaceDriver {
                         &mut turn_counter,
                         effective_text,
                         active_workflow,
-                    ) {
-                        last_aborted_turn = Some(aborted_tid);
-                    }
+                    )
+                    .or(last_aborted_turn);
                 }
                 SubmissionKind::FollowUp { text } => {
                     let usable_in = supervisor.usable_input_tokens();
-                    if let Some(aborted_tid) = Self::execute_prompt_loop(
+                    last_aborted_turn = Self::execute_prompt_loop(
                         channel,
                         supervisor.active_mut(),
                         usable_in,
@@ -1004,9 +1016,8 @@ impl InteractiveSurfaceDriver {
                         &mut turn_counter,
                         text,
                         active_workflow,
-                    ) {
-                        last_aborted_turn = Some(aborted_tid);
-                    }
+                    )
+                    .or(last_aborted_turn);
                 }
                 SubmissionKind::AbortTurn { turn_id } => {
                     if last_aborted_turn == Some(turn_id)
@@ -1067,25 +1078,14 @@ impl InteractiveSurfaceDriver {
                         t0.elapsed(),
                     );
 
-                    if let Some(cp) = session.parked_checkpoint() {
-                        let reason_summary = cp
-                            .pending_tool
-                            .as_ref()
-                            .map(|t| format!("Confirm `{}` execution?", t.tool_name))
-                            .unwrap_or_else(|| String::from("Confirm pending action?"));
-                        let prompt_digest = session.parked_confirm_digest();
-                        let approval = session.build_parked_approval_payload();
-                        channel.sync_turn_state(
-                            TurnStatus::Parked,
-                            Some(turn_id),
-                            &session.core_state().ledger,
-                        );
-                        channel.push_event(SurfaceEvent::TurnParked {
+                    if session.parked_checkpoint().is_some() {
+                        emit_parked_turn(
+                            channel,
+                            session,
                             turn_id,
-                            reason_summary,
-                            prompt_digest,
-                            approval,
-                        });
+                            ("Confirm", "execution"),
+                            "Confirm pending action?",
+                        );
                     } else {
                         let final_status = if outcome.error.is_none() {
                             TurnStatus::Sealed
@@ -1100,30 +1100,30 @@ impl InteractiveSurfaceDriver {
                     }
                 }
                 SubmissionKind::ForkSession { from_event } => {
-                    let fork_name = format!("fork-{}", supervisor.session_names().len() + 1);
-                    let event = supervisor.apply_control_with_budget(
-                        hexcore_ports::surface::ControlCommand::SessionFork {
-                            name: fork_name,
-                            from_event: Some(from_event),
-                        },
-                        router,
-                        spent_nusd,
-                    );
-                    channel.sync_turn_state(
-                        supervisor.active().core_state().turn_status,
-                        supervisor.active().core_state().active_turn,
-                        &supervisor.active().core_state().ledger,
-                    );
+                    let cmd = hexcore_ports::surface::ControlCommand::SessionFork {
+                        name: format!("fork-{}", supervisor.session_names().len() + 1),
+                        from_event: Some(from_event),
+                    };
+                    let event = supervisor.apply_control_with_budget(cmd, router, spent_nusd);
+                    let st = supervisor.active().core_state();
+                    channel.sync_turn_state(st.turn_status, st.active_turn, &st.ledger);
                     channel.push_event(event);
                 }
                 SubmissionKind::Control(cmd) => {
-                    let event = supervisor.apply_control_with_budget(cmd, router, spent_nusd);
-                    channel.sync_turn_state(
-                        supervisor.active().core_state().turn_status,
-                        supervisor.active().core_state().active_turn,
-                        &supervisor.active().core_state().ledger,
+                    let is_switch = matches!(
+                        cmd,
+                        hexcore_ports::surface::ControlCommand::SessionSwitch { .. }
+                            | hexcore_ports::surface::ControlCommand::SessionNew { .. }
                     );
+                    let event = supervisor.apply_control_with_budget(cmd, router, spent_nusd);
+                    let applied_ok = matches!(event, SurfaceEvent::ControlApplied { ok: true, .. });
+                    let st = supervisor.active().core_state();
+                    turn_counter = turn_counter.max(u64::from(st.current_turn_seq));
+                    channel.sync_turn_state(st.turn_status, st.active_turn, &st.ledger);
                     channel.push_event(event);
+                    if is_switch && applied_ok {
+                        emit_recovered_park_if_any(channel, supervisor.active(), &mut turn_counter);
+                    }
                 }
                 SubmissionKind::Steer { .. } => {}
             }
@@ -1243,24 +1243,13 @@ impl InteractiveSurfaceDriver {
             );
 
             if session.parked_checkpoint().is_some() || outcome.status == "parked" {
-                let reason_summary = session
-                    .parked_checkpoint()
-                    .and_then(|cp| cp.pending_tool.as_ref())
-                    .map(|t| format!("Apply `{}` action?", t.tool_name))
-                    .unwrap_or_else(|| String::from("Approval required for tool execution"));
-                let prompt_digest = session.parked_confirm_digest();
-                let approval = session.build_parked_approval_payload();
-                channel.sync_turn_state(
-                    TurnStatus::Parked,
-                    Some(turn_id),
-                    &session.core_state().ledger,
-                );
-                channel.push_event(SurfaceEvent::TurnParked {
+                emit_parked_turn(
+                    channel,
+                    session,
                     turn_id,
-                    reason_summary,
-                    prompt_digest,
-                    approval,
-                });
+                    ("Apply", "action"),
+                    "Approval required for tool execution",
+                );
                 break;
             }
 

@@ -839,6 +839,9 @@ impl UiWorkspaceStore {
     pub fn apply_snapshot(&mut self, snap: SurfaceSnapshot) {
         self.cursor_seq = snap.snapshot_seq;
         self.turn_status = snap.turn_status;
+        if !matches!(snap.turn_status, TurnStatus::Active | TurnStatus::Parked) {
+            self.active_turn_id = None;
+        }
         self.cards.clear();
         for rec in snap.visible_records {
             match rec.kind {
@@ -923,7 +926,6 @@ impl UiWorkspaceStore {
                 self.cursor_seq = head_seq;
                 self.runtime.connected = true;
                 self.runtime.stale_secs = None;
-                let mut needs_snapshot_resync = false;
                 for ev in events {
                     if let SurfaceEvent::ControlApplied {
                         ok: true,
@@ -937,19 +939,13 @@ impl UiWorkspaceStore {
                                 | hexcore_ports::surface::ControlCommand::SessionFork { .. }
                                 | hexcore_ports::surface::ControlCommand::UndoTurn
                         )
+                        && let Ok(snap) = stream.snapshot(wi)
                     {
-                        needs_snapshot_resync = true;
+                        let max_seq = snap.snapshot_seq.max(self.cursor_seq);
+                        self.apply_snapshot(snap);
+                        self.cursor_seq = max_seq;
                     }
                     self.apply_surface_event(ev.payload);
-                }
-                if needs_snapshot_resync && let Ok(snap) = stream.snapshot(wi) {
-                    let saved_notice = self.status_notice.clone();
-                    let max_seq = snap.snapshot_seq.max(self.cursor_seq);
-                    self.apply_snapshot(snap);
-                    self.cursor_seq = max_seq;
-                    if saved_notice.is_some() {
-                        self.status_notice = saved_notice;
-                    }
                 }
             }
             Ok(DeltaBatch::SnapshotRequired { head_seq, .. }) => {
@@ -2051,5 +2047,95 @@ mod tests {
         store.poll_events(&mut queue, 16);
         assert_eq!(store.dirty_generation, gen_after_first);
         assert_eq!(store.status_notice.as_deref(), Some("custom notice"));
+    }
+
+    #[test]
+    fn cold_restart_and_session_switch_preserve_parked_approval_card_and_digest() {
+        let wi = WorkItemId(110);
+        let mut queue = BoundedSurfaceQueue::new(wi, 16, 32);
+        let mut state = hexcore_kernel::step::CoreState::new(wi, 4);
+        let _ = hexcore_kernel::step::step(
+            &mut state,
+            hexcore_kernel::step::CoreInput::Submit {
+                request_id: RequestId(1),
+                turn_id: TurnId(1),
+                text: String::from("edit critical file"),
+            },
+        );
+        let _ = hexcore_kernel::step::step(
+            &mut state,
+            hexcore_kernel::step::CoreInput::LeaseReady {
+                epoch: 0,
+                budget: hexcore_kernel::step::TokenBudgetSnapshot {
+                    usable_input_tokens: 100_000,
+                    pressure_tokens: 1_000,
+                    shadow_delta_tokens: 0,
+                },
+            },
+        );
+        queue.sync_from_ledger(TurnStatus::Parked, Some(TurnId(1)), &state.ledger);
+
+        // Simulate startup under ReasoningEffort::Auto: seq=1 SessionSwitch, seq=2 TurnParked.
+        let digest = [0xAB; 32];
+        queue.push_event(SurfaceEvent::ControlApplied {
+            command: hexcore_ports::surface::ControlCommand::SessionSwitch {
+                name: String::from("default"),
+            },
+            ok: true,
+            active_session: String::from("default"),
+            sessions: vec![String::from("default"), String::from("scratch")],
+            session_cards: vec![(String::from("default"), 1), (String::from("scratch"), 0)],
+            summary: String::from("Restored WAL workspace (2 session(s))"),
+            zone2_pct: Some(5),
+            reasoning_effort: None,
+        });
+        queue.push_event(SurfaceEvent::TurnParked {
+            turn_id: TurnId(1),
+            reason_summary: String::from("Apply `write_file` action?"),
+            prompt_digest: Some(digest),
+            approval: Some(hexcore_ports::surface::ApprovalPayload {
+                tool_name: String::from("write_file"),
+                target_path: Some(String::from("src/lib.rs")),
+                unified_diff: Some(String::from("+ pub fn fixed() {}")),
+                command_preview: None,
+            }),
+        });
+
+        let mut store = UiWorkspaceStore::new(UiConfig {
+            work_item_id: wi.0,
+            ..UiConfig::default()
+        });
+        store.poll_events(&mut queue, 16);
+        assert_eq!(store.turn_status, TurnStatus::Parked);
+        assert_eq!(
+            store.active_approval(),
+            Some((1, Some(digest), "Apply `write_file` action?"))
+        );
+        assert_eq!(
+            store
+                .active_approval_payload()
+                .and_then(|p| p.unified_diff.as_deref()),
+            Some("+ pub fn fixed() {}")
+        );
+
+        // Switching to an idle session clears the parked approval card and active_turn_id.
+        let empty = hexcore_kernel::step::CoreState::new(wi, 4);
+        queue.sync_from_ledger(TurnStatus::Idle, None, &empty.ledger);
+        queue.push_event(SurfaceEvent::ControlApplied {
+            command: hexcore_ports::surface::ControlCommand::SessionSwitch {
+                name: String::from("scratch"),
+            },
+            ok: true,
+            active_session: String::from("scratch"),
+            sessions: vec![String::from("default"), String::from("scratch")],
+            session_cards: vec![(String::from("default"), 1), (String::from("scratch"), 0)],
+            summary: String::from("Switched active session to `scratch`"),
+            zone2_pct: Some(0),
+            reasoning_effort: None,
+        });
+        store.poll_events(&mut queue, 16);
+        assert_eq!(store.turn_status, TurnStatus::Idle);
+        assert_eq!(store.active_turn_id, None);
+        assert!(store.active_approval().is_none());
     }
 }
