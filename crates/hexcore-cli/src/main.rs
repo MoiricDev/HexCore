@@ -2,15 +2,13 @@
 
 mod bootstrap;
 mod cli;
+mod cli_help;
 mod cmd_composable;
-mod cmd_cows;
 mod cmd_home;
 mod cmd_walkthrough;
 mod cmd_walkthrough_frames;
-mod cmd_workflows;
 mod config;
 mod credentials;
-mod pipe_io;
 mod surfaces;
 
 use std::collections::BTreeMap;
@@ -32,17 +30,14 @@ use hexcore_ports::model::{ModelBackendPort as _, ModelStreamDelta, StopReason};
 use hexcore_ports::provider::{ProviderPreset, ReasoningEffort, ServiceTier, SpotFallback};
 use hexcore_ports::surface::WorkItemId;
 use hexcore_ports::telemetry::{NoopTelemetryPort, TelemetryPort};
-use hexcore_runtime::eval_harness::{
-    EvalExperiment, EvalHarnessConfig, run_eval_harness_with_parser,
-};
 use hexcore_runtime::{
     AcumenClient, AcumenConfig, AcumenEdgeStatusReport, AcumenTransportMode, ContextHierarchy,
     DialectRegistry, InteractiveSurfaceDriver, ModelRouter, NeurosymbolicArm, OperatingPosture,
     SessionConfig, SessionDriver, SurfaceChannel, ToolbeltProfile, WalLedgerStore,
-    canonicalize_repos, mode_system_prompt_for_profile, resolve_or_bootstrap_agent_home,
-    scaffold_context_dir,
+    canonicalize_repos_with_posture, mode_system_prompt_for_profile,
+    resolve_or_bootstrap_agent_home, scaffold_context_dir,
 };
-use hexcore_surface_tui::TuiConfig;
+use hexcore_surface_tui::{TuiConfig, TuiLaunchSpec};
 use hexcore_ui::build_improve_prompt;
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
 #[cfg(feature = "cloud-openai")]
@@ -52,24 +47,10 @@ use telemetry_fabrico11y::{FabricSpindlePipeline, resolve_spindle_socket};
 use crate::bootstrap::CliSandboxBootstrap;
 use crate::cli::{
     AuthCommand, CliAction, CliMode, ConfigCommand, ContextCommand, DaemonOptions, ModelsOptions,
-    ProfileCommand, RunOptions, TuiOptions, Wave8EvalCliOptions,
+    ProfileCommand, RunOptions, TuiOptions,
 };
 
-fn build_toolbelt_profile(
-    mode: Option<OperatingPosture>,
-    enable_forge: bool,
-    allow_forge_write: bool,
-    enable_cloud: bool,
-    enable_planes: bool,
-    enable_profiling: bool,
-) -> ToolbeltProfile {
-    ToolbeltProfile {
-        enable_forge: enable_forge || allow_forge_write,
-        enable_cloud,
-        enable_planes: enable_planes || mode == Some(OperatingPosture::Research),
-        enable_profiling,
-    }
-}
+use crate::cli_help::{resolve_budget_model_id, resolve_effective_toolbelt_profile};
 
 fn resolve_reasoning_effort(
     cli_effort: Option<ReasoningEffort>,
@@ -184,9 +165,10 @@ fn detect_enclosing_vcs_root(start: &Path) -> Option<(String, std::path::PathBuf
 fn resolve_repos_or_detect_vcs(
     explicit_repos: &[(String, String)],
     confined_home: bool,
+    edit_posture: EditPosture,
 ) -> Result<BTreeMap<String, std::path::PathBuf>, String> {
     if !explicit_repos.is_empty() {
-        return canonicalize_repos(explicit_repos);
+        return canonicalize_repos_with_posture(explicit_repos, edit_posture);
     }
     let has_agent_home_env =
         env::var_os("HEXCORE_AGENT_HOME").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
@@ -365,15 +347,6 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        CliAction::Execute(CliMode::Wave8Eval(opts)) => {
-            match dispatch_wave8_eval(*opts, &dialects) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(err) => {
-                    eprintln!("hexcore wave8-eval error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
         CliAction::Execute(CliMode::Tui(opts)) => match dispatch_tui(*opts, &dialects) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -431,38 +404,10 @@ fn main() -> ExitCode {
             }
         }
         CliAction::Execute(CliMode::Composable { subcommand, args }) => {
-            cmd_composable::run(&subcommand, &args, &dialects)
+            cmd_composable::run(&subcommand, &args)
         }
         CliAction::Execute(mode) => dispatch_unimplemented_surface(mode),
     }
-}
-
-fn dispatch_wave8_eval(
-    opts: Wave8EvalCliOptions,
-    dialects: &DialectRegistry,
-) -> Result<(), String> {
-    let exp = EvalExperiment::parse(&opts.exp)?;
-    let cfg = EvalHarnessConfig {
-        exp,
-        acumen_socket: opts.acumen_socket.map(std::path::PathBuf::from),
-        dev_url: opts.dev_url,
-        spindle_socket: opts.spindle_socket.map(std::path::PathBuf::from),
-        e20v1_path: opts.e20v1.map(std::path::PathBuf::from),
-        out_dir: std::path::PathBuf::from(opts.out),
-        model_id: opts
-            .model
-            .unwrap_or_else(|| String::from("acumen-sovereign")),
-        base_sha256: opts.base_sha256,
-        tier_sha256: opts.tier_sha256,
-        allow_ephemeral_dev: opts.allow_ephemeral_dev,
-        max_cases: opts.max_cases,
-    };
-    let parser = dialects
-        .find_for_model(&cfg.model_id)
-        .map(|adapter| adapter.tool_call_parser());
-    let receipt_json = run_eval_harness_with_parser(&cfg, parser)?;
-    println!("{receipt_json}");
-    Ok(())
 }
 
 fn dispatch_auth(cmd: AuthCommand) -> Result<(), String> {
@@ -1140,13 +1085,8 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         EditPosture::AskEdits => opts.allow_write,
         EditPosture::AutoWorkspace | EditPosture::NoBars => true,
     };
-    let effective_allow_net = match edit_posture {
-        EditPosture::ReadOnly => false,
-        EditPosture::NoBars => true,
-        EditPosture::AskEdits | EditPosture::AutoWorkspace => opts.allow_net,
-    };
+    let session_allow_net = edit_posture != EditPosture::ReadOnly && opts.allow_net;
     let active_phase = opts.phase.unwrap_or_default();
-    hexcore_runtime::knowledge_tools::set_process_allow_net(effective_allow_net);
     emit_edit_posture_warning(edit_posture);
     let saved = load_user_config_fail_closed(opts.profile.is_some())?;
     let effective = saved.resolve_effective(opts.profile.as_deref())?;
@@ -1174,14 +1114,25 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         Arc::new(NoopTelemetryPort)
     };
 
-    let repos = resolve_repos_or_detect_vcs(&opts.repos, opts.confined_home)?;
-    let toolbelt_profile = build_toolbelt_profile(
+    let repos = resolve_repos_or_detect_vcs(&opts.repos, opts.confined_home, edit_posture)?;
+    let budget_model_id = resolve_budget_model_id(
+        opts.llm_fake,
+        opts.acumen_socket.is_some(),
+        opts.provider.or(effective.provider),
+        opts.model.as_deref().or(effective.model.as_deref()),
+    );
+    let toolbelt_profile = resolve_effective_toolbelt_profile(
         opts.mode,
-        opts.enable_forge,
-        opts.allow_forge_write,
-        opts.enable_cloud,
-        opts.enable_planes,
-        opts.enable_profiling,
+        !repos.is_empty(),
+        dialects.usable_input_tokens(&budget_model_id),
+        opts.toolbelt,
+        (
+            opts.enable_forge,
+            opts.allow_forge_write,
+            opts.enable_cloud,
+            opts.enable_planes,
+            opts.enable_profiling,
+        ),
     );
     let reasoning_effort =
         resolve_reasoning_effort(opts.reasoning_effort, effective.reasoning_effort)?;
@@ -1240,6 +1191,7 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
             cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
         }
+        cfg.allow_net = session_allow_net;
         cfg.preapprove_forge_writes = opts.allow_forge_write;
         cfg.limit_nusd = limit_nusd;
         cfg.hierarchy = hierarchy;
@@ -1285,6 +1237,7 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
             session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
         }
+        session_cfg.allow_net = session_allow_net;
         session_cfg.preapprove_forge_writes = opts.allow_forge_write;
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
@@ -1349,6 +1302,7 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
             session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
         }
+        session_cfg.allow_net = session_allow_net;
         session_cfg.preapprove_forge_writes = opts.allow_forge_write;
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
@@ -1404,6 +1358,7 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
             session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
         }
+        session_cfg.allow_net = session_allow_net;
         session_cfg.preapprove_forge_writes = opts.allow_forge_write;
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
@@ -1595,14 +1550,9 @@ fn dispatch_interactive_surface(
         EditPosture::AskEdits => opts.allow_write,
         EditPosture::AutoWorkspace | EditPosture::NoBars => true,
     };
-    let effective_allow_net = match edit_posture {
-        EditPosture::ReadOnly => false,
-        EditPosture::NoBars => true,
-        EditPosture::AskEdits | EditPosture::AutoWorkspace => opts.allow_net,
-    };
+    let session_allow_net = edit_posture != EditPosture::ReadOnly && opts.allow_net;
     let active_phase = opts.phase.unwrap_or_default();
     let wal_dir = default_sessions_wal_dir();
-    hexcore_runtime::knowledge_tools::set_process_allow_net(effective_allow_net);
     emit_edit_posture_warning(edit_posture);
     let saved = load_user_config_fail_closed(opts.profile.is_some())?;
     let effective = saved.resolve_effective(opts.profile.as_deref())?;
@@ -1628,14 +1578,25 @@ fn dispatch_interactive_surface(
         Arc::new(NoopTelemetryPort)
     };
 
-    let repos = resolve_repos_or_detect_vcs(&opts.repos, opts.confined_home)?;
-    let toolbelt_profile = build_toolbelt_profile(
+    let repos = resolve_repos_or_detect_vcs(&opts.repos, opts.confined_home, edit_posture)?;
+    let budget_model_id = resolve_budget_model_id(
+        opts.llm_fake,
+        opts.acumen_socket.is_some(),
+        opts.provider.or(effective.provider),
+        opts.model.as_deref().or(effective.model.as_deref()),
+    );
+    let toolbelt_profile = resolve_effective_toolbelt_profile(
         opts.mode,
-        opts.enable_forge,
-        opts.allow_forge_write,
-        opts.enable_cloud,
-        opts.enable_planes,
-        opts.enable_profiling,
+        !repos.is_empty(),
+        dialects.usable_input_tokens(&budget_model_id),
+        opts.toolbelt,
+        (
+            opts.enable_forge,
+            opts.allow_forge_write,
+            opts.enable_cloud,
+            opts.enable_planes,
+            opts.enable_profiling,
+        ),
     );
     let reasoning_effort =
         resolve_reasoning_effort(opts.reasoning_effort, effective.reasoning_effort)?;
@@ -1664,6 +1625,7 @@ fn dispatch_interactive_surface(
     );
     let initial_ui_mode = resolve_initial_tui_mode(opts.mode, &repos);
     let workspace_files = collect_autocomplete_files_for_surface(&repos);
+    let initial_tui_prompt = opts.initial_prompt.clone();
     let limit_nusd = if opts.budget_usd.is_finite() && opts.budget_usd > 0.0 {
         (opts.budget_usd * 1_000_000_000.0) as u64
     } else {
@@ -1702,6 +1664,7 @@ fn dispatch_interactive_surface(
         if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
             session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
         }
+        session_cfg.allow_net = session_allow_net;
         session_cfg.preapprove_forge_writes = opts.allow_forge_write;
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
@@ -1734,6 +1697,7 @@ fn dispatch_interactive_surface(
                 &channel,
                 tui_cfg,
                 initial_ui_mode,
+                initial_tui_prompt.as_deref(),
                 workspace_files,
                 &session_cfg,
                 &spent_nusd,
@@ -1779,6 +1743,7 @@ fn dispatch_interactive_surface(
         if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
             session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
         }
+        session_cfg.allow_net = session_allow_net;
         session_cfg.preapprove_forge_writes = opts.allow_forge_write;
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
@@ -1796,6 +1761,7 @@ fn dispatch_interactive_surface(
             &channel,
             tui_cfg,
             initial_ui_mode,
+            initial_tui_prompt.as_deref(),
             workspace_files,
             &session_cfg,
             &spent_nusd,
@@ -1859,6 +1825,7 @@ fn dispatch_interactive_surface(
         if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
             session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
         }
+        session_cfg.allow_net = session_allow_net;
         session_cfg.preapprove_forge_writes = opts.allow_forge_write;
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
@@ -1890,6 +1857,7 @@ fn dispatch_interactive_surface(
                 &channel,
                 tui_cfg,
                 initial_ui_mode,
+                initial_tui_prompt.as_deref(),
                 workspace_files,
                 &session_cfg,
                 &spent_nusd,
@@ -1946,6 +1914,7 @@ fn dispatch_interactive_surface(
         if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
             session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
         }
+        session_cfg.allow_net = session_allow_net;
         session_cfg.preapprove_forge_writes = opts.allow_forge_write;
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
@@ -1978,6 +1947,7 @@ fn dispatch_interactive_surface(
                 &channel,
                 tui_cfg,
                 initial_ui_mode,
+                initial_tui_prompt.as_deref(),
                 workspace_files,
                 &session_cfg,
                 &spent_nusd,
@@ -2002,6 +1972,7 @@ fn run_tui_with_worker<M>(
     channel: &SurfaceChannel,
     tui_cfg: TuiConfig,
     initial_mode: hexcore_surface_tui::OperatingMode,
+    initial_prompt: Option<&str>,
     workspace_files: Vec<String>,
     session_cfg: &SessionConfig,
     spent_nusd: &AtomicU64,
@@ -2033,11 +2004,14 @@ where
 
         let mut sub_handle = channel.clone();
         let mut evt_handle = channel.clone();
-        ui_result = hexcore_surface_tui::run_tui_with_hooks(
-            tui_cfg,
-            workspace_files,
-            initial_mode,
-            &initial_phase,
+        ui_result = hexcore_surface_tui::run_tui_with_spec(
+            TuiLaunchSpec {
+                cfg: tui_cfg,
+                workspace_files,
+                initial_mode,
+                initial_phase: &initial_phase,
+                initial_prompt,
+            },
             &mut sub_handle,
             &mut evt_handle,
         )
@@ -2063,6 +2037,7 @@ mod tests {
     use hexcore_runtime::mode_system_prompt;
 
     use super::*;
+    use crate::cli::ToolbeltCliOptions;
 
     #[test]
     fn unimplemented_surface_fails_closed_and_fake_run_routes_via_runtime() {
@@ -2114,6 +2089,7 @@ mod tests {
                 enable_cloud: false,
                 enable_planes: false,
                 enable_profiling: false,
+                toolbelt: ToolbeltCliOptions::default(),
             },
             &dialects,
         )
@@ -2161,6 +2137,7 @@ mod tests {
                 enable_cloud: false,
                 enable_planes: false,
                 enable_profiling: false,
+                toolbelt: ToolbeltCliOptions::default(),
             },
             &dialects,
         )
@@ -2213,6 +2190,7 @@ mod tests {
                 enable_cloud: false,
                 enable_planes: false,
                 enable_profiling: false,
+                toolbelt: ToolbeltCliOptions::default(),
             },
             &dialects,
         )

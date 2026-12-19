@@ -9,6 +9,7 @@
 //! Space complexity: `O(Q_arena + Q_spill + T * B_msg)` bounded by arena, spill, and memory caps.
 
 mod approval_payload;
+mod driver;
 mod effects;
 mod epistemic;
 mod park;
@@ -50,7 +51,9 @@ use hexcore_ports::telemetry::{
     SessionObservation, TelemetryPort, ToolObservation, TurnObservation,
 };
 use hexcore_ports::world_model::WorldModelPort;
-use hexcore_sandbox::{LinuxConfinedFs, LinuxOsSandbox};
+use hexcore_sandbox::LinuxConfinedFs;
+#[cfg(test)]
+use hexcore_sandbox::LinuxOsSandbox;
 use hexcore_topology::{NeurosymbolicSearchController, validate_symbolic_constraints};
 
 use crate::agent_home::resolve_or_bootstrap_agent_home;
@@ -70,6 +73,7 @@ use crate::workspace_tools::{
     verify_grounded_citations, workspace_tool_specs_with_profile,
 };
 
+pub use self::driver::SessionDriver;
 use self::effects::{
     append_tool_result_notice, append_turn_budget_telemetry, build_final_turn_notice,
     compress_handoff_summary, drive_pre_inference_phases, flush_ledger_events, format_stop_reason,
@@ -84,74 +88,6 @@ pub use self::types::{
     ExtraToolOutput, ModelRouter, NeurosymbolicArm, SessionConfig, SessionOutcome, ToolExecTrace,
     TurnTrace,
 };
-
-/// Canonical single-brain bounded multi-turn session driver.
-pub struct SessionDriver;
-
-impl SessionDriver {
-    /// Drives a bounded multi-turn session through all 9 Sans-I/O kernel phases,
-    /// `ModelRouter`, per-step `StepArena`, cross-step `SessionSpillStore`, `PolicyGate`,
-    /// `WorkspaceTools<LinuxConfinedFs>`, and `TelemetryPort`.
-    pub fn run(
-        router: &mut ModelRouter<'_>,
-        cfg: &SessionConfig,
-        spent_nusd: &AtomicU64,
-        telemetry: &dyn TelemetryPort,
-        extra_tools: Option<&mut dyn ExtraToolHandler>,
-        on_delta: Option<DeltaCallback<'_>>,
-    ) -> SessionOutcome {
-        let mut sandbox = LinuxOsSandbox::default();
-        Self::run_with_sandbox(
-            router,
-            cfg,
-            spent_nusd,
-            telemetry,
-            extra_tools,
-            on_delta,
-            &mut sandbox,
-        )
-    }
-
-    /// Drives a one-shot session with an explicit [`OsSandboxPort`] backend (used by offline unit
-    /// tests and custom OS sandboxes).
-    pub fn run_with_sandbox<S: OsSandboxPort>(
-        router: &mut ModelRouter<'_>,
-        cfg: &SessionConfig,
-        spent_nusd: &AtomicU64,
-        telemetry: &dyn TelemetryPort,
-        extra_tools: Option<&mut dyn ExtraToolHandler>,
-        on_delta: Option<DeltaCallback<'_>>,
-        sandbox: &mut S,
-    ) -> SessionOutcome {
-        let t_start = Instant::now();
-        let extra_ref: Option<&dyn ExtraToolHandler> =
-            extra_tools.as_deref().map(|h| h as &dyn ExtraToolHandler);
-        let mut session = match PersistentSession::open(cfg.clone(), router, extra_ref) {
-            Ok(s) => s,
-            Err(err) => {
-                let conv = cfg
-                    .convergence_override
-                    .unwrap_or(cfg.dialect.convergence_policy);
-                return failed_outcome(
-                    cfg.dialect.custody.as_str(),
-                    cfg.dialect.fidelity.as_str(),
-                    conv.as_str(),
-                    err,
-                    t_start.elapsed().as_millis(),
-                );
-            }
-        };
-        session.run_user_turn(
-            &cfg.user_prompt,
-            router,
-            spent_nusd,
-            telemetry,
-            extra_tools,
-            on_delta,
-            sandbox,
-        )
-    }
-}
 
 /// Persistent single-brain session holding one append-only [`CoreState`] /
 /// `SessionLedger`, immutable [`SessionPrefix`] (Zone 1), [`StepArena`],
@@ -303,7 +239,7 @@ impl PersistentSession {
 
         let session_writes_approved = Arc::new(AtomicBool::new(false));
         let forge_writes_approved = Arc::new(AtomicBool::new(cfg.preapprove_forge_writes));
-        let session_net_approved = Arc::new(AtomicBool::new(false));
+        let session_net_approved = Arc::new(AtomicBool::new(cfg.allow_net));
         let init_posture = cfg.edit_posture.unwrap_or_else(process_edit_posture);
         let init_phase = cfg
             .engineering_phase
@@ -586,6 +522,22 @@ impl PersistentSession {
         ((self.last_pressure.saturating_mul(100)) / denom).min(100) as u8
     }
 
+    /// Returns whether outbound HTTPS verification (`web_verify_fact`) is session-approved (`O(1)`).
+    #[must_use]
+    pub fn session_allow_net(&self) -> bool {
+        self.session_net_approved.load(Ordering::Acquire)
+    }
+
+    pub(super) fn record_session_scope_approval(&self, resumed_tool_name: &str) {
+        if matches!(resumed_tool_name, "web_verify_fact" | "web_fetch_external") {
+            self.session_net_approved.store(true, Ordering::Release);
+        } else if matches!(resumed_tool_name, "gh_pr_create" | "gh_pr_comment") {
+            self.forge_writes_approved.store(true, Ordering::Release);
+        } else {
+            self.session_writes_approved.store(true, Ordering::Release);
+        }
+    }
+
     /// Executes a real Zone 2 ledger compaction rollover via `perform_sync_compaction_rollover`,
     /// appending `CompactionSummary` + `CompactionCommitted` into `SessionLedger`, flushing to
     /// `LedgerStorePort` WAL, and recalculating projected Zone 2 pressure (`O(E)`).
@@ -761,6 +713,7 @@ impl PersistentSession {
         let _posture_scope = ScopedSessionPostureGuard::enter(
             Arc::clone(&self.session_edit_posture),
             Arc::clone(&self.session_engineering_phase),
+            Arc::clone(&self.session_net_approved),
         );
         let t_start = Instant::now();
         let dialect = self.dialect;

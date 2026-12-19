@@ -411,7 +411,8 @@ fn carbon_high_hardening_enforces_bounded_reads_float_overflow_secret_refusal_an
         vec!["attach", "--profile", "g15", "--format", "json"],
         vec!["attach", "--profile", "--"],
         vec!["capabilities", "--input", "-"],
-        vec!["dialect", "list", "--input", "-"],
+        vec!["run", "-i", "cannot-combine-interactive-with-explicit-run"],
+        vec!["daemon", "unexpected-positional-prompt"],
     ] {
         let out = run_hexcore(&bad_args, &cfg_path, &cred_path, &[], None);
         assert_eq!(
@@ -423,66 +424,24 @@ fn carbon_high_hardening_enforces_bounded_reads_float_overflow_secret_refusal_an
         );
     }
 
-    // 3. `1e39` (f32 overflow) and `1e309` (f64 overflow) rejected in strict composable JSON (exit 2)
-    for bad_tool_json in [
-        r#"{"name":"t","arguments":{"n":1e39}}"#,
-        r#"{"name":"t","arguments":{"n":1e309}}"#,
-        r#"{"name":"t","arguments":{"n":-0.0}}"#,
-        r#"{"name":"t","arguments":{"n":-1e-60}}"#,
-        r#"{"name":"t","arguments":{"n":null}}"#,
-    ] {
-        let out = run_hexcore(
-            &["dialect", "parse-tools", "--input", "-", "--format", "json"],
-            &cfg_path,
-            &cred_path,
-            &[],
-            Some(bad_tool_json.as_bytes()),
-        );
-        assert_eq!(
-            out.status.code(),
-            Some(2),
-            "expected exit 2 for strict tool JSON `{bad_tool_json}`, got {:?}",
-            out.status.code()
-        );
+    // 3. `JsonObjectToolCallParser` and `parse_json_document_strict` reject duplicate keys, null, -0.0, and float overflow
+    {
+        use hexcore_app::{JsonObjectToolCallParser, ToolCallParser as _};
+        let parser = JsonObjectToolCallParser;
+        for bad_tool_json in [
+            r#"{"name":"t","arguments":{"n":1e39}}"#,
+            r#"{"name":"t","arguments":{"n":1e309}}"#,
+            r#"{"name":"t","arguments":{"n":-0.0}}"#,
+            r#"{"name":"t","arguments":{"n":-1e-60}}"#,
+            r#"{"name":"t","arguments":{"n":null}}"#,
+            r#"{"name":"t","arguments":{"a":1,"a":2}}"#,
+        ] {
+            assert!(
+                parser.parse_tool_calls(bad_tool_json).is_err(),
+                "expected strict rejection for `{bad_tool_json}`"
+            );
+        }
     }
-
-    for bad_json in [
-        r#"{"model":null}"#,
-        r#"{"model":"x","extra":-0.0}"#,
-        r#"{"model":"x","extra":-1e-60}"#,
-        r#"{"model":"x","model":"y"}"#,
-    ] {
-        let out = run_hexcore(
-            &["dialect", "resolve", "--input", "-", "--format", "json"],
-            &cfg_path,
-            &cred_path,
-            &[],
-            Some(bad_json.as_bytes()),
-        );
-        assert_eq!(
-            out.status.code(),
-            Some(2),
-            "expected exit 2 for strict JSON `{bad_json}`, got {:?}",
-            out.status.code()
-        );
-    }
-
-    // 4. `--input` + CLI flag smuggling rejected (exit 2)
-    let out_smuggle = run_hexcore(
-        &[
-            "dialect",
-            "resolve",
-            "--input",
-            "-",
-            "--model",
-            "override-attempt",
-        ],
-        &cfg_path,
-        &cred_path,
-        &[],
-        Some(br#"{"model":"generic"}"#),
-    );
-    assert_eq!(out_smuggle.status.code(), Some(2));
 
     // 5. Bounded input read: 600 MB sparse file MUST fail closed immediately with exit 2 (zero OOM!)
     let sparse_path = dir.join("sparse-600mb.json");

@@ -9,7 +9,7 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+mod subprocess;
 
 use hexcore_kernel::cloud_policy::{
     BudgetSnapshot, CloudBudgetEnvelope, OffloadDecision, evaluate_cloud_offload,
@@ -86,98 +86,8 @@ impl NomosCloudComputeAdapter {
     }
 
     fn run_nomos(&self, args: &[&str]) -> Result<String, CloudComputeError> {
-        use std::io::Read;
-        use std::sync::mpsc::sync_channel;
-        use std::time::{Duration, Instant};
-
-        const NOMOS_TIMEOUT: Duration = Duration::from_secs(30);
-        const NOMOS_MAX_CAPTURE_BYTES: usize = 1_048_576;
-
-        fn drain_bounded<R: Read>(mut r: R, cap: usize) -> Vec<u8> {
-            let mut captured = Vec::with_capacity(cap.min(8_192));
-            let mut chunk = [0u8; 8_192];
-            loop {
-                match r.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let rem = cap.saturating_sub(captured.len());
-                        if rem > 0 {
-                            captured.extend_from_slice(&chunk[..n.min(rem)]);
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-            captured
-        }
-
         validate_db_path(&self.db_path)?;
-        let mut child = Command::new(&self.bin_path)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                CloudComputeError::Io(format!(
-                    "failed to execute `{}`: {e}",
-                    self.bin_path.display()
-                ))
-            })?;
-
-        let out_pipe = child.stdout.take();
-        let err_pipe = child.stderr.take();
-        let (out_tx, out_rx) = sync_channel(1);
-        let (err_tx, err_rx) = sync_channel(1);
-        std::thread::spawn(move || {
-            let buf = out_pipe.map_or_else(Vec::new, |r| drain_bounded(r, NOMOS_MAX_CAPTURE_BYTES));
-            let _ = out_tx.send(buf);
-        });
-        std::thread::spawn(move || {
-            let buf = err_pipe.map_or_else(Vec::new, |r| drain_bounded(r, NOMOS_MAX_CAPTURE_BYTES));
-            let _ = err_tx.send(buf);
-        });
-
-        let deadline = Instant::now() + NOMOS_TIMEOUT;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ = out_rx.recv_timeout(Duration::from_millis(50));
-                        let _ = err_rx.recv_timeout(Duration::from_millis(50));
-                        return Err(CloudComputeError::Io(String::from(
-                            "`nomos-ctl` subprocess timed out after 30s (fail-closed)",
-                        )));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(CloudComputeError::Io(format!(
-                        "`nomos-ctl` wait failed: {e}"
-                    )));
-                }
-            }
-        };
-
-        let raw_out = out_rx
-            .recv_timeout(Duration::from_millis(500))
-            .unwrap_or_default();
-        let raw_err = err_rx
-            .recv_timeout(Duration::from_millis(500))
-            .unwrap_or_default();
-        if !status.success() {
-            return Err(CloudComputeError::CommandFailed {
-                code: status.code(),
-                stderr: String::from_utf8_lossy(&raw_err).trim().to_owned(),
-            });
-        }
-        Ok(String::from_utf8_lossy(&raw_out).into_owned())
+        subprocess::exec_nomos_bounded(&self.bin_path, args)
     }
 }
 
@@ -1010,5 +920,55 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_reaps_entire_process_group_including_background_grandchild() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::Command;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("hx-nomos-pgid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let pid_file = dir.join("grandchild.pid");
+        let script = dir.join("fake-nomos.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsleep 60 &\necho $! > '{}'\nwait\n",
+                pid_file.display()
+            ),
+        )
+        .expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let err =
+            subprocess::exec_nomos_bounded_with_timeout(&script, &[], Duration::from_millis(120))
+                .expect_err("must time out fail-closed");
+        assert!(err.to_string().contains("timed out"), "{err}");
+
+        let gpid = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid recorded")
+            .trim()
+            .to_owned();
+        std::thread::sleep(Duration::from_millis(40));
+        let terminated = if let Ok(stat) = std::fs::read_to_string(format!("/proc/{gpid}/stat"))
+            && let Some((_, rest)) = stat.rsplit_once(") ")
+        {
+            rest.starts_with('Z') || rest.starts_with('X')
+        } else {
+            !Command::new("sh")
+                .args(["-c", r#"kill -0 "$1" 2>/dev/null"#, "sh", &gpid])
+                .status()
+                .expect("probe grandchild")
+                .success()
+        };
+        assert!(
+            terminated,
+            "grandchild PID {gpid} must be terminated by negative-PGID SIGKILL"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

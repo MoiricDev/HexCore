@@ -8,10 +8,9 @@
 //!   `450 MB` stdin -> `exit 2`/`3` (`0 B` stdout), pre-open FIFO -> `exit 1`,
 //!   lossless `u64`, strict JSON `-0`/`-1e-60`/`1e39`/`null`, `--input=--smuggled`.
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 fn hexcore_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_hexcore"))
@@ -150,40 +149,10 @@ fn ui_walkthrough_offline_emits_pngs_and_receipt() {
 }
 
 #[test]
-fn hostile_cli_gates_ulimit_sparse_fifo_json_and_smuggled_flag() {
+fn hostile_cli_gates_ulimit_fifo_strict_json_and_smuggled_flag() {
     let dir = temp_dir("hostile");
 
-    // 1. 600 MB sparse file + 450 MB stdin in --format json -> exit 2, 0 B stderr, JSON stdout
-    let sparse = dir.join("sparse-600mb.json");
-    {
-        let f = File::create(&sparse).expect("create sparse");
-        f.set_len(600 * 1024 * 1024).expect("set_len 600MB");
-    }
-    let out_sparse = Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "ulimit -v 524288 && '{}' voc evaluate --input '{}' --format json",
-            hexcore_bin().display(),
-            sparse.display()
-        ))
-        .output()
-        .expect("run sparse ulimit gate");
-    assert_eq!(
-        out_sparse.status.code(),
-        Some(2),
-        "600 MB sparse file must exit 2, got {:?}",
-        out_sparse.status.code()
-    );
-    assert!(
-        out_sparse.stderr.is_empty(),
-        "600 MB sparse --format json must emit 0 B stderr, got {}",
-        String::from_utf8_lossy(&out_sparse.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&out_sparse.stdout).contains("input_too_large"),
-        "600 MB sparse --format json must emit structured input_too_large on stdout"
-    );
-
+    // 1. Retired pipe commands reject immediately (`exit 2`) under 512 MiB ulimit without reading 450 MB stdin
     let out_stdin = Command::new("sh")
         .arg("-c")
         .arg(format!(
@@ -193,70 +162,53 @@ fn hostile_cli_gates_ulimit_sparse_fifo_json_and_smuggled_flag() {
         .output()
         .expect("run 450 MB stdin ulimit gate");
     assert_eq!(out_stdin.status.code(), Some(2));
-    assert!(
-        out_stdin.stderr.is_empty(),
-        "450 MB stdin --format json must emit 0 B stderr, got {}",
-        String::from_utf8_lossy(&out_stdin.stderr)
-    );
-    assert!(String::from_utf8_lossy(&out_stdin.stdout).contains("input_too_large"));
 
-    // 2. Pre-open FIFO -> exit 1 or 2 without blocking
+    // 2. Pre-open FIFO on `capabilities --output` -> exit 1 without blocking
     let fifo = dir.join("hostile.fifo");
     let mkfifo = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
     assert!(mkfifo.success());
     let out_fifo = Command::new(hexcore_bin())
         .args([
-            "voc",
-            "evaluate",
-            "--input",
+            "capabilities",
+            "--format",
+            "json",
+            "--output",
             fifo.to_str().expect("fifo path"),
         ])
         .output()
         .expect("run fifo gate");
-    assert!(
-        matches!(out_fifo.status.code(), Some(1 | 2)),
-        "FIFO must be rejected pre-open with exit 1/2, got {:?}",
+    assert_eq!(
+        out_fifo.status.code(),
+        Some(1),
+        "FIFO `--output` must be rejected pre-open with exit 1, got {:?}",
         out_fifo.status.code()
     );
 
-    // 3. Strict JSON rejects -0, -1e-60, 1e39, null
-    for bad in [
-        r#"{"step_index":-0,"entropy_bps":100,"max_steps":4}"#,
-        r#"{"step_index":-1e-60,"entropy_bps":100,"max_steps":4}"#,
-        r#"{"step_index":1e39,"entropy_bps":100,"max_steps":4}"#,
-        r#"{"step_index":null,"entropy_bps":100,"max_steps":4}"#,
-    ] {
-        let mut child = Command::new(hexcore_bin())
-            .args(["voc", "evaluate"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn voc evaluate");
-        child
-            .stdin
-            .as_mut()
-            .expect("stdin")
-            .write_all(bad.as_bytes())
-            .expect("write bad json");
-        let out = child.wait_with_output().expect("wait");
-        assert_ne!(
-            out.status.code(),
-            Some(0),
-            "strict JSON must reject `{bad}`"
-        );
+    // 3. Strict tool-call JSON parser rejects -0, -1e-60, 1e39, 1e309, null, and duplicate keys
+    {
+        use hexcore_app::{JsonObjectToolCallParser, ToolCallParser as _};
+        let parser = JsonObjectToolCallParser;
+        for bad in [
+            r#"{"name":"t","arguments":{"step_index":-0}}"#,
+            r#"{"name":"t","arguments":{"step_index":-1e-60}}"#,
+            r#"{"name":"t","arguments":{"step_index":1e39}}"#,
+            r#"{"name":"t","arguments":{"step_index":1e309}}"#,
+            r#"{"name":"t","arguments":{"step_index":null}}"#,
+            r#"{"name":"t","arguments":{"step_index":1,"step_index":2}}"#,
+        ] {
+            assert!(
+                parser.parse_tool_calls(bad).is_err(),
+                "strict JSON must reject `{bad}`"
+            );
+        }
     }
 
-    // 4. --input=--smuggled rejection
+    // 4. Smuggled `--format=--smuggled` rejection on `capabilities`
     let out_smuggled = Command::new(hexcore_bin())
-        .args(["voc", "evaluate", "--input=--smuggled"])
+        .args(["capabilities", "--format=--smuggled"])
         .output()
         .expect("run smuggled flag gate");
-    assert_ne!(
-        out_smuggled.status.code(),
-        Some(0),
-        "--input=--smuggled must be rejected"
-    );
+    assert_eq!(out_smuggled.status.code(), Some(2));
 
     let _ = fs::remove_dir_all(&dir);
 }

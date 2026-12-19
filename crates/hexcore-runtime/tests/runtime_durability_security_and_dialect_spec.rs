@@ -725,3 +725,44 @@ fn turn1_undo_then_turn2_and_out_of_order_multi_session_wal_recovery_hold() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn per_session_allow_net_relocks_after_nobars_downgrade_and_stays_isolated_from_writes() {
+    let dir = temp_dir("per-session-allow-net");
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+
+    let mut fake = FakeLlmAdapter::new(8);
+    let router = ModelRouter::from_backend(&mut fake);
+
+    let mut cfg = SessionConfig::new(
+        "net-iso",
+        "System",
+        "",
+        "fireworks",
+        "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+        4,
+        256,
+        BTreeMap::from([(String::from("ws"), ws)]),
+        false,
+        true,
+    );
+    cfg.interactive_confirm = true;
+    cfg.allow_net = false;
+    cfg.edit_posture = Some(hexcore_ports::containment::EditPosture::NoBars);
+
+    let mut sess = PersistentSession::open(cfg, &router, None).expect("open session");
+    assert!(!sess.session_allow_net());
+    assert!(!sess.session_writes_approved());
+    assert!(!sess.forge_writes_approved());
+
+    // Downgrading posture at runtime from NoBars -> AskEdits leaves session_allow_net = false
+    // so outbound web_verify_fact requires confirmation rather than inheriting a global latch.
+    sess.set_edit_posture(hexcore_ports::containment::EditPosture::AskEdits);
+    assert_eq!(
+        sess.edit_posture(),
+        hexcore_ports::containment::EditPosture::AskEdits
+    );
+    assert!(!sess.session_allow_net());
+    let _ = fs::remove_dir_all(&dir);
+}

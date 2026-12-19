@@ -61,7 +61,7 @@ pub fn verify_all_swarm_gates(root: &Path, tighten_baseline: bool) -> Result<Str
             // Enforce strict monotonicity: `--tighten-baseline` may only lower watermarks, never raise them.
             verify_sprawl_ratchet_against(&observed, &existing, true)?;
             verify_ports_purity_against(root, &observed, &existing)?;
-            let tightened = build_tightened_manifest_from(&existing, &observed);
+            let tightened = build_tightened_manifest_from(root, &existing, &observed)?;
             fs::write(&ratchet_path, encode_ratchet_toml(&tightened))
                 .map_err(|e| format!("failed to write {}: {e}", ratchet_path.display()))?;
             tightened
@@ -182,13 +182,7 @@ fn build_tightened_manifest(
     let cli_rs = fs::read_to_string(root.join("crates/hexcore-cli/src/cli.rs"))
         .map_err(|e| format!("failed to read cli.rs: {e}"))?;
     let frozen_cli_modes = extract_cli_mode_variants(&cli_rs)?;
-    let quarantined_runtime_modules = BTreeSet::from([
-        String::from("composite"),
-        String::from("eval_harness"),
-        String::from("probes"),
-        String::from("verify_tools"),
-        String::from("warrant_gate"),
-    ]);
+    let quarantined_runtime_modules = BTreeSet::new();
     let network_capable_adapters = BTreeSet::from([
         String::from("llm-acumen"),
         String::from("llm-openai-compat"),
@@ -206,9 +200,54 @@ fn build_tightened_manifest(
 }
 
 fn build_tightened_manifest_from(
+    root: &Path,
     existing: &RatchetManifest,
     observed: &ObservedWorkspace,
-) -> RatchetManifest {
+) -> Result<RatchetManifest, String> {
+    let frozen_cli_modes = {
+        let cli_path = root.join("crates/hexcore-cli/src/cli.rs");
+        if cli_path.is_file() {
+            let cli_rs = fs::read_to_string(&cli_path)
+                .map_err(|e| format!("failed to read {}: {e}", cli_path.display()))?;
+            let actual = extract_cli_mode_variants(&cli_rs)?;
+            let added: Vec<_> = actual.difference(&existing.frozen_cli_modes).collect();
+            if !added.is_empty() {
+                return Err(format!(
+                    "frozen CliMode violation during `--tighten-baseline`: cannot add new CliMode variants {added:?}"
+                ));
+            }
+            actual
+        } else {
+            existing.frozen_cli_modes.clone()
+        }
+    };
+    let quarantined_runtime_modules = {
+        let rt_lib = root.join("crates/hexcore-runtime/src/lib.rs");
+        if rt_lib.is_file() {
+            let rt_text = fs::read_to_string(&rt_lib)
+                .map_err(|e| format!("failed to read {}: {e}", rt_lib.display()))?;
+            let non_test = strip_cfg_test_blocks(&scrub_comments_and_strings(&rt_text));
+            let declared: BTreeSet<String> = extract_declared_modules(&non_test, true)
+                .into_iter()
+                .collect();
+            let live_corpus = collect_runtime_live_corpus(root);
+            let reexports = extract_pub_use_reexports(&non_test);
+            existing
+                .quarantined_runtime_modules
+                .iter()
+                .filter(|m| {
+                    declared.contains(*m)
+                        && !live_corpus.contains(m.as_str())
+                        && !reexports.get(*m).is_some_and(|syms| {
+                            syms.iter().any(|sym| live_corpus.contains(sym.as_str()))
+                        })
+                })
+                .cloned()
+                .collect()
+        } else {
+            existing.quarantined_runtime_modules.clone()
+        }
+    };
     let mut files = BTreeMap::new();
     for (rel, cur) in &observed.files {
         let cap = if rel.starts_with("crates/hexcore-ports/src/") {
@@ -230,15 +269,15 @@ fn build_tightened_manifest_from(
         };
         files.insert(rel.clone(), next);
     }
-    RatchetManifest {
+    Ok(RatchetManifest {
         ports_total_non_test_max: observed
             .ports_total_non_test_lines
             .min(existing.ports_total_non_test_max),
-        frozen_cli_modes: existing.frozen_cli_modes.clone(),
-        quarantined_runtime_modules: existing.quarantined_runtime_modules.clone(),
+        frozen_cli_modes,
+        quarantined_runtime_modules,
         network_capable_adapters: existing.network_capable_adapters.clone(),
         files,
-    }
+    })
 }
 
 fn verify_sprawl_ratchet_against(
@@ -383,39 +422,7 @@ pub fn verify_live_reachability_and_capabilities(
         let rt_lib_text =
             fs::read_to_string(&rt_lib).map_err(|e| format!("read {}: {e}", rt_lib.display()))?;
         let non_test_rt_lib = strip_cfg_test_blocks(&scrub_comments_and_strings(&rt_lib_text));
-        let mut live_corpus = String::new();
-        for live_rel in [
-            "crates/hexcore-runtime/src/session/mod.rs",
-            "crates/hexcore-runtime/src/session/effects.rs",
-            "crates/hexcore-runtime/src/session/epistemic.rs",
-            "crates/hexcore-runtime/src/session/types.rs",
-            "crates/hexcore-runtime/src/session/park.rs",
-            "crates/hexcore-runtime/src/surface_driver.rs",
-            "crates/hexcore-runtime/src/workspace_tools.rs",
-            "crates/hexcore-cli/src/main.rs",
-        ] {
-            let p = root.join(live_rel);
-            if let Ok(body) = fs::read_to_string(&p) {
-                live_corpus.push_str(&strip_cfg_test_blocks(&scrub_comments_and_strings(&body)));
-                live_corpus.push('\n');
-            }
-        }
-        let cli_src_dir = root.join("crates/hexcore-cli/src");
-        if let Ok(rd) = fs::read_dir(&cli_src_dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if fname.ends_with(".rs")
-                    && !fname.contains("walkthrough")
-                    && fname != "main.rs"
-                    && let Ok(body) = fs::read_to_string(&p)
-                {
-                    live_corpus
-                        .push_str(&strip_cfg_test_blocks(&scrub_comments_and_strings(&body)));
-                    live_corpus.push('\n');
-                }
-            }
-        }
+        let live_corpus = collect_runtime_live_corpus(root);
         let reexports = extract_pub_use_reexports(&non_test_rt_lib);
         for pub_mod in extract_declared_modules(&non_test_rt_lib, true) {
             if manifest.quarantined_runtime_modules.contains(&pub_mod) {
@@ -472,6 +479,45 @@ pub fn verify_live_reachability_and_capabilities(
     }
 
     Ok(())
+}
+
+fn collect_runtime_live_corpus(root: &Path) -> String {
+    let mut live_corpus = String::new();
+    for live_rel in [
+        "crates/hexcore-runtime/src/session/mod.rs",
+        "crates/hexcore-runtime/src/session/driver.rs",
+        "crates/hexcore-runtime/src/session/effects.rs",
+        "crates/hexcore-runtime/src/session/epistemic.rs",
+        "crates/hexcore-runtime/src/session/types.rs",
+        "crates/hexcore-runtime/src/session/park.rs",
+        "crates/hexcore-runtime/src/posture.rs",
+        "crates/hexcore-runtime/src/transducer.rs",
+        "crates/hexcore-runtime/src/surface_driver.rs",
+        "crates/hexcore-runtime/src/workspace_tools.rs",
+        "crates/hexcore-cli/src/main.rs",
+    ] {
+        let p = root.join(live_rel);
+        if let Ok(body) = fs::read_to_string(&p) {
+            live_corpus.push_str(&strip_cfg_test_blocks(&scrub_comments_and_strings(&body)));
+            live_corpus.push('\n');
+        }
+    }
+    let cli_src_dir = root.join("crates/hexcore-cli/src");
+    if let Ok(rd) = fs::read_dir(&cli_src_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if fname.ends_with(".rs")
+                && !fname.contains("walkthrough")
+                && fname != "main.rs"
+                && let Ok(body) = fs::read_to_string(&p)
+            {
+                live_corpus.push_str(&strip_cfg_test_blocks(&scrub_comments_and_strings(&body)));
+                live_corpus.push('\n');
+            }
+        }
+    }
+    live_corpus
 }
 
 fn verify_crate_non_test_module_tree(root: &Path, src_dir: &Path) -> Result<(), String> {
@@ -916,7 +962,150 @@ fn count_error_masks(non_test_src: &str) -> usize {
             total = total.saturating_add(trimmed.matches(pat).count());
         }
     }
-    total
+    total.saturating_add(count_drop_expression_masks(non_test_src))
+}
+
+/// Counts `drop(...)` / `mem::drop(...)` calls wrapping a sub-call or field/method expression
+/// (e.g., `drop(child.kill())` or `drop(tx.send(v))`) while permitting RAII variable drops
+/// (`drop(guard)`) and `Drop::drop(&mut self)` trait definitions.
+fn count_drop_expression_masks(non_test_src: &str) -> usize {
+    let bytes = non_test_src.as_bytes();
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + 4 < bytes.len() {
+        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_is_ident
+            && &bytes[i..i + 4] == b"drop"
+            && !bytes
+                .get(i + 4)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            let before = non_test_src[..i].trim_end();
+            let is_fn_decl = before.ends_with("fn")
+                && before
+                    .as_bytes()
+                    .get(before.len().wrapping_sub(3))
+                    .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'));
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if !is_fn_decl && bytes.get(j) == Some(&b'(') {
+                let mut depth = 1usize;
+                let mut k = j + 1;
+                while k < bytes.len() && depth > 0 {
+                    match bytes[k] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if depth == 0 {
+                    let inner = &non_test_src[j + 1..k - 1];
+                    if inner.contains('(') || inner.contains('.') {
+                        count += 1;
+                    }
+                }
+                i = k;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    count
+}
+
+fn non_test_prod_line_count(raw_rs: &str) -> isize {
+    let non_test = strip_cfg_test_blocks(&scrub_comments_and_strings(raw_rs));
+    non_test.lines().filter(|l| !l.trim().is_empty()).count() as isize
+}
+
+fn is_tracked_prod_rs_path(rel: &str) -> bool {
+    (rel.starts_with("crates/") || rel.starts_with("adapters/"))
+        && rel.contains("/src/")
+        && rel.ends_with(".rs")
+        && !rel.contains("/tests/")
+        && !rel.ends_with("/tests.rs")
+        && !rel.ends_with("_tests.rs")
+}
+
+fn git_file_non_test_lines(root: &Path, rev: &str, rel: &str) -> Result<isize, String> {
+    let spec = format!("{rev}:{rel}");
+    let exists = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["cat-file", "-e", &spec])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("failed to invoke `git cat-file`: {e}"))?;
+    if !exists.success() {
+        return Ok(0);
+    }
+    let out = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["show", &spec])
+        .output()
+        .map_err(|e| format!("failed to invoke `git show {spec}`: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`git show {spec}` exited with {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(non_test_prod_line_count(&text))
+}
+
+/// Computes the net non-test production Rust LOC delta between `merge-base(base_rev, head_rev)`
+/// and `head_rev` across `crates/*/src/**` and `adapters/*/src/**`, excluding comments, string
+/// padding, dedicated `tests.rs` files, and inline `#[cfg(test)]` blocks.
+pub fn compute_git_non_test_prod_loc_delta(
+    root: &Path,
+    base_rev: &str,
+    head_rev: &str,
+) -> Result<isize, String> {
+    let mb_out = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["merge-base", base_rev, head_rev])
+        .output()
+        .map_err(|e| format!("failed to invoke `git merge-base`: {e}"))?;
+    let effective_base = if mb_out.status.success() {
+        String::from_utf8_lossy(&mb_out.stdout).trim().to_owned()
+    } else {
+        base_rev.trim().to_owned()
+    };
+    let diff_out = std::process::Command::new("git")
+        .current_dir(root)
+        .args([
+            "diff",
+            "--name-only",
+            "--no-renames",
+            &effective_base,
+            head_rev,
+            "--",
+            "crates",
+            "adapters",
+        ])
+        .output()
+        .map_err(|e| format!("failed to invoke `git diff --name-only`: {e}"))?;
+    if !diff_out.status.success() {
+        return Err(format!(
+            "`git diff --name-only {effective_base}..{head_rev}` failed: {}",
+            String::from_utf8_lossy(&diff_out.stderr).trim()
+        ));
+    }
+    let mut delta = 0isize;
+    for raw_line in String::from_utf8_lossy(&diff_out.stdout).lines() {
+        let rel = raw_line.trim();
+        if !is_tracked_prod_rs_path(rel) {
+            continue;
+        }
+        let before = git_file_non_test_lines(root, &effective_base, rel)?;
+        let after = git_file_non_test_lines(root, head_rev, rel)?;
+        delta += after - before;
+    }
+    Ok(delta)
 }
 
 fn count_loop_keywords(scrubbed: &str) -> usize {
@@ -1554,7 +1743,8 @@ mod tests {
             },
         );
         assert!(verify_sprawl_ratchet_against(&obs, &manifest, true).is_ok());
-        let tightened = build_tightened_manifest_from(&manifest, &obs);
+        let tightened =
+            build_tightened_manifest_from(Path::new("/nonexistent"), &manifest, &obs).unwrap();
         assert_eq!(tightened.ports_total_non_test_max, 180);
         assert_eq!(
             tightened.files["crates/hexcore-runtime/src/big.rs"].max_lines,
@@ -1630,6 +1820,95 @@ fn verification_helper() {
         assert!(
             err.contains("capability authority violation"),
             "expected socket capability rejection on `#[cfg(any(unix, test))]`, got: {err}"
+        );
+    }
+
+    #[test]
+    fn drop_expression_error_mask_is_counted_while_raii_guard_drop_is_permitted() {
+        let sample = r#"
+struct Guard;
+impl Drop for Guard {
+    fn drop(&mut self) {}
+}
+fn exercise(g: Guard) {
+    drop(g);
+    drop(std::fs::remove_file("/tmp/nonexistent"));
+    std::mem::drop(g_method_like.send(1));
+}
+"#;
+        let scrubbed = strip_cfg_test_blocks(&scrub_comments_and_strings(sample));
+        assert_eq!(
+            count_error_masks(&scrubbed),
+            2,
+            "`drop(call())` and `std::mem::drop(obj.method())` must count as error masks while `drop(g)` and `fn drop` do not"
+        );
+    }
+
+    #[test]
+    fn git_non_test_prod_loc_delta_excludes_inline_cfg_test_blocks() {
+        let guard = TempDirGuard::create("hx-git-prod-loc").expect("temp dir");
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .current_dir(&guard.path)
+                .args(args)
+                .status()
+                .expect("spawn git");
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+
+        let src_dir = guard.path.join("crates/demo/src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+        )
+        .unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "base"]);
+        let base_sha = String::from_utf8(
+            std::process::Command::new("git")
+                .current_dir(&guard.path)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+
+        // Add 3 lines of production code + 450 lines inside `#[cfg(test)] mod tests`
+        let mut updated = String::from(
+            "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\npub fn mul(a: i32, b: i32) -> i32 {\n    a * b\n}\n#[cfg(test)]\nmod tests {\n",
+        );
+        for idx in 0..450 {
+            updated.push_str(&format!(
+                "    #[test] fn t_{idx}() {{ assert_eq!(2 + 2, 4); }}\n"
+            ));
+        }
+        updated.push_str("}\n");
+        fs::write(src_dir.join("lib.rs"), updated).unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "head"]);
+        let head_sha = String::from_utf8(
+            std::process::Command::new("git")
+                .current_dir(&guard.path)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+
+        let delta = compute_git_non_test_prod_loc_delta(&guard.path, &base_sha, &head_sha).unwrap();
+        assert_eq!(
+            delta, 3,
+            "inline `#[cfg(test)]` lines must not inflate net production LOC delta"
         );
     }
 }

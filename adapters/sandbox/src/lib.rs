@@ -15,15 +15,16 @@
 //!
 //! Space complexity: `O(B_out)` capped stdout/stderr buffers plus `O(S)` BPF instructions.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub mod confined_fs;
+mod os_sandbox;
 pub use confined_fs::LinuxConfinedFs;
+pub use os_sandbox::{LinuxOsSandbox, configure_isolated_process_group};
 
-use hexcore_kernel::lease::ActiveLeaseProof;
 use hexcore_ports::containment::{
-    ConfinedCommand, ConfinedOutput, ConfinedShellSpec, ConfinementAttestation, OsSandboxPort,
-    RuntimeGatedProof, SandboxConfinedProof, SandboxError, SandboxPlatform,
+    ConfinedCommand, ConfinedOutput, ConfinedShellSpec, ConfinementAttestation, SandboxError,
+    SandboxPlatform,
 };
 
 /// Default per-stream cap (`256 KiB`) for confined child stdout and stderr pipes.
@@ -240,8 +241,14 @@ mod imp {
             let _ = unsafe { kill(pid as c_int, SIGKILL_NUM) };
         }
         if root_pid <= i32::MAX as u32 {
-            // SAFETY: `root_pid > 1` is not `self_pid` and fits in `pid_t` (`c_int`).
-            let _ = unsafe { kill(root_pid as c_int, SIGKILL_NUM) };
+            let pgid = -(root_pid as c_int);
+            // SAFETY: `root_pid > 1` is not `self_pid`; negative `pgid` signals the dedicated process group.
+            if pgid < -1 {
+                unsafe {
+                    kill(pgid, SIGKILL_NUM);
+                    kill(root_pid as c_int, SIGKILL_NUM);
+                }
+            }
         }
     }
 
@@ -1116,8 +1123,14 @@ mod imp {
 
     pub fn reap_process_tree(root_pid: u32) {
         if root_pid > 1 && root_pid != std::process::id() && root_pid <= i32::MAX as u32 {
+            let pgid = -(root_pid as i32);
             // SAFETY: `root_pid > 1` is not the current process and `9` is `SIGKILL`.
-            let _ = unsafe { kill(root_pid as i32, 9) };
+            unsafe {
+                if pgid < -1 {
+                    kill(pgid, 9);
+                }
+                kill(root_pid as i32, 9);
+            }
         }
     }
 
@@ -1320,56 +1333,6 @@ pub fn confine_current_process(
     allow_write: bool,
 ) -> Result<ConfinementAttestation, SandboxError> {
     imp::confine_current_process(workspace_root, allow_write)
-}
-
-/// Concrete [`OsSandboxPort`] backend backed by `bubblewrap` (`--unshare-all --seccomp`), Landlock, and pipes.
-#[derive(Debug, Clone)]
-pub struct LinuxOsSandbox {
-    bwrap_path: PathBuf,
-    max_output_bytes: usize,
-}
-
-impl LinuxOsSandbox {
-    /// Creates a sandbox backend with explicit `bwrap` binary path and per-stream pipe cap.
-    #[must_use]
-    pub fn with_bwrap_path(bwrap_path: impl Into<PathBuf>, max_output_bytes: usize) -> Self {
-        Self {
-            bwrap_path: bwrap_path.into(),
-            max_output_bytes: max_output_bytes.max(1),
-        }
-    }
-}
-
-impl Default for LinuxOsSandbox {
-    fn default() -> Self {
-        Self::with_bwrap_path(imp::resolve_default_bwrap(), DEFAULT_MAX_OUTPUT_BYTES)
-    }
-}
-
-impl OsSandboxPort for LinuxOsSandbox {
-    fn verify_confinement(&self) -> Result<ConfinementAttestation, SandboxError> {
-        imp::verify_bwrap_and_kernel(&self.bwrap_path)
-    }
-
-    fn spawn_confined(
-        &mut self,
-        cmd: ConfinedCommand,
-        _lease: &ActiveLeaseProof,
-        _gate: RuntimeGatedProof,
-        _confined: &SandboxConfinedProof,
-    ) -> Result<ConfinedOutput, SandboxError> {
-        imp::spawn_bwrap_confined(&self.bwrap_path, self.max_output_bytes, &cmd)
-    }
-
-    fn spawn_confined_shell(
-        &mut self,
-        spec: ConfinedShellSpec,
-        _lease: &ActiveLeaseProof,
-        _gate: RuntimeGatedProof,
-        _confined: &SandboxConfinedProof,
-    ) -> Result<ConfinedOutput, SandboxError> {
-        imp::spawn_bwrap_shell_confined(&self.bwrap_path, self.max_output_bytes, &spec)
-    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

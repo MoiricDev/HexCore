@@ -155,6 +155,7 @@ impl PersistentSession {
         let _posture_scope = ScopedSessionPostureGuard::enter(
             std::sync::Arc::clone(&self.session_edit_posture),
             std::sync::Arc::clone(&self.session_engineering_phase),
+            std::sync::Arc::clone(&self.session_net_approved),
         );
         let t_start = Instant::now();
         let custody_str = self.dialect.custody.as_str();
@@ -241,16 +242,9 @@ impl PersistentSession {
         let resumed_tool_name = cp_snapshot
             .pending_tool
             .as_ref()
-            .map(|t| t.tool_name.as_str())
-            .unwrap_or("");
+            .map_or("", |t| t.tool_name.as_str());
         if approved && note_is_session {
-            if matches!(resumed_tool_name, "web_verify_fact" | "web_fetch_external") {
-                self.session_net_approved.store(true, Ordering::Release);
-            } else if matches!(resumed_tool_name, "gh_pr_create" | "gh_pr_comment") {
-                self.forge_writes_approved.store(true, Ordering::Release);
-            } else {
-                self.session_writes_approved.store(true, Ordering::Release);
-            }
+            self.record_session_scope_approval(resumed_tool_name);
         }
         let allow_write_or_session =
             self.cfg.allow_write || self.session_writes_approved.load(Ordering::Relaxed);

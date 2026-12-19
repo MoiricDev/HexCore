@@ -787,6 +787,11 @@ fn verify_evergreen_file_naming(root: &Path) -> Result<(), String> {
         {
             return true;
         }
+        if let Some(rest) = lower.strip_prefix("hx")
+            && has_digit_prefix_underscore(rest)
+        {
+            return true;
+        }
         if let Some(rest) = lower.strip_prefix("cmd_w")
             && has_digit_prefix_underscore(rest)
         {
@@ -828,26 +833,47 @@ fn verify_evergreen_file_naming(root: &Path) -> Result<(), String> {
 /// Enforces `HX-SPEC-09` / `HX-SPEC-10`: default Zone 1 toolbelt (`workspace_tool_specs`)
 /// must stay `<= 14` canonical tools and `<= 12_288` serialized schema bytes with zero duplicate wave aliases.
 fn verify_zone1_toolbelt_budget() -> Result<(), String> {
-    let specs = hexcore_runtime::workspace_tool_specs(true);
-    if specs.is_empty() || specs.len() > 14 {
+    let core_specs = hexcore_runtime::workspace_tool_specs(true);
+    if core_specs.is_empty() || core_specs.len() > 14 {
         return Err(format!(
-            "Zone-1 toolbelt budget violation: expected 1..=14 canonical tools, found {}",
-            specs.len()
+            "Zone-1 core toolbelt budget violation: expected 1..=14 core tools, found {}",
+            core_specs.len()
         ));
     }
-    let total_bytes: usize = specs
+    let core_bytes: usize = core_specs
         .iter()
         .map(|s| s.name.len() + s.description.len() + s.parameters_json.len() + 48)
         .sum();
-    if total_bytes > 12_288 {
+    if core_bytes > 12_288 {
         return Err(format!(
-            "Zone-1 toolbelt schema byte budget exceeded: {total_bytes} bytes > 12_288 bytes"
+            "Zone-1 core toolbelt schema byte budget exceeded: {core_bytes} bytes > 12_288 bytes"
         ));
     }
-    for banned_dup in ["read_slice", "patch_apply", "search_files", "read_outline"] {
-        if specs.iter().any(|s| s.name == banned_dup) {
+    let full_specs = hexcore_runtime::workspace_tool_specs_with_profile(
+        true,
+        hexcore_runtime::ToolbeltProfile::full(),
+    );
+    let full_bytes: usize = full_specs
+        .iter()
+        .map(|s| s.name.len() + s.description.len() + s.parameters_json.len() + 48)
+        .sum();
+    if full_specs.len() < core_specs.len() || full_specs.len() > 28 || full_bytes > 22_528 {
+        return Err(format!(
+            "Zone-1 full-featured toolbelt budget exceeded: {} tools ({full_bytes} bytes > 22_528)",
+            full_specs.len()
+        ));
+    }
+    for banned_dup in [
+        "read_slice",
+        "patch_apply",
+        "search_files",
+        "search_literals",
+        "read_outline",
+        "exec_command",
+    ] {
+        if full_specs.iter().any(|s| s.name == banned_dup) {
             return Err(format!(
-                "Zone-1 toolbelt duplicate alias violation: legacy `{banned_dup}` still injected into default Zone 1"
+                "Zone-1 toolbelt duplicate alias violation: legacy `{banned_dup}` still injected into Zone 1"
             ));
         }
     }
@@ -872,10 +898,12 @@ fn verify_composition_root_reachability(root: &Path) -> Result<(), String> {
             ));
         }
     }
-    if cli_main.contains("set_process_edit_posture") {
-        return Err(String::from(
-            "composition-root posture isolation violation: `crates/hexcore-cli/src/main.rs` mutates global `set_process_edit_posture`",
-        ));
+    for forbidden_global in ["set_process_edit_posture", "set_process_allow_net"] {
+        if cli_main.contains(forbidden_global) {
+            return Err(format!(
+                "composition-root session isolation violation: `crates/hexcore-cli/src/main.rs` mutates global `{forbidden_global}`"
+            ));
+        }
     }
 
     let driver_src = fs::read_to_string(root.join("crates/hexcore-runtime/src/surface_driver.rs"))

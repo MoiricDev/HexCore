@@ -1,7 +1,8 @@
 # Single-owner capability registry for HexCore (Sovereign Hexagonal Standardization Blueprint).
 #
 # Each entry maps a shared domain, port, app, or runtime capability to one owning crate,
-# layer, canonical symbol, Rust `api_surface`, and Unix-pipeable `cli_command`.
+# layer, canonical symbol, Rust `api_surface`, and honest `cli_command` (`library-only (hexcore-app)`
+# for internal domain libraries without standalone Unix-pipe CLI wrappers).
 # Inner crates (`hexcore-kernel`, `hexcore-ports`, `hexcore-app`, `hexcore-runtime`) remain
 # strictly model-agnostic; model-family wire dialects live exclusively in outer
 # `adapters/dialect-*` crates.
@@ -20,8 +21,8 @@ owner = "hexcore-kernel::warrant::assess_slot_warrants"
 layer = "kernel"
 status = "active"
 api_surface = "hexcore_app::assess_warrants"
-cli_command = "hexcore warrant assess"
-consumers = ["hexcore-kernel", "hexcore-app", "hexcore-runtime", "hexcore-cli"]
+cli_command = "library-only (hexcore-app)"
+consumers = ["hexcore-kernel", "hexcore-app", "hexcore-runtime"]
 forbid_redefinition = ["pub fn assess_slot_warrants"]
 
 [capabilities.voc-thermodynamic-budgeter]
@@ -29,8 +30,8 @@ owner = "hexcore-kernel::voc::VocThermodynamicMonitor"
 layer = "kernel"
 status = "active"
 api_surface = "hexcore_app::evaluate_voc"
-cli_command = "hexcore voc evaluate"
-consumers = ["hexcore-ports", "hexcore-app", "hexcore-runtime", "hexcore-cli"]
+cli_command = "library-only (hexcore-app)"
+consumers = ["hexcore-ports", "hexcore-app", "hexcore-runtime"]
 forbid_redefinition = ["pub struct VocThermodynamicMonitor", "pub struct VocThinkMonitor"]
 
 [capabilities.reasoning-budget-controller]
@@ -38,8 +39,8 @@ owner = "hexcore-kernel::reasoning_budget::ReasoningBudgetController"
 layer = "kernel"
 status = "active"
 api_surface = "hexcore_app::step_reasoning_budget"
-cli_command = "hexcore reasoning step"
-consumers = ["hexcore-ports", "hexcore-app", "hexcore-runtime", "hexcore-cli"]
+cli_command = "library-only (hexcore-app)"
+consumers = ["hexcore-ports", "hexcore-app", "hexcore-runtime"]
 forbid_redefinition = ["pub struct ReasoningBudgetController"]
 
 [capabilities.tool-call-envelope]
@@ -47,8 +48,8 @@ owner = "hexcore-kernel::tool_call::ToolCallParser"
 layer = "kernel"
 status = "active"
 api_surface = "hexcore_app::parse_tool_envelope"
-cli_command = "hexcore dialect parse-tools"
-consumers = ["hexcore-ports", "hexcore-app", "hexcore-runtime", "hexcore-dialect-qwen4", "hexcore-dialect-lfm", "hexcore-cli"]
+cli_command = "library-only (hexcore-app)"
+consumers = ["hexcore-ports", "hexcore-app", "hexcore-runtime", "hexcore-dialect-qwen4", "hexcore-dialect-lfm"]
 forbid_redefinition = ["pub trait ToolCallParser", "pub struct ToolCallEnvelope"]
 
 [capabilities.council-disagreement-grader]
@@ -56,8 +57,8 @@ owner = "hexcore-kernel::council::CouncilDisagreementGrader"
 layer = "kernel"
 status = "active"
 api_surface = "hexcore_app::grade_council_disagreement"
-cli_command = "hexcore council grade"
-consumers = ["hexcore-ports", "hexcore-app", "hexcore-runtime", "hexcore-dialect-qwen4", "hexcore-cli"]
+cli_command = "library-only (hexcore-app)"
+consumers = ["hexcore-ports", "hexcore-app", "hexcore-runtime", "hexcore-dialect-qwen4"]
 forbid_redefinition = ["pub struct CouncilDisagreementGrader", "pub const COUNCIL_RECEIPT_MAGIC"]
 
 [capabilities.prefix-slot-planner]
@@ -65,8 +66,8 @@ owner = "hexcore-kernel::prefix_slot::PrefixSlotTable"
 layer = "kernel"
 status = "active"
 api_surface = "hexcore_app::plan_prefix_slots"
-cli_command = "hexcore prefix plan"
-consumers = ["hexcore-ports", "hexcore-app", "hexcore-runtime", "llm-acumen", "hexcore-cli"]
+cli_command = "library-only (hexcore-app)"
+consumers = ["hexcore-ports", "hexcore-app", "hexcore-runtime", "llm-acumen"]
 forbid_redefinition = ["pub struct PrefixSlotTable"]
 
 [capabilities.kernel-step-machine]
@@ -83,8 +84,8 @@ owner = "hexcore-ports::dialect::ModelDialectAdapterPort"
 layer = "ports"
 status = "active"
 api_surface = "hexcore_app::DialectRegistry::resolve_dialect"
-cli_command = "hexcore dialect resolve"
-consumers = ["hexcore-app", "hexcore-runtime", "hexcore-dialect-qwen4", "hexcore-dialect-lfm", "hexcore-cli"]
+cli_command = "library-only (hexcore-app)"
+consumers = ["hexcore-app", "hexcore-runtime", "hexcore-dialect-qwen4", "hexcore-dialect-lfm"]
 forbid_redefinition = ["pub trait ModelDialectAdapterPort"]
 
 [capabilities.confined-fs-port]
@@ -101,26 +102,17 @@ owner = "hexcore-app::dialect_registry::DialectRegistry"
 layer = "app"
 status = "active"
 api_surface = "hexcore_app::DialectRegistry"
-cli_command = "hexcore dialect list"
+cli_command = "library-only (hexcore-app)"
 consumers = ["hexcore-runtime", "hexcore-cli"]
 forbid_redefinition = ["pub struct DialectRegistry"]
-
-[capabilities.eval-harness]
-owner = "hexcore-runtime::eval_harness::run_eval_harness"
-layer = "runtime"
-status = "active"
-api_surface = "hexcore_runtime::eval_harness::run_eval_harness"
-cli_command = "hexcore eval"
-consumers = ["hexcore-cli"]
-forbid_redefinition = ["pub fn run_eval_harness"]
 
 [capabilities.cows-warrant-speculation]
 owner = "hexcore-kernel::cows::gate_speculative_tree"
 layer = "kernel"
 status = "active"
 api_surface = "hexcore_app::gate_speculative_tree"
-cli_command = "hexcore cows gate"
-consumers = ["hexcore-app", "hexcore-runtime", "hexcore-cli"]
+cli_command = "library-only (hexcore-app)"
+consumers = ["hexcore-app", "hexcore-runtime"]
 forbid_redefinition = ["pub struct CowsDraftNode", "pub struct CowsGateReport"]
 
 [capabilities.nocturnal-trace-harvest]
@@ -128,8 +120,8 @@ owner = "hexcore-kernel::cows::harvest_rejection_trace"
 layer = "kernel"
 status = "active"
 api_surface = "hexcore_app::harvest_rejection_trace"
-cli_command = "hexcore cows harvest"
-consumers = ["hexcore-app", "hexcore-runtime", "hexcore-cli"]
+cli_command = "library-only (hexcore-app)"
+consumers = ["hexcore-app", "hexcore-runtime"]
 forbid_redefinition = ["pub struct NocturnalDisagreementRecord", "pub struct NocturnalHarvestReport"]
 
 [capabilities.online-nocturnal-self-sharpening]
@@ -137,6 +129,6 @@ owner = "hexcore-kernel::cows::run_online_nocturnal_loop"
 layer = "kernel"
 status = "active"
 api_surface = "hexcore_app::run_online_nocturnal_loop"
-cli_command = "hexcore cows online-loop"
-consumers = ["hexcore-app", "hexcore-runtime", "hexcore-cli"]
+cli_command = "library-only (hexcore-app)"
+consumers = ["hexcore-app", "hexcore-runtime"]
 forbid_redefinition = ["pub struct OnlineNocturnalLoopRequest", "pub struct OnlineNocturnalLoopReport", "pub struct HwwCapsuleTransition"]

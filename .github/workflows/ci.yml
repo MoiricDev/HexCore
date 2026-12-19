@@ -4,7 +4,7 @@ on:
   push:
     branches: ["main", "develop", "release/**"]
   pull_request:
-    types: [opened, edited, synchronize, reopened]
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
     branches: ["main", "develop", "release/**"]
 
 concurrency:
@@ -24,6 +24,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Rust 1.100.1 toolchain
@@ -75,6 +76,9 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BODY: ${{ github.event.pull_request.body }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_EPIC_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'epic-approved') }}
         run: cargo run --package xtask --locked -- policy
 
   hexagonal-boundaries:
