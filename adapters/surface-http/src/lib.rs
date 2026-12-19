@@ -13,8 +13,16 @@
 
 pub mod auth;
 pub mod client;
+mod http_routes;
+pub mod p256;
 pub mod server;
+pub mod webauthn;
 
 pub use auth::{PairingAuth, hmac_sha256};
 pub use client::UnixSurfaceClient;
+pub use p256::{validate_p256_pubkey_sec1, verify_p256_sha256};
 pub use server::{DaemonEndpoints, StaticWebAsset, SurfaceDaemonConfig, SurfaceDaemonHandle};
+pub use webauthn::{
+    WarrantVerifyError, WebAuthnAssertion, compute_nobars_warrant_challenge, decode_base64url,
+    encode_base64url, verify_webauthn_warrant,
+};

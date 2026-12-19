@@ -21,8 +21,8 @@ use core::fmt::Write as _;
 use hexcore_ports::seam::SeamDirectory;
 use hexcore_ports::surface::WorkflowStepState;
 use hexcore_ui::{
-    HxComponent, InteractionState, MobileTab, NavSection, StatusTone, UiWorkspaceStore,
-    emit_tokens_css, project_workspace,
+    HxComponent, InteractionState, NavSection, StatusTone, UiWorkspaceStore, emit_tokens_css,
+    project_workspace,
 };
 
 /// Dual-hexagon HexCore brand emblem SVG (`reference-html/desktop-dark.html`).
@@ -53,7 +53,7 @@ pub const PWA_MANIFEST_JSON: &str = r##"{
 
 /// Offline-shell Service Worker caching immutable UI assets while passing `/api/v1/*` straight to network.
 pub const SERVICE_WORKER_JS: &str = r##"const CACHE = 'hexcore-ui-v0.2';
-const SHELL = ['/', '/tokens.css', '/app.css', '/app.js', '/manifest.webmanifest', '/icon.svg'];
+const SHELL = ['/', '/tokens.css', '/app.css', '/pocket.js', '/app.js', '/manifest.webmanifest', '/icon.svg'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
 });
@@ -68,9 +68,13 @@ self.addEventListener('fetch', (e) => {
 "##;
 
 mod client_js;
+pub mod pocket_deck;
+mod pocket_js;
 mod styles_css;
 
 pub use client_js::APP_CLIENT_JS;
+pub use pocket_deck::{PocketDeckEngine, render_diff_hunk_deck_html};
+pub use pocket_js::POCKET_DECK_JS;
 pub use styles_css::APP_STYLES_CSS;
 
 /// Static asset bundle served by `adapters/surface-http` without lateral adapter coupling.
@@ -78,6 +82,7 @@ pub use styles_css::APP_STYLES_CSS;
 pub struct WebStaticBundle {
     pub tokens_css: String,
     pub app_css: &'static str,
+    pub pocket_js: &'static str,
     pub app_js: &'static str,
     pub manifest_json: &'static str,
     pub sw_js: &'static str,
@@ -90,6 +95,7 @@ pub fn build_static_bundle() -> WebStaticBundle {
     WebStaticBundle {
         tokens_css: emit_tokens_css(),
         app_css: APP_STYLES_CSS,
+        pocket_js: POCKET_DECK_JS,
         app_js: APP_CLIENT_JS,
         manifest_json: PWA_MANIFEST_JSON,
         sw_js: SERVICE_WORKER_JS,
@@ -97,7 +103,7 @@ pub fn build_static_bundle() -> WebStaticBundle {
     }
 }
 
-fn push_html_escaped(out: &mut String, raw: &str) {
+pub(crate) fn push_html_escaped(out: &mut String, raw: &str) {
     for ch in raw.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -407,7 +413,7 @@ pub fn render_workspace_html(store: &UiWorkspaceStore, seams: Option<&SeamDirect
     let mut html = String::with_capacity(8192);
     let _ = write!(
         html,
-        "<!doctype html><html lang=\"en\" data-theme=\"{theme}\" data-density=\"{density}\" data-reduced-motion=\"{reduced}\" data-cursor-seq=\"{}\" data-turn-status=\"{turn_str}\" style=\"--hx-scale:{scale_f:.2}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"theme-color\" content=\"#201A17\"><link rel=\"manifest\" href=\"/manifest.webmanifest\"><link rel=\"icon\" href=\"/icon.svg\" type=\"image/svg+xml\"><link rel=\"stylesheet\" href=\"/tokens.css\"><link rel=\"stylesheet\" href=\"/app.css\"><title>HexCore Workspace</title></head><body><div class=\"hx-shell\">",
+        "<!doctype html><html lang=\"en\" data-theme=\"{theme}\" data-density=\"{density}\" data-reduced-motion=\"{reduced}\" data-cursor-seq=\"{}\" data-turn-status=\"{turn_str}\" style=\"--hx-scale:{scale_f:.2}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content\"><meta name=\"theme-color\" content=\"#201A17\"><link rel=\"manifest\" href=\"/manifest.webmanifest\"><link rel=\"icon\" href=\"/icon.svg\" type=\"image/svg+xml\"><link rel=\"stylesheet\" href=\"/tokens.css\"><link rel=\"stylesheet\" href=\"/app.css\"><title>HexCore Workspace</title></head><body><div class=\"hx-shell\">",
         store.cursor_seq
     );
 
@@ -440,7 +446,7 @@ pub fn render_workspace_html(store: &UiWorkspaceStore, seams: Option<&SeamDirect
     html.push_str("</nav>");
 
     // Center Stage + Mobile Chip Row + Timeline + Lane-Aware Composer
-    html.push_str("<main class=\"hx-stage\"><div class=\"hx-mobile-chips\"><select id=\"hx-workflow-select\" class=\"pill pill-accent\" aria-label=\"Workflow composite\"><option value=\"generalist\">Generalist</option><option value=\"planning\">Planning</option><option value=\"research\">Research</option><option value=\"engineering\">Engineering</option><option value=\"bounded_rsi\">Bounded RSI</option></select><span class=\"pill\">Follow-up</span><span class=\"pill\" data-mobile-nav=\"system\">Inspector ▴</span></div>");
+    html.push_str("<main class=\"hx-stage\"><div class=\"hx-mobile-chips\"><select id=\"hx-workflow-select\" class=\"pill pill-accent\" aria-label=\"Workflow composite\"><option value=\"generalist\">Generalist</option><option value=\"planning\">Planning</option><option value=\"research\">Research</option><option value=\"engineering\">Engineering</option><option value=\"bounded_rsi\">Bounded RSI</option></select><button type=\"button\" class=\"pill\" data-sheet-open=\"files\">@file</button><button type=\"button\" class=\"pill\" data-sheet-open=\"controls\">/cmd · MAX</button><button type=\"button\" class=\"pill\" data-passkey-enroll=\"1\">Passkey</button><button type=\"button\" class=\"pill\" data-mobile-nav=\"system\">Inspector ▴</button><span id=\"hx-outbox-pill\" class=\"pill warn-txt\" hidden></span></div>");
 
     html.push_str("<section class=\"sf hx-desktop-only\" style=\"display:flex;justify-content:space-between;align-items:center;gap:12px\"><div><div class=\"b\" style=\"font-size:1.13rem\">");
     push_html_escaped(&mut html, &store.task_title);
@@ -461,7 +467,7 @@ pub fn render_workspace_html(store: &UiWorkspaceStore, seams: Option<&SeamDirect
     html.push_str("</div>");
 
     // Composer (Steer, Follow-up, Send)
-    html.push_str("<section class=\"sf\" style=\"padding:10px\"><input id=\"hx-composer-input\" type=\"text\" aria-label=\"Message\" placeholder=\"Ask a follow-up, request a change, or steer the workflow…\" style=\"width:100%;min-height:44px;border:0;background:transparent;padding:0 6px\"><div style=\"display:flex;gap:8px;justify-content:space-between;align-items:center;flex-wrap:wrap;margin-top:6px\"><div style=\"display:flex;gap:8px\"><button type=\"button\" class=\"btn\" data-lane=\"steer\">Steer</button><button type=\"button\" class=\"btn\" data-lane=\"followup\">Follow-up</button></div><button type=\"button\" id=\"hx-send-btn\" class=\"btn btn-pri\">Send</button></div></section></main>");
+    html.push_str("<section class=\"sf\" style=\"padding:10px\"><div id=\"hx-steer-anchor\" class=\"hx-anchor-bar\" hidden><span><strong class=\"pt\">Steer Anchor:</strong> <code id=\"hx-steer-anchor-txt\"></code></span><button type=\"button\" class=\"btn\" style=\"min-height:28px;padding:0 8px\" data-clear-anchor=\"1\">✕</button></div><textarea id=\"hx-composer-input\" rows=\"1\" aria-label=\"Message\" placeholder=\"Ask a follow-up, tap a diff line, or steer the workflow…\" style=\"width:100%;min-height:44px;max-height:112px;border:0;background:transparent;padding:6px;resize:none\"></textarea><div style=\"display:flex;gap:8px;justify-content:space-between;align-items:center;flex-wrap:wrap;margin-top:6px\"><div style=\"display:flex;gap:8px;flex-wrap:wrap\"><button type=\"button\" class=\"btn\" data-lane=\"steer\">Steer</button><button type=\"button\" class=\"btn\" data-lane=\"followup\">Follow-up</button><button type=\"button\" class=\"btn\" data-sheet-open=\"files\">@file</button><button type=\"button\" class=\"btn\" data-sheet-open=\"controls\">/cmd</button></div><button type=\"button\" id=\"hx-send-btn\" class=\"btn btn-pri\">Send</button></div></section></main>");
 
     // Right Inspector / Mobile Swipe-Up Sheet
     let sheet_cls = if store.inspector_sheet != hexcore_ui::InspectorSheetState::Closed {
@@ -482,27 +488,7 @@ pub fn render_workspace_html(store: &UiWorkspaceStore, seams: Option<&SeamDirect
     }
     html.push_str("</aside></div>");
 
-    // Mobile Bottom Navigation (`Chat | Runs | System | Settings`)
-    html.push_str("<nav class=\"hx-bottom-nav\" aria-label=\"Mobile navigation\">");
-    for tab in MobileTab::ALL {
-        let sel = if store.mobile_tab == tab {
-            " is-selected"
-        } else {
-            ""
-        };
-        let key = match tab {
-            MobileTab::Chat => "chat",
-            MobileTab::Runs => "runs",
-            MobileTab::System => "system",
-            MobileTab::Settings => "settings",
-        };
-        let _ = write!(
-            html,
-            "<button type=\"button\" class=\"hx-bnav-btn{sel}\" data-mobile-nav=\"{key}\">{}</button>",
-            tab.label()
-        );
-    }
-    html.push_str("</nav></div><script src=\"/app.js\" defer></script></body></html>");
+    pocket_deck::push_pocket_deck_tail(&mut html, store);
     html
 }
 
