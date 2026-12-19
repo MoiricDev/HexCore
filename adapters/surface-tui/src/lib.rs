@@ -1,12 +1,6 @@
 //! Pure-Rust ANSI driving surface adapter (`hexcore tui`) cut over to
 //! [`hexcore_ui::UiWorkspaceStore`] and `O(log N)` [`hexcore_ui::FenwickViewport`].
-//!
-//! Zero external dependencies and zero lateral adapter edges; speaks strictly
-//! to [`SubmissionPort`], [`EventStreamPort`], and `hexcore-ui`.
-//!
-//! Time complexity: `O(B_batch)` per event poll, `O(log N + W * H)` per frame
-//! render with `O(Delta_cells)` dirty-cell ANSI output wrapped in `\x1b[?2026h`.
-//! Space complexity: `O(M_cards + W * H)` for front/back cell buffers.
+//! Zero external dependencies and zero lateral adapter edges.
 
 mod cards;
 mod chrome;
@@ -17,6 +11,7 @@ mod markdown;
 mod panes;
 pub mod png_raster;
 pub mod render;
+mod trace_metrics;
 mod tty;
 pub mod web_raster;
 

@@ -18,6 +18,7 @@
 //!   [`hexcore_ports::seam::SeamDirectory`].
 
 pub mod autocomplete;
+mod control_parse;
 pub mod daily_driver;
 pub mod fenwick;
 pub mod store;

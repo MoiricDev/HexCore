@@ -172,20 +172,58 @@ fn closed_loop_tui_resyncs_cards_on_session_switch_and_undo_and_routes_reasoning
             "/undo must remove undone turn cards via snapshot resync: {after_undo:?}"
         );
 
-        // Verify telemetry unit separation (`kv_z2_pct` != `zone2_ctx_pct`)
+        // Verify `/posture no-bars --confirm` works end-to-end across daily_driver -> containment::EditPosture
+        submit_text(
+            &mut app,
+            &mut sub_port,
+            &mut evt_port,
+            "/posture no-bars --confirm",
+        );
+        assert!(
+            app.store().is_no_bars(),
+            "/posture no-bars --confirm must arm NO_BARS"
+        );
+        assert!(
+            app.store().cards.iter().any(|c| matches!(
+                c,
+                TimelineCard::SystemNotice { text, .. } if text.contains("posture set to `no-bars`")
+            )),
+            "slash command must append a visible SystemNotice card in transcript"
+        );
+
+        // Verify telemetry unit separation (`kv_z2_pct` != `zone2_ctx_pct`), cache-hit vs tokens, and live spend
         app.store_mut()
             .apply_surface_event(SurfaceEvent::RuntimeTelemetry {
                 turn_id: TurnId(1),
                 total_tokens: 10_000,
+                input_tokens: 8_500,
+                cached_tokens: 7_990,
+                output_tokens: 1_500,
                 tokens_per_sec: 180,
                 kv_z1_pct: 94,
                 kv_z2_pct: 94,
                 kv_z3_pct: 0,
                 kv_total_pct: 94,
                 zone2_ctx_pct: 12,
+                turn_cost_uusd: 42_000,
             });
         assert_eq!(app.store().runtime.kv_z2_pct, 94);
+        assert_eq!(app.store().runtime.input_tokens, 8_500);
+        assert_eq!(app.store().runtime.cached_tokens, 7_990);
+        assert_eq!(app.store().runtime.output_tokens, 1_500);
         assert_eq!(app.store().daily.zone2_usage_pct, 12);
+        assert!(app.store().daily.session_spend_uusd >= 42_000);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE),
+            &mut sub_port,
+        );
+        let trace_txt = app.render(160, 45).plain_text();
+        assert!(
+            trace_txt.contains("8.5k in")
+                && trace_txt.contains("7.9k hit")
+                && trace_txt.contains("Z1:94"),
+            "TUI Trace pane must differentiate tokens from KV cache hit + Z1/Z2/Z3:\n{trace_txt}"
+        );
     });
 
     let _ = fs::remove_dir_all(&dir);

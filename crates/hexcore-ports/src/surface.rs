@@ -272,6 +272,9 @@ pub enum SurfaceEvent {
     RuntimeTelemetry {
         turn_id: TurnId,
         total_tokens: u64,
+        input_tokens: u64,
+        cached_tokens: u64,
+        output_tokens: u64,
         tokens_per_sec: u32,
         kv_z1_pct: u8,
         kv_z2_pct: u8,
@@ -279,6 +282,8 @@ pub enum SurfaceEvent {
         kv_total_pct: u8,
         /// Context-window occupancy percentage (`0..=100`), kept distinct from KV cache hit %.
         zone2_ctx_pct: u8,
+        /// Turn billed cost in micro-USD (`1 USD = 1_000_000 uusd`).
+        turn_cost_uusd: u64,
     },
     TurnParked {
         turn_id: TurnId,
@@ -1281,24 +1286,21 @@ pub mod wire {
             SurfaceEvent::RuntimeTelemetry {
                 turn_id,
                 total_tokens,
+                input_tokens,
+                cached_tokens,
+                output_tokens,
                 tokens_per_sec,
                 kv_z1_pct,
                 kv_z2_pct,
                 kv_z3_pct,
                 kv_total_pct,
                 zone2_ctx_pct,
+                turn_cost_uusd,
             } => {
                 let _ = write!(
                     out,
-                    ",\"type\":\"runtime_telemetry\",\"turn_id\":{},\"total_tokens\":{},\"tokens_per_sec\":{},\"kv_z1_pct\":{},\"kv_z2_pct\":{},\"kv_z3_pct\":{},\"kv_total_pct\":{},\"zone2_ctx_pct\":{}",
-                    turn_id.0,
-                    total_tokens,
-                    tokens_per_sec,
-                    kv_z1_pct,
-                    kv_z2_pct,
-                    kv_z3_pct,
-                    kv_total_pct,
-                    zone2_ctx_pct
+                    ",\"type\":\"runtime_telemetry\",\"turn_id\":{},\"total_tokens\":{total_tokens},\"input_tokens\":{input_tokens},\"cached_tokens\":{cached_tokens},\"output_tokens\":{output_tokens},\"tokens_per_sec\":{tokens_per_sec},\"kv_z1_pct\":{kv_z1_pct},\"kv_z2_pct\":{kv_z2_pct},\"kv_z3_pct\":{kv_z3_pct},\"kv_total_pct\":{kv_total_pct},\"zone2_ctx_pct\":{zone2_ctx_pct},\"turn_cost_uusd\":{turn_cost_uusd}",
+                    turn_id.0
                 );
             }
             SurfaceEvent::TurnParked {
@@ -1558,37 +1560,23 @@ pub mod wire {
                     .and_then(Json::as_str)
                     .map(str::to_owned),
             },
-            "runtime_telemetry" => SurfaceEvent::RuntimeTelemetry {
-                turn_id: turn_id()?,
-                total_tokens: doc
-                    .field("total_tokens")
-                    .and_then(Json::as_u64_lenient)
-                    .unwrap_or(0),
-                tokens_per_sec: doc
-                    .field("tokens_per_sec")
-                    .and_then(Json::as_u64_lenient)
-                    .unwrap_or(0) as u32,
-                kv_z1_pct: doc
-                    .field("kv_z1_pct")
-                    .and_then(Json::as_u64_lenient)
-                    .unwrap_or(0) as u8,
-                kv_z2_pct: doc
-                    .field("kv_z2_pct")
-                    .and_then(Json::as_u64_lenient)
-                    .unwrap_or(0) as u8,
-                kv_z3_pct: doc
-                    .field("kv_z3_pct")
-                    .and_then(Json::as_u64_lenient)
-                    .unwrap_or(0) as u8,
-                kv_total_pct: doc
-                    .field("kv_total_pct")
-                    .and_then(Json::as_u64_lenient)
-                    .unwrap_or(0) as u8,
-                zone2_ctx_pct: doc
-                    .field("zone2_ctx_pct")
-                    .and_then(Json::as_u64_lenient)
-                    .unwrap_or(0) as u8,
-            },
+            "runtime_telemetry" => {
+                let u64_f = |k| doc.field(k).and_then(Json::as_u64_lenient).unwrap_or(0);
+                SurfaceEvent::RuntimeTelemetry {
+                    turn_id: turn_id()?,
+                    total_tokens: u64_f("total_tokens"),
+                    input_tokens: u64_f("input_tokens"),
+                    cached_tokens: u64_f("cached_tokens"),
+                    output_tokens: u64_f("output_tokens"),
+                    tokens_per_sec: u64_f("tokens_per_sec") as u32,
+                    kv_z1_pct: u64_f("kv_z1_pct") as u8,
+                    kv_z2_pct: u64_f("kv_z2_pct") as u8,
+                    kv_z3_pct: u64_f("kv_z3_pct") as u8,
+                    kv_total_pct: u64_f("kv_total_pct") as u8,
+                    zone2_ctx_pct: u64_f("zone2_ctx_pct") as u8,
+                    turn_cost_uusd: u64_f("turn_cost_uusd"),
+                }
+            }
             "turn_parked" => {
                 let prompt_digest = match doc.field("prompt_digest").and_then(Json::as_str) {
                     Some(h) if !h.is_empty() => Some(decode_hex_32(h)?),
