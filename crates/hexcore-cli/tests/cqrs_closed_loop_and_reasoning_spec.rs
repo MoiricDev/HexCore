@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::AtomicU64;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hexcore_ports::containment::EditPosture;
 use hexcore_ports::provider::ReasoningEffort;
@@ -44,13 +44,35 @@ fn card_bodies(app: &TuiApp) -> Vec<String> {
         .collect()
 }
 
-fn submit_text(app: &mut TuiApp, sub: &mut SurfaceChannel, evt: &mut SurfaceChannel, text: &str) {
-    app.store_mut().composer_input = text.to_owned();
-    app.store_mut().submit_composer(sub, None);
-    for _ in 0..80 {
+fn wait_until<F>(app: &mut TuiApp, evt: &mut SurfaceChannel, timeout: Duration, mut pred: F) -> bool
+where
+    F: FnMut(&TuiApp) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
         app.store_mut().poll_events(evt, 64);
+        if pred(app) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+fn submit_and_wait<F>(
+    app: &mut TuiApp,
+    sub: &mut SurfaceChannel,
+    evt: &mut SurfaceChannel,
+    text: &str,
+    pred: F,
+) where
+    F: FnMut(&TuiApp) -> bool,
+{
+    app.store_mut().composer_input = text.to_owned();
+    app.store_mut().submit_composer(sub, None);
+    let _ = wait_until(app, evt, Duration::from_secs(10), pred);
 }
 
 #[test]
@@ -111,17 +133,19 @@ fn closed_loop_tui_resyncs_cards_on_session_switch_and_undo_and_routes_reasoning
         });
 
         // Initial non-Auto reasoning_effort syncs immediately via CQRS
-        for _ in 0..30 {
-            app.store_mut().poll_events(&mut evt_port, 32);
-            if app.store().daily.reasoning_effort_badge == "HIGH" {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        wait_until(&mut app, &mut evt_port, Duration::from_secs(10), |a| {
+            a.store().daily.reasoning_effort_badge == "HIGH"
+        });
         assert_eq!(app.store().daily.reasoning_effort_badge, "HIGH");
 
         // Switch reasoning strength to MAX via `/reasoning max`
-        submit_text(&mut app, &mut sub_port, &mut evt_port, "/reasoning max");
+        submit_and_wait(
+            &mut app,
+            &mut sub_port,
+            &mut evt_port,
+            "/reasoning max",
+            |a| a.store().daily.reasoning_effort_badge == "MAX",
+        );
         assert_eq!(app.store().daily.reasoning_effort_badge, "MAX");
         let header_txt = app.render(140, 32).plain_text();
         assert!(
@@ -130,8 +154,20 @@ fn closed_loop_tui_resyncs_cards_on_session_switch_and_undo_and_routes_reasoning
         );
 
         // Run 2 turns in `default`
-        submit_text(&mut app, &mut sub_port, &mut evt_port, "Prompt Alpha");
-        submit_text(&mut app, &mut sub_port, &mut evt_port, "Prompt Beta");
+        submit_and_wait(
+            &mut app,
+            &mut sub_port,
+            &mut evt_port,
+            "Prompt Alpha",
+            |a| {
+                a.store().turn_status == TurnStatus::Sealed
+                    && card_bodies(a).iter().any(|b| b.contains("Alpha response"))
+            },
+        );
+        submit_and_wait(&mut app, &mut sub_port, &mut evt_port, "Prompt Beta", |a| {
+            a.store().turn_status == TurnStatus::Sealed
+                && card_bodies(a).iter().any(|b| b.contains("Beta response"))
+        });
         let bodies_default = card_bodies(&app);
         assert!(
             bodies_default.iter().any(|b| b.contains("Alpha response"))
@@ -140,7 +176,13 @@ fn closed_loop_tui_resyncs_cards_on_session_switch_and_undo_and_routes_reasoning
         );
 
         // `/session new clean` must clear transcript cards via snapshot resync!
-        submit_text(&mut app, &mut sub_port, &mut evt_port, "/session new clean");
+        submit_and_wait(
+            &mut app,
+            &mut sub_port,
+            &mut evt_port,
+            "/session new clean",
+            |a| a.store().daily.active_session_name == "clean" && card_bodies(a).is_empty(),
+        );
         assert_eq!(app.store().daily.active_session_name, "clean");
         assert!(
             card_bodies(&app).is_empty(),
@@ -149,11 +191,15 @@ fn closed_loop_tui_resyncs_cards_on_session_switch_and_undo_and_routes_reasoning
         );
 
         // `/session switch default` must restore `default`'s transcript cards!
-        submit_text(
+        submit_and_wait(
             &mut app,
             &mut sub_port,
             &mut evt_port,
             "/session switch default",
+            |a| {
+                a.store().daily.active_session_name == "default"
+                    && card_bodies(a).iter().any(|b| b.contains("Beta response"))
+            },
         );
         assert_eq!(app.store().daily.active_session_name, "default");
         assert!(
@@ -164,7 +210,11 @@ fn closed_loop_tui_resyncs_cards_on_session_switch_and_undo_and_routes_reasoning
         );
 
         // `/undo` rewinds Turn 2 AND resyncs UI cards so `Beta response` disappears!
-        submit_text(&mut app, &mut sub_port, &mut evt_port, "/undo");
+        submit_and_wait(&mut app, &mut sub_port, &mut evt_port, "/undo", |a| {
+            let bodies = card_bodies(a);
+            bodies.iter().any(|b| b.contains("Alpha response"))
+                && !bodies.iter().any(|b| b.contains("Beta response"))
+        });
         let after_undo = card_bodies(&app);
         assert!(
             after_undo.iter().any(|b| b.contains("Alpha response"))
@@ -173,11 +223,12 @@ fn closed_loop_tui_resyncs_cards_on_session_switch_and_undo_and_routes_reasoning
         );
 
         // Verify `/posture no-bars --confirm` works end-to-end across daily_driver -> containment::EditPosture
-        submit_text(
+        submit_and_wait(
             &mut app,
             &mut sub_port,
             &mut evt_port,
             "/posture no-bars --confirm",
+            |a| a.store().is_no_bars(),
         );
         assert!(
             app.store().is_no_bars(),
@@ -333,15 +384,13 @@ fn cold_wal_restart_under_auto_reasoning_and_session_switch_preserve_tui_parked_
                 posture_label: String::from("ASK"),
                 show_reasoning: true,
             });
-            app.store_mut().composer_input = String::from("Write parked.txt");
-            app.store_mut().submit_composer(&mut sub_port, None);
-            for _ in 0..100 {
-                app.store_mut().poll_events(&mut evt_port, 64);
-                if app.store().turn_status == TurnStatus::Parked {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
+            submit_and_wait(
+                &mut app,
+                &mut sub_port,
+                &mut evt_port,
+                "Write parked.txt",
+                |a| a.store().turn_status == TurnStatus::Parked,
+            );
             assert_eq!(app.store().turn_status, TurnStatus::Parked);
             assert!(app.store().active_approval().is_some());
         });
@@ -385,13 +434,9 @@ fn cold_wal_restart_under_auto_reasoning_and_session_switch_preserve_tui_parked_
             // Wait until both startup events (ControlApplied(SessionSwitch) + TurnParked) land in queue,
             // then poll them together in a single batch (`max_batch = 64`).
             thread::sleep(Duration::from_millis(60));
-            for _ in 0..80 {
-                app.store_mut().poll_events(&mut evt_port, 64);
-                if app.store().turn_status == TurnStatus::Parked {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
+            wait_until(&mut app, &mut evt_port, Duration::from_secs(10), |a| {
+                a.store().turn_status == TurnStatus::Parked && a.store().active_approval().is_some()
+            });
             assert_eq!(app.store().turn_status, TurnStatus::Parked);
             assert!(
                 app.store().active_approval().is_some(),
@@ -404,22 +449,32 @@ fn cold_wal_restart_under_auto_reasoning_and_session_switch_preserve_tui_parked_
             );
 
             // Switch to a clean session (`scratch`) and confirm approval modal clears.
-            submit_text(
+            submit_and_wait(
                 &mut app,
                 &mut sub_port,
                 &mut evt_port,
                 "/session new scratch",
+                |a| {
+                    a.store().daily.active_session_name == "scratch"
+                        && a.store().turn_status == TurnStatus::Idle
+                        && a.store().active_approval().is_none()
+                },
             );
             assert_eq!(app.store().daily.active_session_name, "scratch");
             assert_eq!(app.store().turn_status, TurnStatus::Idle);
             assert!(app.store().active_approval().is_none());
 
             // Switch back to `default` and confirm parked ApprovalRequired card + diff modal return!
-            submit_text(
+            submit_and_wait(
                 &mut app,
                 &mut sub_port,
                 &mut evt_port,
                 "/session switch default",
+                |a| {
+                    a.store().daily.active_session_name == "default"
+                        && a.store().turn_status == TurnStatus::Parked
+                        && a.store().active_approval().is_some()
+                },
             );
             assert_eq!(app.store().daily.active_session_name, "default");
             assert_eq!(app.store().turn_status, TurnStatus::Parked);
@@ -433,13 +488,9 @@ fn cold_wal_restart_under_auto_reasoning_and_session_switch_preserve_tui_parked_
                 KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
                 &mut sub_port,
             );
-            for _ in 0..100 {
-                app.store_mut().poll_events(&mut evt_port, 64);
-                if app.store().turn_status == TurnStatus::Sealed {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
+            wait_until(&mut app, &mut evt_port, Duration::from_secs(10), |a| {
+                a.store().turn_status == TurnStatus::Sealed
+            });
             assert_eq!(app.store().turn_status, TurnStatus::Sealed);
             assert!(app.store().active_approval().is_none());
         });
