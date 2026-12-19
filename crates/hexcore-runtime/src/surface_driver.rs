@@ -645,43 +645,53 @@ impl SessionSupervisor {
             }
             ControlCommand::SessionFork { name, from_event } => {
                 let clean = Self::sanitize_session_slug(name);
-                let id =
-                    Self::deterministic_session_work_item_id(&clean, self.default_work_item_id);
-                match self.active().fork_session(id, &clean, *from_event, router) {
-                    Ok(mut forked) => {
-                        let mut wal_err: Option<String> = None;
-                        if let Some(ref dir) = self.base_cfg.wal_dir {
-                            if let Err(e) = std::fs::create_dir_all(dir) {
-                                wal_err = Some(format!("WAL dir creation failed: {e}"));
-                            } else {
-                                let wal_path = dir.join(format!("{clean}.wal"));
-                                match hexcore_memory::WalLedgerStore::open(&wal_path) {
-                                    Ok(wal) => {
-                                        if let Err(e) =
-                                            forked.attach_and_flush_ledger_store(Box::new(wal))
-                                        {
-                                            wal_err = Some(e);
+                let wal_exists = self
+                    .base_cfg
+                    .wal_dir
+                    .as_ref()
+                    .is_some_and(|dir| dir.join(format!("{clean}.wal")).exists());
+                if self.sessions.contains_key(&clean) || wal_exists {
+                    ok = false;
+                    format!("Session fork `{clean}` rejected: session already exists")
+                } else {
+                    let id =
+                        Self::deterministic_session_work_item_id(&clean, self.default_work_item_id);
+                    match self.active().fork_session(id, &clean, *from_event, router) {
+                        Ok(mut forked) => {
+                            let mut wal_err: Option<String> = None;
+                            if let Some(ref dir) = self.base_cfg.wal_dir {
+                                if let Err(e) = std::fs::create_dir_all(dir) {
+                                    wal_err = Some(format!("WAL dir creation failed: {e}"));
+                                } else {
+                                    let wal_path = dir.join(format!("{clean}.wal"));
+                                    match hexcore_memory::WalLedgerStore::open(&wal_path) {
+                                        Ok(wal) => {
+                                            if let Err(e) =
+                                                forked.attach_and_flush_ledger_store(Box::new(wal))
+                                            {
+                                                wal_err = Some(e);
+                                            }
                                         }
-                                    }
-                                    Err(e) => {
-                                        wal_err = Some(format!("WAL open failed: {e:?}"));
+                                        Err(e) => {
+                                            wal_err = Some(format!("WAL open failed: {e:?}"));
+                                        }
                                     }
                                 }
                             }
+                            if let Some(err) = wal_err {
+                                ok = false;
+                                format!("Session fork `{clean}` failed WAL durability: {err}")
+                            } else {
+                                self.sessions.insert(clean.clone(), forked);
+                                self.active_name = clean.clone();
+                                zone2_pct = Some(self.active().zone2_pressure_pct());
+                                format!("Forked active ledger into `{clean}` (WAL seeded)")
+                            }
                         }
-                        if let Some(err) = wal_err {
+                        Err(e) => {
                             ok = false;
-                            format!("Session fork `{clean}` failed WAL durability: {err}")
-                        } else {
-                            self.sessions.insert(clean.clone(), forked);
-                            self.active_name = clean.clone();
-                            zone2_pct = Some(self.active().zone2_pressure_pct());
-                            format!("Forked active ledger into `{clean}` (WAL seeded)")
+                            format!("Session fork failed: {e}")
                         }
-                    }
-                    Err(e) => {
-                        ok = false;
-                        format!("Session fork failed: {e}")
                     }
                 }
             }
@@ -859,6 +869,7 @@ impl InteractiveSurfaceDriver {
                 return;
             }
         };
+        let mut emitted_startup_control = false;
         if base_cfg.reasoning_effort != hexcore_ports::provider::ReasoningEffort::Auto
             && router
                 .set_reasoning_effort(base_cfg.reasoning_effort)
@@ -880,6 +891,7 @@ impl InteractiveSurfaceDriver {
                 zone2_pct: Some(supervisor.active().zone2_pressure_pct()),
                 reasoning_effort: Some(badge),
             });
+            emitted_startup_control = true;
         }
         let startup_status = supervisor.active().core_state().turn_status;
         let startup_active_turn = supervisor.active().core_state().active_turn;
@@ -892,6 +904,25 @@ impl InteractiveSurfaceDriver {
             startup_active_turn,
             &supervisor.active().core_state().ledger,
         );
+        if !emitted_startup_control
+            && (supervisor.session_names().len() > 1
+                || !supervisor.active().core_state().ledger.is_empty())
+        {
+            let session_names = supervisor.session_names();
+            let count = session_names.len();
+            channel.push_event(SurfaceEvent::ControlApplied {
+                command: hexcore_ports::surface::ControlCommand::SessionSwitch {
+                    name: supervisor.active_name.clone(),
+                },
+                ok: true,
+                active_session: supervisor.active_name.clone(),
+                sessions: session_names,
+                session_cards: supervisor.session_card_counts(),
+                summary: format!("Restored WAL workspace ({count} session(s))"),
+                zone2_pct: Some(supervisor.active().zone2_pressure_pct()),
+                reasoning_effort: None,
+            });
+        }
         if startup_status == TurnStatus::Parked || supervisor.active().parked_checkpoint().is_some()
         {
             let parked_tid = startup_active_turn.unwrap_or_else(|| TurnId(turn_counter.max(1)));
@@ -1557,5 +1588,108 @@ mod tests {
         if let Some(png_path) = parsed.field("png_path").and_then(Json::as_str) {
             let _ = std::fs::remove_file(png_path);
         }
+    }
+
+    #[test]
+    fn startup_syncs_discovered_wal_sessions_under_auto_reasoning_and_rejects_fork_collision() {
+        let dir =
+            std::env::temp_dir().join(format!("hx-surface-startup-wal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let wal_dir = dir.join("wal");
+        std::fs::create_dir_all(&wal_dir).expect("mkdir wal");
+
+        let mut cfg = SessionConfig::new(
+            "default",
+            "You are HexCore.",
+            "",
+            "fake",
+            "fake-model",
+            4,
+            128,
+            BTreeMap::new(),
+            false,
+            true,
+        );
+        cfg.wal_dir = Some(wal_dir);
+
+        let spent = AtomicU64::new(0);
+        let telemetry = NoopTelemetryPort;
+
+        // Seed `default` + `alpha` WAL sessions and verify fork collision is rejected.
+        {
+            let mut fake = FakeLlmAdapter::new(8);
+            let mut router = ModelRouter::from_backend(&mut fake);
+            let mut sup = SessionSupervisor::open(cfg.clone(), &router).expect("open sup");
+            let created = sup.apply_control(
+                hexcore_ports::surface::ControlCommand::SessionNew {
+                    name: String::from("alpha"),
+                },
+                &mut router,
+            );
+            assert!(matches!(
+                created,
+                SurfaceEvent::ControlApplied { ok: true, .. }
+            ));
+            let collide = sup.apply_control(
+                hexcore_ports::surface::ControlCommand::SessionFork {
+                    name: String::from("alpha"),
+                    from_event: None,
+                },
+                &mut router,
+            );
+            assert!(matches!(
+                collide,
+                SurfaceEvent::ControlApplied { ok: false, .. }
+            ));
+        }
+
+        // Restart under default ReasoningEffort::Auto and verify startup ControlApplied exposes both sessions.
+        let wi = WorkItemId(1);
+        let channel = SurfaceChannel::new(wi, 16, 64);
+        let mut client = channel.clone();
+        let mut discovered_sessions: Vec<String> = Vec::new();
+        thread::scope(|scope| {
+            let _shutdown = channel.shutdown_guard();
+            let worker_chan = channel.clone();
+            scope.spawn(move || {
+                let mut fake = FakeLlmAdapter::new(8);
+                let mut router = ModelRouter::from_backend(&mut fake);
+                InteractiveSurfaceDriver::run_loop(
+                    &worker_chan,
+                    &mut router,
+                    &cfg,
+                    &spent,
+                    &telemetry,
+                );
+            });
+
+            let mut cursor = 0u64;
+            for _ in 0..80 {
+                if let Ok(DeltaBatch::Events { events, head_seq }) =
+                    client.poll_deltas(wi, cursor, 32)
+                {
+                    cursor = head_seq;
+                    for ev in events {
+                        if let SurfaceEvent::ControlApplied {
+                            ok: true, sessions, ..
+                        } = ev.payload
+                        {
+                            discovered_sessions = sessions;
+                            break;
+                        }
+                    }
+                    if !discovered_sessions.is_empty() {
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        assert!(
+            discovered_sessions.iter().any(|s| s == "default")
+                && discovered_sessions.iter().any(|s| s == "alpha"),
+            "startup under Auto reasoning must publish discovered WAL sessions, got: {discovered_sessions:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

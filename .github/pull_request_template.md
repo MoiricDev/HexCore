@@ -6,6 +6,8 @@ State the architectural change, specification update, or implementation contract
 
 - **Time complexity:** State worst-case and amortized bounds over concrete dimensions (for example, events `N`, active handles `H`, payload bytes `B`), or `N/A (documentation-only)`.
 - **Space complexity:** State worst-case resident memory, arena/heap allocation multipliers, and eviction or reclamation bounds, or `N/A (documentation-only)`.
+- **Live Call Path:** State the production call path exercising this change (for example, `SubmissionPort -> InteractiveSurfaceDriver -> PersistentSession -> WalLedgerStore`), or `N/A (documentation-only)`.
+- **Reused / Deleted:** List reused helpers, consolidated modules, or deleted dead code / transitional shims, or `None`.
 
 ## Boundary and Invariant Checks
 
