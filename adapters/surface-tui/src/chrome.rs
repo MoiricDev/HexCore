@@ -446,19 +446,19 @@ pub(crate) fn render_approval_modal(
             detail_lines.push(format!("cmd : {cmd_prev}"));
         }
         if let Some(ref diff) = detail.unified_diff {
-            for line in diff.lines().take(2) {
+            for line in diff.lines().take(8) {
                 detail_lines.push(line.to_owned());
             }
         }
     }
     let desired_h = (5u16)
-        .saturating_add(detail_lines.len().min(4) as u16)
+        .saturating_add(detail_lines.len().min(10) as u16)
         .max(6);
     let modal_w = stage_rect.width.saturating_sub(4).min(78);
     let modal_h = stage_rect
         .height
         .saturating_sub(2)
-        .clamp(5, desired_h.min(10));
+        .clamp(5, desired_h.min(16));
     let mx = stage_rect.x + stage_rect.width.saturating_sub(modal_w) / 2;
     let my = stage_rect.y + stage_rect.height.saturating_sub(modal_h) / 2;
     let modal = Rect::new(mx, my, modal_w, modal_h);

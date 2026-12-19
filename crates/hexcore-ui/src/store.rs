@@ -405,6 +405,7 @@ pub struct UiWorkspaceStore {
     pub turn_status: TurnStatus,
     pub active_turn_id: Option<u64>,
     pub cursor_seq: u64,
+    cold_snapshot_synced: bool,
     next_req_id: u128,
     pub show_reasoning: bool,
     pub tick_count: u64,
@@ -456,6 +457,7 @@ impl UiWorkspaceStore {
             turn_status: TurnStatus::Idle,
             active_turn_id: None,
             cursor_seq: 0,
+            cold_snapshot_synced: false,
             next_req_id: 1,
             show_reasoning,
             tick_count: 0,
@@ -906,7 +908,7 @@ impl UiWorkspaceStore {
     /// Polls up to `max_batch` deltas from `stream`, falling back to `snapshot()` on cursor lag (`O(max_batch)`).
     pub fn poll_events(&mut self, stream: &mut dyn EventStreamPort, max_batch: usize) {
         let wi = self.work_item_id();
-        let cold_connect = self.cursor_seq == 0;
+        let cold_connect = !self.cold_snapshot_synced && self.cursor_seq == 0;
         match stream.poll_deltas(wi, self.cursor_seq, max_batch) {
             Ok(DeltaBatch::Events { events, head_seq }) => {
                 if cold_connect
@@ -914,6 +916,9 @@ impl UiWorkspaceStore {
                     && (!snap.visible_records.is_empty() || snap.turn_status != TurnStatus::Idle)
                 {
                     self.apply_snapshot(snap);
+                    self.cold_snapshot_synced = true;
+                } else if head_seq > 0 {
+                    self.cold_snapshot_synced = true;
                 }
                 self.cursor_seq = head_seq;
                 self.runtime.connected = true;
@@ -952,6 +957,7 @@ impl UiWorkspaceStore {
                     let max_seq = snap.snapshot_seq.max(head_seq);
                     self.apply_snapshot(snap);
                     self.cursor_seq = max_seq;
+                    self.cold_snapshot_synced = true;
                 }
             }
             Err(err) => {
@@ -1997,5 +2003,53 @@ mod tests {
                 note: None,
             }
         );
+    }
+
+    #[test]
+    fn cold_snapshot_resync_runs_once_when_idle_at_head_seq_zero() {
+        let wi = WorkItemId(109);
+        let mut queue = BoundedSurfaceQueue::new(wi, 8, 16);
+        let mut state = hexcore_kernel::step::CoreState::new(wi, 4);
+        let _ = hexcore_kernel::step::step(
+            &mut state,
+            hexcore_kernel::step::CoreInput::Submit {
+                request_id: RequestId(1),
+                turn_id: TurnId(1),
+                text: String::from("recovered WAL prompt"),
+            },
+        );
+        let _ = hexcore_kernel::step::step(
+            &mut state,
+            hexcore_kernel::step::CoreInput::LeaseReady {
+                epoch: 0,
+                budget: hexcore_kernel::step::TokenBudgetSnapshot {
+                    usable_input_tokens: 100_000,
+                    pressure_tokens: 1_000,
+                    shadow_delta_tokens: 0,
+                },
+            },
+        );
+        queue.sync_from_ledger(TurnStatus::Sealed, None, &state.ledger);
+
+        let mut store = UiWorkspaceStore::new(UiConfig {
+            work_item_id: wi.0,
+            ..UiConfig::default()
+        });
+        store.poll_events(&mut queue, 16);
+        assert!(
+            store.cards.iter().any(|c| matches!(
+                c,
+                TimelineCard::Message { is_user: true, body, .. }
+                if body.contains("recovered WAL prompt")
+            )),
+            "first poll must load cold WAL snapshot"
+        );
+        store.status_notice = Some(String::from("custom notice"));
+        let gen_after_first = store.dirty_generation;
+
+        // Second idle poll at head_seq == 0 must not re-apply snapshot or clobber notice.
+        store.poll_events(&mut queue, 16);
+        assert_eq!(store.dirty_generation, gen_after_first);
+        assert_eq!(store.status_notice.as_deref(), Some("custom notice"));
     }
 }
