@@ -171,6 +171,8 @@ pub struct ConfinedShellSpec {
     pub env_overrides: Vec<(String, String)>,
     pub max_memory_bytes: u64,
     pub max_cpu_secs: u64,
+    /// Wall-clock deadline in milliseconds (`0` falls back to `max_cpu_secs * 1_000`).
+    pub wall_timeout_ms: u64,
     pub extra_ro_binds: Vec<(String, String)>,
 }
 

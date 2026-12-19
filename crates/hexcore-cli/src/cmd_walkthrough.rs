@@ -15,7 +15,7 @@ use hexcore_ui::NavSection;
 use hexcore_ui::daily_driver::WorkbenchTab;
 use hexcore_ui::tokens::{HxTheme, HxToken, contrast_ratio_f64, token_rgb};
 
-use crate::cmd_w16_walkthrough::{build_w16_walkthrough_app, render_w16_extra_frames};
+use crate::cmd_walkthrough_frames::{build_walkthrough_app, render_walkthrough_extra_frames};
 
 /// CLI options for `hexcore ui walkthrough`.
 #[derive(Debug, Clone)]
@@ -42,7 +42,7 @@ pub fn dispatch_ui_walkthrough(opts: UiWalkthroughOptions) -> Result<(), String>
         )
     })?;
 
-    let mut app = build_w16_walkthrough_app();
+    let mut app = build_walkthrough_app();
 
     // 1. Measure p99 dirty-cell ANSI diff render latency over 2,000 cards (64 frames).
     let prime = app.render_diff_ansi(120, 36);
@@ -130,7 +130,7 @@ pub fn dispatch_ui_walkthrough(opts: UiWalkthroughOptions) -> Result<(), String>
     .map_err(|e| format!("failed to write PNG `{}`: {e}", realms_path.display()))?;
     written_tui_pngs.push(realms_path);
     app.store_mut().daily.workbench_tab = WorkbenchTab::Trace;
-    render_w16_extra_frames(
+    render_walkthrough_extra_frames(
         &mut app,
         prefix,
         out_dir,

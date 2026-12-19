@@ -1,33 +1,39 @@
 ---
 name: jj-stack-and-pr
-description: Manage colocated Jujutsu (jj) commits, isolated parallel worker workspaces with push-and-clean teardown, stacked pull requests targeting develop, and release-candidate promotion into main. Use when branching, stacking PRs, running parallel agents, or landing changes in HexCore.
+description: Manage colocated Jujutsu (jj) commits, 3-phase Contract-Locked Map-Reduce-Reap swarm workspaces targeting swarm/<epic>, stacked pull requests into develop, and release-candidate promotion into main.
 ---
 
-# Jujutsu Stack, Swarm, and PR Workflow
+# Jujutsu Stack, Contract-Locked Swarm, and PR Workflow
 
 ## 1. Non-Interactive `jj` Discipline
 - Always pass `--no-pager` (`jj --no-pager status`, `jj --no-pager log -r 'all()' --limit 10`) so non-interactive terminals never block on a pager.
 - Keep `origin` on SSH (`git@github.com:<owner>/<repo>.git`) when pushing `.github/workflows/*.yml`.
+- Preserve `Cargo.lock` byte-for-byte unless an explicit dependency change is approved (`--locked --offline` runs on every CI job).
 
-## 2. Feature & Stacked PRs Into `develop`
-1. Start from `develop`: `jj --no-pager git fetch && jj --no-pager new develop@origin -m "scope: concise mechanism summary"`.
-2. For stacked work, create one bookmark per issue layer (`feat/issue-2` -> `feat/issue-3`), targeting PR #1 at `develop` and PR #2 at `feat/issue-2`.
-3. Push and enable auto-squash on `develop` PRs:
+## 2. 3-Phase Contract-Locked Map-Reduce-Reap (Parallel Agents)
+Parallel workers must never build isolated UI facades, shadow state containers, or standalone CLI subcommands to avoid merge conflicts. Use `swarm/<epic>` integration branches:
+
+1. **Phase 1 — Architect Contract Lock (`1` writer)**:
+   - Land the pure `hexcore-ports` contract diff (`<= 200` lines/file, zero runtime loops) and a failing end-to-end integration test (`<= 150` LOC) exercising `SubmissionPort -> InteractiveSurfaceDriver -> PersistentSession -> WalLedgerStore -> EventStreamPort` on `swarm/<epic>` first.
+2. **Phase 2 — Disjoint Map-Reduce (`<= 3` parallel workers)**:
+   - Create one isolated `jj` workspace per worker (never `git worktree` on colocated `jj`):
+     ```bash
+     jj --no-pager workspace add <scratch-dir>/hexcore-ws-<slice> -r swarm/<epic>@origin
+     ```
+   - Assign strictly disjoint crate/file write-sets (`<= 400` net production LOC per worker). Workers may not edit `tests/` locked in Phase 1, add `CliMode` variants, or add `#[allow(...)]` / `.unwrap_or(0)` masks.
+   - Push each slice to `swarm/<epic>` and immediately clean up with `jj --no-pager workspace forget hexcore-ws-<slice>`.
+3. **Phase 3 — Oracle-Locked Adversarial Reaper (`1` reaper)**:
+   - Execute `.agents/skills/swarm-reaper/SKILL.md` on `swarm/<epic>` (`tests/**` and `xtask/**` read-only) to delete dead exports, duplicate helpers, and transitional shims, tightening `xtask/RATCHET.toml` via `cargo xtask arch --tighten-baseline` whenever files shrink by `>= 25` lines.
+
+## 3. Feature & Stacked PRs Into `develop`
+1. Every PR body's `## Time and Space Complexity` section must declare worst-case bounds plus `Live Call Path:` and `Reused / Deleted:`.
+2. Push and enable auto-squash on `develop` PRs (`<= 400` net production LOC unless `[EPIC-APPROVED]`):
    ```bash
    jj --no-pager bookmark set feat/issue-<N> -r @-
    jj --no-pager git push --bookmark feat/issue-<N>
    gh pr create --base develop --head feat/issue-<N> --title "..." --body "..."
    gh pr merge --auto --squash --delete-branch
    ```
-4. When the bottom PR squash-merges into `develop`, GitHub retargets the child PR to `develop`; restack cleanly with `jj --no-pager git fetch && jj --no-pager rebase -s <child-rev> -d develop@origin && jj --no-pager git push --tracked`.
-
-## 3. Parallel Swarm Workspaces (Push-and-Clean)
-- Never use `git worktree` directly on a colocated `jj` checkout.
-- Create one isolated `jj` workspace per concurrent writer with disjoint file ownership:
-  ```bash
-  jj --no-pager workspace add <scratch-dir>/hexcore-ws-<issue> -r develop@origin
-  ```
-- As soon as the worker's bookmark is pushed and its PR is opened, run `jj --no-pager workspace forget hexcore-ws-<issue>` and delete `<scratch-dir>/hexcore-ws-<issue>` so zero local branch or directory residue remains.
 
 ## 4. Release Formalization (`develop` -> `release/vX.Y-rc.N` -> `main`)
-- Squash-merge `feat/* -> develop`, but **rebase-merge** `release/vX.Y-rc.N -> main` after `@kmosoti` CODEOWNER approval so `main` stays linear and shares commit ancestry with `develop` without requiring force-pushes.
+- Squash-merge `feat/*` and `swarm/*` into `develop`, and **rebase-merge** `release/vX.Y-rc.N -> main` after `@kmosoti` CODEOWNER approval so `main` stays linear without force-pushes.

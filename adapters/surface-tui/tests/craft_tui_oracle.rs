@@ -123,6 +123,12 @@ fn inline_approval_modal_supports_allow_session_and_deny() {
             turn_id: TurnId(7),
             reason_summary: String::from("Allow `shell_exec`: cargo test -p hexcore-ui?"),
             prompt_digest: Some([0xAB; 32]),
+            approval: Some(hexcore_ports::surface::ApprovalPayload {
+                tool_name: String::from("shell_exec"),
+                target_path: None,
+                unified_diff: None,
+                command_preview: Some(String::from("cargo test -p hexcore-ui")),
+            }),
         });
 
     let fb = app.render(120, 36);

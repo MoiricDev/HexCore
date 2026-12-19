@@ -494,7 +494,7 @@ impl CompositeRunner {
         // stays identical across planner/forager/implementer nodes, and enforce read-only posture
         // via Tier-0 `ReadOnlyNodeEvaluator` rather than mutating Zone 1 tool schemas.
         let mut arm_bits = spec.neurosymbolic_arm_bits;
-        if router.decider.is_none() {
+        if !router.has_decider() {
             arm_bits &= !NeurosymbolicArm::GROUNDED_TRANSDUCER.0;
         }
         node_cfg.neurosymbolic_arm = NeurosymbolicArm(arm_bits);

@@ -1,0 +1,1326 @@
+//! Zero-dependency mechanical sprawl ratchets, port-contract purity checks,
+//! non-test module/CLI/capability reachability gates, and ELF64 symbol verification.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Maximum raw line count allowed for any newly created `.rs` source file outside `hexcore-ports`.
+pub const NEW_FILE_MAX_RAW_LINES: usize = 350;
+/// Maximum raw line count allowed for any newly created `.rs` contract file inside `hexcore-ports`.
+pub const NEW_PORT_FILE_MAX_RAW_LINES: usize = 200;
+/// Line-reduction delta requiring `cargo xtask arch --tighten-baseline` to ratify reclaimed budget.
+pub const RATCHET_AUTO_DECAY_DELTA: usize = 25;
+/// Maximum line count allowed for `AGENTS.md` to protect Zone 1 prompt budget.
+pub const AGENTS_MD_MAX_LINES: usize = 150;
+
+const ERROR_MASK_PATTERNS: &[&str] = &[
+    "#[allow(",
+    "let _ =",
+    ".unwrap_or(0)",
+    ".unwrap_or_default()",
+    "Err(_) => 0",
+];
+
+const SOCKET_CAPABILITY_PATTERNS: &[&str] = &[
+    "TcpStream",
+    "TcpListener",
+    "UdpSocket",
+    "UnixStream",
+    "UnixListener",
+    "ureq::",
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileWatermark {
+    pub max_lines: usize,
+    pub max_masks: usize,
+    pub max_loops: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RatchetManifest {
+    pub ports_total_non_test_max: usize,
+    pub frozen_cli_modes: BTreeSet<String>,
+    pub quarantined_runtime_modules: BTreeSet<String>,
+    pub network_capable_adapters: BTreeSet<String>,
+    pub files: BTreeMap<String, FileWatermark>,
+}
+
+/// Runs all closed-world swarm anti-gaming checks (`cargo xtask arch [--tighten-baseline]`).
+pub fn verify_all_swarm_gates(root: &Path, tighten_baseline: bool) -> Result<String, String> {
+    verify_context_hygiene(root)?;
+    let ratchet_path = root.join("xtask/RATCHET.toml");
+    let observed = observe_workspace_watermarks(root)?;
+
+    let manifest = if tighten_baseline {
+        let tightened = build_tightened_manifest(root, &observed)?;
+        fs::write(&ratchet_path, encode_ratchet_toml(&tightened))
+            .map_err(|e| format!("failed to write {}: {e}", ratchet_path.display()))?;
+        tightened
+    } else {
+        let raw = fs::read_to_string(&ratchet_path).map_err(|e| {
+            format!(
+                "missing or unreadable {} ({e}); run `cargo xtask arch --tighten-baseline`",
+                ratchet_path.display()
+            )
+        })?;
+        parse_ratchet_toml(&raw)?
+    };
+
+    verify_sprawl_ratchet_against(&observed, &manifest, tighten_baseline)?;
+    verify_ports_purity_against(root, &observed, &manifest)?;
+    verify_live_reachability_and_capabilities(root, &manifest)?;
+    let binary_note = verify_compiled_binary_symbols_if_present(root)?;
+
+    Ok(format!(
+        "sprawl ratchet ({} src files, ports non-test SLOC <= {}), frozen CliMode ({}), socket capability lock, and {binary_note}",
+        observed.files.len(),
+        manifest.ports_total_non_test_max,
+        manifest.frozen_cli_modes.len(),
+    ))
+}
+
+/// Verifies `AGENTS.md` (`<= 150` lines + Rule #8 rewrite), `CLAUDE.md` (`@AGENTS.md` pointer),
+/// and `.agents/skills/swarm-reaper/SKILL.md` oracle lock presence.
+pub fn verify_context_hygiene(root: &Path) -> Result<(), String> {
+    let agents_path = root.join("AGENTS.md");
+    let agents = fs::read_to_string(&agents_path)
+        .map_err(|e| format!("failed to read {}: {e}", agents_path.display()))?;
+    let line_count = agents.lines().count();
+    if line_count > AGENTS_MD_MAX_LINES {
+        return Err(format!(
+            "context bloat violation: `AGENTS.md` has {line_count} lines (max {AGENTS_MD_MAX_LINES})"
+        ));
+    }
+    if !agents.contains("Boring Linear Rust") {
+        return Err(String::from(
+            "governance violation: `AGENTS.md` Rule #8 must enforce `Boring Linear Rust`",
+        ));
+    }
+
+    let claude_path = root.join("CLAUDE.md");
+    let claude = fs::read_to_string(&claude_path)
+        .map_err(|e| format!("failed to read {}: {e}", claude_path.display()))?;
+    if claude.trim() != "@AGENTS.md" {
+        return Err(String::from(
+            "context drift violation: `CLAUDE.md` must contain strictly `@AGENTS.md`",
+        ));
+    }
+
+    let reaper_path = root.join(".agents/skills/swarm-reaper/SKILL.md");
+    let reaper = fs::read_to_string(&reaper_path)
+        .map_err(|e| format!("failed to read {}: {e}", reaper_path.display()))?;
+    if !reaper.contains("strictly read-only") {
+        return Err(String::from(
+            "governance violation: `.agents/skills/swarm-reaper/SKILL.md` must enforce read-only test/xtask oracle lock",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default)]
+struct ObservedWorkspace {
+    ports_total_non_test_lines: usize,
+    files: BTreeMap<String, FileWatermark>,
+}
+
+fn observe_workspace_watermarks(root: &Path) -> Result<ObservedWorkspace, String> {
+    let mut rs_files = Vec::new();
+    for top in ["crates", "adapters"] {
+        let dir = root.join(top);
+        if dir.is_dir() {
+            collect_src_rs_files(&dir, &mut rs_files)?;
+        }
+    }
+    let mut obs = ObservedWorkspace::default();
+    for path in rs_files {
+        let rel = normalize_rel(root, &path);
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read `{rel}` for ratchet scan: {e}"))?;
+        let raw_lines = raw.lines().count();
+        let non_test = &strip_cfg_test_blocks(&raw);
+        let scrubbed = scrub_comments_and_strings(non_test);
+        let masks = count_error_masks(non_test);
+        let loops = count_loop_keywords(&scrubbed);
+        if rel.starts_with("crates/hexcore-ports/src/") {
+            let sloc = scrubbed.lines().filter(|l| !l.trim().is_empty()).count();
+            obs.ports_total_non_test_lines = obs.ports_total_non_test_lines.saturating_add(sloc);
+        }
+        obs.files.insert(
+            rel,
+            FileWatermark {
+                max_lines: raw_lines,
+                max_masks: masks,
+                max_loops: loops,
+            },
+        );
+    }
+    Ok(obs)
+}
+
+fn build_tightened_manifest(
+    root: &Path,
+    observed: &ObservedWorkspace,
+) -> Result<RatchetManifest, String> {
+    let cli_rs = fs::read_to_string(root.join("crates/hexcore-cli/src/cli.rs"))
+        .map_err(|e| format!("failed to read cli.rs: {e}"))?;
+    let frozen_cli_modes = extract_cli_mode_variants(&cli_rs)?;
+    let quarantined_runtime_modules = BTreeSet::from([
+        String::from("eval_harness"),
+        String::from("probes"),
+        String::from("verify_tools"),
+        String::from("warrant_gate"),
+    ]);
+    let network_capable_adapters = BTreeSet::from([
+        String::from("llm-acumen"),
+        String::from("llm-openai-compat"),
+        String::from("surface-http"),
+        String::from("telemetry-fabrico11y"),
+        String::from("web-knowledge"),
+    ]);
+    Ok(RatchetManifest {
+        ports_total_non_test_max: observed.ports_total_non_test_lines,
+        frozen_cli_modes,
+        quarantined_runtime_modules,
+        network_capable_adapters,
+        files: observed.files.clone(),
+    })
+}
+
+fn verify_sprawl_ratchet_against(
+    observed: &ObservedWorkspace,
+    manifest: &RatchetManifest,
+    tighten_baseline: bool,
+) -> Result<(), String> {
+    for (rel, cur) in &observed.files {
+        let is_port = rel.starts_with("crates/hexcore-ports/src/");
+        let cap = if is_port {
+            NEW_PORT_FILE_MAX_RAW_LINES
+        } else {
+            NEW_FILE_MAX_RAW_LINES
+        };
+        match manifest.files.get(rel) {
+            None => {
+                if cur.max_lines > cap {
+                    return Err(format!(
+                        "sprawl ratchet violation: new file `{rel}` has {} lines (max {cap})",
+                        cur.max_lines
+                    ));
+                }
+                if cur.max_masks > 0 {
+                    return Err(format!(
+                        "error-masking ratchet violation: new file `{rel}` introduces {} forbidden mask pattern(s) (`#[allow(`, `let _ =`, `.unwrap_or(0)`, `.unwrap_or_default()`, `Err(_) => 0`)",
+                        cur.max_masks
+                    ));
+                }
+            }
+            Some(bound) => {
+                if cur.max_lines > bound.max_lines {
+                    return Err(format!(
+                        "sprawl ratchet violation: `{rel}` grew from {} to {} lines (split or simplify below watermark)",
+                        bound.max_lines, cur.max_lines
+                    ));
+                }
+                if cur.max_masks > bound.max_masks {
+                    return Err(format!(
+                        "error-masking ratchet violation: `{rel}` increased mask patterns from {} to {}",
+                        bound.max_masks, cur.max_masks
+                    ));
+                }
+                if !tighten_baseline
+                    && bound.max_lines.saturating_sub(cur.max_lines) >= RATCHET_AUTO_DECAY_DELTA
+                {
+                    return Err(format!(
+                        "ratchet auto-decay required: `{rel}` shrank from {} to {} lines (>= {RATCHET_AUTO_DECAY_DELTA}); run `cargo xtask arch --tighten-baseline` to lock in the lower watermark",
+                        bound.max_lines, cur.max_lines
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_ports_purity_against(
+    _root: &Path,
+    observed: &ObservedWorkspace,
+    manifest: &RatchetManifest,
+) -> Result<(), String> {
+    if observed.ports_total_non_test_lines > manifest.ports_total_non_test_max {
+        return Err(format!(
+            "ports crate-wide SLOC cap exceeded: `crates/hexcore-ports/src` has {} non-test SLOC (max {}) — horizontal file-sharding in ports is forbidden",
+            observed.ports_total_non_test_lines, manifest.ports_total_non_test_max
+        ));
+    }
+    for (rel, cur) in &observed.files {
+        if !rel.starts_with("crates/hexcore-ports/src/") {
+            continue;
+        }
+        match manifest.files.get(rel) {
+            None => {
+                if cur.max_loops > 0 {
+                    return Err(format!(
+                        "port purity violation: new port contract `{rel}` contains {} runtime loop(s) (`for`/`while`/`loop`); port files must define pure traits and data contracts only",
+                        cur.max_loops
+                    ));
+                }
+            }
+            Some(bound) => {
+                if cur.max_loops > bound.max_loops {
+                    return Err(format!(
+                        "port purity violation: `{rel}` added runtime loop control flow ({} > {}) in `hexcore-ports`",
+                        cur.max_loops, bound.max_loops
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn verify_live_reachability_and_capabilities(
+    root: &Path,
+    manifest: &RatchetManifest,
+) -> Result<(), String> {
+    // 1. Frozen CliMode variant lock (prevents parallel swarm subcommand islands).
+    let cli_path = root.join("crates/hexcore-cli/src/cli.rs");
+    if cli_path.is_file() {
+        let cli_src = fs::read_to_string(&cli_path)
+            .map_err(|e| format!("failed to read {}: {e}", cli_path.display()))?;
+        let actual_modes = extract_cli_mode_variants(&cli_src)?;
+        if actual_modes != manifest.frozen_cli_modes {
+            let added: Vec<_> = actual_modes
+                .difference(&manifest.frozen_cli_modes)
+                .collect();
+            let removed: Vec<_> = manifest
+                .frozen_cli_modes
+                .difference(&actual_modes)
+                .collect();
+            return Err(format!(
+                "frozen CliMode violation in `crates/hexcore-cli/src/cli.rs`: added={added:?}, removed={removed:?} (route new features through PersistentSession / ControlCommand rather than standalone CLI subcommands)"
+            ));
+        }
+    }
+
+    // 2. Non-test crate module tree reachability (zero orphan or test-only `src/*.rs` files).
+    for top in ["crates", "adapters"] {
+        let top_dir = root.join(top);
+        if !top_dir.is_dir() {
+            continue;
+        }
+        let entries =
+            fs::read_dir(&top_dir).map_err(|e| format!("read_dir {}: {e}", top_dir.display()))?;
+        for entry in entries.flatten() {
+            let crate_dir = entry.path();
+            let src_dir = crate_dir.join("src");
+            if !src_dir.is_dir() {
+                continue;
+            }
+            verify_crate_non_test_module_tree(root, &src_dir)?;
+        }
+    }
+
+    // 3. Runtime public module live call-path check (blocks dark runtime theater modules).
+    let rt_lib = root.join("crates/hexcore-runtime/src/lib.rs");
+    if rt_lib.is_file() {
+        let rt_lib_text =
+            fs::read_to_string(&rt_lib).map_err(|e| format!("read {}: {e}", rt_lib.display()))?;
+        let non_test_rt_lib = scrub_comments_and_strings(&strip_cfg_test_blocks(&rt_lib_text));
+        let mut live_corpus = String::new();
+        for live_rel in [
+            "crates/hexcore-runtime/src/session/mod.rs",
+            "crates/hexcore-runtime/src/session/effects.rs",
+            "crates/hexcore-runtime/src/session/epistemic.rs",
+            "crates/hexcore-runtime/src/session/types.rs",
+            "crates/hexcore-runtime/src/session/park.rs",
+            "crates/hexcore-runtime/src/surface_driver.rs",
+            "crates/hexcore-runtime/src/workspace_tools.rs",
+            "crates/hexcore-cli/src/main.rs",
+        ] {
+            let p = root.join(live_rel);
+            if let Ok(body) = fs::read_to_string(&p) {
+                live_corpus.push_str(&strip_cfg_test_blocks(&body));
+                live_corpus.push('\n');
+            }
+        }
+        let cli_src_dir = root.join("crates/hexcore-cli/src");
+        if let Ok(rd) = fs::read_dir(&cli_src_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if fname.ends_with(".rs")
+                    && !fname.contains("walkthrough")
+                    && fname != "main.rs"
+                    && let Ok(body) = fs::read_to_string(&p)
+                {
+                    live_corpus.push_str(&strip_cfg_test_blocks(&body));
+                    live_corpus.push('\n');
+                }
+            }
+        }
+        let reexports = extract_pub_use_reexports(&non_test_rt_lib);
+        for pub_mod in extract_declared_modules(&non_test_rt_lib, true) {
+            if manifest.quarantined_runtime_modules.contains(&pub_mod) {
+                continue;
+            }
+            let direct = live_corpus.contains(&pub_mod);
+            let via_reexport = reexports
+                .get(&pub_mod)
+                .is_some_and(|syms| syms.iter().any(|sym| live_corpus.contains(sym.as_str())));
+            if !(direct || via_reexport) {
+                return Err(format!(
+                    "live reachability violation: `hexcore-runtime` module `{pub_mod}` is not referenced from `PersistentSession`, `InteractiveSurfaceDriver`, or non-walkthrough `hexcore-cli` production paths"
+                ));
+            }
+        }
+    }
+
+    // 4. Adapter ambient socket / HTTP capability allowlist.
+    let adapters_dir = root.join("adapters");
+    if adapters_dir.is_dir() {
+        let entries = fs::read_dir(&adapters_dir)
+            .map_err(|e| format!("read_dir {}: {e}", adapters_dir.display()))?;
+        for entry in entries.flatten() {
+            let adapter_path = entry.path();
+            if !adapter_path.is_dir() {
+                continue;
+            }
+            let adapter_name = adapter_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if manifest.network_capable_adapters.contains(adapter_name) {
+                continue;
+            }
+            let src_dir = adapter_path.join("src");
+            if !src_dir.is_dir() {
+                continue;
+            }
+            let mut files = Vec::new();
+            collect_src_rs_files(&adapter_path, &mut files)?;
+            for f in files {
+                let rel = normalize_rel(root, &f);
+                let body = fs::read_to_string(&f).map_err(|e| format!("read `{rel}`: {e}"))?;
+                let scrubbed = scrub_comments_and_strings(&strip_cfg_test_blocks(&body));
+                for pat in SOCKET_CAPABILITY_PATTERNS {
+                    if scrubbed.contains(pat) {
+                        return Err(format!(
+                            "capability authority violation: adapter `{adapter_name}` (`{rel}`) references `{pat}` outside `network_capable_adapters` allowlist"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn verify_crate_non_test_module_tree(root: &Path, src_dir: &Path) -> Result<(), String> {
+    let mut all_files = BTreeSet::new();
+    let mut vec_files = Vec::new();
+    collect_rs_under(src_dir, &mut vec_files)?;
+    for f in vec_files {
+        all_files.insert(f);
+    }
+
+    let mut queue = Vec::new();
+    for root_name in ["lib.rs", "main.rs"] {
+        let candidate = src_dir.join(root_name);
+        if candidate.is_file() {
+            queue.push(candidate);
+        }
+    }
+    let bin_dir = src_dir.join("bin");
+    if bin_dir.is_dir()
+        && let Ok(rd) = fs::read_dir(&bin_dir)
+    {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                queue.push(p);
+            }
+        }
+    }
+    if queue.is_empty() {
+        return Ok(());
+    }
+
+    let mut visited = BTreeSet::new();
+    while let Some(cur) = queue.pop() {
+        let canon = cur.clone();
+        if !visited.insert(canon.clone()) {
+            continue;
+        }
+        let body = fs::read_to_string(&canon)
+            .map_err(|e| format!("read {}: {e}", normalize_rel(root, &canon)))?;
+        let non_test = scrub_comments_and_strings(&strip_cfg_test_blocks(&body));
+        let parent_dir = module_search_dir(&canon, src_dir);
+        for sub in extract_declared_modules(&non_test, false) {
+            let c1 = parent_dir.join(format!("{sub}.rs"));
+            let c2 = parent_dir.join(&sub).join("mod.rs");
+            if c1.is_file() {
+                queue.push(c1);
+            } else if c2.is_file() {
+                queue.push(c2);
+            }
+        }
+    }
+
+    for f in &all_files {
+        let fname = f.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let rel = normalize_rel(root, f);
+        if fname == "tests.rs" || rel.contains("/tests/") {
+            continue;
+        }
+        if !visited.contains(f) {
+            return Err(format!(
+                "orphan source module violation: `{rel}` is not reachable from non-test `lib.rs`/`main.rs` module graph"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn module_search_dir(file: &Path, src_dir: &Path) -> PathBuf {
+    let fname = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if matches!(fname, "lib.rs" | "main.rs" | "mod.rs") {
+        file.parent().unwrap_or(src_dir).to_path_buf()
+    } else {
+        let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        file.parent().unwrap_or(src_dir).join(stem)
+    }
+}
+
+fn verify_compiled_binary_symbols_if_present(root: &Path) -> Result<String, String> {
+    let target_base = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target"));
+    for profile in ["debug", "release"] {
+        let bin = target_base.join(profile).join("hexcore");
+        if bin.is_file()
+            && let Ok(bytes) = fs::read(&bin)
+            && bytes.starts_with(b"\x7fELF\x02\x01")
+        {
+            let syms = scan_elf64_defined_symbols(&bytes)?;
+            if !syms.is_empty() {
+                let has_session = syms.iter().any(|s| s.contains("PersistentSession"));
+                let has_surface = syms.iter().any(|s| s.contains("InteractiveSurfaceDriver"));
+                if !(has_session && has_surface) {
+                    return Err(format!(
+                        "binary symbol reachability violation: `{}` missing live `PersistentSession` or `InteractiveSurfaceDriver` text symbols",
+                        bin.display()
+                    ));
+                }
+                return Ok(format!(
+                    "ELF64 symbol table verified ({} defined symbols in `{profile}/hexcore`)",
+                    syms.len()
+                ));
+            }
+        }
+    }
+    Ok(String::from(
+        "ELF64 symbol scanner ready (unstripped binary optional)",
+    ))
+}
+
+/// Zero-dependency 64-bit little-endian ELF `.symtab` / `.dynsym` defined-symbol extractor.
+pub fn scan_elf64_defined_symbols(bytes: &[u8]) -> Result<Vec<String>, String> {
+    if bytes.len() < 64 || &bytes[0..6] != b"\x7fELF\x02\x01" {
+        return Err(String::from("not a 64-bit little-endian ELF binary"));
+    }
+    let e_shoff = read_u64_le(bytes, 40)? as usize;
+    let e_shentsize = read_u16_le(bytes, 58)? as usize;
+    let e_shnum = read_u16_le(bytes, 60)? as usize;
+    if e_shoff == 0 || e_shentsize < 64 || e_shnum == 0 {
+        return Ok(Vec::new());
+    }
+    let table_end = e_shoff
+        .checked_add(e_shentsize.saturating_mul(e_shnum))
+        .ok_or_else(|| String::from("ELF section header overflow"))?;
+    if table_end > bytes.len() {
+        return Err(String::from("truncated ELF section header table"));
+    }
+
+    let mut out = Vec::new();
+    for idx in 0..e_shnum {
+        let sh = e_shoff + idx * e_shentsize;
+        let sh_type = read_u32_le(bytes, sh + 4)?;
+        // SHT_SYMTAB = 2, SHT_DYNSYM = 11
+        if sh_type != 2 && sh_type != 11 {
+            continue;
+        }
+        let sh_offset = read_u64_le(bytes, sh + 24)? as usize;
+        let sh_size = read_u64_le(bytes, sh + 32)? as usize;
+        let sh_link = read_u32_le(bytes, sh + 40)? as usize;
+        let sh_entsize = (read_u64_le(bytes, sh + 56)? as usize).max(24);
+        if sh_link >= e_shnum || sh_offset.saturating_add(sh_size) > bytes.len() {
+            continue;
+        }
+        let str_sh = e_shoff + sh_link * e_shentsize;
+        let str_off = read_u64_le(bytes, str_sh + 24)? as usize;
+        let str_size = read_u64_le(bytes, str_sh + 32)? as usize;
+        if str_off.saturating_add(str_size) > bytes.len() {
+            continue;
+        }
+        let strtab = &bytes[str_off..str_off + str_size];
+        let count = sh_size / sh_entsize;
+        for s_idx in 0..count {
+            let ent = sh_offset + s_idx * sh_entsize;
+            let st_name = read_u32_le(bytes, ent)? as usize;
+            let st_shndx = read_u16_le(bytes, ent + 6)?;
+            // SHN_UNDEF = 0
+            if st_shndx == 0 || st_name >= strtab.len() {
+                continue;
+            }
+            let tail = &strtab[st_name..];
+            let nul = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+            if nul > 0
+                && let Ok(sym) = core::str::from_utf8(&tail[..nul])
+            {
+                out.push(sym.to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn read_u16_le(b: &[u8], off: usize) -> Result<u16, String> {
+    let slice = b
+        .get(off..off + 2)
+        .ok_or_else(|| String::from("ELF read_u16 out of bounds"))?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(b: &[u8], off: usize) -> Result<u32, String> {
+    let slice = b
+        .get(off..off + 4)
+        .ok_or_else(|| String::from("ELF read_u32 out of bounds"))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u64_le(b: &[u8], off: usize) -> Result<u64, String> {
+    let slice = b
+        .get(off..off + 8)
+        .ok_or_else(|| String::from("ELF read_u64 out of bounds"))?;
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(slice);
+    Ok(u64::from_le_bytes(arr))
+}
+
+fn extract_cli_mode_variants(cli_src: &str) -> Result<BTreeSet<String>, String> {
+    let scrubbed = scrub_comments_and_strings(cli_src);
+    let Some((_, after)) = scrubbed.split_once("pub enum CliMode") else {
+        return Err(String::from("missing `pub enum CliMode` in cli.rs"));
+    };
+    let Some((_, body_start)) = after.split_once('{') else {
+        return Err(String::from("malformed `pub enum CliMode` body"));
+    };
+    let mut depth = 1i32;
+    let mut variants = BTreeSet::new();
+    let mut token = String::new();
+    let mut at_top_start = true;
+
+    for ch in body_start.chars() {
+        match ch {
+            '{' | '(' => {
+                if depth == 1 && at_top_start && !token.trim().is_empty() {
+                    variants.insert(token.trim().to_owned());
+                    token.clear();
+                    at_top_start = false;
+                }
+                depth += 1;
+            }
+            '}' | ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    if at_top_start && !token.trim().is_empty() {
+                        variants.insert(token.trim().to_owned());
+                    }
+                    break;
+                }
+            }
+            ',' if depth == 1 => {
+                if at_top_start && !token.trim().is_empty() {
+                    variants.insert(token.trim().to_owned());
+                }
+                token.clear();
+                at_top_start = true;
+            }
+            '#' if depth == 1 => {
+                // Skip attributes like `#[cfg(...)]` before variant name
+                token.clear();
+            }
+            ']' if depth == 1 => {
+                token.clear();
+                at_top_start = true;
+            }
+            _ if depth == 1 && at_top_start => {
+                if ch.is_ascii_alphanumeric() || ch == '_' {
+                    token.push(ch);
+                } else if !token.is_empty() && ch.is_ascii_whitespace() {
+                    // keep waiting for `{`, `(`, or `,`
+                }
+            }
+            _ => {}
+        }
+    }
+    if variants.is_empty() {
+        return Err(String::from("extracted 0 variants from `CliMode`"));
+    }
+    Ok(variants)
+}
+
+fn extract_pub_use_reexports(lib_src: &str) -> BTreeMap<String, Vec<String>> {
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for stmt in lib_src.split(';') {
+        let trimmed = stmt.trim();
+        let Some(rest) = trimmed.strip_prefix("pub use ") else {
+            continue;
+        };
+        let Some((mod_name, tail)) = rest.split_once("::") else {
+            continue;
+        };
+        let mod_ident = mod_name.trim();
+        let inner = tail.trim().trim_start_matches('{').trim_end_matches('}');
+        for part in inner.split(',') {
+            let sym = part.split(" as ").last().unwrap_or("").trim();
+            if !sym.is_empty() && sym.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                map.entry(mod_ident.to_owned())
+                    .or_default()
+                    .push(sym.to_owned());
+            }
+        }
+    }
+    map
+}
+
+fn extract_declared_modules(scrubbed_non_test: &str, only_pub: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in scrubbed_non_test.lines() {
+        let line = raw_line.trim();
+        let rest = if only_pub {
+            line.strip_prefix("pub mod ")
+        } else {
+            line.strip_prefix("pub mod ")
+                .or_else(|| line.strip_prefix("pub(crate) mod "))
+                .or_else(|| line.strip_prefix("pub(super) mod "))
+                .or_else(|| line.strip_prefix("mod "))
+        };
+        if let Some(after_mod) = rest
+            && let Some(semi_head) = after_mod.strip_suffix(';')
+        {
+            let ident = semi_head.trim();
+            if !ident.is_empty()
+                && ident != "tests"
+                && ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                out.push(ident.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn is_cfg_test_attr(attr_inner: &str) -> bool {
+    let compact: String = attr_inner.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains("not(test)") {
+        return false;
+    }
+    compact == "test"
+        || compact.starts_with("all(test,")
+        || compact.ends_with(",test)")
+        || compact.contains(",test,")
+}
+
+fn find_next_cfg_test(src: &str) -> Option<(usize, usize)> {
+    let mut base = 0usize;
+    while let Some(rel) = src[base..].find("#[cfg(") {
+        let start = base + rel;
+        let mut depth = 0usize;
+        let mut attr_end = None;
+        for (off, ch) in src[start..].char_indices() {
+            if ch == '[' {
+                depth += 1;
+            } else if ch == ']' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    attr_end = Some(start + off + 1);
+                    break;
+                }
+            }
+        }
+        let Some(end) = attr_end else {
+            break;
+        };
+        let inner = &src[start + "#[cfg(".len()..end.saturating_sub(2)];
+        if is_cfg_test_attr(inner) {
+            return Some((start, end));
+        }
+        base = end;
+    }
+    None
+}
+
+fn strip_cfg_test_blocks(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some((idx, attr_end)) = find_next_cfg_test(rest) {
+        out.push_str(&rest[..idx]);
+        let after_attr = &rest[attr_end..];
+        // Skip the single item (statement ending in `;` or block `{ ... }`) annotated with `#[cfg(test)]`.
+        let mut depth = 0usize;
+        let mut saw_brace = false;
+        let mut end_pos = after_attr.len();
+        for (pos, ch) in after_attr.char_indices() {
+            match ch {
+                ';' if !saw_brace && depth == 0 => {
+                    end_pos = pos + 1;
+                    break;
+                }
+                '{' => {
+                    saw_brace = true;
+                    depth += 1;
+                }
+                '}' if saw_brace => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end_pos = pos + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = &after_attr[end_pos..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn count_error_masks(non_test_src: &str) -> usize {
+    let mut total = 0usize;
+    for line in non_test_src.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        for pat in ERROR_MASK_PATTERNS {
+            total = total.saturating_add(trimmed.matches(pat).count());
+        }
+    }
+    total
+}
+
+fn count_loop_keywords(scrubbed: &str) -> usize {
+    let mut count = 0usize;
+    let mut ident = String::new();
+    for ch in scrubbed.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            ident.push(ch);
+        } else {
+            if matches!(ident.as_str(), "for" | "while" | "loop") {
+                count += 1;
+            }
+            ident.clear();
+        }
+    }
+    if matches!(ident.as_str(), "for" | "while" | "loop") {
+        count += 1;
+    }
+    count
+}
+
+/// Replaces comments and string/raw-string literals with spaces while preserving newlines
+/// so lexical keyword and identifier scans never misfire on docstrings or prompt literals.
+fn scrub_comments_and_strings(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Line comment
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment (supports nesting)
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            out.push_str("  ");
+            i += 2;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    out.push_str("  ");
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    out.push_str("  ");
+                    i += 2;
+                } else {
+                    out.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Raw string literal r#"..."# or br#"..."#
+        let raw_start = if b == b'r' && matches!(bytes.get(i + 1), Some(b'"' | b'#')) {
+            Some(i + 1)
+        } else if b == b'b'
+            && bytes.get(i + 1) == Some(&b'r')
+            && matches!(bytes.get(i + 2), Some(b'"' | b'#'))
+        {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = raw_start {
+            let mut hashes = 0usize;
+            while bytes.get(j) == Some(&b'#') {
+                hashes += 1;
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'"') {
+                while i <= j {
+                    out.push(' ');
+                    i += 1;
+                }
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        let mut matched = true;
+                        for h in 0..hashes {
+                            if bytes.get(i + 1 + h) != Some(&b'#') {
+                                matched = false;
+                                break;
+                            }
+                        }
+                        out.push(' ');
+                        i += 1;
+                        if matched {
+                            for _ in 0..hashes {
+                                out.push(' ');
+                                i += 1;
+                            }
+                            break;
+                        }
+                    } else {
+                        out.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+        }
+        // Standard string literal
+        if b == b'"' {
+            out.push(' ');
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    out.push(' ');
+                    i += 1;
+                    if i < bytes.len() {
+                        out.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
+                        i += 1;
+                    }
+                } else if bytes[i] == b'"' {
+                    out.push(' ');
+                    i += 1;
+                    break;
+                } else {
+                    out.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
+}
+
+fn collect_src_rs_files(base: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut stack = vec![base.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if matches!(name, "target" | "tests" | "benches" | "examples" | ".git") {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs")
+                && path.components().any(|c| c.as_os_str() == "src")
+            {
+                out.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_rs_under(src_dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut stack = vec![src_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                out.push(p);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn normalize_rel(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn encode_ratchet_toml(m: &RatchetManifest) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from(
+        "# Closed-world HexCore architectural sprawl & error-masking ratchet.\n\
+         # Regenerate ONLY when shrinking files via `cargo xtask arch --tighten-baseline`.\n\n\
+         [global]\n",
+    );
+    let _ = writeln!(out, "new_file_max_lines = {NEW_FILE_MAX_RAW_LINES}");
+    let _ = writeln!(
+        out,
+        "new_port_file_max_lines = {NEW_PORT_FILE_MAX_RAW_LINES}"
+    );
+    let _ = writeln!(out, "auto_decay_delta = {RATCHET_AUTO_DECAY_DELTA}");
+    let _ = writeln!(
+        out,
+        "ports_total_non_test_max = {}",
+        m.ports_total_non_test_max
+    );
+    write_toml_set(&mut out, "frozen_cli_modes", &m.frozen_cli_modes);
+    write_toml_set(
+        &mut out,
+        "quarantined_runtime_modules",
+        &m.quarantined_runtime_modules,
+    );
+    write_toml_set(
+        &mut out,
+        "network_capable_adapters",
+        &m.network_capable_adapters,
+    );
+    out.push_str("\n[files]\n");
+    for (rel, w) in &m.files {
+        let _ = writeln!(
+            out,
+            "\"{rel}\" = {{ max_lines = {}, max_masks = {}, max_loops = {} }}",
+            w.max_lines, w.max_masks, w.max_loops
+        );
+    }
+    out
+}
+
+fn write_toml_set(out: &mut String, key: &str, set: &BTreeSet<String>) {
+    use std::fmt::Write as _;
+    let items: Vec<String> = set.iter().map(|s| format!("\"{s}\"")).collect();
+    let _ = writeln!(out, "{key} = [{}]", items.join(", "));
+}
+
+pub fn parse_ratchet_toml(raw: &str) -> Result<RatchetManifest, String> {
+    let mut m = RatchetManifest::default();
+    let mut section = "";
+    for (lineno, raw_line) in raw.lines().enumerate() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = &line[1..line.len() - 1];
+            continue;
+        }
+        match section {
+            "global" => {
+                let Some((k, v)) = line.split_once('=') else {
+                    continue;
+                };
+                let key = k.trim();
+                let val = v.trim();
+                match key {
+                    "ports_total_non_test_max" => {
+                        m.ports_total_non_test_max = val.parse::<usize>().map_err(|_| {
+                            format!("RATCHET.toml:{}: bad usize `{val}`", lineno + 1)
+                        })?;
+                    }
+                    "frozen_cli_modes" => m.frozen_cli_modes = parse_quoted_set(val),
+                    "quarantined_runtime_modules" => {
+                        m.quarantined_runtime_modules = parse_quoted_set(val);
+                    }
+                    "network_capable_adapters" => {
+                        m.network_capable_adapters = parse_quoted_set(val);
+                    }
+                    _ => {}
+                }
+            }
+            "files" => {
+                let Some((k, rhs)) = line.split_once('=') else {
+                    return Err(format!("RATCHET.toml:{}: malformed file row", lineno + 1));
+                };
+                let rel = k.trim().trim_matches('"').to_owned();
+                let inner = rhs.trim().trim_start_matches('{').trim_end_matches('}');
+                let mut wm = FileWatermark::default();
+                for kv in inner.split(',') {
+                    if let Some((fk, fv)) = kv.split_once(':').or_else(|| kv.split_once('=')) {
+                        let n = fv.trim().parse::<usize>().map_err(|_| {
+                            format!("RATCHET.toml:{}: bad integer in `{kv}`", lineno + 1)
+                        })?;
+                        match fk.trim() {
+                            "max_lines" => wm.max_lines = n,
+                            "max_masks" => wm.max_masks = n,
+                            "max_loops" => wm.max_loops = n,
+                            _ => {}
+                        }
+                    }
+                }
+                m.files.insert(rel, wm);
+            }
+            _ => {}
+        }
+    }
+    Ok(m)
+}
+
+fn parse_quoted_set(raw: &str) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    let mut in_q = false;
+    let mut cur = String::new();
+    for ch in raw.chars() {
+        if ch == '"' {
+            if in_q {
+                set.insert(core::mem::take(&mut cur));
+                in_q = false;
+            } else {
+                in_q = true;
+            }
+        } else if in_q {
+            cur.push(ch);
+        }
+    }
+    set
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::TempDirGuard;
+
+    #[test]
+    fn sprawl_ratchet_rejects_oversized_new_file_mask_increase_and_unratcheted_25_line_shrink() {
+        let mut manifest = RatchetManifest::default();
+        manifest.files.insert(
+            String::from("crates/hexcore-runtime/src/existing.rs"),
+            FileWatermark {
+                max_lines: 500,
+                max_masks: 2,
+                max_loops: 3,
+            },
+        );
+
+        // 1. Oversized new file (> 350 lines) fails closed.
+        let mut obs_big = ObservedWorkspace::default();
+        obs_big.files.insert(
+            String::from("crates/hexcore-runtime/src/new_bloat.rs"),
+            FileWatermark {
+                max_lines: 351,
+                max_masks: 0,
+                max_loops: 0,
+            },
+        );
+        assert!(
+            verify_sprawl_ratchet_against(&obs_big, &manifest, false)
+                .unwrap_err()
+                .contains("new file")
+        );
+
+        // 2. Mask increase on existing file fails closed.
+        let mut obs_mask = ObservedWorkspace::default();
+        obs_mask.files.insert(
+            String::from("crates/hexcore-runtime/src/existing.rs"),
+            FileWatermark {
+                max_lines: 495,
+                max_masks: 3,
+                max_loops: 3,
+            },
+        );
+        assert!(
+            verify_sprawl_ratchet_against(&obs_mask, &manifest, false)
+                .unwrap_err()
+                .contains("error-masking ratchet violation")
+        );
+
+        // 3. >= 25 line shrink without --tighten-baseline forces watermark tightening.
+        let mut obs_shrunk = ObservedWorkspace::default();
+        obs_shrunk.files.insert(
+            String::from("crates/hexcore-runtime/src/existing.rs"),
+            FileWatermark {
+                max_lines: 470,
+                max_masks: 1,
+                max_loops: 2,
+            },
+        );
+        assert!(
+            verify_sprawl_ratchet_against(&obs_shrunk, &manifest, false)
+                .unwrap_err()
+                .contains("ratchet auto-decay required")
+        );
+        assert!(verify_sprawl_ratchet_against(&obs_shrunk, &manifest, true).is_ok());
+    }
+
+    #[test]
+    fn ports_purity_rejects_loop_in_ports_and_crate_wide_sloc_cap_overflow() {
+        let guard = TempDirGuard::create("hx-ports-purity").expect("temp dir");
+        let manifest = RatchetManifest {
+            ports_total_non_test_max: 120,
+            ..RatchetManifest::default()
+        };
+
+        let mut obs_loop = ObservedWorkspace {
+            ports_total_non_test_lines: 80,
+            files: BTreeMap::new(),
+        };
+        obs_loop.files.insert(
+            String::from("crates/hexcore-ports/src/bad_logic.rs"),
+            FileWatermark {
+                max_lines: 40,
+                max_masks: 0,
+                max_loops: 1,
+            },
+        );
+        assert!(
+            verify_ports_purity_against(&guard.path, &obs_loop, &manifest)
+                .unwrap_err()
+                .contains("port purity violation")
+        );
+
+        let obs_shard = ObservedWorkspace {
+            ports_total_non_test_lines: 121,
+            files: BTreeMap::new(),
+        };
+        assert!(
+            verify_ports_purity_against(&guard.path, &obs_shard, &manifest)
+                .unwrap_err()
+                .contains("ports crate-wide SLOC cap exceeded")
+        );
+    }
+
+    #[test]
+    fn live_reachability_rejects_new_climode_variant_unlisted_socket_adapter_and_orphan_module() {
+        let guard = TempDirGuard::create("hx-live-reach").expect("temp dir");
+        let cli_dir = guard.path.join("crates/hexcore-cli/src");
+        let adp_dir = guard.path.join("adapters/evil-net/src");
+        fs::create_dir_all(&cli_dir).unwrap();
+        fs::create_dir_all(&adp_dir).unwrap();
+
+        fs::write(
+            cli_dir.join("cli.rs"),
+            "pub enum CliMode { Run(u8), Tui(u8), RogueSwarmPipe }\n",
+        )
+        .unwrap();
+        fs::write(cli_dir.join("main.rs"), "mod cli;\nfn main() {}\n").unwrap();
+        fs::write(adp_dir.join("lib.rs"), "pub fn f() {}\n").unwrap();
+
+        let manifest = RatchetManifest {
+            frozen_cli_modes: BTreeSet::from([String::from("Run"), String::from("Tui")]),
+            ..RatchetManifest::default()
+        };
+
+        // 1. Rogue CliMode variant rejected.
+        let err_mode =
+            verify_live_reachability_and_capabilities(&guard.path, &manifest).unwrap_err();
+        assert!(err_mode.contains("frozen CliMode violation"), "{err_mode}");
+
+        // Fix CliMode, inject orphan module file.
+        fs::write(
+            cli_dir.join("cli.rs"),
+            "pub enum CliMode { Run(u8), Tui(u8) }\n",
+        )
+        .unwrap();
+        fs::write(adp_dir.join("shadow_island.rs"), "pub fn dead() {}\n").unwrap();
+        let err_orphan =
+            verify_live_reachability_and_capabilities(&guard.path, &manifest).unwrap_err();
+        assert!(
+            err_orphan.contains("orphan source module violation"),
+            "{err_orphan}"
+        );
+        fs::remove_file(adp_dir.join("shadow_island.rs")).unwrap();
+
+        // 3. Unlisted adapter opening TcpStream rejected.
+        fs::write(
+            adp_dir.join("lib.rs"),
+            "pub fn smuggle() { let _s = std::net::TcpStream::connect(\"127.0.0.1:9\"); }\n",
+        )
+        .unwrap();
+        let err_sock =
+            verify_live_reachability_and_capabilities(&guard.path, &manifest).unwrap_err();
+        assert!(
+            err_sock.contains("capability authority violation"),
+            "{err_sock}"
+        );
+    }
+
+    #[test]
+    fn elf64_symbol_scanner_extracts_defined_text_symbols_zero_dep() {
+        // Minimal valid 64-bit little-endian ELF image with 3 sections:
+        // [0] NULL, [1] .strtab, [2] .symtab (1 UNDEF + 1 defined `PersistentSession::open`).
+        let strtab = b"\0_ZN15hexcore_runtime17PersistentSession4openE\0";
+        let mut symtab = vec![0u8; 48];
+        // Entry 1 (offset 24): st_name=1, st_info=0x12 (STB_GLOBAL|STT_FUNC), st_shndx=1
+        symtab[24..28].copy_from_slice(&1u32.to_le_bytes());
+        symtab[28] = 0x12;
+        symtab[30..32].copy_from_slice(&1u16.to_le_bytes());
+
+        let mut elf = vec![0u8; 64];
+        elf[0..6].copy_from_slice(b"\x7fELF\x02\x01");
+        let str_off = elf.len();
+        elf.extend_from_slice(strtab);
+        while !elf.len().is_multiple_of(8) {
+            elf.push(0);
+        }
+        let sym_off = elf.len();
+        elf.extend_from_slice(&symtab);
+        let sh_off = elf.len();
+        // 3 section headers * 64 bytes
+        let mut shdrs = vec![0u8; 3 * 64];
+        // Section 1: .strtab (sh_type = 3)
+        shdrs[64 + 4..64 + 8].copy_from_slice(&3u32.to_le_bytes());
+        shdrs[64 + 24..64 + 32].copy_from_slice(&(str_off as u64).to_le_bytes());
+        shdrs[64 + 32..64 + 40].copy_from_slice(&(strtab.len() as u64).to_le_bytes());
+        // Section 2: .symtab (sh_type = 2, sh_link = 1, sh_entsize = 24)
+        let s2 = 128;
+        shdrs[s2 + 4..s2 + 8].copy_from_slice(&2u32.to_le_bytes());
+        shdrs[s2 + 24..s2 + 32].copy_from_slice(&(sym_off as u64).to_le_bytes());
+        shdrs[s2 + 32..s2 + 40].copy_from_slice(&(symtab.len() as u64).to_le_bytes());
+        shdrs[s2 + 40..s2 + 44].copy_from_slice(&1u32.to_le_bytes());
+        shdrs[s2 + 56..s2 + 64].copy_from_slice(&24u64.to_le_bytes());
+        elf.extend_from_slice(&shdrs);
+
+        elf[40..48].copy_from_slice(&(sh_off as u64).to_le_bytes());
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&3u16.to_le_bytes());
+
+        let syms = scan_elf64_defined_symbols(&elf).expect("parse synthetic ELF64");
+        assert_eq!(syms, vec!["_ZN15hexcore_runtime17PersistentSession4openE"]);
+    }
+}

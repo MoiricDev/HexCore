@@ -17,7 +17,7 @@ mod types;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Instant;
 
 use hexcore_arena::{SessionSpillStore, StepArena};
@@ -64,14 +64,16 @@ use crate::transducer::{
     synthesize_grounded_report, transduce_query_plan, verify_grounded_report,
 };
 use crate::workspace_tools::{
-    build_workspace_policy_gate_interactive, execute_workspace_tool_with_shell, json_error,
-    verify_grounded_citations, workspace_tool_specs,
+    EngineeringPhase, ScopedSessionPostureGuard, build_workspace_policy_gate_session,
+    execute_workspace_tool_with_shell, json_error, process_edit_posture, process_engineering_phase,
+    verify_grounded_citations, workspace_tool_specs_with_profile,
 };
 
 use self::effects::{
     append_tool_result_notice, append_turn_budget_telemetry, build_final_turn_notice,
     compress_handoff_summary, drive_pre_inference_phases, flush_ledger_events, format_stop_reason,
-    kernel_step, persist_pre_exec_claim, push_unique, settle_pre_exec_claim,
+    kernel_step, perform_sync_compaction_rollover, persist_pre_exec_claim, push_unique,
+    settle_pre_exec_claim,
 };
 use self::epistemic::{run_grounded_transducer_pregrounding, update_blackboard_after_tool};
 pub use self::park::compute_confirm_prompt_digest;
@@ -170,6 +172,7 @@ pub struct PersistentSession {
     step_arena: StepArena,
     spill_store: SessionSpillStore,
     active_epoch: u64,
+    branch_rewind_epoch: u64,
     human_turn_count: u64,
     next_request_id: u128,
     next_tool_num: u64,
@@ -185,6 +188,9 @@ pub struct PersistentSession {
     shell_state: PersistentShellState,
     execution_receipts: Vec<ExecutionReceipt>,
     session_writes_approved: Arc<AtomicBool>,
+    forge_writes_approved: Arc<AtomicBool>,
+    session_edit_posture: Arc<AtomicU8>,
+    session_engineering_phase: Arc<AtomicU8>,
 }
 
 impl PersistentSession {
@@ -196,7 +202,7 @@ impl PersistentSession {
         extra_tools: Option<&dyn ExtraToolHandler>,
     ) -> Result<Self, String> {
         let mut dialect = cfg.dialect;
-        let adapter_desc = *router.deliberative.descriptor();
+        let adapter_desc = *router.deliberative().descriptor();
         if matches!(
             adapter_desc.custody,
             hexcore_kernel::context::ServingCustody::PinnedEngine {
@@ -224,7 +230,7 @@ impl PersistentSession {
         let mut tools = if transducer_mode {
             Vec::new()
         } else {
-            workspace_tool_specs(cfg.allow_write)
+            workspace_tool_specs_with_profile(cfg.allow_write, cfg.toolbelt_profile)
         };
         if !transducer_mode
             && hierarchy
@@ -294,12 +300,24 @@ impl PersistentSession {
         };
 
         let session_writes_approved = Arc::new(AtomicBool::new(false));
-        let gate = build_workspace_policy_gate_interactive(
+        let forge_writes_approved = Arc::new(AtomicBool::new(cfg.preapprove_forge_writes));
+        let init_posture = cfg.edit_posture.unwrap_or_else(process_edit_posture);
+        let init_phase = cfg
+            .engineering_phase
+            .unwrap_or_else(process_engineering_phase);
+        let session_edit_posture = Arc::new(AtomicU8::new(init_posture.to_u8()));
+        let session_engineering_phase = Arc::new(AtomicU8::new(init_phase.to_u8()));
+        let gate = build_workspace_policy_gate_session(
             &cfg.repos,
             cfg.allow_write,
             cfg.interactive_confirm,
             Arc::clone(&session_writes_approved),
+            Arc::clone(&forge_writes_approved),
+            Some(Arc::clone(&session_edit_posture)),
+            Some(Arc::clone(&session_engineering_phase)),
             hierarchy.as_ref(),
+            None,
+            None,
         );
         let step_arena = StepArena::new(cfg.step_arena_bytes.max(64 * 1024), true)
             .map_err(|e| format!("step arena init failed: {e}"))?;
@@ -324,6 +342,7 @@ impl PersistentSession {
             step_arena,
             spill_store,
             active_epoch: 0,
+            branch_rewind_epoch: 0,
             human_turn_count: 0,
             next_request_id: 0,
             next_tool_num: 1,
@@ -339,6 +358,9 @@ impl PersistentSession {
             shell_state: PersistentShellState::default(),
             execution_receipts: Vec::new(),
             session_writes_approved,
+            forge_writes_approved,
+            session_edit_posture,
+            session_engineering_phase,
         })
     }
 
@@ -355,12 +377,30 @@ impl PersistentSession {
             .load_recovery_bundle(wi)
             .map_err(|e| format!("failed to load WAL recovery bundle: {e:?}"))?;
         if !bundle.events.is_empty() || bundle.parked_checkpoint.is_some() {
-            let recovered = recover_from_persisted(wi, &bundle.events, bundle.parked_checkpoint, 8)
-                .map_err(|e| format!("kernel recovery from WAL failed: {e:?}"))?;
+            let mut recovered =
+                recover_from_persisted(wi, &bundle.events, bundle.parked_checkpoint, 8)
+                    .map_err(|e| format!("kernel recovery from WAL failed: {e:?}"))?;
+            let max_req = (bundle.events.len() as u128).max(u128::from(recovered.current_turn_seq));
+            if let Some(checked_out) = bundle.checked_out_head {
+                match checked_out {
+                    Some(target_head) => {
+                        recovered
+                            .checkout_branch_head(target_head)
+                            .map_err(|e| format!("WAL head_checkout recovery failed: {e:?}"))?;
+                    }
+                    None => {
+                        recovered
+                            .checkout_root_head()
+                            .map_err(|e| format!("WAL root checkout recovery failed: {e:?}"))?;
+                    }
+                }
+            }
             session.active_epoch = recovered.lease.epoch;
-            session.human_turn_count = u64::from(recovered.current_turn_seq);
-            session.next_request_id = u128::from(recovered.current_turn_seq);
+            session.human_turn_count =
+                (bundle.events.len() as u64).max(u64::from(recovered.current_turn_seq));
+            session.next_request_id = max_req;
             session.state = recovered;
+            session.recompute_projected_pressure();
         }
         session.ledger_store = Some(store);
         Ok(session)
@@ -443,6 +483,275 @@ impl PersistentSession {
         &self.execution_receipts
     }
 
+    /// Reads this session's isolated [`hexcore_ports::containment::EditPosture`] (`O(1)`).
+    #[must_use]
+    pub fn edit_posture(&self) -> hexcore_ports::containment::EditPosture {
+        hexcore_ports::containment::EditPosture::from_u8(
+            self.session_edit_posture.load(Ordering::Acquire),
+        )
+    }
+
+    /// Updates this session's isolated [`hexcore_ports::containment::EditPosture`] (`O(1)`).
+    pub fn set_edit_posture(&mut self, posture: hexcore_ports::containment::EditPosture) {
+        self.session_edit_posture
+            .store(posture.to_u8(), Ordering::Release);
+        self.cfg.edit_posture = Some(posture);
+        self.cfg.posture_label = posture.tui_label().to_owned();
+    }
+
+    /// Reads this session's isolated [`EngineeringPhase`] (`O(1)`).
+    #[must_use]
+    pub fn engineering_phase(&self) -> EngineeringPhase {
+        EngineeringPhase::from_u8(self.session_engineering_phase.load(Ordering::Acquire))
+    }
+
+    /// Updates this session's isolated [`EngineeringPhase`] (`O(1)`).
+    pub fn set_engineering_phase(&mut self, phase: EngineeringPhase) {
+        self.session_engineering_phase
+            .store(phase.to_u8(), Ordering::Release);
+        self.cfg.engineering_phase = Some(phase);
+    }
+
+    /// Returns whether local confined workspace writes have been session-approved (`O(1)`).
+    #[must_use]
+    pub fn session_writes_approved(&self) -> bool {
+        self.session_writes_approved.load(Ordering::Acquire)
+    }
+
+    /// Returns whether external GitHub Forge writes (`gh_pr_create`/`gh_pr_comment`) are approved (`O(1)`).
+    #[must_use]
+    pub fn forge_writes_approved(&self) -> bool {
+        self.forge_writes_approved.load(Ordering::Acquire)
+    }
+
+    /// Updates the session's active model label, tier-accurate pricing, and resolved [`ModelDialect`]
+    /// (`proj_cfg.fold_sealed_reasoning` + signature domain) after `/model` switch (`O(1)`).
+    pub fn apply_switched_model(&mut self, model_id: &str) {
+        self.cfg.model_label = model_id.to_owned();
+        self.cfg.usable_input_tokens = crate::catalog::default_usable_input_tokens(model_id);
+        self.cfg.pricing =
+            crate::catalog::default_pricing_for_model_and_tier(model_id, self.cfg.service_tier);
+        let new_dialect = crate::catalog::resolve_model_dialect(&self.cfg.provider_label, model_id);
+        self.cfg.dialect = new_dialect;
+        self.dialect = new_dialect;
+        self.convergence = self
+            .cfg
+            .convergence_override
+            .unwrap_or(new_dialect.convergence_policy);
+        self.proj_cfg.target_domain = new_dialect.signature_domain;
+        self.proj_cfg.origin_domain = new_dialect.signature_domain;
+        self.proj_cfg.fold_sealed_reasoning = new_dialect.user_msg_folds_prior_reasoning;
+    }
+
+    /// Updates the session's configured [`hexcore_ports::provider::ReasoningEffort`] (`O(1)`).
+    pub fn set_reasoning_effort(&mut self, effort: hexcore_ports::provider::ReasoningEffort) {
+        self.cfg.reasoning_effort = effort;
+    }
+
+    /// Recomputes `last_pressure` from the actual projected Zone-2 context bytes (`O(D)`).
+    fn recompute_projected_pressure(&mut self) {
+        if self.state.ledger.is_empty() {
+            self.last_pressure = 0;
+            return;
+        }
+        let _ = self.step_arena.reset();
+        if let Ok(ctx) = project_context_in(
+            &self.state.ledger,
+            &self.z1_prefix,
+            self.state.active_turn,
+            self.state.turn_status,
+            VolatileTail::default(),
+            &self.proj_cfg,
+            &self.step_arena,
+        ) {
+            let wire =
+                hexcore_ports::compaction::to_wire_prompt(&ctx, self.cfg.max_output_tokens, 0);
+            let z2_bytes = wire.zone2_event_surface.len() as u64;
+            let z1_bytes = wire.zone1_immutable_prefix.len() as u64;
+            self.last_pressure = (z1_bytes.saturating_add(z2_bytes)).div_ceil(3);
+        }
+        let _ = self.step_arena.reset();
+    }
+
+    /// Pins a verified fact or active workspace file into this session's [`EpistemicBlackboard`] (`O(F)`).
+    pub fn pin_fact_or_file(&mut self, kind: &str, value: &str) {
+        if kind == "file" {
+            self.verified_read_paths.insert(value.to_owned());
+        } else {
+            let _ = self.blackboard.record_conjecture(
+                String::from("operator_pinned"),
+                hexcore_ports::blackboard::RelationKind::Supports,
+                value.to_owned(),
+            );
+        }
+    }
+
+    /// Current Zone 2 token pressure percentage (`0..=100`) against `usable_input_tokens` (`O(1)`).
+    #[must_use]
+    pub fn zone2_pressure_pct(&self) -> u8 {
+        let denom = self.cfg.usable_input_tokens.max(1);
+        ((self.last_pressure.saturating_mul(100)) / denom).min(100) as u8
+    }
+
+    /// Executes a real Zone 2 ledger compaction rollover via `perform_sync_compaction_rollover`,
+    /// appending `CompactionSummary` + `CompactionCommitted` into `SessionLedger`, flushing to
+    /// `LedgerStorePort` WAL, and recalculating projected Zone 2 pressure (`O(E)`).
+    pub fn compact_zone2_now(
+        &mut self,
+        _target_pct: u8,
+        router: &mut ModelRouter<'_>,
+        spent_nusd: &AtomicU64,
+    ) -> Result<(u8, u8), String> {
+        if matches!(
+            self.state.turn_status,
+            TurnStatus::Active | TurnStatus::Parked
+        ) {
+            return Err(String::from(
+                "cannot `/compact` while a turn is active or parked",
+            ));
+        }
+        let before_pct = self.zone2_pressure_pct();
+        if self.state.ledger.active_branch().is_empty() {
+            return Ok((0, 0));
+        }
+        let mut comp_tokens = TokenBreakdown::default();
+        let mut comp_cost = 0u64;
+        let _summary_id = perform_sync_compaction_rollover(
+            &mut self.state,
+            router,
+            &mut self.step_arena,
+            &self.proj_cfg,
+            &self.z1_prefix,
+            self.last_pressure,
+            &self.verified_read_paths,
+            &self.cfg,
+            Some(&self.blackboard),
+            None,
+            &mut comp_tokens,
+            &mut comp_cost,
+            spent_nusd,
+        )?;
+        self.active_epoch = self.state.lease.epoch;
+        flush_ledger_events(self.ledger_store.as_mut(), &self.state)?;
+        self.recompute_projected_pressure();
+        let after_pct = self.zone2_pressure_pct();
+        Ok((before_pct, after_pct))
+    }
+
+    /// Attaches a durable [`LedgerStorePort`] WAL and flushes all existing ledger records (`O(N)`).
+    pub fn attach_and_flush_ledger_store(
+        &mut self,
+        mut store: Box<dyn LedgerStorePort>,
+    ) -> Result<(), String> {
+        if !self.state.ledger.is_empty() {
+            store
+                .append_events(self.state.work_item_id, self.state.ledger.records())
+                .map_err(|e| format!("failed to seed child WAL ledger: {e:?}"))?;
+        }
+        self.ledger_store = Some(store);
+        Ok(())
+    }
+
+    /// Forks this session's ledger at `from_event` (or `active_head`) using kernel-native
+    /// [`CoreState::fork_child_state`] (`SessionLedger::fork_from_parent` + `ForkSeedBoundary`) (`O(D)`).
+    pub fn fork_session(
+        &self,
+        new_work_item_id: u128,
+        new_label: impl Into<String>,
+        from_event: Option<EventId>,
+        router: &ModelRouter<'_>,
+    ) -> Result<Self, String> {
+        let mut forked_cfg = self.cfg.clone();
+        let label = new_label.into();
+        forked_cfg.work_item_id = new_work_item_id;
+        forked_cfg.run_id = format!("{}-{label}", self.cfg.run_id);
+        forked_cfg.work_item_label = label;
+        let mut child = Self::open(forked_cfg, router, None)?;
+        let target_seed = match from_event {
+            Some(explicit) => Some(explicit),
+            None => self.state.ledger.active_head,
+        };
+        if let Some(seed_id) = target_seed {
+            let forked_state = self
+                .state
+                .fork_child_state(WorkItemId(new_work_item_id), seed_id, 8)
+                .map_err(|e| format!("kernel fork_from_parent failed: {e:?}"))?;
+            child.active_epoch = forked_state.lease.epoch;
+            child.human_turn_count = self
+                .human_turn_count
+                .max(u64::from(forked_state.current_turn_seq));
+            child.next_request_id = self.next_request_id.max(forked_state.ledger.len() as u128);
+            child.state = forked_state;
+            child.recompute_projected_pressure();
+        }
+        child.verified_read_paths = self.verified_read_paths.clone();
+        Ok(child)
+    }
+
+    /// Rewinds the most recent sealed turn via kernel [`CoreState::checkout_branch_head`]
+    /// and persists an append-only `head_checkout` frame to `LedgerStorePort` WAL (`O(D)`).
+    pub fn undo_last_turn(&mut self) -> Result<String, String> {
+        if matches!(
+            self.state.turn_status,
+            TurnStatus::Active | TurnStatus::Parked
+        ) {
+            return Err(String::from(
+                "cannot `/undo` while a turn is active or parked",
+            ));
+        }
+        let branch: Vec<_> = self
+            .state
+            .ledger
+            .active_branch()
+            .into_iter()
+            .cloned()
+            .collect();
+        let Some(last_tid) = branch.iter().rev().find_map(|r| r.turn_id) else {
+            return Ok(String::from("Nothing to undo (ledger empty)"));
+        };
+        let first_of_last_turn = branch
+            .iter()
+            .find(|r| r.turn_id == Some(last_tid))
+            .expect("last_tid originated from branch");
+        let target_head = first_of_last_turn.parent_id;
+        let wi = self.state.work_item_id;
+        match target_head {
+            Some(prev_id) => {
+                self.state
+                    .checkout_branch_head(prev_id)
+                    .map_err(|e| format!("kernel checkout_branch_head failed: {e:?}"))?;
+            }
+            None => {
+                self.state
+                    .checkout_root_head()
+                    .map_err(|e| format!("kernel checkout_root_head failed: {e:?}"))?;
+            }
+        }
+        self.active_epoch = self.state.lease.epoch;
+        self.branch_rewind_epoch = self.branch_rewind_epoch.saturating_add(1);
+        if let Some(ref mut store) = self.ledger_store {
+            store
+                .record_head_checkout(wi, target_head)
+                .map_err(|e| format!("WAL record_head_checkout failed: {e:?}"))?;
+        }
+        self.recompute_projected_pressure();
+        Ok(format!("Rewound turn #{} (WAL head updated)", last_tid.0))
+    }
+
+    /// Aborts an active or `Parked` turn, clearing `parked_checkpoint` in both kernel state
+    /// and the attached [`LedgerStorePort`] WAL (`O(1)`).
+    pub fn abort_active_or_parked_turn(&mut self) {
+        if self.state.phase != StepPhase::Phase1DeduplicateFence
+            || self.state.turn_status == TurnStatus::Parked
+        {
+            let _ = kernel_step(&mut self.state, CoreInput::UserAbort);
+            if let Some(ref mut store) = self.ledger_store {
+                let _ = store.save_parked_checkpoint(self.state.work_item_id, None);
+                let _ = store.append_events(self.state.work_item_id, self.state.ledger.records());
+            }
+        }
+    }
+
     /// Executes one human turn (up to `cfg.max_turns` inner tool steps) against the
     /// persistent append-only [`CoreState`] and `SessionLedger`.
     #[allow(clippy::too_many_arguments)]
@@ -456,6 +765,10 @@ impl PersistentSession {
         mut on_delta: Option<DeltaCallback<'_>>,
         sandbox: &mut S,
     ) -> SessionOutcome {
+        let _posture_scope = ScopedSessionPostureGuard::enter(
+            Arc::clone(&self.session_edit_posture),
+            Arc::clone(&self.session_engineering_phase),
+        );
         let t_start = Instant::now();
         let dialect = self.dialect;
         let convergence = self.convergence;
@@ -512,7 +825,7 @@ impl PersistentSession {
         let mut plan_extra_symbols: Vec<String> = Vec::new();
         let mut skip_pregrounding = false;
         if transducer_enabled
-            && let Some(decider) = router.decider.as_deref_mut()
+            && let Some(decider) = router.decider_mut()
             && let Ok((plan, usage)) = transduce_query_plan(
                 decider,
                 &base_user_text,
@@ -625,7 +938,7 @@ impl PersistentSession {
         let mut transducer_completed = false;
         if transducer_enabled
             && !verified_read_paths.is_empty()
-            && let Some(decider) = router.decider.as_deref_mut()
+            && let Some(decider) = router.decider_mut()
         {
             let default_alias = cfg
                 .repos
@@ -855,7 +1168,7 @@ impl PersistentSession {
                     }
                 };
 
-                to_structured_wire_prompt(
+                let mut wp = to_structured_wire_prompt(
                     &ctx,
                     turn_tools,
                     tool_choice,
@@ -863,7 +1176,11 @@ impl PersistentSession {
                     Some(cfg.run_id.clone()),
                     cfg.max_output_tokens,
                     (turn_idx + 1) as u64,
-                )
+                );
+                wp.cache_breakpoint_id = wp
+                    .cache_breakpoint_id
+                    .saturating_add(self.branch_rewind_epoch);
+                wp
             };
             if let Err(err) = step_arena.reset() {
                 reconcile_budget_nusd(spent_nusd, cfg.limit_nusd, reserved_nusd, 0);
@@ -884,9 +1201,10 @@ impl PersistentSession {
                     })
                 });
 
+            let mut model_fingerprint = router.deliberative().model_fingerprint().to_owned();
             let stream =
                 match router
-                    .deliberative
+                    .deliberative_mut()
                     .stream_turn_dyn(&prompt, tool_grammar, cfg.sampling)
                 {
                     Ok(s) => s,
@@ -908,7 +1226,6 @@ impl PersistentSession {
             let mut sse_frames = 0u32;
             let mut capacity_retries = 0u32;
             let mut cache_hit_bytes = 0usize;
-            let mut model_fingerprint = router.deliberative.model_fingerprint().to_owned();
             let mut saw_usage_telemetry = false;
 
             for item_delta in stream {
@@ -1618,6 +1935,42 @@ impl PersistentSession {
                                     res.push('\n');
                                 }
                                 res.push_str(&delta);
+                            }
+                            if !ok
+                                && cfg
+                                    .neurosymbolic_arm
+                                    .contains(NeurosymbolicArm::CEGIS_ORACLE)
+                                && matches!(call.name.as_str(), "cargo_verify" | "verify_probe")
+                            {
+                                let lower_args = args.canonical_json.to_ascii_lowercase();
+                                let oracle_kind = if call.name == "verify_probe" {
+                                    if lower_args.contains("kani") {
+                                        OracleKind::Kani
+                                    } else {
+                                        OracleKind::Verus
+                                    }
+                                } else if lower_args.contains("\"test\"") {
+                                    OracleKind::TestSuite
+                                } else {
+                                    OracleKind::Compiler
+                                };
+                                let excerpt: String = res.chars().take(360).collect();
+                                let witness =
+                                    hexcore_ports::blackboard::CounterexampleWitness::bounded(
+                                        oracle_kind,
+                                        format!("{}_FAILED", call.name.to_ascii_uppercase()),
+                                        None,
+                                        None,
+                                        &excerpt,
+                                        None,
+                                        true,
+                                    );
+                                let _ =
+                                    blackboard.record_counterexample(call.name.clone(), witness);
+                                append_tool_result_notice(
+                                    &mut res,
+                                    "[CEGIS-COUNTEREXAMPLE] Verification oracle failed; synthesize repairs strictly from the diagnostic witness above without weakening locked specs or assertions.",
+                                );
                             }
                             if schema_err {
                                 schema_failed = true;

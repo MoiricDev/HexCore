@@ -86,8 +86,6 @@ pub struct TuiApp {
     graphics_cap: TerminalGraphicsCap,
     diagrams_dir: Option<PathBuf>,
     last_image_placements: Vec<ImagePlacement>,
-    on_posture_change: Option<fn(hexcore_ports::containment::EditPosture)>,
-    on_phase_change: Option<fn(&str)>,
     on_diagram_open: Option<fn(&std::path::Path)>,
 }
 
@@ -132,8 +130,6 @@ impl TuiApp {
             graphics_cap: detect_terminal_graphics_cap(),
             diagrams_dir: None,
             last_image_placements: Vec::new(),
-            on_posture_change: None,
-            on_phase_change: None,
             on_diagram_open: None,
         }
     }
@@ -175,38 +171,9 @@ impl TuiApp {
         self.store.daily.engineering_phase = phase.to_owned();
     }
 
-    /// Installs a host callback notified whenever the user changes [`EditPosture`] live (`O(1)`).
-    pub fn set_posture_hook(&mut self, hook: fn(hexcore_ports::containment::EditPosture)) {
-        self.on_posture_change = Some(hook);
-    }
-
-    /// Installs a host callback notified whenever the user changes `/phase` live (`O(1)`).
-    pub fn set_phase_hook(&mut self, hook: fn(&str)) {
-        self.on_phase_change = Some(hook);
-    }
-
     /// Installs a deterministic test hook replacing `xdg-open` on `[Open PNG]`/`[Open SVG]` click (`O(1)`).
     pub fn set_diagram_open_hook(&mut self, hook: fn(&std::path::Path)) {
         self.on_diagram_open = Some(hook);
-    }
-
-    fn notify_phase_hook(&self) {
-        if let Some(hook) = self.on_phase_change {
-            hook(&self.store.daily.engineering_phase);
-        }
-    }
-
-    fn notify_posture_hook(&self) {
-        let Some(hook) = self.on_posture_change else {
-            return;
-        };
-        let port_posture = match self.store.daily.edit_posture {
-            EditPosture::ReadOnly => hexcore_ports::containment::EditPosture::ReadOnly,
-            EditPosture::AskEdits => hexcore_ports::containment::EditPosture::AskEdits,
-            EditPosture::AutoWorkspace => hexcore_ports::containment::EditPosture::AutoWorkspace,
-            EditPosture::NoBars => hexcore_ports::containment::EditPosture::NoBars,
-        };
-        hook(port_posture);
     }
 
     /// Borrows the underlying [`UiWorkspaceStore`] (`O(1)`).
@@ -386,10 +353,6 @@ impl TuiApp {
         } else if trimmed.starts_with("/realms") {
             self.right_rail_open = Some(true);
             self.store.daily.workbench_tab = WorkbenchTab::Realms;
-        } else if trimmed.starts_with("/posture") {
-            self.notify_posture_hook();
-        } else if trimmed.starts_with("/phase") {
-            self.notify_phase_hook();
         }
     }
 
@@ -444,9 +407,23 @@ impl TuiApp {
 
     /// Processes a keyboard event (`O(1)`).
     pub fn handle_key(&mut self, key: KeyEvent, sub: &mut dyn SubmissionPort) -> TuiAction {
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('c' | 'q'))
-        {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('q')) {
+            return TuiAction::Quit;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
+            if matches!(
+                self.store.turn_status,
+                TurnStatus::Active | TurnStatus::Parked
+            ) {
+                self.store.submit_abort(sub);
+                return TuiAction::Continue;
+            }
+            if !self.store.composer_input.is_empty() {
+                self.store.composer_input.clear();
+                self.composer_cursor = 0;
+                self.store.status_notice = Some(String::from("Composer cleared (Ctrl+Q quits)"));
+                return TuiAction::Continue;
+            }
             return TuiAction::Quit;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('k')) {
@@ -603,7 +580,10 @@ impl TuiApp {
         self.clamp_cursor();
         match key.code {
             KeyCode::Esc => {
-                if matches!(self.store.turn_status, TurnStatus::Active) {
+                if matches!(
+                    self.store.turn_status,
+                    TurnStatus::Active | TurnStatus::Parked
+                ) {
                     self.store.submit_abort(sub);
                 } else {
                     self.focus = FocusPane::Composer;
@@ -785,8 +765,11 @@ impl TuiApp {
                     .btn_new_session
                     .is_some_and(|rect| rect.contains(c, r))
                 {
-                    let msg = self.store.daily.create_new_session(self.store.cards.len());
-                    self.store.status_notice = Some(msg);
+                    let next_name = format!("session-{}", self.store.daily.sessions.len() + 1);
+                    self.store.submit_control(
+                        sub,
+                        hexcore_ports::surface::ControlCommand::SessionNew { name: next_name },
+                    );
                     return TuiAction::Continue;
                 }
                 if let Some((name, _)) = self
@@ -796,8 +779,10 @@ impl TuiApp {
                     .find(|(_, rect)| rect.contains(c, r))
                     .cloned()
                 {
-                    self.store.daily.active_session_name = name.clone();
-                    self.store.status_notice = Some(format!("Switched session: `{name}`"));
+                    self.store.submit_control(
+                        sub,
+                        hexcore_ports::surface::ControlCommand::SessionSwitch { name },
+                    );
                     return TuiAction::Continue;
                 }
                 if self
@@ -824,8 +809,13 @@ impl TuiApp {
                     .find(|(_, rect)| rect.contains(c, r))
                     .cloned()
                 {
-                    self.store.pin_warranted_fact(fact.clone());
-                    self.store.status_notice = Some(format!("Pinned WarrantedFact: {fact}"));
+                    self.store.submit_control(
+                        sub,
+                        hexcore_ports::surface::ControlCommand::PinFact {
+                            kind: String::from("fact"),
+                            value: fact,
+                        },
+                    );
                     return TuiAction::Continue;
                 }
                 if let Some((cmd, _)) = self
@@ -853,12 +843,13 @@ impl TuiApp {
                             } else {
                                 self.store.daily.edit_posture.next()
                             };
-                            if next == EditPosture::NoBars {
-                                self.store.request_no_bars_posture(false);
-                            } else {
-                                self.store.set_edit_posture(next);
-                            }
-                            self.notify_posture_hook();
+                            self.store.submit_control(
+                                sub,
+                                hexcore_ports::surface::ControlCommand::SetPosture {
+                                    posture: next.as_str().to_owned(),
+                                    confirmed_nobars: false,
+                                },
+                            );
                         }
                         SettingsAction::ToggleThinking => {
                             self.store.toggle_reasoning();
@@ -1165,7 +1156,7 @@ pub fn run_tui_with_files_and_posture_hook<S, E>(
     cfg: TuiConfig,
     workspace_files: Vec<String>,
     initial_mode: hexcore_ui::daily_driver::OperatingMode,
-    posture_hook: Option<fn(hexcore_ports::containment::EditPosture)>,
+    _posture_hook: Option<fn(hexcore_ports::containment::EditPosture)>,
     sub: &mut S,
     stream: &mut E,
 ) -> io::Result<()>
@@ -1173,16 +1164,7 @@ where
     S: SubmissionPort,
     E: EventStreamPort,
 {
-    run_tui_with_hooks(
-        cfg,
-        workspace_files,
-        initial_mode,
-        "open",
-        posture_hook,
-        None,
-        sub,
-        stream,
-    )
+    run_tui_with_hooks(cfg, workspace_files, initial_mode, "open", sub, stream)
 }
 
 /// Runs the interactive raw-TTY TUI loop with live `EditPosture` and `/phase` callbacks (`O(1)`).
@@ -1192,8 +1174,6 @@ pub fn run_tui_with_hooks<S, E>(
     workspace_files: Vec<String>,
     initial_mode: hexcore_ui::daily_driver::OperatingMode,
     initial_phase: &str,
-    posture_hook: Option<fn(hexcore_ports::containment::EditPosture)>,
-    phase_hook: Option<fn(&str)>,
     sub: &mut S,
     stream: &mut E,
 ) -> io::Result<()>
@@ -1207,22 +1187,17 @@ where
         workspace_files,
         initial_mode,
         initial_phase,
-        posture_hook,
-        phase_hook,
         sub,
         stream,
         &mut guard,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_tui_loop_with<S, E, B>(
     cfg: TuiConfig,
     workspace_files: Vec<String>,
     initial_mode: hexcore_ui::daily_driver::OperatingMode,
     initial_phase: &str,
-    posture_hook: Option<fn(hexcore_ports::containment::EditPosture)>,
-    phase_hook: Option<fn(&str)>,
     sub: &mut S,
     stream: &mut E,
     backend: &mut B,
@@ -1235,12 +1210,6 @@ where
     let mut app = TuiApp::new(cfg);
     app.set_initial_mode(initial_mode);
     app.set_initial_phase(initial_phase);
-    if let Some(hook) = posture_hook {
-        app.set_posture_hook(hook);
-    }
-    if let Some(hook) = phase_hook {
-        app.set_phase_hook(hook);
-    }
     if !workspace_files.is_empty() {
         app.store_mut().set_workspace_files(workspace_files);
     }

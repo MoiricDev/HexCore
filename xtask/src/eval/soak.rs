@@ -649,15 +649,8 @@ pub fn run_soak(cfg: SoakRunConfig) -> Result<(SoakSummary, bool), String> {
                     } else {
                         match OpenAiCompatAdapter::new(clone_compat_cfg(&adapter_cfg)) {
                             Ok(mut adapter) => {
-                                let mut decider_adapter = if transducer_mode {
-                                    OpenAiCompatAdapter::new(clone_compat_cfg(&adapter_cfg)).ok()
-                                } else {
-                                    None
-                                };
-                                let mut router = ModelRouter::new(&mut adapter);
-                                if let Some(dec) = decider_adapter.as_mut() {
-                                    router.decider = Some(dec);
-                                }
+                                let _ = transducer_mode;
+                                let mut router = ModelRouter::from_backend(&mut adapter);
                                 SessionDriver::run(
                                     &mut router,
                                     &session_cfg,
@@ -810,6 +803,7 @@ fn clone_compat_cfg(src: &OpenAiCompatConfig) -> OpenAiCompatConfig {
             OpenAiCompatConfig::bearer_secret(token)
         }),
         service_tier: src.service_tier,
+        reasoning_effort: src.reasoning_effort,
         retry_policy: src.retry_policy,
         timeout_secs: src.timeout_secs,
     }

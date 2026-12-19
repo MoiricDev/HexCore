@@ -223,6 +223,36 @@ fn workflow_stage_labels(kind: WorkflowKind) -> &'static [&'static str] {
     }
 }
 
+fn classify_tool_workflow_stage(
+    workflow: WorkflowKind,
+    tool_name: &str,
+    current_idx: usize,
+) -> usize {
+    let stages = workflow_stage_labels(workflow);
+    let last = stages.len().saturating_sub(1);
+    if last == 0 {
+        return 0;
+    }
+    let stage = match tool_name {
+        "find_files" | "read_file" | "read_batch" | "grep_search" | "ast_outline"
+        | "arena_slice" | "diff_status" | "web_verify_fact" | "realms_query" | "fabric_signals"
+        | "acumen_status" | "moirai_route" | "hephaestus_status" | "gh_issue_list"
+        | "gh_pr_status" | "gh_pr_checks" => 1.min(last),
+        "edit_file" | "write_file" | "emit_visual_graph" | "cloud_offload_plan" => 2.min(last),
+        "cargo_verify"
+        | "verify_probe"
+        | "profile_probe"
+        | "shell_exec"
+        | "verify_milestone"
+        | "gh_pr_create"
+        | "gh_pr_comment"
+        | "cloud_budget_status"
+        | "cloud_lease_audit" => last,
+        _ => 1.min(last),
+    };
+    current_idx.max(stage)
+}
+
 fn build_workflow_progress(
     turn_id: TurnId,
     workflow: WorkflowKind,
@@ -261,13 +291,21 @@ fn emit_turn_telemetry_and_evidence(
     channel: &SurfaceChannel,
     turn_id: TurnId,
     outcome: &SessionOutcome,
+    usable_input_tokens: u64,
     elapsed: Duration,
 ) {
-    let total_in = outcome.tokens.billed_input.max(1);
-    let kv_total_pct = ((outcome.tokens.cached_read.saturating_mul(100)) / total_in).min(100) as u8;
-    let kv_z1_pct = kv_total_pct.clamp(35, 98);
+    let kv_total_pct = outcome
+        .tokens
+        .cached_read
+        .saturating_mul(100)
+        .checked_div(outcome.tokens.billed_input)
+        .map_or(0, |pct| pct.min(100) as u8);
+    let kv_z1_pct = kv_total_pct;
     let kv_z2_pct = kv_total_pct;
-    let kv_z3_pct = (100u8.saturating_sub(kv_total_pct)).min(45);
+    let kv_z3_pct = 0;
+    let zone2_ctx_pct = ((outcome.tokens.billed_input.saturating_mul(100))
+        / usable_input_tokens.max(1))
+    .min(100) as u8;
     let total_tok = outcome
         .tokens
         .billed_input
@@ -282,6 +320,7 @@ fn emit_turn_telemetry_and_evidence(
         kv_z2_pct,
         kv_z3_pct,
         kv_total_pct,
+        zone2_ctx_pct,
     });
 
     if outcome.verified_citations > 0 || outcome.tool_calls > 0 {
@@ -368,6 +407,409 @@ fn epoch_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Authoritative multi-session supervisor owning `BTreeMap<String, PersistentSession>`,
+/// durable per-session [`hexcore_memory::WalLedgerStore`] files (when `base_cfg.wal_dir` is set),
+/// and unidirectional CQRS [`hexcore_ports::surface::ControlCommand`] execution (`HX-SPEC-02`).
+pub struct SessionSupervisor {
+    base_cfg: SessionConfig,
+    sessions: std::collections::BTreeMap<String, PersistentSession>,
+    active_name: String,
+    default_work_item_id: u128,
+}
+
+impl SessionSupervisor {
+    /// Derives a deterministic, restart-invariant `WorkItemId` (`u128`) for a canonical session slug
+    /// so opening or switching sessions in any order matches persisted WAL records (`HX-SPEC-02`).
+    #[must_use]
+    pub fn deterministic_session_work_item_id(slug: &str, default_id: u128) -> u128 {
+        let base_default = default_id.max(1);
+        if slug == "default" {
+            return base_default;
+        }
+        let digest = hexcore_kernel::council::sha256_digest(slug.as_bytes());
+        let mut raw = [0u8; 16];
+        raw.copy_from_slice(&digest[..16]);
+        let candidate = u128::from_le_bytes(raw).max(2);
+        if candidate == base_default {
+            candidate.saturating_add(1)
+        } else {
+            candidate
+        }
+    }
+
+    /// Opens the primary `"default"` session and eagerly discovers sibling `*.wal` session files
+    /// when `base_cfg.wal_dir` is set.
+    pub fn open(mut base_cfg: SessionConfig, router: &ModelRouter<'_>) -> Result<Self, String> {
+        base_cfg.interactive_confirm = true;
+        let default_id = base_cfg.work_item_id.max(1);
+        base_cfg.work_item_id = default_id;
+        let default_session = Self::open_named_session(&base_cfg, "default", default_id, router)?;
+        let mut sessions = std::collections::BTreeMap::new();
+        sessions.insert(String::from("default"), default_session);
+        if let Some(ref dir) = base_cfg.wal_dir
+            && dir.is_dir()
+            && let Ok(entries) = std::fs::read_dir(dir)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("wal")
+                    && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                {
+                    let clean = Self::sanitize_session_slug(stem);
+                    if clean != "default" && !sessions.contains_key(&clean) {
+                        let id = Self::deterministic_session_work_item_id(&clean, default_id);
+                        if let Ok(sess) = Self::open_named_session(&base_cfg, &clean, id, router) {
+                            sessions.insert(clean, sess);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            base_cfg,
+            sessions,
+            active_name: String::from("default"),
+            default_work_item_id: default_id,
+        })
+    }
+
+    fn sanitize_session_slug(name: &str) -> String {
+        let slug: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(48)
+            .collect();
+        if slug.is_empty() {
+            String::from("session")
+        } else {
+            slug
+        }
+    }
+
+    fn open_named_session(
+        base_cfg: &SessionConfig,
+        name: &str,
+        work_item_id: u128,
+        router: &ModelRouter<'_>,
+    ) -> Result<PersistentSession, String> {
+        let mut cfg = base_cfg.clone();
+        cfg.work_item_id = work_item_id;
+        cfg.work_item_label = name.to_owned();
+        cfg.run_id = format!("{}-{}", base_cfg.run_id, Self::sanitize_session_slug(name));
+        if let Some(ref dir) = cfg.wal_dir {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("failed to create WAL dir `{}`: {e}", dir.display()))?;
+            let wal_path = dir.join(format!("{}.wal", Self::sanitize_session_slug(name)));
+            let wal = hexcore_memory::WalLedgerStore::open(&wal_path)
+                .map_err(|e| format!("failed to open WAL `{}`: {e:?}", wal_path.display()))?;
+            PersistentSession::open_with_store(cfg, router, None, Box::new(wal))
+        } else {
+            PersistentSession::open(cfg, router, None)
+        }
+    }
+
+    /// Active session name (`O(1)`).
+    #[must_use]
+    pub fn active_session_name(&self) -> &str {
+        &self.active_name
+    }
+
+    /// Ordered session names (`O(S)`).
+    #[must_use]
+    pub fn session_names(&self) -> Vec<String> {
+        self.sessions.keys().cloned().collect()
+    }
+
+    /// Ordered `(session_name, visible_card_count)` summary across all managed sessions (`O(S * D)`).
+    #[must_use]
+    pub fn session_card_counts(&self) -> Vec<(String, usize)> {
+        self.sessions
+            .iter()
+            .map(|(name, sess)| {
+                let count = sess
+                    .core_state()
+                    .ledger
+                    .active_branch()
+                    .into_iter()
+                    .filter(|r| r.visibility == hexcore_kernel::ledger::EventVisibility::Surface)
+                    .count();
+                (name.clone(), count)
+            })
+            .collect()
+    }
+
+    /// Usable input token budget for telemetry ratio calculation (`O(1)`).
+    #[must_use]
+    pub fn usable_input_tokens(&self) -> u64 {
+        self.base_cfg.usable_input_tokens
+    }
+
+    /// Shared reference to the active [`PersistentSession`] (`O(log S)`).
+    #[must_use]
+    pub fn active(&self) -> &PersistentSession {
+        self.sessions
+            .get(&self.active_name)
+            .expect("active session always exists in SessionSupervisor")
+    }
+
+    /// Mutable reference to the active [`PersistentSession`] (`O(log S)`).
+    pub fn active_mut(&mut self) -> &mut PersistentSession {
+        self.sessions
+            .get_mut(&self.active_name)
+            .expect("active session always exists in SessionSupervisor")
+    }
+
+    /// Executes an authoritative [`hexcore_ports::surface::ControlCommand`] and returns the
+    /// resulting [`SurfaceEvent::ControlApplied`] projection delta.
+    pub fn apply_control(
+        &mut self,
+        command: hexcore_ports::surface::ControlCommand,
+        router: &mut ModelRouter<'_>,
+    ) -> SurfaceEvent {
+        let dummy_spent = AtomicU64::new(0);
+        self.apply_control_with_budget(command, router, &dummy_spent)
+    }
+
+    /// Executes an authoritative [`hexcore_ports::surface::ControlCommand`] accounting for any
+    /// Compressor token spend during `/compact` (`O(E)`).
+    pub fn apply_control_with_budget(
+        &mut self,
+        command: hexcore_ports::surface::ControlCommand,
+        router: &mut ModelRouter<'_>,
+        spent_nusd: &AtomicU64,
+    ) -> SurfaceEvent {
+        use hexcore_ports::containment::EditPosture;
+        use hexcore_ports::provider::ReasoningEffort;
+        use hexcore_ports::surface::ControlCommand;
+
+        let mut ok = true;
+        let mut zone2_pct: Option<u8> = None;
+        let mut reasoning_effort: Option<String> = None;
+        let summary = match &command {
+            ControlCommand::SessionNew { name } => {
+                let clean = Self::sanitize_session_slug(name);
+                if self.sessions.contains_key(&clean) {
+                    self.active_name = clean.clone();
+                    zone2_pct = Some(self.active().zone2_pressure_pct());
+                    format!("Switched to existing session `{clean}`")
+                } else {
+                    let id =
+                        Self::deterministic_session_work_item_id(&clean, self.default_work_item_id);
+                    match Self::open_named_session(&self.base_cfg, &clean, id, router) {
+                        Ok(sess) => {
+                            self.sessions.insert(clean.clone(), sess);
+                            self.active_name = clean.clone();
+                            zone2_pct = Some(self.active().zone2_pressure_pct());
+                            format!("Created & activated WAL session `{clean}`")
+                        }
+                        Err(e) => {
+                            ok = false;
+                            format!("Failed to create session `{clean}`: {e}")
+                        }
+                    }
+                }
+            }
+            ControlCommand::SessionSwitch { name } => {
+                let clean = Self::sanitize_session_slug(name);
+                if self.sessions.contains_key(&clean) {
+                    self.active_name = clean.clone();
+                    zone2_pct = Some(self.active().zone2_pressure_pct());
+                    format!("Switched active session to `{clean}`")
+                } else if let Some(ref dir) = self.base_cfg.wal_dir
+                    && dir.join(format!("{clean}.wal")).is_file()
+                {
+                    let id =
+                        Self::deterministic_session_work_item_id(&clean, self.default_work_item_id);
+                    match Self::open_named_session(&self.base_cfg, &clean, id, router) {
+                        Ok(sess) => {
+                            self.sessions.insert(clean.clone(), sess);
+                            self.active_name = clean.clone();
+                            zone2_pct = Some(self.active().zone2_pressure_pct());
+                            format!("Recovered WAL session `{clean}`")
+                        }
+                        Err(e) => {
+                            ok = false;
+                            format!("Unknown session `{clean}`: {e}")
+                        }
+                    }
+                } else {
+                    ok = false;
+                    format!("Session `{clean}` not found")
+                }
+            }
+            ControlCommand::SessionFork { name, from_event } => {
+                let clean = Self::sanitize_session_slug(name);
+                let id =
+                    Self::deterministic_session_work_item_id(&clean, self.default_work_item_id);
+                match self.active().fork_session(id, &clean, *from_event, router) {
+                    Ok(mut forked) => {
+                        let mut wal_err: Option<String> = None;
+                        if let Some(ref dir) = self.base_cfg.wal_dir {
+                            if let Err(e) = std::fs::create_dir_all(dir) {
+                                wal_err = Some(format!("WAL dir creation failed: {e}"));
+                            } else {
+                                let wal_path = dir.join(format!("{clean}.wal"));
+                                match hexcore_memory::WalLedgerStore::open(&wal_path) {
+                                    Ok(wal) => {
+                                        if let Err(e) =
+                                            forked.attach_and_flush_ledger_store(Box::new(wal))
+                                        {
+                                            wal_err = Some(e);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        wal_err = Some(format!("WAL open failed: {e:?}"));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(err) = wal_err {
+                            ok = false;
+                            format!("Session fork `{clean}` failed WAL durability: {err}")
+                        } else {
+                            self.sessions.insert(clean.clone(), forked);
+                            self.active_name = clean.clone();
+                            zone2_pct = Some(self.active().zone2_pressure_pct());
+                            format!("Forked active ledger into `{clean}` (WAL seeded)")
+                        }
+                    }
+                    Err(e) => {
+                        ok = false;
+                        format!("Session fork failed: {e}")
+                    }
+                }
+            }
+            ControlCommand::CompactZone2 { target_pct } => {
+                match self
+                    .active_mut()
+                    .compact_zone2_now(*target_pct, router, spent_nusd)
+                {
+                    Ok((before, after)) => {
+                        zone2_pct = Some(after);
+                        format!(
+                            "Compacted Zone 2 ledger ({before}% -> {after}%, CompactionSummary persisted)"
+                        )
+                    }
+                    Err(e) => {
+                        ok = false;
+                        format!("Compaction skipped: {e}")
+                    }
+                }
+            }
+            ControlCommand::SwitchModel { model_id } => match router.switch_model(model_id) {
+                Ok(()) => {
+                    self.base_cfg.model_label = model_id.clone();
+                    self.base_cfg.usable_input_tokens =
+                        crate::catalog::default_usable_input_tokens(model_id);
+                    self.base_cfg.pricing = crate::catalog::default_pricing_for_model_and_tier(
+                        model_id,
+                        self.base_cfg.service_tier,
+                    );
+                    self.base_cfg.dialect = crate::catalog::resolve_model_dialect(
+                        &self.base_cfg.provider_label,
+                        model_id,
+                    );
+                    self.active_mut().apply_switched_model(model_id);
+                    format!("Switched active model to `{model_id}`")
+                }
+                Err(e) => {
+                    ok = false;
+                    format!("Model switch to `{model_id}` rejected: {e:?}")
+                }
+            },
+            ControlCommand::SetReasoning { effort } => match ReasoningEffort::parse(effort) {
+                Ok(parsed) => match router.set_reasoning_effort(parsed) {
+                    Ok(()) => {
+                        self.base_cfg.reasoning_effort = parsed;
+                        self.active_mut().set_reasoning_effort(parsed);
+                        let badge = parsed.badge_label();
+                        reasoning_effort = Some(badge.clone());
+                        format!(
+                            "Reasoning strength set to `{}` ({badge})",
+                            parsed.as_config_string()
+                        )
+                    }
+                    Err(e) => {
+                        ok = false;
+                        format!("Reasoning strength `{effort}` rejected by active backend: {e:?}")
+                    }
+                },
+                Err(e) => {
+                    ok = false;
+                    e
+                }
+            },
+            ControlCommand::SetPosture {
+                posture,
+                confirmed_nobars,
+            } => match EditPosture::parse(posture) {
+                Ok(EditPosture::NoBars) if !*confirmed_nobars => {
+                    ok = false;
+                    String::from("Refused NO_BARS without confirmation (`--confirm` required)")
+                }
+                Ok(parsed) => {
+                    self.active_mut().set_edit_posture(parsed);
+                    format!(
+                        "Session `{}` posture set to `{}`",
+                        self.active_name,
+                        parsed.as_str()
+                    )
+                }
+                Err(e) => {
+                    ok = false;
+                    e
+                }
+            },
+            ControlCommand::SetPhase { phase } => {
+                match crate::workspace_tools::EngineeringPhase::parse(phase) {
+                    Ok(parsed) => {
+                        self.active_mut().set_engineering_phase(parsed);
+                        format!(
+                            "Session `{}` engineering phase set to `{}`",
+                            self.active_name,
+                            parsed.as_str()
+                        )
+                    }
+                    Err(e) => {
+                        ok = false;
+                        e
+                    }
+                }
+            }
+            ControlCommand::PinFact { kind, value } => {
+                self.active_mut().pin_fact_or_file(kind, value);
+                format!("Pinned {kind} in session `{}`: {value}", self.active_name)
+            }
+            ControlCommand::UndoTurn => match self.active_mut().undo_last_turn() {
+                Ok(msg) => {
+                    zone2_pct = Some(self.active().zone2_pressure_pct());
+                    msg
+                }
+                Err(e) => {
+                    ok = false;
+                    format!("Undo rejected: {e}")
+                }
+            },
+        };
+        SurfaceEvent::ControlApplied {
+            command,
+            ok,
+            active_session: self.active_name.clone(),
+            sessions: self.session_names(),
+            session_cards: self.session_card_counts(),
+            summary,
+            zone2_pct,
+            reasoning_effort,
+        }
+    }
+}
+
 /// Interactive multi-turn runtime driver consuming [`SurfaceChannel`] submissions
 /// and dispatching every turn through [`PersistentSession`] (single-brain invariant).
 pub struct InteractiveSurfaceDriver;
@@ -393,8 +835,8 @@ impl InteractiveSurfaceDriver {
         );
     }
 
-    /// Runs the blocking interactive loop with an explicit [`OsSandboxPort`]
-    /// until `channel.request_shutdown()` is called.
+    /// Runs the blocking interactive loop backed by [`SessionSupervisor`] with an explicit
+    /// [`OsSandboxPort`] until `channel.request_shutdown()` is called (`HX-SPEC-02`).
     pub fn run_loop_with_sandbox<S: OsSandboxPort>(
         channel: &SurfaceChannel,
         router: &mut ModelRouter<'_>,
@@ -403,14 +845,12 @@ impl InteractiveSurfaceDriver {
         telemetry: &dyn TelemetryPort,
         sandbox: &mut S,
     ) {
-        let mut interactive_cfg = base_cfg.clone();
-        interactive_cfg.interactive_confirm = true;
-        let mut session = match PersistentSession::open(interactive_cfg, router, None) {
+        let mut supervisor = match SessionSupervisor::open(base_cfg.clone(), router) {
             Ok(s) => s,
             Err(err) => {
                 append_tui_diagnostic_log(
                     TurnId(0),
-                    &format!("failed to open persistent session: {err}"),
+                    &format!("failed to open SessionSupervisor: {err}"),
                 );
                 channel.push_event(SurfaceEvent::TextDelta {
                     turn_id: TurnId(0),
@@ -419,8 +859,64 @@ impl InteractiveSurfaceDriver {
                 return;
             }
         };
-        channel.sync_turn_state(TurnStatus::Idle, None, &session.core_state().ledger);
-        let mut turn_counter: u64 = 0;
+        if base_cfg.reasoning_effort != hexcore_ports::provider::ReasoningEffort::Auto
+            && router
+                .set_reasoning_effort(base_cfg.reasoning_effort)
+                .is_ok()
+        {
+            let badge = base_cfg.reasoning_effort.badge_label();
+            channel.push_event(SurfaceEvent::ControlApplied {
+                command: hexcore_ports::surface::ControlCommand::SetReasoning {
+                    effort: base_cfg.reasoning_effort.as_config_string(),
+                },
+                ok: true,
+                active_session: supervisor.active_name.clone(),
+                sessions: supervisor.session_names(),
+                session_cards: supervisor.session_card_counts(),
+                summary: format!(
+                    "Reasoning strength initialized to `{}` ({badge})",
+                    base_cfg.reasoning_effort.as_config_string()
+                ),
+                zone2_pct: Some(supervisor.active().zone2_pressure_pct()),
+                reasoning_effort: Some(badge),
+            });
+        }
+        let startup_status = supervisor.active().core_state().turn_status;
+        let startup_active_turn = supervisor.active().core_state().active_turn;
+        let mut turn_counter: u64 = startup_active_turn.map_or_else(
+            || u64::from(supervisor.active().core_state().current_turn_seq),
+            |t| t.0,
+        );
+        channel.sync_turn_state(
+            startup_status,
+            startup_active_turn,
+            &supervisor.active().core_state().ledger,
+        );
+        if startup_status == TurnStatus::Parked || supervisor.active().parked_checkpoint().is_some()
+        {
+            let parked_tid = startup_active_turn.unwrap_or_else(|| TurnId(turn_counter.max(1)));
+            turn_counter = turn_counter.max(parked_tid.0);
+            let reason_summary = supervisor
+                .active()
+                .parked_checkpoint()
+                .and_then(|cp| cp.pending_tool.as_ref())
+                .map(|t| format!("Apply `{}` action?", t.tool_name))
+                .unwrap_or_else(|| String::from("Approval required for recovered parked turn"));
+            let prompt_digest = supervisor.active().parked_confirm_digest();
+            let approval = supervisor.active().build_parked_approval_payload();
+            channel.sync_turn_state(
+                TurnStatus::Parked,
+                Some(parked_tid),
+                &supervisor.active().core_state().ledger,
+            );
+            channel.push_event(SurfaceEvent::TurnParked {
+                turn_id: parked_tid,
+                reason_summary,
+                prompt_digest,
+                approval,
+            });
+        }
+        let mut last_aborted_turn: Option<TurnId> = None;
         let mut active_workflow = WorkflowKind::Generalist;
 
         while let Some(sub) = channel.wait_next_submission(Duration::from_millis(50)) {
@@ -434,7 +930,11 @@ impl InteractiveSurfaceDriver {
                                 "[Mode switched to CHAT: respond naturally to unstructured input; only use tools if needed, and ask 1-2 brief clarifying questions if intent is ambiguous.]\n"
                             }
                             WorkflowKind::Research | WorkflowKind::Planning => {
-                                "[Mode switched to RESEARCH: ground empirical claims via realms_query/web_verify_fact/workspace tools; prompt the user briefly if scope or source is ambiguous.]\n"
+                                if base_cfg.toolbelt_profile.enable_planes {
+                                    "[Mode switched to RESEARCH: ground empirical claims via realms_query/web_verify_fact/workspace tools; prompt the user briefly if scope or source is ambiguous.]\n"
+                                } else {
+                                    "[Mode switched to RESEARCH: ground empirical claims via web_verify_fact/read_batch/grep_search/arena_slice; prompt the user briefly if scope or source is ambiguous.]\n"
+                                }
                             }
                             WorkflowKind::BoundedRsi | WorkflowKind::Engineering => {
                                 "[Mode switched to ENGINEER: before editing or building on an underspecified request, prompt the user for missing target repo/crate/file, expected behavior, or constraints; then verify edits with cargo_verify.]\n"
@@ -444,9 +944,11 @@ impl InteractiveSurfaceDriver {
                     } else {
                         text
                     };
-                    Self::execute_prompt_loop(
+                    let usable_in = supervisor.usable_input_tokens();
+                    if let Some(aborted_tid) = Self::execute_prompt_loop(
                         channel,
-                        &mut session,
+                        supervisor.active_mut(),
+                        usable_in,
                         router,
                         spent_nusd,
                         telemetry,
@@ -454,12 +956,16 @@ impl InteractiveSurfaceDriver {
                         &mut turn_counter,
                         effective_text,
                         active_workflow,
-                    );
+                    ) {
+                        last_aborted_turn = Some(aborted_tid);
+                    }
                 }
                 SubmissionKind::FollowUp { text } => {
-                    Self::execute_prompt_loop(
+                    let usable_in = supervisor.usable_input_tokens();
+                    if let Some(aborted_tid) = Self::execute_prompt_loop(
                         channel,
-                        &mut session,
+                        supervisor.active_mut(),
+                        usable_in,
                         router,
                         spent_nusd,
                         telemetry,
@@ -467,13 +973,22 @@ impl InteractiveSurfaceDriver {
                         &mut turn_counter,
                         text,
                         active_workflow,
-                    );
+                    ) {
+                        last_aborted_turn = Some(aborted_tid);
+                    }
                 }
                 SubmissionKind::AbortTurn { turn_id } => {
+                    if last_aborted_turn == Some(turn_id)
+                        && supervisor.active().core_state().turn_status != TurnStatus::Parked
+                    {
+                        continue;
+                    }
+                    supervisor.active_mut().abort_active_or_parked_turn();
+                    last_aborted_turn = Some(turn_id);
                     channel.sync_turn_state(
                         TurnStatus::Interrupted,
                         None,
-                        &session.core_state().ledger,
+                        &supervisor.active().core_state().ledger,
                     );
                     channel.push_event(SurfaceEvent::TurnFinished {
                         turn_id,
@@ -487,6 +1002,8 @@ impl InteractiveSurfaceDriver {
                     note,
                 } => {
                     let t0 = Instant::now();
+                    let usable_in = supervisor.usable_input_tokens();
+                    let session = supervisor.active_mut();
                     let effective_digest =
                         approved_digest.or_else(|| session.parked_confirm_digest());
                     let outcome = session.resume_parked_turn(
@@ -511,7 +1028,13 @@ impl InteractiveSurfaceDriver {
                             delta: format!("\n[error] {err}"),
                         });
                     }
-                    emit_turn_telemetry_and_evidence(channel, turn_id, &outcome, t0.elapsed());
+                    emit_turn_telemetry_and_evidence(
+                        channel,
+                        turn_id,
+                        &outcome,
+                        usable_in,
+                        t0.elapsed(),
+                    );
 
                     if let Some(cp) = session.parked_checkpoint() {
                         let reason_summary = cp
@@ -520,6 +1043,7 @@ impl InteractiveSurfaceDriver {
                             .map(|t| format!("Confirm `{}` execution?", t.tool_name))
                             .unwrap_or_else(|| String::from("Confirm pending action?"));
                         let prompt_digest = session.parked_confirm_digest();
+                        let approval = session.build_parked_approval_payload();
                         channel.sync_turn_state(
                             TurnStatus::Parked,
                             Some(turn_id),
@@ -529,6 +1053,7 @@ impl InteractiveSurfaceDriver {
                             turn_id,
                             reason_summary,
                             prompt_digest,
+                            approval,
                         });
                     } else {
                         let final_status = if outcome.error.is_none() {
@@ -543,7 +1068,33 @@ impl InteractiveSurfaceDriver {
                         });
                     }
                 }
-                SubmissionKind::Steer { .. } | SubmissionKind::ForkSession { .. } => {}
+                SubmissionKind::ForkSession { from_event } => {
+                    let fork_name = format!("fork-{}", supervisor.session_names().len() + 1);
+                    let event = supervisor.apply_control_with_budget(
+                        hexcore_ports::surface::ControlCommand::SessionFork {
+                            name: fork_name,
+                            from_event: Some(from_event),
+                        },
+                        router,
+                        spent_nusd,
+                    );
+                    channel.sync_turn_state(
+                        supervisor.active().core_state().turn_status,
+                        supervisor.active().core_state().active_turn,
+                        &supervisor.active().core_state().ledger,
+                    );
+                    channel.push_event(event);
+                }
+                SubmissionKind::Control(cmd) => {
+                    let event = supervisor.apply_control_with_budget(cmd, router, spent_nusd);
+                    channel.sync_turn_state(
+                        supervisor.active().core_state().turn_status,
+                        supervisor.active().core_state().active_turn,
+                        &supervisor.active().core_state().ledger,
+                    );
+                    channel.push_event(event);
+                }
+                SubmissionKind::Steer { .. } => {}
             }
         }
     }
@@ -552,6 +1103,7 @@ impl InteractiveSurfaceDriver {
     fn execute_prompt_loop<S: OsSandboxPort>(
         channel: &SurfaceChannel,
         session: &mut PersistentSession,
+        usable_input_tokens: u64,
         router: &mut ModelRouter<'_>,
         spent_nusd: &AtomicU64,
         telemetry: &dyn TelemetryPort,
@@ -559,8 +1111,9 @@ impl InteractiveSurfaceDriver {
         turn_counter: &mut u64,
         initial_prompt: String,
         workflow: WorkflowKind,
-    ) {
+    ) -> Option<TurnId> {
         let mut current_prompt = initial_prompt;
+        let mut aborted_turn: Option<TurnId> = None;
         loop {
             *turn_counter = turn_counter.saturating_add(1);
             let turn_id = TurnId(*turn_counter);
@@ -579,6 +1132,7 @@ impl InteractiveSurfaceDriver {
             let t0 = Instant::now();
             let mut aborted = false;
             let mut tool_seq: u64 = 0;
+            let mut active_stage_idx: usize = 0;
             let stage_count = workflow_stage_labels(workflow).len();
             let outcome = session.run_user_turn(
                 &current_prompt,
@@ -613,10 +1167,20 @@ impl InteractiveSurfaceDriver {
                                 preview: format!("tool_call: {tool_name}"),
                             });
                             if workflow != WorkflowKind::Generalist && stage_count > 1 {
-                                let idx = (tool_seq as usize).min(stage_count.saturating_sub(1));
-                                channel.push_event(build_workflow_progress(
-                                    turn_id, workflow, idx, false,
-                                ));
+                                let next_idx = classify_tool_workflow_stage(
+                                    workflow,
+                                    tool_name,
+                                    active_stage_idx,
+                                );
+                                if next_idx != active_stage_idx {
+                                    active_stage_idx = next_idx;
+                                    channel.push_event(build_workflow_progress(
+                                        turn_id,
+                                        workflow,
+                                        active_stage_idx,
+                                        false,
+                                    ));
+                                }
                             }
                         }
                         ModelStreamDelta::StreamTiming {
@@ -639,7 +1203,13 @@ impl InteractiveSurfaceDriver {
                 sandbox,
             );
 
-            emit_turn_telemetry_and_evidence(channel, turn_id, &outcome, t0.elapsed());
+            emit_turn_telemetry_and_evidence(
+                channel,
+                turn_id,
+                &outcome,
+                usable_input_tokens,
+                t0.elapsed(),
+            );
 
             if session.parked_checkpoint().is_some() || outcome.status == "parked" {
                 let reason_summary = session
@@ -648,6 +1218,7 @@ impl InteractiveSurfaceDriver {
                     .map(|t| format!("Apply `{}` action?", t.tool_name))
                     .unwrap_or_else(|| String::from("Approval required for tool execution"));
                 let prompt_digest = session.parked_confirm_digest();
+                let approval = session.build_parked_approval_payload();
                 channel.sync_turn_state(
                     TurnStatus::Parked,
                     Some(turn_id),
@@ -657,6 +1228,7 @@ impl InteractiveSurfaceDriver {
                     turn_id,
                     reason_summary,
                     prompt_digest,
+                    approval,
                 });
                 break;
             }
@@ -671,7 +1243,7 @@ impl InteractiveSurfaceDriver {
                 });
             }
 
-            if workflow != WorkflowKind::Generalist && !aborted {
+            if workflow != WorkflowKind::Generalist && !aborted && outcome.error.is_none() {
                 channel.push_event(build_workflow_progress(
                     turn_id,
                     workflow,
@@ -681,6 +1253,7 @@ impl InteractiveSurfaceDriver {
             }
 
             let final_status = if aborted {
+                aborted_turn = Some(turn_id);
                 TurnStatus::Interrupted
             } else {
                 TurnStatus::Sealed
@@ -701,6 +1274,7 @@ impl InteractiveSurfaceDriver {
             }
             break;
         }
+        aborted_turn
     }
 }
 

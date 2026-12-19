@@ -340,12 +340,16 @@ pub struct FakeLlmAdapter {
     descriptor: ModelDescriptor,
     fingerprint: Box<str>,
     embedding_dims: usize,
+    committed_session: Option<String>,
+    committed_epoch: u64,
     committed_zone1: Option<Vec<u8>>,
     committed_zone2: Vec<u8>,
     compaction_rollover_armed: bool,
     stats: FakeSessionStats,
     last_effective_grammar: Option<String>,
     last_zone1_tools_count: Option<usize>,
+    reasoning_effort: hexcore_ports::provider::ReasoningEffort,
+    reasoning_effort_history: Vec<hexcore_ports::provider::ReasoningEffort>,
 }
 
 impl FakeLlmAdapter {
@@ -358,12 +362,16 @@ impl FakeLlmAdapter {
             descriptor: default_fake_descriptor(),
             fingerprint: Box::from("fake-llm-v1"),
             embedding_dims: 8,
+            committed_session: None,
+            committed_epoch: 0,
             committed_zone1: None,
             committed_zone2: Vec::new(),
             compaction_rollover_armed: false,
             stats: FakeSessionStats::default(),
             last_effective_grammar: None,
             last_zone1_tools_count: None,
+            reasoning_effort: hexcore_ports::provider::ReasoningEffort::Auto,
+            reasoning_effort_history: Vec::new(),
         }
     }
 
@@ -412,6 +420,8 @@ impl FakeLlmAdapter {
 
     /// Resets session prefix snapshots while keeping queued scripts intact.
     pub fn reset_prefix_tracking(&mut self) {
+        self.committed_session = None;
+        self.committed_epoch = 0;
         self.committed_zone1 = None;
         self.committed_zone2.clear();
         self.compaction_rollover_armed = false;
@@ -433,7 +443,17 @@ impl FakeLlmAdapter {
         &mut self,
         prompt: &StratifiedPrompt,
     ) -> Result<(u64, usize), ModelStreamError> {
+        if self.committed_zone1.is_some()
+            && prompt.session_affinity_key.is_some()
+            && prompt.session_affinity_key != self.committed_session
+        {
+            self.committed_zone1 = None;
+            self.committed_zone2.clear();
+            self.committed_epoch = prompt.cache_breakpoint_id;
+        }
         let Some(ref z1_expected) = self.committed_zone1 else {
+            self.committed_session = prompt.session_affinity_key.clone();
+            self.committed_epoch = prompt.cache_breakpoint_id;
             self.committed_zone1 = Some(prompt.zone1_immutable_prefix.clone());
             self.committed_zone2 = prompt.zone2_event_surface.clone();
             self.compaction_rollover_armed = false;
@@ -449,7 +469,17 @@ impl FakeLlmAdapter {
             });
         }
 
-        if self.compaction_rollover_armed {
+        if prompt.cache_breakpoint_id < self.committed_epoch {
+            self.stats.cache_mutation_failures += 1;
+            return Err(ModelStreamError::PrefixCacheMutationViolation {
+                zone: "zone2_event_surface",
+                expected_len: self.committed_zone2.len(),
+                mismatch_offset: 0,
+            });
+        }
+
+        if self.compaction_rollover_armed || prompt.cache_breakpoint_id > self.committed_epoch {
+            self.committed_epoch = prompt.cache_breakpoint_id;
             self.committed_zone2 = prompt.zone2_event_surface.clone();
             self.compaction_rollover_armed = false;
             let cached_bytes = z1_expected.len();
@@ -769,6 +799,68 @@ impl EmbeddingPort for FakeLlmAdapter {
             cache_hit_bytes: 0,
             model_fingerprint: Box::from(self.model_fingerprint()),
         })
+    }
+}
+
+impl hexcore_ports::model::ModelBackendPort for FakeLlmAdapter {
+    fn as_deliberative(&self) -> &dyn hexcore_ports::model::DynDeliberativePort {
+        self
+    }
+
+    fn as_deliberative_mut(&mut self) -> &mut dyn hexcore_ports::model::DynDeliberativePort {
+        self
+    }
+
+    fn as_decider_mut(&mut self) -> Option<&mut dyn hexcore_ports::model::DynDecisionPort> {
+        Some(self)
+    }
+
+    fn as_compressor_mut(&mut self) -> Option<&mut dyn hexcore_ports::model::DynCompressionPort> {
+        Some(self)
+    }
+
+    fn as_embedder_mut(&mut self) -> Option<&mut dyn hexcore_ports::model::DynEmbeddingPort> {
+        Some(self)
+    }
+
+    fn switch_model(&mut self, model_id: &str) -> Result<(), hexcore_ports::model::ModelPortError> {
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() {
+            return Err(hexcore_ports::model::ModelPortError::InvalidSchema(
+                String::from("model_id must be non-empty"),
+            ));
+        }
+        self.fingerprint = format!("fake@{trimmed}").into_boxed_str();
+        self.committed_zone1 = None;
+        self.committed_zone2.clear();
+        Ok(())
+    }
+
+    fn reasoning_effort(&self) -> hexcore_ports::provider::ReasoningEffort {
+        self.reasoning_effort
+    }
+
+    fn set_reasoning_effort(
+        &mut self,
+        effort: hexcore_ports::provider::ReasoningEffort,
+    ) -> Result<(), hexcore_ports::model::ModelPortError> {
+        self.reasoning_effort = effort;
+        self.reasoning_effort_history.push(effort);
+        Ok(())
+    }
+}
+
+impl FakeLlmAdapter {
+    /// Returns the currently configured [`hexcore_ports::provider::ReasoningEffort`] (`O(1)`).
+    #[must_use]
+    pub const fn active_reasoning_effort(&self) -> hexcore_ports::provider::ReasoningEffort {
+        self.reasoning_effort
+    }
+
+    /// Returns all [`hexcore_ports::provider::ReasoningEffort`] transitions recorded on this fake (`O(1)`).
+    #[must_use]
+    pub fn observed_reasoning_efforts(&self) -> &[hexcore_ports::provider::ReasoningEffort] {
+        &self.reasoning_effort_history
     }
 }
 

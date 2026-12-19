@@ -13,7 +13,6 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use hexcore_kernel::json::{Json, push_json_escaped};
 
@@ -22,7 +21,7 @@ use crate::workspace_tools::json_error;
 
 /// Dispatches `realms_query`, `hephaestus_status`, `fabric_signals`, `acumen_status`,
 /// and `moirai_route` (`W16-H2`).
-pub(crate) fn exec_w16_plane_tool(
+pub(crate) fn exec_plane_tool(
     name: &str,
     args_json: &str,
     repos: &BTreeMap<String, PathBuf>,
@@ -81,14 +80,15 @@ pub fn exec_realms_query_with_bin(
         );
     }
 
-    if let Some(bin) = bin {
-        let mut cmd = Command::new(bin);
-        cmd.args(["claim", "search", "--query", query]);
-        cmd.stdin(Stdio::null());
-        if let Ok(out) = cmd.output()
-            && out.status.success()
+    if let Some(bin) = bin
+        && let Some(text) = crate::shell_tools::run_host_cli_bounded(
+            bin,
+            &["claim", "search", "--query", query],
+            5_000,
+            262_144,
+        )
+    {
         {
-            let text = String::from_utf8_lossy(&out.stdout);
             let mut json = String::from("{\"ok\":true,\"source\":\"realms-cli\",\"query\":");
             push_json_escaped(&mut json, query);
             json.push_str(",\"visibility\":");

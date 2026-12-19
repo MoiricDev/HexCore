@@ -58,6 +58,53 @@ pub struct WorkflowStepSnapshot {
     pub state: WorkflowStepState,
 }
 
+/// Concrete tool, target path, unified diff, and command preview attached to
+/// [`SurfaceEvent::TurnParked`] so human approvers never approve blind (`HX-SPEC-03`).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ApprovalPayload {
+    pub tool_name: String,
+    pub target_path: Option<String>,
+    pub unified_diff: Option<String>,
+    pub command_preview: Option<String>,
+}
+
+/// Authoritative unidirectional CQRS control command routed across [`SubmissionPort`]
+/// into `SessionSupervisor` / `InteractiveSurfaceDriver` (`HX-SPEC-02`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ControlCommand {
+    SessionNew {
+        name: String,
+    },
+    SessionSwitch {
+        name: String,
+    },
+    SessionFork {
+        name: String,
+        from_event: Option<EventId>,
+    },
+    CompactZone2 {
+        target_pct: u8,
+    },
+    SwitchModel {
+        model_id: String,
+    },
+    SetReasoning {
+        effort: String,
+    },
+    SetPosture {
+        posture: String,
+        confirmed_nobars: bool,
+    },
+    SetPhase {
+        phase: String,
+    },
+    PinFact {
+        kind: String,
+        value: String,
+    },
+    UndoTurn,
+}
+
 /// Client request classified for turn inbox routing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubmissionKind {
@@ -83,6 +130,7 @@ pub enum SubmissionKind {
     ForkSession {
         from_event: EventId,
     },
+    Control(ControlCommand),
 }
 
 impl SubmissionKind {
@@ -229,15 +277,28 @@ pub enum SurfaceEvent {
         kv_z2_pct: u8,
         kv_z3_pct: u8,
         kv_total_pct: u8,
+        /// Context-window occupancy percentage (`0..=100`), kept distinct from KV cache hit %.
+        zone2_ctx_pct: u8,
     },
     TurnParked {
         turn_id: TurnId,
         reason_summary: String,
         prompt_digest: Option<[u8; 32]>,
+        approval: Option<ApprovalPayload>,
     },
     TurnFinished {
         turn_id: TurnId,
         status: TurnStatus,
+    },
+    ControlApplied {
+        command: ControlCommand,
+        ok: bool,
+        active_session: String,
+        sessions: Vec<String>,
+        session_cards: Vec<(String, usize)>,
+        summary: String,
+        zone2_pct: Option<u8>,
+        reasoning_effort: Option<String>,
     },
     BackpressureNotice {
         dropped_or_lagged: u64,
@@ -335,9 +396,9 @@ pub fn classify_submission(
                 Err(SubmissionError::InvalidParkResolution { turn_id: *turn_id })
             }
         }
-        SubmissionKind::AbortTurn { .. } | SubmissionKind::ForkSession { .. } => {
-            Ok(InboxLane::Control)
-        }
+        SubmissionKind::AbortTurn { .. }
+        | SubmissionKind::ForkSession { .. }
+        | SubmissionKind::Control(_) => Ok(InboxLane::Control),
     }
 }
 
@@ -732,9 +793,153 @@ pub mod wire {
                     from_event.0
                 );
             }
+            SubmissionKind::Control(cmd) => {
+                out.push_str(",\"kind\":\"control\",\"command\":");
+                encode_control_command(&mut out, cmd);
+            }
         }
         out.push('}');
         out
+    }
+
+    pub fn encode_control_command(out: &mut String, cmd: &ControlCommand) {
+        out.push('{');
+        match cmd {
+            ControlCommand::SessionNew { name } => {
+                out.push_str("\"op\":\"session_new\",\"name\":");
+                push_json_escaped(out, name);
+            }
+            ControlCommand::SessionSwitch { name } => {
+                out.push_str("\"op\":\"session_switch\",\"name\":");
+                push_json_escaped(out, name);
+            }
+            ControlCommand::SessionFork { name, from_event } => {
+                out.push_str("\"op\":\"session_fork\",\"name\":");
+                push_json_escaped(out, name);
+                if let Some(ev) = from_event {
+                    let _ = write!(out, ",\"from_event\":{}", ev.0);
+                }
+            }
+            ControlCommand::CompactZone2 { target_pct } => {
+                let _ = write!(out, "\"op\":\"compact_zone2\",\"target_pct\":{target_pct}");
+            }
+            ControlCommand::SwitchModel { model_id } => {
+                out.push_str("\"op\":\"switch_model\",\"model_id\":");
+                push_json_escaped(out, model_id);
+            }
+            ControlCommand::SetReasoning { effort } => {
+                out.push_str("\"op\":\"set_reasoning\",\"effort\":");
+                push_json_escaped(out, effort);
+            }
+            ControlCommand::SetPosture {
+                posture,
+                confirmed_nobars,
+            } => {
+                out.push_str("\"op\":\"set_posture\",\"posture\":");
+                push_json_escaped(out, posture);
+                let _ = write!(out, ",\"confirmed_nobars\":{confirmed_nobars}");
+            }
+            ControlCommand::SetPhase { phase } => {
+                out.push_str("\"op\":\"set_phase\",\"phase\":");
+                push_json_escaped(out, phase);
+            }
+            ControlCommand::PinFact { kind, value } => {
+                out.push_str("\"op\":\"pin_fact\",\"pin_kind\":");
+                push_json_escaped(out, kind);
+                out.push_str(",\"value\":");
+                push_json_escaped(out, value);
+            }
+            ControlCommand::UndoTurn => {
+                out.push_str("\"op\":\"undo_turn\"");
+            }
+        }
+        out.push('}');
+    }
+
+    pub fn decode_control_command(obj: &Json) -> Result<ControlCommand, String> {
+        let op = obj
+            .field("op")
+            .and_then(Json::as_str)
+            .ok_or_else(|| String::from("missing `op` in ControlCommand"))?;
+        match op {
+            "session_new" => Ok(ControlCommand::SessionNew {
+                name: obj
+                    .field("name")
+                    .and_then(Json::as_str)
+                    .unwrap_or("new")
+                    .to_owned(),
+            }),
+            "session_switch" => Ok(ControlCommand::SessionSwitch {
+                name: obj
+                    .field("name")
+                    .and_then(Json::as_str)
+                    .unwrap_or("default")
+                    .to_owned(),
+            }),
+            "session_fork" => Ok(ControlCommand::SessionFork {
+                name: obj
+                    .field("name")
+                    .and_then(Json::as_str)
+                    .unwrap_or("fork")
+                    .to_owned(),
+                from_event: obj
+                    .field("from_event")
+                    .and_then(Json::as_u64_lenient)
+                    .map(EventId),
+            }),
+            "compact_zone2" => Ok(ControlCommand::CompactZone2 {
+                target_pct: obj
+                    .field("target_pct")
+                    .and_then(Json::as_u64_lenient)
+                    .unwrap_or(80) as u8,
+            }),
+            "switch_model" => Ok(ControlCommand::SwitchModel {
+                model_id: obj
+                    .field("model_id")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+            }),
+            "set_reasoning" => Ok(ControlCommand::SetReasoning {
+                effort: obj
+                    .field("effort")
+                    .and_then(Json::as_str)
+                    .unwrap_or("auto")
+                    .to_owned(),
+            }),
+            "set_posture" => Ok(ControlCommand::SetPosture {
+                posture: obj
+                    .field("posture")
+                    .and_then(Json::as_str)
+                    .unwrap_or("ask-edits")
+                    .to_owned(),
+                confirmed_nobars: obj
+                    .field("confirmed_nobars")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
+            }),
+            "set_phase" => Ok(ControlCommand::SetPhase {
+                phase: obj
+                    .field("phase")
+                    .and_then(Json::as_str)
+                    .unwrap_or("open")
+                    .to_owned(),
+            }),
+            "pin_fact" => Ok(ControlCommand::PinFact {
+                kind: obj
+                    .field("pin_kind")
+                    .and_then(Json::as_str)
+                    .unwrap_or("fact")
+                    .to_owned(),
+                value: obj
+                    .field("value")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+            }),
+            "undo_turn" => Ok(ControlCommand::UndoTurn),
+            other => Err(format!("unknown ControlCommand op `{other}`")),
+        }
     }
 
     /// Parses a [`Submission`] from canonical JSON (`O(|B|)`).
@@ -811,6 +1016,12 @@ pub mod wire {
                         .ok_or_else(|| String::from("missing `from_event` in fork_session"))?,
                 ),
             },
+            "control" => {
+                let cmd_obj = doc
+                    .field("command")
+                    .ok_or_else(|| String::from("missing `command` in control Submission"))?;
+                SubmissionKind::Control(decode_control_command(cmd_obj)?)
+            }
             other => return Err(format!("unknown Submission kind `{other}`")),
         };
         Ok(Submission {
@@ -1075,23 +1286,26 @@ pub mod wire {
                 kv_z2_pct,
                 kv_z3_pct,
                 kv_total_pct,
+                zone2_ctx_pct,
             } => {
                 let _ = write!(
                     out,
-                    ",\"type\":\"runtime_telemetry\",\"turn_id\":{},\"total_tokens\":{},\"tokens_per_sec\":{},\"kv_z1_pct\":{},\"kv_z2_pct\":{},\"kv_z3_pct\":{},\"kv_total_pct\":{}",
+                    ",\"type\":\"runtime_telemetry\",\"turn_id\":{},\"total_tokens\":{},\"tokens_per_sec\":{},\"kv_z1_pct\":{},\"kv_z2_pct\":{},\"kv_z3_pct\":{},\"kv_total_pct\":{},\"zone2_ctx_pct\":{}",
                     turn_id.0,
                     total_tokens,
                     tokens_per_sec,
                     kv_z1_pct,
                     kv_z2_pct,
                     kv_z3_pct,
-                    kv_total_pct
+                    kv_total_pct,
+                    zone2_ctx_pct
                 );
             }
             SurfaceEvent::TurnParked {
                 turn_id,
                 reason_summary,
                 prompt_digest,
+                approval,
             } => {
                 let _ = write!(
                     out,
@@ -1103,6 +1317,23 @@ pub mod wire {
                     out.push_str(",\"prompt_digest\":");
                     push_json_escaped(&mut out, &encode_hex_32(d));
                 }
+                if let Some(ap) = approval {
+                    out.push_str(",\"approval\":{\"tool_name\":");
+                    push_json_escaped(&mut out, &ap.tool_name);
+                    if let Some(ref p) = ap.target_path {
+                        out.push_str(",\"target_path\":");
+                        push_json_escaped(&mut out, p);
+                    }
+                    if let Some(ref diff) = ap.unified_diff {
+                        out.push_str(",\"unified_diff\":");
+                        push_json_escaped(&mut out, diff);
+                    }
+                    if let Some(ref cmd) = ap.command_preview {
+                        out.push_str(",\"command_preview\":");
+                        push_json_escaped(&mut out, cmd);
+                    }
+                    out.push('}');
+                }
             }
             SurfaceEvent::TurnFinished { turn_id, status } => {
                 let _ = write!(
@@ -1111,6 +1342,49 @@ pub mod wire {
                     turn_id.0,
                     turn_status_str(*status)
                 );
+            }
+            SurfaceEvent::ControlApplied {
+                command,
+                ok,
+                active_session,
+                sessions,
+                session_cards,
+                summary,
+                zone2_pct,
+                reasoning_effort,
+            } => {
+                let _ = write!(
+                    out,
+                    ",\"type\":\"control_applied\",\"ok\":{ok},\"command\":"
+                );
+                encode_control_command(&mut out, command);
+                out.push_str(",\"active_session\":");
+                push_json_escaped(&mut out, active_session);
+                out.push_str(",\"sessions\":[");
+                for (i, s) in sessions.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    push_json_escaped(&mut out, s);
+                }
+                out.push_str("],\"session_cards\":[");
+                for (i, (s, count)) in session_cards.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str("{\"name\":");
+                    push_json_escaped(&mut out, s);
+                    let _ = write!(out, ",\"cards\":{count}}}");
+                }
+                out.push_str("],\"summary\":");
+                push_json_escaped(&mut out, summary);
+                if let Some(z2) = zone2_pct {
+                    let _ = write!(out, ",\"zone2_pct\":{z2}");
+                }
+                if let Some(eff) = reasoning_effort {
+                    out.push_str(",\"reasoning_effort\":");
+                    push_json_escaped(&mut out, eff);
+                }
             }
             SurfaceEvent::BackpressureNotice { dropped_or_lagged } => {
                 let _ = write!(
@@ -1310,12 +1584,35 @@ pub mod wire {
                     .field("kv_total_pct")
                     .and_then(Json::as_u64_lenient)
                     .unwrap_or(0) as u8,
+                zone2_ctx_pct: doc
+                    .field("zone2_ctx_pct")
+                    .and_then(Json::as_u64_lenient)
+                    .unwrap_or(0) as u8,
             },
             "turn_parked" => {
                 let prompt_digest = match doc.field("prompt_digest").and_then(Json::as_str) {
                     Some(h) if !h.is_empty() => Some(decode_hex_32(h)?),
                     _ => None,
                 };
+                let approval = doc.field("approval").map(|ap| ApprovalPayload {
+                    tool_name: ap
+                        .field("tool_name")
+                        .and_then(Json::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    target_path: ap
+                        .field("target_path")
+                        .and_then(Json::as_str)
+                        .map(str::to_owned),
+                    unified_diff: ap
+                        .field("unified_diff")
+                        .and_then(Json::as_str)
+                        .map(str::to_owned),
+                    command_preview: ap
+                        .field("command_preview")
+                        .and_then(Json::as_str)
+                        .map(str::to_owned),
+                });
                 SurfaceEvent::TurnParked {
                     turn_id: turn_id()?,
                     reason_summary: doc
@@ -1324,6 +1621,7 @@ pub mod wire {
                         .unwrap_or("")
                         .to_owned(),
                     prompt_digest,
+                    approval,
                 }
             }
             "turn_finished" => SurfaceEvent::TurnFinished {
@@ -1334,6 +1632,59 @@ pub mod wire {
                         .unwrap_or("sealed"),
                 )?,
             },
+            "control_applied" => {
+                let cmd_obj = doc
+                    .field("command")
+                    .ok_or_else(|| String::from("missing `command` on `control_applied`"))?;
+                let sessions = doc
+                    .field("sessions")
+                    .and_then(Json::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Json::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let session_cards = doc
+                    .field("session_cards")
+                    .and_then(Json::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                let name = item.field("name").and_then(Json::as_str)?;
+                                let cards =
+                                    item.field("cards").and_then(Json::as_u64_lenient)? as usize;
+                                Some((name.to_owned(), cards))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                SurfaceEvent::ControlApplied {
+                    command: decode_control_command(cmd_obj)?,
+                    ok: doc.field("ok").and_then(Json::as_bool).unwrap_or(true),
+                    active_session: doc
+                        .field("active_session")
+                        .and_then(Json::as_str)
+                        .unwrap_or("default")
+                        .to_owned(),
+                    sessions,
+                    session_cards,
+                    summary: doc
+                        .field("summary")
+                        .and_then(Json::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    zone2_pct: doc
+                        .field("zone2_pct")
+                        .and_then(Json::as_u64_lenient)
+                        .map(|v| v as u8),
+                    reasoning_effort: doc
+                        .field("reasoning_effort")
+                        .and_then(Json::as_str)
+                        .map(str::to_owned),
+                }
+            }
             "backpressure_notice" => SurfaceEvent::BackpressureNotice {
                 dropped_or_lagged: doc
                     .field("dropped_or_lagged")

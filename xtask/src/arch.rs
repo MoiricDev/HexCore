@@ -73,26 +73,42 @@ impl Drop for TempDirGuard {
 
 /// Runs all architecture fitness gates and returns a concise summary scope.
 pub fn run_arch(root: &Path) -> Result<String, String> {
+    run_arch_with_options(root, false)
+}
+
+/// Runs all architecture fitness gates, optionally rewriting `xtask/RATCHET.toml` watermarks.
+pub fn run_arch_with_options(root: &Path, tighten_baseline: bool) -> Result<String, String> {
     let members_count = verify_workspace_edges(root)?;
     verify_crate_invariants(root)?;
     verify_unsafe_allowlist(root)?;
     verify_single_brain_invariants(root)?;
+    verify_evergreen_file_naming(root)?;
+    verify_zone1_toolbelt_budget()?;
+    verify_composition_root_reachability(root)?;
     verify_model_agnostic_inner_crates(root)?;
     verify_governance_metadata(root)?;
     let capabilities_count = verify_capabilities_1to1(root)?;
+    let ratchet_summary = crate::ratchet::verify_all_swarm_gates(root, tighten_baseline)?;
     let formal_summary = crate::prove::verify_formal_mirror_and_anticheat(root)?;
     verify_negative_ambient_fixture(root)?;
     Ok(format!(
-        "7/7 edge, pure hexcore-app & UI-disjointness rules verified across {members_count} workspace crates; inner no_std/dev-deps, allowlisted zero-dep foundation crates, unsafe allowlist, single-brain boundaries, model-agnostic inner crates, {capabilities_count}/{capabilities_count} 1:1 capabilities, {formal_summary}, and negative ambient-effect fixture verified"
+        "7/7 edge, pure hexcore-app & UI-disjointness rules verified across {members_count} workspace crates; inner no_std/dev-deps, allowlisted zero-dep foundation crates, unsafe allowlist, single-brain boundaries, model-agnostic inner crates, {capabilities_count}/{capabilities_count} 1:1 capabilities, {ratchet_summary}, {formal_summary}, and negative ambient-effect fixture verified"
     ))
 }
 
 fn verify_workspace_edges(root: &Path) -> Result<usize, String> {
-    let output = Command::new("cargo")
+    let mut output = Command::new("cargo")
         .current_dir(root)
-        .args(["metadata", "--format-version", "1"])
+        .args(["metadata", "--format-version", "1", "--offline"])
         .output()
         .map_err(|e| format!("failed to invoke cargo metadata: {e}"))?;
+    if !output.status.success() {
+        output = Command::new("cargo")
+            .current_dir(root)
+            .args(["metadata", "--format-version", "1"])
+            .output()
+            .map_err(|e| format!("failed to invoke cargo metadata: {e}"))?;
+    }
     if !output.status.success() {
         return Err(format!(
             "cargo metadata failed: {}",
@@ -745,6 +761,133 @@ fn verify_single_brain_invariants(root: &Path) -> Result<(), String> {
             return Err(format!(
                 "single-brain violation: {} defines side-door `stream_conversation` bypassing ModelStreamPort::stream",
                 path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Prevents sprint/wave-numbered (`w7_*`, `w16_*`, `wave8_*`, `cmd_w16_*`) and version-stamped
+/// (`v010_alpha_*`, `v0_1_*`) Rust file accretion across `crates/` and `adapters/`.
+fn verify_evergreen_file_naming(root: &Path) -> Result<(), String> {
+    fn has_digit_prefix_underscore(rest: &str) -> bool {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && rest.as_bytes().get(digits) == Some(&b'_')
+    }
+
+    fn is_banned_wave_or_version_stem(stem: &str) -> bool {
+        let lower = stem.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix('w')
+            && has_digit_prefix_underscore(rest)
+        {
+            return true;
+        }
+        if let Some(rest) = lower.strip_prefix("wave")
+            && has_digit_prefix_underscore(rest)
+        {
+            return true;
+        }
+        if let Some(rest) = lower.strip_prefix("cmd_w")
+            && has_digit_prefix_underscore(rest)
+        {
+            return true;
+        }
+        if let Some(rest) = lower.strip_prefix('v')
+            && rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && (lower.contains("_alpha") || lower.contains("_beta") || lower.contains("_rc"))
+        {
+            return true;
+        }
+        false
+    }
+
+    let mut rs_files = Vec::new();
+    for top in ["crates", "adapters"] {
+        let dir = root.join(top);
+        if dir.is_dir() {
+            collect_rs_files_recursive(&dir, &mut rs_files)?;
+        }
+    }
+    for path in rs_files {
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            && is_banned_wave_or_version_stem(stem)
+        {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            return Err(format!(
+                "evergreen naming violation: `{rel}` uses wave-numbered or version-stamped filename `{stem}.rs`; name modules and tests after enduring domain invariants"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Enforces `HX-SPEC-09` / `HX-SPEC-10`: default Zone 1 toolbelt (`workspace_tool_specs`)
+/// must stay `<= 14` canonical tools and `<= 12_288` serialized schema bytes with zero duplicate wave aliases.
+fn verify_zone1_toolbelt_budget() -> Result<(), String> {
+    let specs = hexcore_runtime::workspace_tool_specs(true);
+    if specs.is_empty() || specs.len() > 14 {
+        return Err(format!(
+            "Zone-1 toolbelt budget violation: expected 1..=14 canonical tools, found {}",
+            specs.len()
+        ));
+    }
+    let total_bytes: usize = specs
+        .iter()
+        .map(|s| s.name.len() + s.description.len() + s.parameters_json.len() + 48)
+        .sum();
+    if total_bytes > 12_288 {
+        return Err(format!(
+            "Zone-1 toolbelt schema byte budget exceeded: {total_bytes} bytes > 12_288 bytes"
+        ));
+    }
+    for banned_dup in ["read_slice", "patch_apply", "search_files", "read_outline"] {
+        if specs.iter().any(|s| s.name == banned_dup) {
+            return Err(format!(
+                "Zone-1 toolbelt duplicate alias violation: legacy `{banned_dup}` still injected into default Zone 1"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Enforces `HX-SPEC-10`: positive composition-root reachability so critical runtime capabilities
+/// (`WalLedgerStore`, `CEGIS_ORACLE`, `ModelRouter::from_backend`, `detect_enclosing_vcs_root`,
+/// `SessionSupervisor`, `ControlCommand`) cannot regress into unreferenced dark code.
+fn verify_composition_root_reachability(root: &Path) -> Result<(), String> {
+    let cli_main = fs::read_to_string(root.join("crates/hexcore-cli/src/main.rs"))
+        .map_err(|e| format!("failed to read hexcore-cli/src/main.rs: {e}"))?;
+    for required in [
+        "WalLedgerStore",
+        "CEGIS_ORACLE",
+        "ModelRouter::from_backend",
+        "detect_enclosing_vcs_root",
+    ] {
+        if !cli_main.contains(required) {
+            return Err(format!(
+                "composition-root reachability violation: `crates/hexcore-cli/src/main.rs` fails to wire `{required}`"
+            ));
+        }
+    }
+    if cli_main.contains("set_process_edit_posture") {
+        return Err(String::from(
+            "composition-root posture isolation violation: `crates/hexcore-cli/src/main.rs` mutates global `set_process_edit_posture`",
+        ));
+    }
+
+    let driver_src = fs::read_to_string(root.join("crates/hexcore-runtime/src/surface_driver.rs"))
+        .map_err(|e| format!("failed to read surface_driver.rs: {e}"))?;
+    for required in [
+        "SessionSupervisor",
+        "ControlCommand",
+        "SubmissionKind::Control",
+    ] {
+        if !driver_src.contains(required) {
+            return Err(format!(
+                "CQRS control-plane reachability violation: `surface_driver.rs` fails to wire `{required}`"
             ));
         }
     }

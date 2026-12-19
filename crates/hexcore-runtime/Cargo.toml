@@ -9,6 +9,7 @@ publish = false
 [features]
 default = []
 cloud-openai = ["dep:llm-openai-compat"]
+experimental-world-model = ["hexcore-memory/experimental-world-model"]
 
 [dependencies]
 hexcore-app.workspace = true

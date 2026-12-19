@@ -100,7 +100,7 @@ pub(crate) fn compress_handoff_summary(
     task_cost: &mut u64,
     spent_nusd: &AtomicU64,
 ) -> Option<String> {
-    let compressor = router.compressor.as_deref_mut()?;
+    let compressor = router.compressor_mut()?;
     let branch = state.ledger.active_branch();
     let last_rec = branch.last()?;
     let (epoch, prior_summary, events_to_fold) = {
@@ -283,7 +283,7 @@ pub(crate) fn perform_sync_compaction_rollover(
         .map(|bb| bb.project_zone3_slice(bb_cap))
         .filter(|s| !s.is_empty());
 
-    if let Some(compressor) = router.compressor.as_deref_mut() {
+    if let Some(compressor) = router.compressor_mut() {
         let (comp_epoch, prior_summary, events_to_fold) = {
             let ctx = project_context_in(
                 &state.ledger,
@@ -350,7 +350,7 @@ pub(crate) fn perform_sync_compaction_rollover(
                 summary.push_str(slice);
             }
             return state
-                .append_compaction_rollover(
+                .append_idle_compaction_rollover(
                     receipt.output.covered_through_event,
                     summary,
                     pressure_tokens,
@@ -387,7 +387,7 @@ pub(crate) fn perform_sync_compaction_rollover(
         summary_text.push_str(&slice);
     }
     state
-        .append_compaction_rollover(covered_id, summary_text, pressure_tokens)
+        .append_idle_compaction_rollover(covered_id, summary_text, pressure_tokens)
         .map_err(|e| format!("compaction rollover failed: {e:?}"))
 }
 

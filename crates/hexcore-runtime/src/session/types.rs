@@ -6,10 +6,13 @@ use std::path::PathBuf;
 use hexcore_kernel::context::{ConvergencePolicy, ModelDialect};
 use hexcore_kernel::telemetry::{HarnessInefficiencyClass, ModelInefficiencyClass, TokenBreakdown};
 use hexcore_ports::blackboard::SymbolicConstraintSpec;
+use hexcore_ports::containment::EditPosture;
 use hexcore_ports::model::{
-    DynCompressionPort, DynDecisionPort, DynDeliberativePort, DynEmbeddingPort, ModelStreamDelta,
-    SamplingPolicy, ToolCallRecord, ToolSpec,
+    DynCompressionPort, DynDecisionPort, DynDeliberativePort, DynEmbeddingPort, ModelBackendPort,
+    ModelStreamDelta, SamplingPolicy, ToolCallRecord, ToolSpec,
 };
+
+use crate::workspace_tools::EngineeringPhase;
 
 use crate::hierarchy::ContextHierarchy;
 use crate::pricing::PricingSchedule;
@@ -19,46 +22,183 @@ pub const DEFAULT_STEP_ARENA_BYTES: usize = 4 * 1024 * 1024;
 /// Default cross-step spill store capacity (`8 MiB`).
 pub const DEFAULT_SPILL_QUOTA_BYTES: usize = 8 * 1024 * 1024;
 
-/// Multi-capability model router holding object-safe ports for deliberation,
-/// structured decisions, span compression, and embeddings.
+enum ModelRouterRepr<'a> {
+    Split {
+        deliberative: &'a mut dyn DynDeliberativePort,
+        decider: Option<&'a mut dyn DynDecisionPort>,
+        compressor: Option<&'a mut dyn DynCompressionPort>,
+        embedder: Option<&'a mut dyn DynEmbeddingPort>,
+    },
+    Unified(&'a mut dyn ModelBackendPort),
+}
+
+/// Multi-capability model router holding either split ports or a single unified
+/// [`ModelBackendPort`] supplying deliberator + decider + compressor + live `/model` switching (`HX-SPEC-05`).
 pub struct ModelRouter<'a> {
-    pub deliberative: &'a mut dyn DynDeliberativePort,
-    pub decider: Option<&'a mut dyn DynDecisionPort>,
-    pub compressor: Option<&'a mut dyn DynCompressionPort>,
-    pub embedder: Option<&'a mut dyn DynEmbeddingPort>,
+    repr: ModelRouterRepr<'a>,
 }
 
 impl<'a> ModelRouter<'a> {
+    /// Creates a [`ModelRouter`] from a single unified [`ModelBackendPort`] adapter (`O(1)`).
+    #[must_use]
+    pub fn from_backend(backend: &'a mut dyn ModelBackendPort) -> Self {
+        Self {
+            repr: ModelRouterRepr::Unified(backend),
+        }
+    }
+
     /// Creates a [`ModelRouter`] with the required deliberative streaming port (`O(1)`).
     #[must_use]
     pub fn new(deliberative: &'a mut dyn DynDeliberativePort) -> Self {
         Self {
-            deliberative,
-            decider: None,
-            compressor: None,
-            embedder: None,
+            repr: ModelRouterRepr::Split {
+                deliberative,
+                decider: None,
+                compressor: None,
+                embedder: None,
+            },
         }
     }
 
     /// Attaches an optional structured-decision port (`O(1)`).
     #[must_use]
     pub fn with_decider(mut self, decider: &'a mut dyn DynDecisionPort) -> Self {
-        self.decider = Some(decider);
+        if let ModelRouterRepr::Split {
+            decider: ref mut slot,
+            ..
+        } = self.repr
+        {
+            *slot = Some(decider);
+        }
         self
     }
 
     /// Attaches an optional span-compression port for Phase 2 compaction (`O(1)`).
     #[must_use]
     pub fn with_compressor(mut self, compressor: &'a mut dyn DynCompressionPort) -> Self {
-        self.compressor = Some(compressor);
+        if let ModelRouterRepr::Split {
+            compressor: ref mut slot,
+            ..
+        } = self.repr
+        {
+            *slot = Some(compressor);
+        }
         self
     }
 
     /// Attaches an optional embedding port (`O(1)`).
     #[must_use]
     pub fn with_embedder(mut self, embedder: &'a mut dyn DynEmbeddingPort) -> Self {
-        self.embedder = Some(embedder);
+        if let ModelRouterRepr::Split {
+            embedder: ref mut slot,
+            ..
+        } = self.repr
+        {
+            *slot = Some(embedder);
+        }
         self
+    }
+
+    /// Shared view of the deliberative port (`O(1)`).
+    #[must_use]
+    pub fn deliberative(&self) -> &dyn DynDeliberativePort {
+        match &self.repr {
+            ModelRouterRepr::Split { deliberative, .. } => *deliberative,
+            ModelRouterRepr::Unified(backend) => backend.as_deliberative(),
+        }
+    }
+
+    /// Exclusive access to the deliberative streaming port (`O(1)`).
+    pub fn deliberative_mut(&mut self) -> &mut dyn DynDeliberativePort {
+        match &mut self.repr {
+            ModelRouterRepr::Split { deliberative, .. } => *deliberative,
+            ModelRouterRepr::Unified(backend) => backend.as_deliberative_mut(),
+        }
+    }
+
+    /// Returns `true` when a structured-decision port is available (`O(1)`).
+    #[must_use]
+    pub fn has_decider(&self) -> bool {
+        match &self.repr {
+            ModelRouterRepr::Split { decider, .. } => decider.is_some(),
+            ModelRouterRepr::Unified(backend) => backend
+                .as_deliberative()
+                .descriptor()
+                .capabilities
+                .contains(hexcore_ports::model::CapabilityMask::DECISION),
+        }
+    }
+
+    /// Exclusive access to the structured-decision port, if configured (`O(1)`).
+    pub fn decider_mut(&mut self) -> Option<&mut dyn DynDecisionPort> {
+        match &mut self.repr {
+            ModelRouterRepr::Split {
+                decider: Some(d), ..
+            } => Some(*d),
+            ModelRouterRepr::Split { decider: None, .. } => None,
+            ModelRouterRepr::Unified(backend) => backend.as_decider_mut(),
+        }
+    }
+
+    /// Exclusive access to the span-compression port, if configured (`O(1)`).
+    pub fn compressor_mut(&mut self) -> Option<&mut dyn DynCompressionPort> {
+        match &mut self.repr {
+            ModelRouterRepr::Split {
+                compressor: Some(c),
+                ..
+            } => Some(*c),
+            ModelRouterRepr::Split {
+                compressor: None, ..
+            } => None,
+            ModelRouterRepr::Unified(backend) => backend.as_compressor_mut(),
+        }
+    }
+
+    /// Exclusive access to the embedding port, if configured (`O(1)`).
+    pub fn embedder_mut(&mut self) -> Option<&mut dyn DynEmbeddingPort> {
+        match &mut self.repr {
+            ModelRouterRepr::Split {
+                embedder: Some(e), ..
+            } => Some(*e),
+            ModelRouterRepr::Split { embedder: None, .. } => None,
+            ModelRouterRepr::Unified(backend) => backend.as_embedder_mut(),
+        }
+    }
+
+    /// Hot-swaps the active model ID on a unified [`ModelBackendPort`] (`O(1)`).
+    pub fn switch_model(&mut self, model_id: &str) -> Result<(), String> {
+        match &mut self.repr {
+            ModelRouterRepr::Unified(backend) => {
+                backend.switch_model(model_id).map_err(|e| format!("{e:?}"))
+            }
+            ModelRouterRepr::Split { .. } => Err(String::from(
+                "model hot-swap requires unified `ModelRouter::from_backend`",
+            )),
+        }
+    }
+
+    /// Reads the active [`hexcore_ports::provider::ReasoningEffort`] on a unified backend (`O(1)`).
+    #[must_use]
+    pub fn reasoning_effort(&self) -> hexcore_ports::provider::ReasoningEffort {
+        match &self.repr {
+            ModelRouterRepr::Unified(backend) => backend.reasoning_effort(),
+            ModelRouterRepr::Split { .. } => hexcore_ports::provider::ReasoningEffort::Auto,
+        }
+    }
+
+    /// Updates the target [`hexcore_ports::provider::ReasoningEffort`] on a unified backend (`O(1)`).
+    pub fn set_reasoning_effort(
+        &mut self,
+        effort: hexcore_ports::provider::ReasoningEffort,
+    ) -> Result<(), String> {
+        match &mut self.repr {
+            ModelRouterRepr::Unified(backend) => backend
+                .set_reasoning_effort(effort)
+                .map_err(|e| format!("{e:?}")),
+            ModelRouterRepr::Split { .. } => Err(String::from(
+                "reasoning strength hot-swap requires unified `ModelRouter::from_backend`",
+            )),
+        }
     }
 }
 
@@ -154,6 +294,13 @@ pub struct SessionConfig {
     pub neurosymbolic_arm: NeurosymbolicArm,
     pub symbolic_constraints: SymbolicConstraintSpec,
     pub seed_paths: Vec<String>,
+    pub edit_posture: Option<EditPosture>,
+    pub engineering_phase: Option<EngineeringPhase>,
+    pub wal_dir: Option<PathBuf>,
+    pub service_tier: hexcore_ports::provider::ServiceTier,
+    pub reasoning_effort: hexcore_ports::provider::ReasoningEffort,
+    pub toolbelt_profile: crate::workspace_tools::ToolbeltProfile,
+    pub preapprove_forge_writes: bool,
 }
 
 impl SessionConfig {
@@ -225,6 +372,24 @@ impl SessionConfig {
             neurosymbolic_arm: NeurosymbolicArm::BASELINE,
             symbolic_constraints: SymbolicConstraintSpec::default(),
             seed_paths: Vec::new(),
+            edit_posture: None,
+            engineering_phase: None,
+            wal_dir: None,
+            service_tier: hexcore_ports::provider::ServiceTier::Standard,
+            reasoning_effort: hexcore_ports::provider::ReasoningEffort::Auto,
+            toolbelt_profile: crate::workspace_tools::ToolbeltProfile::default(),
+            preapprove_forge_writes: false,
+        }
+    }
+
+    /// Sets the active [`hexcore_ports::provider::ServiceTier`], updating `service_tier_label`
+    /// and recomputing tier-accurate `pricing` (`O(|model_label|)`).
+    pub fn set_service_tier(&mut self, tier: hexcore_ports::provider::ServiceTier, llm_fake: bool) {
+        self.service_tier = tier;
+        self.service_tier_label = tier.as_str().to_owned();
+        if !llm_fake {
+            self.pricing =
+                crate::catalog::default_pricing_for_model_and_tier(&self.model_label, tier);
         }
     }
 

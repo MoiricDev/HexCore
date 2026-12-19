@@ -355,6 +355,7 @@ pub const APP_CLIENT_JS: &str = r##"(() => {
   let activeLane = "auto";
   let activeWorkflow = "generalist";
   let turnStatus = document.documentElement.dataset.turnStatus || "idle";
+  let activeTurnId = 0;
   let pendingTextDelta = "";
   let pendingReasoningDelta = "";
   let rafScheduled = false;
@@ -424,6 +425,7 @@ pub const APP_CLIENT_JS: &str = r##"(() => {
 
     if (ev.type === "turn_started") {
       turnStatus = "active";
+      activeTurnId = Number(ev.turn_id || 0);
       const badge = $("hx-run-status");
       if (badge) badge.textContent = "Running";
     } else if (ev.type === "reasoning_delta") {
@@ -447,20 +449,28 @@ pub const APP_CLIENT_JS: &str = r##"(() => {
       const tok = $("hx-kv-tokens");
       if (tok) tok.textContent = `${ev.total_tokens} · ${ev.tokens_per_sec}/s`;
       const kv = $("hx-kv-pct");
-      if (kv) kv.textContent = `${ev.kv_total_pct}% (Z1 ${ev.kv_z1_pct}% · Z2 ${ev.kv_z2_pct}% · Z3 ${ev.kv_z3_pct}%)`;
+      const z2Ctx = typeof ev.zone2_ctx_pct === "number" ? ` · Ctx ${ev.zone2_ctx_pct}%` : "";
+      if (kv) kv.textContent = `${ev.kv_total_pct}% (Z1 ${ev.kv_z1_pct}% · Z2 ${ev.kv_z2_pct}% · Z3 ${ev.kv_z3_pct}%${z2Ctx})`;
       const kvBar = $("hx-kv-bar");
       if (kvBar) kvBar.style.width = `${ev.kv_total_pct}%`;
     } else if (ev.type === "evidence_published") {
       appendCard(`<section class="sf" style="display:flex;justify-content:space-between;align-items:center"><div><span class="b">Evidence</span> · ${escapeHtml(ev.title)} <span class="mut">· ${escapeHtml(ev.summary)}</span></div><button type="button" class="btn" onclick="document.getElementById('hx-inspector').classList.toggle('is-sheet-open')">View</button></section>`);
     } else if (ev.type === "turn_parked") {
       turnStatus = "parked";
+      activeTurnId = Number(ev.turn_id || activeTurnId || 0);
       const d = ev.prompt_digest || "";
-      appendCard(`<section class="sf approval-card" data-park-turn="${ev.turn_id}"><div class="b pt">Approval required</div><div>${escapeHtml(ev.reason_summary)}</div><div class="mut" style="font-size:0.87rem">${d ? "SHA-256 " + d.slice(0, 10) + "…" : "Execution paused pending confirmation."}</div><div style="display:flex;gap:8px;margin-top:10px"><button type="button" class="btn btn-pri" data-approve="${ev.turn_id}" data-digest="${d}">Approve ✓</button><button type="button" class="btn" data-reject="${ev.turn_id}" data-digest="${d}">Reject ✕</button><button type="button" class="btn" data-review="${ev.turn_id}">Review</button></div></section>`);
+      const ap = ev.approval || null;
+      const detailHtml = ap ? `<pre class="mut" style="font-size:0.82rem;margin:6px 0;white-space:pre-wrap">${escapeHtml([ap.target_path ? "path: " + ap.target_path : "", ap.command_preview ? "cmd: " + ap.command_preview : "", ap.unified_diff || ""].filter(Boolean).join("\n"))}</pre>` : "";
+      appendCard(`<section class="sf approval-card" data-park-turn="${ev.turn_id}"><div class="b pt">Approval required</div><div>${escapeHtml(ev.reason_summary)}</div>${detailHtml}<div class="mut" style="font-size:0.87rem">${d ? "SHA-256 " + d.slice(0, 10) + "…" : "Execution paused pending confirmation."}</div><div style="display:flex;gap:8px;margin-top:10px"><button type="button" class="btn btn-pri" data-approve="${ev.turn_id}" data-digest="${d}">Approve ✓</button><button type="button" class="btn" data-reject="${ev.turn_id}" data-digest="${d}">Reject ✕</button><button type="button" class="btn" data-review="${ev.turn_id}">Review</button></div></section>`);
       if ("Notification" in window && Notification.permission === "granted") {
         new Notification("HexCore Approval Required", { body: ev.reason_summary });
       }
+    } else if (ev.type === "control_applied") {
+      const tone = ev.ok === false ? "warn-txt" : "mut";
+      appendCard(`<section class="sf"><span class="b">Control</span> <span class="${tone}">· ${escapeHtml(ev.summary || "")}</span></section>`);
     } else if (ev.type === "turn_finished") {
       turnStatus = ev.status || "sealed";
+      activeTurnId = 0;
       const s = document.querySelector('[data-streaming="true"]');
       if (s) s.removeAttribute("data-streaming");
       const p = document.querySelector(`[data-park-turn="${ev.turn_id}"]`);
@@ -501,7 +511,7 @@ pub const APP_CLIENT_JS: &str = r##"(() => {
       else if (busy) await submitPayload({ kind: "steer", text });
       else await submitPayload({ kind: "new_turn", text, workflow: activeWorkflow });
     } else if (t.id === "hx-stop-btn") {
-      await submitPayload({ kind: "abort_turn", turn_id: 1 });
+      if (activeTurnId > 0) await submitPayload({ kind: "abort_turn", turn_id: activeTurnId });
     } else if (t.dataset.approve) {
       t.disabled = true;
       t.textContent = "Applying…";
@@ -1017,6 +1027,7 @@ mod tests {
             turn_id: TurnId(1),
             reason_summary: String::from("Apply the proposed scheduler optimizations?"),
             prompt_digest: Some([0x33; 32]),
+            approval: None,
         });
 
         let html = render_workspace_html(&store, Some(&dir));

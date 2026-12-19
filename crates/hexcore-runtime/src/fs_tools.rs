@@ -27,7 +27,7 @@ use crate::write_tools::exec_write_file;
 
 /// Dispatches canonical filesystem/editor `W16-H2` tools (`O(1)` lookup + tool cost).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn exec_w16_fs_tool<G>(
+pub(crate) fn exec_fs_tool<G>(
     name: &str,
     args_json: &str,
     repos: &BTreeMap<String, PathBuf>,

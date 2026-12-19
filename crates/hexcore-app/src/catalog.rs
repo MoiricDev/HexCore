@@ -142,13 +142,19 @@ pub fn resolve_model_dialect(provider: &str, model_id: &str) -> ModelDialect {
             supports_toolless_synthesis_turn: true,
         }
     } else if lower.contains("deepseek") {
+        let is_v4_family = lower.contains("deepseek-v4")
+            || lower.contains("deepseek-v4p1")
+            || lower.contains("deepseek/deepseek-v4");
         ModelDialect {
             family_id: "deepseek",
             signature_domain: SignatureDomain::None,
             custody,
             fidelity,
             reasoning_wire_mode: ReasoningWireMode::SeparateField("reasoning_content"),
-            user_msg_folds_prior_reasoning: true,
+            // DeepSeek V4 / V4.1 Flash preserves `reasoning_content` as a single prefix-stable
+            // datum whenever tools are declared; legacy V3.x / R1 Jinja templates strip prior
+            // turns' `<think>` blocks on a new user turn.
+            user_msg_folds_prior_reasoning: !is_v4_family,
             convergence_policy: ConvergencePolicy::TwoStageEscalation,
             tool_call_prior: ToolCallPrior::NativeParallel,
             require_sticky_session_affinity: true,

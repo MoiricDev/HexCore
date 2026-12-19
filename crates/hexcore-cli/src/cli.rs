@@ -1,7 +1,7 @@
 //! CLI argument parsing and environment allowlist filtering for `hexcore`.
 
 use hexcore_ports::containment::EditPosture;
-use hexcore_ports::provider::{ProviderPreset, ServiceTier, SpotFallback};
+use hexcore_ports::provider::{ProviderPreset, ReasoningEffort, ServiceTier, SpotFallback};
 use hexcore_runtime::{EngineeringPhase, OperatingPosture};
 
 use crate::config::validate_profile_name;
@@ -45,6 +45,7 @@ pub enum ProfileCommand {
         max_tokens: Option<u32>,
         max_retries: Option<u32>,
         show_reasoning: Option<bool>,
+        reasoning_effort: Option<ReasoningEffort>,
     },
     Remove {
         name: String,
@@ -65,6 +66,7 @@ pub enum ConfigCommand {
         max_tokens: Option<u32>,
         max_retries: Option<u32>,
         show_reasoning: Option<bool>,
+        reasoning_effort: Option<ReasoningEffort>,
     },
     Profile(ProfileCommand),
 }
@@ -129,6 +131,13 @@ pub struct RunOptions {
     pub no_hierarchy: bool,
     pub mode: Option<OperatingPosture>,
     pub improve: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub confined_home: bool,
+    pub enable_forge: bool,
+    pub allow_forge_write: bool,
+    pub enable_cloud: bool,
+    pub enable_planes: bool,
+    pub enable_profiling: bool,
 }
 
 /// Options for interactive multi-turn `hexcore tui` (or bare `hexcore`).
@@ -162,6 +171,13 @@ pub struct TuiOptions {
     pub no_hierarchy: bool,
     pub mode: Option<OperatingPosture>,
     pub improve: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub confined_home: bool,
+    pub enable_forge: bool,
+    pub allow_forge_write: bool,
+    pub enable_cloud: bool,
+    pub enable_planes: bool,
+    pub enable_profiling: bool,
 }
 
 impl Default for TuiOptions {
@@ -181,7 +197,7 @@ impl Default for TuiOptions {
             save_key: false,
             show_reasoning: None,
             repos: Vec::new(),
-            max_turns: 8,
+            max_turns: 51,
             allow_write: false,
             allow_net: false,
             edit_mode: None,
@@ -195,6 +211,13 @@ impl Default for TuiOptions {
             no_hierarchy: false,
             mode: None,
             improve: None,
+            reasoning_effort: None,
+            confined_home: false,
+            enable_forge: false,
+            allow_forge_write: false,
+            enable_cloud: false,
+            enable_planes: false,
+            enable_profiling: false,
         }
     }
 }
@@ -558,6 +581,7 @@ where
             let mut max_tokens = None;
             let mut max_retries = None;
             let mut show_reasoning = None;
+            let mut reasoning_effort = None;
             let mut any_set = false;
 
             while let Some(arg) = iter.next() {
@@ -635,6 +659,19 @@ where
                         set_once_opt(&mut max_retries, n, "--max-retries")?;
                         any_set = true;
                     }
+                    "--reasoning" | "--reasoning-effort" => {
+                        let raw = next_flag_value(
+                            &mut iter,
+                            "--reasoning",
+                            "--reasoning requires `auto`, `none`, `low`, `medium`, `high`, `xhigh`, `max`, `1..100`, or `>=1024`",
+                        )?;
+                        set_once_opt(
+                            &mut reasoning_effort,
+                            ReasoningEffort::parse(&raw)?,
+                            "--reasoning",
+                        )?;
+                        any_set = true;
+                    }
                     "--show-reasoning" => {
                         let raw = next_flag_value(
                             &mut iter,
@@ -670,6 +707,7 @@ where
                 max_tokens,
                 max_retries,
                 show_reasoning,
+                reasoning_effort,
             })))
         }
         "profile" => parse_config_profile(iter),
@@ -804,6 +842,7 @@ where
             let mut max_tokens = None;
             let mut max_retries = None;
             let mut show_reasoning = None;
+            let mut reasoning_effort = None;
             let mut any_set = false;
 
             while let Some(arg) = iter.next() {
@@ -881,6 +920,19 @@ where
                         set_once_opt(&mut max_retries, n, "--max-retries")?;
                         any_set = true;
                     }
+                    "--reasoning" | "--reasoning-effort" => {
+                        let raw = next_flag_value(
+                            &mut iter,
+                            "--reasoning",
+                            "--reasoning requires `auto`, `none`, `low`, `medium`, `high`, `xhigh`, `max`, `1..100`, or `>=1024`",
+                        )?;
+                        set_once_opt(
+                            &mut reasoning_effort,
+                            ReasoningEffort::parse(&raw)?,
+                            "--reasoning",
+                        )?;
+                        any_set = true;
+                    }
                     "--show-reasoning" => {
                         let raw = next_flag_value(
                             &mut iter,
@@ -920,6 +972,7 @@ where
                     max_tokens,
                     max_retries,
                     show_reasoning,
+                    reasoning_effort,
                 },
             ))))
         }
@@ -1210,11 +1263,17 @@ where
     if vec_args.first().map(String::as_str) == Some("--attach") {
         return parse_attach(vec_args.into_iter().skip(1));
     }
-    let CliAction::Execute(CliMode::Run(run)) =
+    let explicit_max_turns = vec_args
+        .iter()
+        .any(|a| a == "--max-turns" || a.starts_with("--max-turns="));
+    let CliAction::Execute(CliMode::Run(mut run)) =
         parse_run(vec_args.into_iter(), Some(String::new()))?
     else {
         return Err(String::from("internal error parsing `tui` options"));
     };
+    if !explicit_max_turns {
+        run.max_turns = 51;
+    }
     if !run.prompt.is_empty() {
         return Err(format!(
             "unexpected positional argument for `tui`: {}",
@@ -1250,6 +1309,13 @@ where
         no_hierarchy: run.no_hierarchy,
         mode: run.mode,
         improve: run.improve,
+        reasoning_effort: run.reasoning_effort,
+        confined_home: run.confined_home,
+        enable_forge: run.enable_forge,
+        allow_forge_write: run.allow_forge_write,
+        enable_cloud: run.enable_cloud,
+        enable_planes: run.enable_planes,
+        enable_profiling: run.enable_profiling,
     }))))
 }
 
@@ -1285,6 +1351,13 @@ where
     let mut no_hierarchy = false;
     let mut mode = None;
     let mut improve = None;
+    let mut reasoning_effort = None;
+    let mut confined_home = false;
+    let mut enable_forge = false;
+    let mut allow_forge_write = false;
+    let mut enable_cloud = false;
+    let mut enable_planes = false;
+    let mut enable_profiling = false;
     let mut prompt = initial_prompt;
 
     while let Some(arg) = iter.next() {
@@ -1292,6 +1365,31 @@ where
             "--llm-fake" => set_bool_flag_once(&mut llm_fake, "--llm-fake")?,
             "--ask-key" => set_bool_flag_once(&mut ask_key, "--ask-key")?,
             "--save-key" => set_bool_flag_once(&mut save_key, "--save-key")?,
+            "--reasoning" | "--reasoning-effort" => {
+                let raw = next_flag_value(
+                    &mut iter,
+                    "--reasoning",
+                    "--reasoning requires `auto`, `none`, `low`, `medium`, `high`, `xhigh`, `max`, `1..100`, or `>=1024`",
+                )?;
+                set_once_opt(
+                    &mut reasoning_effort,
+                    ReasoningEffort::parse(&raw)?,
+                    "--reasoning",
+                )?;
+            }
+            "--confined-home" => set_bool_flag_once(&mut confined_home, "--confined-home")?,
+            "--enable-forge" | "--enable-forge-write" => {
+                set_bool_flag_once(&mut enable_forge, "--enable-forge")?;
+            }
+            "--allow-forge-write" => {
+                set_bool_flag_once(&mut allow_forge_write, "--allow-forge-write")?;
+                enable_forge = true;
+            }
+            "--enable-cloud" => set_bool_flag_once(&mut enable_cloud, "--enable-cloud")?,
+            "--enable-planes" => set_bool_flag_once(&mut enable_planes, "--enable-planes")?,
+            "--enable-profiling" => {
+                set_bool_flag_once(&mut enable_profiling, "--enable-profiling")?
+            }
             "--show-reasoning" => set_once_opt(&mut show_reasoning, true, "--show-reasoning")?,
             "--no-reasoning" => set_once_opt(&mut show_reasoning, false, "--no-reasoning")?,
             "--allow-write" => set_bool_flag_once(&mut allow_write, "--allow-write")?,
@@ -1520,6 +1618,13 @@ where
         no_hierarchy,
         mode,
         improve,
+        reasoning_effort,
+        confined_home,
+        enable_forge,
+        allow_forge_write,
+        enable_cloud,
+        enable_planes,
+        enable_profiling,
     }))))
 }
 
@@ -1721,9 +1826,11 @@ pub const fn usage_text() -> &'static str {
         "  hexcore context <init [--dir <path>] [--initiative <slug>] | status [--dir <path>]>\n",
         "  hexcore home <init | status | bootstrap-spec> [--dir <path>]\n",
         "  hexcore run [--llm-fake] [--profile <name>] [--provider fireworks|local|acumen] [--base-url <url>]\n",
-        "              [--model <id>] [--service-tier standard|spot|priority]\n",
+        "              [--model <id>] [--service-tier standard|spot|priority|flex|flex-spot|ultrafast]\n",
+        "              [--reasoning auto|none|low|medium|high|xhigh|max|1..100|>=1024]\n",
         "              [--spot-fallback none|standard] [--max-retries <n>]\n",
-        "              [--repo <alias>=<dir>]... [--max-turns <n>] [--allow-write]\n",
+        "              [--repo <alias>=<dir> | --confined-home]... [--max-turns <n>] [--allow-write]\n",
+        "              [--enable-forge] [--allow-forge-write] [--enable-cloud] [--enable-planes] [--enable-profiling]\n",
         "              [--edit-mode read-only|ask-edits|auto-workspace|no-bars] [--no-bars]\n",
         "              [--phase open|spec-lock|synthesize]\n",
         "              [--context-dir <dir> | --no-hierarchy]\n",
@@ -1821,6 +1928,13 @@ mod tests {
                 no_hierarchy: false,
                 mode: None,
                 improve: None,
+                reasoning_effort: None,
+                confined_home: false,
+                enable_forge: false,
+                allow_forge_write: false,
+                enable_cloud: false,
+                enable_planes: false,
+                enable_profiling: false,
             }))))
         );
         assert_eq!(
@@ -1873,6 +1987,13 @@ mod tests {
                 no_hierarchy: false,
                 mode: None,
                 improve: None,
+                reasoning_effort: None,
+                confined_home: false,
+                enable_forge: false,
+                allow_forge_write: false,
+                enable_cloud: false,
+                enable_planes: false,
+                enable_profiling: false,
             }))))
         );
         assert_eq!(
@@ -1922,6 +2043,7 @@ mod tests {
                 max_tokens: None,
                 max_retries: None,
                 show_reasoning: None,
+                reasoning_effort: None,
             })))
         );
         assert_eq!(

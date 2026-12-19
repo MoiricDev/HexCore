@@ -420,15 +420,24 @@ impl SessionLedger {
                 actual: lease.epoch(),
             });
         }
-        if let Some(boundary_id) = self.end_seed_event_id
-            && let Some(parent_id) = record.parent_id
-            && self.inherited_seed_ids.contains(&parent_id)
-            && parent_id != boundary_id
-        {
-            return Err(LedgerError::ForkBoundaryViolation {
-                end_seed_event_id: boundary_id,
-                attempted: parent_id,
-            });
+        if let Some(boundary_id) = self.end_seed_event_id {
+            match record.parent_id {
+                None => {
+                    return Err(LedgerError::ForkBoundaryViolation {
+                        end_seed_event_id: boundary_id,
+                        attempted: boundary_id,
+                    });
+                }
+                Some(parent_id)
+                    if self.inherited_seed_ids.contains(&parent_id) && parent_id != boundary_id =>
+                {
+                    return Err(LedgerError::ForkBoundaryViolation {
+                        end_seed_event_id: boundary_id,
+                        attempted: parent_id,
+                    });
+                }
+                _ => {}
+            }
         }
         self.append_internal(record)?;
         self.last_lease_epoch = lease.epoch();
@@ -462,13 +471,7 @@ impl SessionLedger {
             {
                 return Err(LedgerError::RootMustBeSessionHeader);
             }
-        } else {
-            let Some(pid) = record.parent_id else {
-                return Err(LedgerError::CycleOrOrderViolation {
-                    parent_seq: 0,
-                    new_seq: record.seq,
-                });
-            };
+        } else if let Some(pid) = record.parent_id {
             let &parent_idx = self
                 .index_by_id
                 .get(&pid)
@@ -480,6 +483,11 @@ impl SessionLedger {
                     new_seq: record.seq,
                 });
             }
+        } else if !matches!(record.kind, SessionEvent::SessionHeader { .. }) {
+            return Err(LedgerError::CycleOrOrderViolation {
+                parent_seq: 0,
+                new_seq: record.seq,
+            });
         }
 
         let idx = self.records.len();
@@ -510,6 +518,19 @@ impl SessionLedger {
             });
         }
         self.active_head = Some(target_head);
+        Ok(())
+    }
+
+    /// Rewinds `active_head` to `None` while preserving all historical `records` and monotonic
+    /// `EventId` allocation so WAL append invariants hold after undoing Turn 1.
+    pub fn checkout_root(&mut self, _lease: &ActiveLeaseProof) -> Result<(), LedgerError> {
+        if let Some(boundary_id) = self.end_seed_event_id {
+            return Err(LedgerError::ForkBoundaryViolation {
+                end_seed_event_id: boundary_id,
+                attempted: boundary_id,
+            });
+        }
+        self.active_head = None;
         Ok(())
     }
 

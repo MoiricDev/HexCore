@@ -131,7 +131,7 @@ pub fn run_resident_daemon<M>(
     model_port: &mut M,
 ) -> Result<(), String>
 where
-    M: hexcore_ports::model::DynDeliberativePort + Send,
+    M: hexcore_ports::model::ModelBackendPort + Send,
 {
     let work_item_id = WorkItemId(1);
     let channel = SurfaceChannel::new(work_item_id, 32, 512);
@@ -184,7 +184,7 @@ where
         println!("Run `hexcore pair` to mint a one-time LAN pairing code for mobile devices.");
     }
 
-    let mut router = ModelRouter::new(model_port);
+    let mut router = ModelRouter::from_backend(model_port);
     InteractiveSurfaceDriver::run_loop(&channel, &mut router, session_cfg, spent_nusd, telemetry);
     handle.shutdown();
     Ok(())

@@ -480,15 +480,25 @@ pub fn render_workspace_frame_with_state(
             )
         }
     } else if header_rect.width < 110 {
+        let reason_seg = if store.daily.reasoning_effort_badge != "AUTO" {
+            format!(" │ R:{}", store.daily.reasoning_effort_badge)
+        } else {
+            String::new()
+        };
         format!(
-            " {} │ {} │ Z2 {}% │ Spend: {spend_lbl} │ ",
+            " {} │ {}{reason_seg} │ Z2 {}% │ Spend: {spend_lbl} │ ",
             store.daily.active_session_name,
             store.daily.edit_posture.shield_badge(),
             store.daily.zone2_usage_pct
         )
     } else {
+        let reason_seg = if store.daily.reasoning_effort_badge != "AUTO" {
+            format!(" │ Reason: {}", store.daily.reasoning_effort_badge)
+        } else {
+            String::new()
+        };
         format!(
-            " Session: {} │ Posture: {} │ Zone 2: {}% │ Spend: {spend_lbl} │ ",
+            " Session: {} │ Posture: {}{reason_seg} │ Zone 2: {}% │ Spend: {spend_lbl} │ ",
             store.daily.active_session_name,
             store.daily.edit_posture.shield_badge(),
             store.daily.zone2_usage_pct

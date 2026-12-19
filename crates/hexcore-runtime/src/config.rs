@@ -17,7 +17,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use hexcore_ports::provider::{ProviderPreset, ServiceTier, SpotFallback};
+use hexcore_ports::provider::{ProviderPreset, ReasoningEffort, ServiceTier, SpotFallback};
 
 /// Hard size cap for `config.toml` to stay `ulimit -v 524288` safe (`256 KiB`).
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
@@ -45,6 +45,7 @@ pub struct ProfileConfig {
     pub max_tokens: Option<u32>,
     pub max_retries: Option<u32>,
     pub show_reasoning: Option<bool>,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// Effective non-secret configuration after merging an optional named profile
@@ -60,6 +61,7 @@ pub struct ResolvedUserConfig {
     pub max_tokens: Option<u32>,
     pub max_retries: Option<u32>,
     pub show_reasoning: Option<bool>,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// Saved non-secret defaults and named profiles for `hexcore`.
@@ -74,6 +76,7 @@ pub struct UserConfig {
     pub max_tokens: Option<u32>,
     pub max_retries: Option<u32>,
     pub show_reasoning: Option<bool>,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub profiles: BTreeMap<String, ProfileConfig>,
 }
 
@@ -106,6 +109,7 @@ impl UserConfig {
                 max_tokens: self.max_tokens,
                 max_retries: self.max_retries,
                 show_reasoning: self.show_reasoning,
+                reasoning_effort: self.reasoning_effort,
             });
         };
         let Some(profile) = self.profiles.get(name) else {
@@ -142,6 +146,11 @@ impl UserConfig {
             max_tokens: profile.max_tokens.or(self.max_tokens),
             max_retries: profile.max_retries.or(self.max_retries),
             show_reasoning: profile.show_reasoning.or(self.show_reasoning),
+            reasoning_effort: profile.reasoning_effort.or(if same_provider {
+                self.reasoning_effort
+            } else {
+                None
+            }),
         })
     }
 }
@@ -479,6 +488,10 @@ pub fn load_config(path: &Path) -> Result<UserConfig, String> {
                 "show_reasoning" => {
                     profile.show_reasoning = Some(parse_bool_toml(v_raw, key, path)?);
                 }
+                "reasoning_effort" | "reasoning" => {
+                    let s = parse_toml_string(v_raw, key, path)?;
+                    profile.reasoning_effort = Some(ReasoningEffort::parse(&s)?);
+                }
                 other => {
                     return Err(format!(
                         "unknown key `{other}` in `[profiles.{prof_name}]` of {}",
@@ -534,6 +547,10 @@ pub fn load_config(path: &Path) -> Result<UserConfig, String> {
                 }
                 "show_reasoning" => {
                     cfg.show_reasoning = Some(parse_bool_toml(v_raw, key, path)?);
+                }
+                "reasoning_effort" | "reasoning" => {
+                    let s = parse_toml_string(v_raw, key, path)?;
+                    cfg.reasoning_effort = Some(ReasoningEffort::parse(&s)?);
                 }
                 other => {
                     return Err(format!("unknown key `{other}` in {}", path.display()));
@@ -599,6 +616,12 @@ pub fn save_config(path: &Path, cfg: &UserConfig) -> Result<(), String> {
     if let Some(b) = cfg.show_reasoning {
         out.push_str(&format!("show_reasoning = {b}\n"));
     }
+    if let Some(r) = cfg.reasoning_effort {
+        out.push_str(&format!(
+            "reasoning_effort = \"{}\"\n",
+            r.as_config_string()
+        ));
+    }
     for (name, prof) in &cfg.profiles {
         out.push_str(&format!("\n[profiles.{name}]\n"));
         if let Some(p) = prof.provider {
@@ -624,6 +647,12 @@ pub fn save_config(path: &Path, cfg: &UserConfig) -> Result<(), String> {
         }
         if let Some(b) = prof.show_reasoning {
             out.push_str(&format!("show_reasoning = {b}\n"));
+        }
+        if let Some(r) = prof.reasoning_effort {
+            out.push_str(&format!(
+                "reasoning_effort = \"{}\"\n",
+                r.as_config_string()
+            ));
         }
     }
     fs::write(path, out).map_err(|e| format!("failed to write {}: {e}", path.display()))
@@ -655,6 +684,7 @@ mod tests {
             max_tokens: Some(512),
             max_retries: Some(4),
             show_reasoning: Some(true),
+            reasoning_effort: Some(ReasoningEffort::Max),
             profiles: BTreeMap::new(),
         };
         save_config(&path, &cfg).expect("save");

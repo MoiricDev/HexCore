@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! Driven durability port for append-only `SessionEventRecord` frames, Phase 7
-//! pre-execution tool claims, and zero-thread `ParkedTurnCheckpoint` recovery.
+//! Driven durability port for append-only `SessionEventRecord` frames, branch head
+//! checkouts (`/undo`), Phase 7 pre-execution tool claims, and zero-thread
+//! `ParkedTurnCheckpoint` recovery.
 //!
 //! Keeps `hexcore-kernel` pure Sans-I/O while binding `EffectCommand::PersistPreExecClaim`
 //! and `EffectCommand::PersistParkedAndReleaseWorker` to an object-safe storage seam
-//! compatible with `hexcore_kernel::step::replay_from_log`.
+//! compatible with `hexcore_kernel::step::replay_from_log` and `SessionLedger::checkout_branch`.
 //!
 //! Time complexity: defined per implementation (`O(B_frame)` append, `O(log C_open)` claim check).
 //! Space complexity: `O(C_open)` in-memory unsettled claim index.
@@ -36,6 +37,9 @@ pub struct LedgerRecoveryBundle {
     pub events: Vec<SessionEventRecord>,
     pub open_claims: Vec<PreExecClaimRecord>,
     pub parked_checkpoint: Option<ParkedTurnCheckpoint>,
+    /// Optional explicit branch head persisted by `/undo` (`None` means tail of `events`,
+    /// `Some(None)` means rewound prior to Turn 1, `Some(Some(id))` checks out `id`).
+    pub checked_out_head: Option<Option<EventId>>,
 }
 
 /// Errors returned by [`LedgerStorePort`] adapters.
@@ -52,8 +56,8 @@ pub enum LedgerStoreError {
     },
 }
 
-/// Object-safe driven port persisting `SessionLedger` events, pre-exec tool claims,
-/// and zero-thread parked turn checkpoints.
+/// Object-safe driven port persisting `SessionLedger` events, branch head checkouts,
+/// pre-exec tool claims, and zero-thread parked turn checkpoints.
 pub trait LedgerStorePort: Send + Sync {
     /// Appends committed `SessionEventRecord` entries not yet persisted for `work_item_id`.
     fn append_events(
@@ -61,6 +65,16 @@ pub trait LedgerStorePort: Send + Sync {
         work_item_id: WorkItemId,
         records: &[SessionEventRecord],
     ) -> Result<Option<EventId>, LedgerStoreError>;
+
+    /// Persists an append-only branch head checkout (`Some(event_id)`) or empty-root rewind (`None`)
+    /// after `/undo` without truncating or mutating historical audit frames.
+    fn record_head_checkout(
+        &mut self,
+        _work_item_id: WorkItemId,
+        _target_head: Option<EventId>,
+    ) -> Result<(), LedgerStoreError> {
+        Ok(())
+    }
 
     /// Persists a Phase 7 pre-execution tool claim before dispatching into the sandbox.
     ///
@@ -86,7 +100,7 @@ pub trait LedgerStorePort: Send + Sync {
         checkpoint: Option<&ParkedTurnCheckpoint>,
     ) -> Result<(), LedgerStoreError>;
 
-    /// Loads persisted events, unsettled pre-exec claims, and any parked checkpoint.
+    /// Loads persisted events, unsettled pre-exec claims, any parked checkpoint, and branch checkout head.
     fn load_recovery_bundle(
         &self,
         work_item_id: WorkItemId,

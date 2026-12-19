@@ -361,6 +361,133 @@ impl CoreState {
 
     /// Appends a lease-fenced `CompactionSummary` and `CompactionCommitted` pair onto the active branch
     /// when `EffectCommand::RunSyncCompactionOrRollover` or async compaction fires (`O(1)`).
+    /// Appends a lease-fenced `CompactionSummary` and `CompactionCommitted` pair even when
+    /// the session is idle between turns (`lease_guard.is_none()`), acquiring and committing
+    /// a temporary writer lease proof (`O(1)`).
+    pub fn append_idle_compaction_rollover(
+        &mut self,
+        covered_through_event: EventId,
+        summary_text: String,
+        pressure_tokens: u64,
+    ) -> Result<EventId, StepError> {
+        if self.lease_guard.is_some() {
+            return self.append_compaction_rollover(
+                covered_through_event,
+                summary_text,
+                pressure_tokens,
+            );
+        }
+        let guard = self.lease.claim_lease(WorkerId(1), self.lease.epoch)?;
+        self.lease_guard = Some(guard);
+        let res =
+            self.append_compaction_rollover(covered_through_event, summary_text, pressure_tokens);
+        if let Some(g) = self.lease_guard.take() {
+            let _ = g.commit(&mut self.lease);
+        }
+        self.lease.release();
+        res
+    }
+
+    /// Rewinds `active_head` to `target_head` on an idle or sealed session via
+    /// [`SessionLedger::checkout_branch`] under an unforgeable [`ActiveLeaseProof`] (`O(D)`).
+    pub fn checkout_branch_head(&mut self, target_head: EventId) -> Result<(), StepError> {
+        if matches!(self.turn_status, TurnStatus::Active | TurnStatus::Parked) {
+            return Err(StepError::TurnNotAcceptingSubmission(self.turn_status));
+        }
+        let guard = self.lease.claim_lease(WorkerId(1), self.lease.epoch)?;
+        let res = self.ledger.checkout_branch(target_head, guard.proof());
+        guard.commit(&mut self.lease)?;
+        self.lease.release();
+        res?;
+        self.clear_step_ephemeral_buffers();
+        self.parked_checkpoint = None;
+        self.active_turn = None;
+        self.active_step = None;
+        self.pending_submission = None;
+        self.phase = StepPhase::Phase1DeduplicateFence;
+        let max_turn_seq = self
+            .ledger
+            .active_branch()
+            .iter()
+            .filter_map(|r| r.composite_id.map(|c| c.turn_seq))
+            .max()
+            .unwrap_or(0);
+        let has_turns = self
+            .ledger
+            .active_branch()
+            .iter()
+            .any(|r| r.turn_id.is_some());
+        self.current_turn_seq = max_turn_seq;
+        self.turn_status = if has_turns {
+            TurnStatus::Sealed
+        } else {
+            TurnStatus::Idle
+        };
+        Ok(())
+    }
+
+    /// Rewinds `active_head` to `None` without discarding historical `records` so append-only WAL
+    /// prefixes remain intact when undoing Turn 1.
+    pub fn checkout_root_head(&mut self) -> Result<(), StepError> {
+        if matches!(self.turn_status, TurnStatus::Active | TurnStatus::Parked) {
+            return Err(StepError::TurnNotAcceptingSubmission(self.turn_status));
+        }
+        let guard = self.lease.claim_lease(WorkerId(1), self.lease.epoch)?;
+        let res = self.ledger.checkout_root(guard.proof());
+        guard.commit(&mut self.lease)?;
+        self.lease.release();
+        res?;
+        self.clear_step_ephemeral_buffers();
+        self.parked_checkpoint = None;
+        self.active_turn = None;
+        self.active_step = None;
+        self.pending_submission = None;
+        self.phase = StepPhase::Phase1DeduplicateFence;
+        self.current_turn_seq = 0;
+        self.turn_status = TurnStatus::Idle;
+        Ok(())
+    }
+
+    /// Forks a new [`CoreState`] inheriting `[root ..= end_seed_event_id]` via
+    /// [`SessionLedger::fork_from_parent`] (including `ForkSeedBoundary` audit record) (`O(D)`).
+    pub fn fork_child_state(
+        &self,
+        child_work_item_id: WorkItemId,
+        end_seed_event_id: EventId,
+        dedup_capacity: usize,
+    ) -> Result<Self, StepError> {
+        let mut child = Self::new(child_work_item_id, dedup_capacity);
+        let guard = child.lease.claim_lease(WorkerId(1), 0)?;
+        let forked_ledger = SessionLedger::fork_from_parent(
+            child_work_item_id,
+            &self.ledger,
+            end_seed_event_id,
+            guard.proof(),
+        )?;
+        guard.commit(&mut child.lease)?;
+        child.lease.epoch = self.lease.epoch;
+        child.lease.release();
+        let max_turn_seq = forked_ledger
+            .active_branch()
+            .iter()
+            .filter_map(|r| r.composite_id.map(|c| c.turn_seq))
+            .max()
+            .unwrap_or(self.current_turn_seq);
+        let has_turns = forked_ledger
+            .active_branch()
+            .iter()
+            .any(|r| r.turn_id.is_some());
+        child.ledger = forked_ledger;
+        child.current_turn_seq = max_turn_seq;
+        child.next_step_id = self.next_step_id;
+        child.turn_status = if has_turns {
+            TurnStatus::Sealed
+        } else {
+            TurnStatus::Idle
+        };
+        Ok(child)
+    }
+
     pub fn append_compaction_rollover(
         &mut self,
         covered_through_event: EventId,
@@ -428,7 +555,7 @@ impl CoreState {
     }
 
     fn ensure_root_header(&mut self) -> Result<(), StepError> {
-        if self.ledger.is_empty() {
+        if self.ledger.active_head.is_none() {
             let work_item_id = self.work_item_id;
             self.append_event(
                 None,
@@ -461,7 +588,10 @@ impl CoreState {
 
 /// Executes one deterministic Sans-I/O state transition across the nine Step phases.
 pub fn step(state: &mut CoreState, input: CoreInput) -> Result<StepOutcome, StepError> {
-    if matches!(input, CoreInput::UserAbort) && state.phase != StepPhase::Phase1DeduplicateFence {
+    if matches!(input, CoreInput::UserAbort)
+        && (state.phase != StepPhase::Phase1DeduplicateFence
+            || state.turn_status == TurnStatus::Parked)
+    {
         return handle_user_abort(state);
     }
 
@@ -992,6 +1122,10 @@ fn handle_phase4_denied(
     // Drop LeaseGuard without commit/park so DropGuard executes rollback, then fence.
     let _ = state.lease_guard.take();
     state.lease.fence();
+    state.parked_checkpoint = None;
+    state.active_turn = None;
+    state.active_step = None;
+    state.pending_submission = None;
     state.turn_status = TurnStatus::Interrupted;
     state.clear_step_ephemeral_buffers();
     state.phase = StepPhase::Phase1DeduplicateFence;
@@ -1558,6 +1692,10 @@ fn handle_user_abort(state: &mut CoreState) -> Result<StepOutcome, StepError> {
 
     let _ = state.lease_guard.take();
     state.lease.fence();
+    state.parked_checkpoint = None;
+    state.active_turn = None;
+    state.active_step = None;
+    state.pending_submission = None;
     state.turn_status = TurnStatus::Interrupted;
     state.clear_step_ephemeral_buffers();
     state.phase = StepPhase::Phase1DeduplicateFence;
