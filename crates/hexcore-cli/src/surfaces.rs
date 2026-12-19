@@ -13,7 +13,6 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use hexcore_ports::seam::SeamDirectory;
 use hexcore_ports::surface::WorkItemId;
 use hexcore_ports::telemetry::TelemetryPort;
 use hexcore_runtime::{InteractiveSurfaceDriver, ModelRouter, SessionConfig, SurfaceChannel};
@@ -22,8 +21,8 @@ use hexcore_surface_http::{
     PairingAuth, StaticWebAsset, SurfaceDaemonConfig, SurfaceDaemonHandle, UnixSurfaceClient,
 };
 use hexcore_surface_tui::{TuiConfig, run_tui};
-use hexcore_surface_web::{HEXCORE_ICON_SVG, build_static_bundle, render_workspace_html};
-use hexcore_ui::{UiConfig, UiWorkspaceStore, mount_default_ui_seams};
+use hexcore_surface_web::{HEXCORE_ICON_SVG, PocketDeckEngine, build_static_bundle};
+use hexcore_ui::UiConfig;
 
 /// Builds the static asset map served by [`SurfaceDaemonHandle`] from [`hexcore_surface_web`].
 #[must_use]
@@ -63,22 +62,34 @@ pub fn build_http_asset_map() -> BTreeMap<String, StaticWebAsset> {
     .collect()
 }
 
-/// Loads or initializes the persistent 32-byte `0600` HMAC pairing secret on the Linux host.
-pub fn load_or_create_auth_secret() -> Result<[u8; 32], String> {
-    let base = env::var("XDG_STATE_HOME")
+fn xdg_or_home(var: &str, fallback_sub: &str) -> PathBuf {
+    env::var(var)
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             env::var("HOME")
                 .ok()
-                .map(|h| PathBuf::from(h).join(".local/state"))
+                .map(|h| PathBuf::from(h).join(fallback_sub))
         })
-        .unwrap_or_else(env::temp_dir);
-    let dir = base.join("hexcore");
+        .unwrap_or_else(env::temp_dir)
+}
+
+fn daemon_state_dir() -> Result<PathBuf, String> {
+    let dir = env::var("HEXCORE_STATE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| xdg_or_home("XDG_STATE_HOME", ".local/state").join("hexcore"));
     fs::create_dir_all(&dir)
         .map_err(|e| format!("failed to create state dir {}: {e}", dir.display()))?;
     let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    Ok(dir)
+}
+
+/// Loads or initializes the persistent 32-byte `0600` HMAC pairing secret on the Linux host.
+pub fn load_or_create_auth_secret() -> Result<[u8; 32], String> {
+    let dir = daemon_state_dir()?;
     let key_path = dir.join("daemon_hmac.key");
     if let Ok(bytes) = fs::read(&key_path)
         && bytes.len() == 32
@@ -127,12 +138,14 @@ where
     let sock_path = socket_override
         .map(PathBuf::from)
         .unwrap_or_else(default_daemon_socket_path);
+    let state_dir = daemon_state_dir()?;
     let secret = load_or_create_auth_secret()?;
-    let auth = Arc::new(PairingAuth::new(secret, require_loopback_auth));
-
-    let mut seam_dir = SeamDirectory::new();
-    mount_default_ui_seams(&mut seam_dir);
-    let seam_dir = Arc::new(seam_dir);
+    let auth = Arc::new(PairingAuth::with_persistence(
+        secret,
+        require_loopback_auth,
+        std::time::Duration::from_secs(30 * 24 * 60 * 60),
+        state_dir.join("paired_devices.json"),
+    )?);
 
     let ui_cfg = UiConfig {
         work_item_id: work_item_id.0,
@@ -143,18 +156,14 @@ where
         ..UiConfig::default()
     };
     let snap_chan = channel.clone();
-    let render_seams = Arc::clone(&seam_dir);
     let render_index_html = Arc::new(move || {
-        let mut store = UiWorkspaceStore::new(ui_cfg.clone());
-        if !ws_files.is_empty() {
-            store.set_workspace_files(ws_files.clone());
-        }
+        let mut engine = PocketDeckEngine::new(ui_cfg.clone(), ws_files.clone());
         let mut stream = snap_chan.clone();
         if let Ok(snap) = hexcore_ports::surface::EventStreamPort::snapshot(&stream, work_item_id) {
-            store.apply_snapshot(snap);
+            engine.apply_snapshot(snap);
         }
-        store.poll_events(&mut stream, 4_096);
-        render_workspace_html(&store, Some(&render_seams))
+        engine.store_mut().poll_events(&mut stream, 4_096);
+        engine.render_html()
     });
 
     let mut handle = SurfaceDaemonHandle::start(
@@ -229,18 +238,8 @@ pub fn dispatch_attach_tui(socket_override: Option<&str>, model_label: &str) -> 
 #[must_use]
 pub fn format_xdg_desktop_entry(exec_bin: &Path, icon_path: &Path, url: &str) -> String {
     format!(
-        "[Desktop Entry]\n\
-         Type=Application\n\
-         Version=1.0\n\
-         Name=HexCore\n\
-         Comment=HexCore Agentic Intelligence Workspace\n\
-         Exec=\"{}\" desktop --url \"{}\"\n\
-         Icon={}\n\
-         Terminal=false\n\
-         Categories=Development;Utility;\n\
-         StartupWMClass=HexCore\n",
+        "[Desktop Entry]\nType=Application\nVersion=1.0\nName=HexCore\nComment=HexCore Agentic Intelligence Workspace\nExec=\"{}\" desktop --url \"{url}\"\nIcon={}\nTerminal=false\nCategories=Development;Utility;\nStartupWMClass=HexCore\n",
         exec_bin.display(),
-        url,
         icon_path.display()
     )
 }
@@ -252,19 +251,9 @@ pub fn dispatch_desktop(
     data_home_override: Option<&Path>,
     dry_run: bool,
 ) -> Result<PathBuf, String> {
-    let data_home = match data_home_override {
-        Some(p) => p.to_path_buf(),
-        None => env::var("XDG_DATA_HOME")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                env::var("HOME")
-                    .ok()
-                    .map(|h| PathBuf::from(h).join(".local/share"))
-            })
-            .unwrap_or_else(env::temp_dir),
-    };
+    let data_home = data_home_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| xdg_or_home("XDG_DATA_HOME", ".local/share"));
     let apps_dir = data_home.join("applications");
     let icons_dir = data_home.join("icons/hicolor/scalable/apps");
     let desktop_file = apps_dir.join("hexcore.desktop");
@@ -327,9 +316,17 @@ fn collect_repo_files_bounded(repos: &BTreeMap<String, PathBuf>, cap: usize) -> 
                 if name_str.starts_with('.') || matches!(name_str, "target" | "node_modules") {
                     continue;
                 }
-                if path.is_dir() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
                     stack.push(path);
-                } else if let Ok(rel) = path.strip_prefix(root) {
+                } else if ft.is_file()
+                    && let Ok(rel) = path.strip_prefix(root)
+                {
                     let rel_str = rel.to_string_lossy().replace('\\', "/");
                     out.push(if multi {
                         format!("{alias}:{rel_str}")

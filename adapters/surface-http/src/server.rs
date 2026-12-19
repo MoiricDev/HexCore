@@ -22,6 +22,7 @@ use hexcore_ports::surface::{EventStreamPort, SubmissionPort, WorkItemId, wire};
 
 use crate::auth::PairingAuth;
 use crate::http_routes::dispatch_http_route;
+use crate::warrant_routes::{encode_devices_json, json_err_detail};
 
 const MAX_ACTIVE_HTTP_CONNS: usize = 32;
 const MAX_LINE_BYTES: u64 = 8 * 1024;
@@ -156,12 +157,15 @@ impl SurfaceDaemonHandle {
     pub fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         for handle in self.threads.drain(..) {
-            handle.join().ok();
+            if let Err(err) = handle.join() {
+                eprintln!("hexcore daemon thread panic: {err:?}");
+            }
         }
         if let Some(ref sock) = self.endpoints.unix_socket
             && sock.exists()
+            && let Err(err) = fs::remove_file(sock)
         {
-            fs::remove_file(sock).ok();
+            eprintln!("hexcore daemon unlink {}: {err}", sock.display());
         }
     }
 }
@@ -186,7 +190,10 @@ fn run_unix_accept_loop<P>(
                 let mut client_surface = surface.clone();
                 let client_auth = Arc::clone(&auth);
                 thread::spawn(move || {
-                    handle_unix_client(stream, &mut client_surface, &client_auth).ok();
+                    log_io_err(
+                        "UDS",
+                        handle_unix_client(stream, &mut client_surface, &client_auth),
+                    );
                 });
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -307,13 +314,15 @@ fn run_tcp_accept_loop<P>(
                 let prev = active_conns.fetch_add(1, Ordering::AcqRel);
                 if prev >= MAX_ACTIVE_HTTP_CONNS {
                     active_conns.fetch_sub(1, Ordering::AcqRel);
-                    write_http_response(
-                        &mut stream,
-                        "503 Service Unavailable",
-                        "application/json",
-                        b"{\"ok\":false,\"error\":\"connection_limit_reached\"}",
-                    )
-                    .ok();
+                    log_io_err(
+                        "HTTP 503",
+                        write_http_response(
+                            &mut stream,
+                            "503 Service Unavailable",
+                            "application/json",
+                            b"{\"ok\":false,\"error\":\"connection_limit_reached\"}",
+                        ),
+                    );
                     continue;
                 }
                 let guard = ConnSlotGuard(Arc::clone(&active_conns));
@@ -324,16 +333,18 @@ fn run_tcp_accept_loop<P>(
                 let client_shutdown = Arc::clone(&shutdown);
                 thread::spawn(move || {
                     let _slot = guard;
-                    handle_http_client(
-                        stream,
-                        peer,
-                        &mut client_surface,
-                        &client_auth,
-                        &client_assets,
-                        &*client_index,
-                        &client_shutdown,
-                    )
-                    .ok();
+                    log_io_err(
+                        "HTTP",
+                        handle_http_client(
+                            stream,
+                            peer,
+                            &mut client_surface,
+                            &client_auth,
+                            &client_assets,
+                            &*client_index,
+                            &client_shutdown,
+                        ),
+                    );
                 });
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -389,9 +400,11 @@ fn read_headers<R: BufRead>(reader: &mut R) -> std::io::Result<ParsedHeaders> {
                 }
             }
             "cookie" => {
-                for part in val.split(';') {
-                    if let Some(tok) = part.trim().strip_prefix("hx_session=") {
-                        h.auth_token = Some(tok.trim().to_owned());
+                if h.auth_token.is_none() {
+                    for part in val.split(';') {
+                        if let Some(tok) = part.trim().strip_prefix("hx_session=") {
+                            h.auth_token = Some(tok.trim().to_owned());
+                        }
                     }
                 }
             }
@@ -535,38 +548,6 @@ pub(crate) struct HttpReq<'a> {
     pub(crate) body: &'a [u8],
 }
 
-pub(crate) fn encode_devices_json(auth: &PairingAuth) -> String {
-    let devices = auth.list_devices();
-    let mut out = String::from("{\"ok\":true,\"devices\":[");
-    for (idx, d) in devices.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"subject\":");
-        push_json_escaped(&mut out, &d.subject);
-        out.push_str(",\"label\":");
-        push_json_escaped(&mut out, &d.label);
-        out.push_str(",\"passkey_enrolled\":");
-        out.push_str(if d.passkey_enrolled { "true" } else { "false" });
-        if let Some(ref rp) = d.rp_id {
-            out.push_str(",\"rp_id\":");
-            push_json_escaped(&mut out, rp);
-        }
-        out.push('}');
-    }
-    out.push_str("]}");
-    out
-}
-
-pub(crate) fn json_err_detail(code: &str, detail: &str) -> String {
-    let mut out = String::from("{\"ok\":false,\"error\":");
-    push_json_escaped(&mut out, code);
-    out.push_str(",\"detail\":");
-    push_json_escaped(&mut out, detail);
-    out.push('}');
-    out
-}
-
 fn read_line_bounded<R: BufRead>(reader: &mut R, buf: &mut String) -> std::io::Result<usize> {
     let n = reader.by_ref().take(MAX_LINE_BYTES).read_line(buf)?;
     if n as u64 == MAX_LINE_BYTES && !buf.ends_with('\n') {
@@ -633,6 +614,21 @@ pub(crate) fn write_http_response(
     writer.write_all(hdr.as_bytes())?;
     writer.write_all(body)?;
     writer.flush()
+}
+
+fn log_io_err(tag: &str, res: std::io::Result<()>) {
+    if let Err(err) = res
+        && !matches!(
+            err.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::TimedOut
+        )
+    {
+        eprintln!("hexcore daemon {tag} error: {err}");
+    }
 }
 
 /// Resolves the default `0600` Unix Domain Socket path (`$XDG_RUNTIME_DIR/hexcore/daemon.sock`

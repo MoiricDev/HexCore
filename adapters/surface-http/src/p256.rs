@@ -46,7 +46,7 @@ pub fn validate_p256_pubkey_sec1(sec1: &[u8]) -> Result<[u8; 65], WarrantVerifyE
         return Err(WarrantVerifyError::InvalidPublicKey);
     }
     let (x, y) = (u256_from_be(&sec1[1..33]), u256_from_be(&sec1[33..65]));
-    if u256_is_zero(&x) || u256_is_zero(&y) || !lt(&x, &P256_P) || !lt(&y, &P256_P) {
+    if u256_is_zero(&y) || !lt(&x, &P256_P) || !lt(&y, &P256_P) {
         return Err(WarrantVerifyError::InvalidPublicKey);
     }
     let y2 = mul_mod(&y, &y, &P256_P);
@@ -362,7 +362,12 @@ pub(crate) mod tests {
         } else {
             sub_raw(&rx_aff, &P256_N).0
         };
-        let z = u256_from_be(&sha256_bytes(msg));
+        let z_raw = u256_from_be(&sha256_bytes(msg));
+        let z = if lt(&z_raw, &P256_N) {
+            z_raw
+        } else {
+            sub_raw(&z_raw, &P256_N).0
+        };
         let k_inv = inv_mod(&k, &P256_N);
         let rd = mul_mod(&r, &d, &P256_N);
         let s = mul_mod(&k_inv, &add_mod(&z, &rd, &P256_N), &P256_N);

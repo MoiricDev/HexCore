@@ -54,22 +54,31 @@ pub const APP_CLIENT_JS: &str = r##"(() => {
     return res.json();
   }
 
-  async function submitPayload(payload, digestForWarrant) {
+  async function submitPayload(payload, warrantSpec) {
     const reqId = String(Date.now()) + String(Math.floor(Math.random() * 1000));
     const envelope = { request_id: reqId, work_item_id: WORK_ITEM_ID, ...payload };
     const pk = pocket();
     let warrantHeader = null;
-    if (pk && digestForWarrant) {
-      try { warrantHeader = await pk.signWarrantHeader(digestForWarrant); } catch (_) {}
+    if (pk && warrantSpec) {
+      const signed = await pk.signWarrantHeader(warrantSpec);
+      if (signed && signed.error) {
+        appendCard(`<section class="sf"><span class="b">Warrant</span> <span class="warn-txt">· ${escapeHtml(signed.error)}</span></section>`);
+        return { ok: false, error: signed.error };
+      }
+      if (signed && signed.header) warrantHeader = signed.header;
     }
-    if (typeof navigator !== "undefined" && navigator.onLine === false && pk && !digestForWarrant) {
+    if (typeof navigator !== "undefined" && navigator.onLine === false && pk && !warrantSpec) {
       pk.enqueueOffline(envelope);
       return { ok: true, queued_offline: true };
     }
     try {
-      return await sendRawEnvelope(envelope, warrantHeader);
+      const resp = await sendRawEnvelope(envelope, warrantHeader);
+      if (resp && resp.ok === false && warrantSpec) {
+        appendCard(`<section class="sf"><span class="b">Warrant</span> <span class="warn-txt">· ${escapeHtml(resp.detail || resp.error || "Rejected")}</span></section>`);
+      }
+      return resp;
     } catch (err) {
-      if (pk && !digestForWarrant) pk.enqueueOffline(envelope);
+      if (pk && !warrantSpec) pk.enqueueOffline(envelope);
       return { ok: false, error: String(err) };
     }
   }
@@ -255,7 +264,7 @@ pub const APP_CLIENT_JS: &str = r##"(() => {
       activeLane = t.dataset.lane;
       document.querySelectorAll("[data-lane]").forEach((b) => b.classList.toggle("pill-accent", b.dataset.lane === activeLane));
     } else if (t.dataset.sheetOpen && pk) {
-      pk.openSheet(t.dataset.sheetOpen, (p) => submitPayload(p));
+      pk.openSheet(t.dataset.sheetOpen, (p, w) => submitPayload(p, w));
     } else if (t.dataset.passkeyEnroll && pk) {
       const r = await pk.enrollPasskey();
       appendCard(`<section class="sf"><span class="b">Passkey</span> <span class="${r && r.ok ? "ok-txt" : "warn-txt"}">· ${escapeHtml(r && r.ok ? "Titan M2 P-256 Passkey enrolled for step-up warrants" : (r && r.error) || "Enrollment cancelled")}</span></section>`);
@@ -266,7 +275,11 @@ pub const APP_CLIENT_JS: &str = r##"(() => {
       const ctrl = parseSlashControl(rawText);
       if (ctrl && ctrl.localNotice) { appendCard(`<section class="sf"><span class="b">Mode</span> <span class="mut">· ${escapeHtml(ctrl.localNotice)}</span></section>`); return; }
       if (ctrl && ctrl.localError) { appendCard(`<section class="sf"><span class="b">Control</span> <span class="warn-txt">· ${escapeHtml(ctrl.localError)}</span></section>`); return; }
-      if (ctrl && ctrl.command) { await submitPayload({ kind: "control", command: ctrl.command }); return; }
+      if (ctrl && ctrl.command) {
+        const isNoBars = ctrl.command.op === "set_posture" && /^no[-_]bars$/i.test(String(ctrl.command.posture || ""));
+        await submitPayload({ kind: "control", command: ctrl.command }, isNoBars ? { scope: "no_bars" } : null);
+        return;
+      }
       const text = (pk ? pk.consumeAnchorPrefix() : "") + rawText;
       appendCard(`<article class="sf"><span class="b">You</span> <span class="mut">· just now</span><div>${escapeHtml(text)}</div></article>`);
       const busy = turnStatus === "active" || turnStatus === "parked";
@@ -276,16 +289,24 @@ pub const APP_CLIENT_JS: &str = r##"(() => {
     } else if (t.id === "hx-stop-btn") {
       if (activeTurnId > 0) await submitPayload({ kind: "abort_turn", turn_id: activeTurnId });
     } else if (t.dataset.approve) {
-      t.disabled = true; t.textContent = "Applying…";
-      await submitPayload({ kind: "resolve_park", turn_id: Number(t.dataset.approve), approved: true, approved_digest: t.dataset.digest || undefined }, t.dataset.digest);
+      const orig = t.textContent; t.disabled = true; t.textContent = "Applying…";
+      const res = await submitPayload({ kind: "resolve_park", turn_id: Number(t.dataset.approve), approved: true, approved_digest: t.dataset.digest || undefined }, { scope: "resolve_park", digest: t.dataset.digest || "" });
+      if (!res || res.ok === false) { t.disabled = false; t.textContent = orig; }
     } else if (t.dataset.approveSession) {
-      t.disabled = true; t.textContent = "Applying…";
-      await submitPayload({ kind: "resolve_park", turn_id: Number(t.dataset.approveSession), approved: true, note: "session", approved_digest: t.dataset.digest || undefined }, t.dataset.digest);
+      const orig = t.textContent; t.disabled = true; t.textContent = "Applying…";
+      const res = await submitPayload({ kind: "resolve_park", turn_id: Number(t.dataset.approveSession), approved: true, note: "session", approved_digest: t.dataset.digest || undefined }, { scope: "resolve_park", digest: t.dataset.digest || "" });
+      if (!res || res.ok === false) { t.disabled = false; t.textContent = orig; }
     } else if (t.dataset.reject) {
-      t.disabled = true;
-      await submitPayload({ kind: "resolve_park", turn_id: Number(t.dataset.reject), approved: false, approved_digest: t.dataset.digest || undefined });
+      const orig = t.textContent; t.disabled = true;
+      const res = await submitPayload({ kind: "resolve_park", turn_id: Number(t.dataset.reject), approved: false, approved_digest: t.dataset.digest || undefined });
+      if (!res || res.ok === false) { t.disabled = false; t.textContent = orig; }
     } else if (t.dataset.review || t.dataset.mobileNav === "system") {
       const insp = $("hx-inspector"); if (insp) insp.classList.toggle("is-sheet-open");
+    } else if (t.dataset.mobileNav === "chat") {
+      const insp = $("hx-inspector"); if (insp) insp.classList.remove("is-sheet-open");
+      if (pk) pk.closeSheet();
+    } else if ((t.dataset.mobileNav === "runs" || t.dataset.mobileNav === "settings") && pk) {
+      pk.openSheet("controls", (p, w) => submitPayload(p, w));
     } else if (t.dataset.themeToggle) {
       const root = document.documentElement; root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark";
     } else if (t.dataset.motionToggle) {
@@ -300,7 +321,7 @@ pub const APP_CLIENT_JS: &str = r##"(() => {
   if (wfSel) wfSel.addEventListener("change", () => { activeWorkflow = wfSel.value; });
   const inp = $("hx-composer-input");
   if (inp) {
-    inp.addEventListener("input", () => { const pk = pocket(); if (pk && inp.value.endsWith("@")) pk.openSheet("files", (p) => submitPayload(p)); });
+    inp.addEventListener("input", () => { const pk = pocket(); if (pk && inp.value.endsWith("@")) pk.openSheet("files", (p, w) => submitPayload(p, w)); });
     inp.addEventListener("keydown", (e) => {
       const isTouchMobile = window.matchMedia && window.matchMedia("(max-width: 900px), (pointer: coarse)").matches;
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey || (!isTouchMobile && !e.shiftKey))) {

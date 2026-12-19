@@ -2,15 +2,20 @@
 
 //! Pure-Rust RFC 2104 HMAC-SHA256 device pairing, expiring named device registry, and revocation.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use hexcore_ports::surface::wire::{decode_hex_32, encode_hex_32};
 use hexcore_ports::verification::sha256_bytes;
 
+use crate::registry_store::{load_registry, now_epoch_s, save_registry};
+use crate::webauthn::{EnrolledPasskey, PendingWarrantChallenge};
+
 const MAX_PENDING_CODES: usize = 8;
 const MAX_PAIRED_DEVICES: usize = 32;
+pub(crate) const MAX_PENDING_WARRANTS: usize = 16;
 const MAX_FAILED_EXCHANGES: u32 = 5;
 const LOCKOUT_WINDOW: Duration = Duration::from_secs(60);
 const DEFAULT_DEVICE_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -64,15 +69,6 @@ struct PendingCode {
     expires_at: Instant,
 }
 
-/// Hardware Passkey (`ES256` / `P-256`) enrolled for a paired mobile/remote device.
-#[derive(Clone, Debug)]
-pub struct EnrolledPasskey {
-    pub credential_id: String,
-    pub rp_id: String,
-    pub pubkey_sec1: [u8; 65],
-    pub sign_count: u32,
-}
-
 /// Public summary of an active paired device session (`GET /api/v1/devices`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairedDeviceSummary {
@@ -85,25 +81,26 @@ pub struct PairedDeviceSummary {
 #[derive(Clone, Debug)]
 pub(crate) struct PairedDeviceRecord {
     pub(crate) label: String,
-    pub(crate) expires_at: Instant,
+    pub(crate) expires_epoch_s: u64,
     pub(crate) passkey: Option<EnrolledPasskey>,
 }
 
-/// Stateful pairing manager, expiring device registry, and Passkey warrant verifier.
+/// Stateful pairing manager, persistent expiring device registry, and Passkey warrant verifier.
 #[derive(Debug)]
 pub struct PairingAuth {
     secret: [u8; 32],
     require_on_loopback: bool,
     pub(crate) device_ttl: Duration,
+    registry_path: Option<PathBuf>,
     pub(crate) state: Mutex<AuthState>,
 }
 
 #[derive(Debug)]
 pub(crate) struct AuthState {
-    counter: u64,
+    pub(crate) counter: u64,
     pending: VecDeque<PendingCode>,
     pub(crate) devices: BTreeMap<String, PairedDeviceRecord>,
-    revoked: BTreeSet<String>,
+    pub(crate) pending_warrants: VecDeque<PendingWarrantChallenge>,
     failures: u32,
     window_start: Instant,
 }
@@ -124,14 +121,46 @@ impl PairingAuth {
             secret,
             require_on_loopback,
             device_ttl,
+            registry_path: None,
             state: Mutex::new(AuthState {
                 counter: 1,
                 pending: VecDeque::with_capacity(MAX_PENDING_CODES),
                 devices: BTreeMap::new(),
-                revoked: BTreeSet::new(),
+                pending_warrants: VecDeque::with_capacity(MAX_PENDING_WARRANTS),
                 failures: 0,
                 window_start: Instant::now(),
             }),
+        }
+    }
+
+    /// Creates a [`PairingAuth`] backed by an atomic `0600` device/Passkey registry file.
+    pub fn with_persistence(
+        secret: [u8; 32],
+        require_on_loopback: bool,
+        device_ttl: Duration,
+        registry_path: PathBuf,
+    ) -> Result<Self, String> {
+        let (counter, devices) = load_registry(&registry_path)?;
+        Ok(Self {
+            secret,
+            require_on_loopback,
+            device_ttl,
+            registry_path: Some(registry_path),
+            state: Mutex::new(AuthState {
+                counter,
+                pending: VecDeque::with_capacity(MAX_PENDING_CODES),
+                devices,
+                pending_warrants: VecDeque::with_capacity(MAX_PENDING_WARRANTS),
+                failures: 0,
+                window_start: Instant::now(),
+            }),
+        })
+    }
+
+    pub(crate) fn persist_locked(&self, st: &AuthState) -> Result<(), String> {
+        match self.registry_path {
+            Some(ref path) => save_registry(path, st.counter, &st.devices),
+            None => Ok(()),
         }
     }
 
@@ -200,9 +229,14 @@ impl PairingAuth {
         let nonce = guard.counter;
         guard.counter = nonce.wrapping_add(1);
         let subject = format!("dev-{nonce}");
-        guard.devices.retain(|_, rec| rec.expires_at > now);
+        let now_s = now_epoch_s();
+        guard.devices.retain(|_, rec| rec.expires_epoch_s > now_s);
         if guard.devices.len() >= MAX_PAIRED_DEVICES
-            && let Some(oldest_key) = guard.devices.keys().next().cloned()
+            && let Some(oldest_key) = guard
+                .devices
+                .iter()
+                .min_by_key(|(_, rec)| rec.expires_epoch_s)
+                .map(|(k, _)| k.clone())
         {
             guard.devices.remove(&oldest_key);
         }
@@ -213,15 +247,24 @@ impl PairingAuth {
                 || format!("Mobile Surface #{nonce}"),
                 |s| s.chars().take(48).collect(),
             );
-        let expires_at = now + self.device_ttl;
+        let expires_epoch_s = if self.device_ttl.is_zero() {
+            0
+        } else {
+            now_s.saturating_add(self.device_ttl.as_secs().max(1))
+        };
         guard.devices.insert(
             subject.clone(),
             PairedDeviceRecord {
                 label,
-                expires_at,
+                expires_epoch_s,
                 passkey: None,
             },
         );
+        if let Err(err) = self.persist_locked(&guard) {
+            eprintln!("hexcore surface-http: failed to persist paired device: {err}");
+            guard.devices.remove(&subject);
+            return None;
+        }
         drop(guard);
         Some(self.sign_session_token(&subject))
     }
@@ -237,7 +280,7 @@ impl PairingAuth {
         self.verify_session_subject(token).is_some()
     }
 
-    /// Verifies `token` and returns its authenticated `subject` identifier if active.
+    /// Verifies `token` and returns its authenticated `subject` identifier if registered and unexpired.
     #[must_use]
     pub fn verify_session_subject(&self, token: &str) -> Option<String> {
         let trimmed = token.trim();
@@ -252,26 +295,21 @@ impl PairingAuth {
             return None;
         }
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.revoked.contains(subject) {
-            return None;
-        }
-        if let Some(rec) = guard.devices.get(subject)
-            && Instant::now() >= rec.expires_at
-        {
+        let rec = guard.devices.get(subject)?;
+        if now_epoch_s() >= rec.expires_epoch_s {
             return None;
         }
         Some(subject.to_owned())
     }
 
-    /// Lists all active (non-expired, non-revoked) paired devices.
+    /// Lists all active (non-expired, registered) paired devices.
     #[must_use]
     pub fn list_devices(&self) -> Vec<PairedDeviceSummary> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        let st = &mut *guard;
-        st.devices
-            .retain(|s, rec| rec.expires_at > now && !st.revoked.contains(s));
-        st.devices
+        let now_s = now_epoch_s();
+        guard.devices.retain(|_, rec| rec.expires_epoch_s > now_s);
+        guard
+            .devices
             .iter()
             .map(|(subject, rec)| PairedDeviceSummary {
                 subject: subject.clone(),
@@ -290,7 +328,10 @@ impl PairingAuth {
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let existed = guard.devices.remove(clean).is_some();
-        guard.revoked.insert(clean.to_owned());
+        guard.pending_warrants.retain(|w| w.subject != clean);
+        if existed && let Err(err) = self.persist_locked(&guard) {
+            eprintln!("hexcore surface-http: failed to persist device revocation: {err}");
+        }
         existed
     }
 }
