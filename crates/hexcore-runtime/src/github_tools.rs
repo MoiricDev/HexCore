@@ -364,6 +364,7 @@ mod tests {
             interactive_confirm,
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(allow_forge_write)),
+            Arc::new(AtomicBool::new(false)),
             None,
             None,
             None,

@@ -8,6 +8,7 @@
 //! Time complexity: `O(T * (B_sse + B_slice + B_compaction))` across `T` turns.
 //! Space complexity: `O(Q_arena + Q_spill + T * B_msg)` bounded by arena, spill, and memory caps.
 
+mod approval_payload;
 mod effects;
 mod epistemic;
 mod park;
@@ -189,6 +190,7 @@ pub struct PersistentSession {
     execution_receipts: Vec<ExecutionReceipt>,
     session_writes_approved: Arc<AtomicBool>,
     forge_writes_approved: Arc<AtomicBool>,
+    session_net_approved: Arc<AtomicBool>,
     session_edit_posture: Arc<AtomicU8>,
     session_engineering_phase: Arc<AtomicU8>,
 }
@@ -301,6 +303,7 @@ impl PersistentSession {
 
         let session_writes_approved = Arc::new(AtomicBool::new(false));
         let forge_writes_approved = Arc::new(AtomicBool::new(cfg.preapprove_forge_writes));
+        let session_net_approved = Arc::new(AtomicBool::new(false));
         let init_posture = cfg.edit_posture.unwrap_or_else(process_edit_posture);
         let init_phase = cfg
             .engineering_phase
@@ -313,6 +316,7 @@ impl PersistentSession {
             cfg.interactive_confirm,
             Arc::clone(&session_writes_approved),
             Arc::clone(&forge_writes_approved),
+            Arc::clone(&session_net_approved),
             Some(Arc::clone(&session_edit_posture)),
             Some(Arc::clone(&session_engineering_phase)),
             hierarchy.as_ref(),
@@ -359,6 +363,7 @@ impl PersistentSession {
             execution_receipts: Vec::new(),
             session_writes_approved,
             forge_writes_approved,
+            session_net_approved,
             session_edit_posture,
             session_engineering_phase,
         })
@@ -510,18 +515,6 @@ impl PersistentSession {
         self.session_engineering_phase
             .store(phase.to_u8(), Ordering::Release);
         self.cfg.engineering_phase = Some(phase);
-    }
-
-    /// Returns whether local confined workspace writes have been session-approved (`O(1)`).
-    #[must_use]
-    pub fn session_writes_approved(&self) -> bool {
-        self.session_writes_approved.load(Ordering::Acquire)
-    }
-
-    /// Returns whether external GitHub Forge writes (`gh_pr_create`/`gh_pr_comment`) are approved (`O(1)`).
-    #[must_use]
-    pub fn forge_writes_approved(&self) -> bool {
-        self.forge_writes_approved.load(Ordering::Acquire)
     }
 
     /// Updates the session's active model label, tier-accurate pricing, and resolved [`ModelDialect`]
@@ -908,6 +901,7 @@ impl PersistentSession {
         let shell_state = &mut self.shell_state;
         let execution_receipts = &mut self.execution_receipts;
         let session_writes_approved = &self.session_writes_approved;
+        let session_net_approved = &self.session_net_approved;
         let park_ttl_ms = self.park_ttl_ms;
         let mut parked_for_confirm = false;
 
@@ -1875,6 +1869,8 @@ impl PersistentSession {
                                 let mut extra_idx = 0u32;
                                 let allow_write_or_session = cfg.allow_write
                                     || session_writes_approved.load(Ordering::Relaxed);
+                                let allow_net_or_session =
+                                    session_net_approved.load(Ordering::Acquire);
                                 execute_workspace_tool_with_shell(
                                     &call.name,
                                     &args.canonical_json,
@@ -1912,6 +1908,7 @@ impl PersistentSession {
                                     verified_read_paths,
                                     cfg.usable_input_tokens,
                                     allow_write_or_session,
+                                    allow_net_or_session,
                                     shell_state,
                                     execution_receipts,
                                 )

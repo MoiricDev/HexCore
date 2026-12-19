@@ -2,6 +2,7 @@
 //! [`hexcore_ui::UiWorkspaceStore`] and `O(log N)` [`hexcore_ui::FenwickViewport`].
 //! Zero external dependencies and zero lateral adapter edges.
 
+mod approval_modal;
 mod cards;
 mod chrome;
 pub mod graphics;
@@ -14,7 +15,6 @@ pub mod render;
 mod trace_metrics;
 mod tty;
 pub mod web_raster;
-
 use std::collections::BTreeSet;
 use std::io;
 use std::path::PathBuf;

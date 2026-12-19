@@ -513,3 +513,54 @@ fn review_blocker_allow_write_never_unlocks_net_egress() {
 
     let _ = fs::remove_dir_all(&home_root);
 }
+
+#[test]
+fn web_verify_fact_parks_interactive_turn_and_session_approval_stays_scoped_to_net() {
+    let home_root = temp_dir("web-verify-park");
+    let home = resolve_or_bootstrap_agent_home(Some(&home_root)).expect("bootstrap agent home");
+    let mut cfg = base_cfg("wvf-park", &home.root);
+    cfg.interactive_confirm = true;
+
+    let mut fake = FakeLlmAdapter::new(16);
+    fake.push_script(FakeTurnScript::reasoning_with_tools(
+        "Checking web.",
+        None,
+        vec![tc(
+            "wvf_1",
+            "web_verify_fact",
+            r#"{"query":"what is unlimitedsvg"}"#,
+        )],
+    ));
+    fake.push_script(FakeTurnScript::text("Done."));
+
+    let mut router = ModelRouter::new(&mut fake);
+    let mut session = PersistentSession::open(cfg, &router, None).expect("open");
+    let mut sbx = DummySandbox;
+    let spent = AtomicU64::new(0);
+    let telemetry = NoopTelemetryPort;
+
+    let outcome = session.run_user_turn(
+        "What is unlimitedsvg?",
+        &mut router,
+        &spent,
+        &telemetry,
+        None,
+        None,
+        &mut sbx,
+    );
+    assert_eq!(
+        outcome.status, "parked",
+        "expected parked turn: {outcome:?}"
+    );
+    let payload = session
+        .build_parked_approval_payload()
+        .expect("parked approval payload");
+    assert_eq!(payload.tool_name, "web_verify_fact");
+    assert_eq!(
+        payload.command_preview.as_deref(),
+        Some("what is unlimitedsvg")
+    );
+    assert!(!session.session_writes_approved());
+
+    let _ = fs::remove_dir_all(&home_root);
+}
