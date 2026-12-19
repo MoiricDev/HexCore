@@ -28,51 +28,39 @@ use hexcore_ui::{UiConfig, UiWorkspaceStore, mount_default_ui_seams};
 /// Builds the static asset map served by [`SurfaceDaemonHandle`] from [`hexcore_surface_web`].
 #[must_use]
 pub fn build_http_asset_map() -> BTreeMap<String, StaticWebAsset> {
-    let bundle = build_static_bundle();
-    let mut map = BTreeMap::new();
-    map.insert(
-        String::from("/tokens.css"),
-        StaticWebAsset {
-            content_type: String::from("text/css; charset=utf-8"),
-            body: bundle.tokens_css.into_bytes(),
-        },
-    );
-    map.insert(
-        String::from("/app.css"),
-        StaticWebAsset {
-            content_type: String::from("text/css; charset=utf-8"),
-            body: bundle.app_css.as_bytes().to_vec(),
-        },
-    );
-    map.insert(
-        String::from("/app.js"),
-        StaticWebAsset {
-            content_type: String::from("application/javascript; charset=utf-8"),
-            body: bundle.app_js.as_bytes().to_vec(),
-        },
-    );
-    map.insert(
-        String::from("/manifest.webmanifest"),
-        StaticWebAsset {
-            content_type: String::from("application/manifest+json; charset=utf-8"),
-            body: bundle.manifest_json.as_bytes().to_vec(),
-        },
-    );
-    map.insert(
-        String::from("/sw.js"),
-        StaticWebAsset {
-            content_type: String::from("application/javascript; charset=utf-8"),
-            body: bundle.sw_js.as_bytes().to_vec(),
-        },
-    );
-    map.insert(
-        String::from("/icon.svg"),
-        StaticWebAsset {
-            content_type: String::from("image/svg+xml"),
-            body: bundle.icon_svg.as_bytes().to_vec(),
-        },
-    );
-    map
+    let b = build_static_bundle();
+    [
+        (
+            "/tokens.css",
+            "text/css; charset=utf-8",
+            b.tokens_css.as_str(),
+        ),
+        ("/app.css", "text/css; charset=utf-8", b.app_css),
+        (
+            "/pocket.js",
+            "application/javascript; charset=utf-8",
+            b.pocket_js,
+        ),
+        ("/app.js", "application/javascript; charset=utf-8", b.app_js),
+        (
+            "/manifest.webmanifest",
+            "application/manifest+json; charset=utf-8",
+            b.manifest_json,
+        ),
+        ("/sw.js", "application/javascript; charset=utf-8", b.sw_js),
+        ("/icon.svg", "image/svg+xml", b.icon_svg),
+    ]
+    .into_iter()
+    .map(|(path, ct, body)| {
+        (
+            String::from(path),
+            StaticWebAsset {
+                content_type: String::from(ct),
+                body: body.as_bytes().to_vec(),
+            },
+        )
+    })
+    .collect()
 }
 
 /// Loads or initializes the persistent 32-byte `0600` HMAC pairing secret on the Linux host.
@@ -134,7 +122,8 @@ where
     M: hexcore_ports::model::ModelBackendPort + Send,
 {
     let work_item_id = WorkItemId(1);
-    let channel = SurfaceChannel::new(work_item_id, 32, 512);
+    let channel = SurfaceChannel::new(work_item_id, 64, 4_096);
+    let ws_files = collect_repo_files_bounded(&session_cfg.repos, 384);
     let sock_path = socket_override
         .map(PathBuf::from)
         .unwrap_or_else(default_daemon_socket_path);
@@ -157,11 +146,14 @@ where
     let render_seams = Arc::clone(&seam_dir);
     let render_index_html = Arc::new(move || {
         let mut store = UiWorkspaceStore::new(ui_cfg.clone());
+        if !ws_files.is_empty() {
+            store.set_workspace_files(ws_files.clone());
+        }
         let mut stream = snap_chan.clone();
         if let Ok(snap) = hexcore_ports::surface::EventStreamPort::snapshot(&stream, work_item_id) {
             store.apply_snapshot(snap);
         }
-        store.poll_events(&mut stream, 128);
+        store.poll_events(&mut stream, 4_096);
         render_workspace_html(&store, Some(&render_seams))
     });
 
@@ -202,6 +194,11 @@ pub fn dispatch_pair(socket_override: Option<&str>, url_hint: Option<&str>) -> R
     println!("HexCore Mobile / Remote Pairing (valid for 5 minutes, single-use):");
     println!("  Pairing Code : {code}");
     println!("  Pairing URL  : {pair_url}");
+    if !base.starts_with("https://") {
+        println!(
+            "  HTTPS Tip    : Expose 127.0.0.1 via `tailscale serve` (`https://<host>.<tailnet>.ts.net`) to enable Android WebAPK install & Titan M2 Passkey warrants."
+        );
+    }
     Ok(())
 }
 
@@ -304,6 +301,47 @@ pub fn dispatch_desktop(
     }
 
     Ok(desktop_file)
+}
+
+fn collect_repo_files_bounded(repos: &BTreeMap<String, PathBuf>, cap: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let multi = repos.len() > 1;
+    for (alias, root) in repos {
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            if out.len() >= cap {
+                break;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if out.len() >= cap {
+                    break;
+                }
+                let path = entry.path();
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if name_str.starts_with('.') || matches!(name_str, "target" | "node_modules") {
+                    continue;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(rel) = path.strip_prefix(root) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    out.push(if multi {
+                        format!("{alias}:{rel_str}")
+                    } else {
+                        rel_str
+                    });
+                }
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 #[cfg(test)]

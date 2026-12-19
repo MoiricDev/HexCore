@@ -20,6 +20,7 @@
 pub mod autocomplete;
 mod control_parse;
 pub mod daily_driver;
+pub mod diff_deck;
 pub mod fenwick;
 pub mod store;
 pub mod tokens;
@@ -34,6 +35,9 @@ pub use autocomplete::{
 pub use daily_driver::{
     DailyDriverState, MoeEscalationBanner, OperatingMode, RealmsRecord, SessionCheckpoint,
     Zone2CompactionReport,
+};
+pub use diff_deck::{
+    DiffHunk, DiffLine, DiffLineKind, format_line_steer_anchor, parse_unified_diff,
 };
 pub use fenwick::{FenwickViewport, VisibleRange};
 pub use store::{
