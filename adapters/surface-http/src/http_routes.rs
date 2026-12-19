@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Authenticated HTTP/1.1 + SSE route handlers, Passkey registration, and step-up
-//! WebAuthn `P-256` warrant enforcement for `hexcore-surface-http`.
+//! Authenticated HTTP/1.1 + SSE route dispatcher and submission handler for `hexcore-surface-http`.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -10,17 +9,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use hexcore_kernel::json::{Json, push_json_escaped};
-use hexcore_ports::surface::{
-    ControlCommand, DeltaBatch, EventStreamPort, SubmissionKind, SubmissionPort, SurfaceEvent, wire,
-};
+use hexcore_kernel::json::push_json_escaped;
+use hexcore_ports::surface::{DeltaBatch, EventStreamPort, SubmissionPort, SurfaceEvent, wire};
 
 use crate::auth::PairingAuth;
 use crate::server::{
-    HttpReq, ParsedHeaders, StaticWebAsset, encode_devices_json, json_err_detail, query_param,
-    query_work_item, strip_host_port, write_http_response,
+    HttpReq, ParsedHeaders, StaticWebAsset, query_param, query_work_item, write_http_response,
 };
-use crate::webauthn::{compute_nobars_warrant_challenge, decode_base64url};
+use crate::warrant_routes::{
+    encode_devices_json, handle_device_revoke, handle_passkey_register, handle_warrant_challenge,
+    json_err_detail, required_warrant_scope, write_json,
+};
 
 pub(crate) fn dispatch_http_route<P>(
     writer: &mut TcpStream,
@@ -42,44 +41,24 @@ where
         body,
     } = *req;
     match (method, path) {
-        ("GET", "/") | ("GET", "/index.html") => {
-            let html = render_index();
-            write_http_response(
-                writer,
-                "200 OK",
-                "text/html; charset=utf-8",
-                html.as_bytes(),
-            )
-        }
+        ("GET", "/") | ("GET", "/index.html") => write_http_response(
+            writer,
+            "200 OK",
+            "text/html; charset=utf-8",
+            render_index().as_bytes(),
+        ),
         ("GET", "/api/v1/devices") => {
-            let json = encode_devices_json(auth);
-            write_http_response(writer, "200 OK", "application/json", json.as_bytes())
+            write_json(writer, "200 OK", encode_devices_json(auth).as_bytes())
         }
-        ("POST", "/api/v1/devices/revoke") => {
-            let raw = String::from_utf8_lossy(body);
-            let Ok(doc) = Json::parse(&raw) else {
-                return write_http_response(
-                    writer,
-                    "400 Bad Request",
-                    "application/json",
-                    b"{\"ok\":false,\"error\":\"bad_json\"}",
-                );
-            };
-            let subj = doc.field("subject").and_then(Json::as_str).unwrap_or("");
-            let out = format!("{{\"ok\":true,\"revoked\":{}}}", auth.revoke_device(subj));
-            write_http_response(writer, "200 OK", "application/json", out.as_bytes())
-        }
+        ("POST", "/api/v1/devices/revoke") => handle_device_revoke(writer, hdrs, body, auth),
         ("POST", "/api/v1/passkey/register") => handle_passkey_register(writer, hdrs, body, auth),
+        ("POST", "/api/v1/warrant/challenge") => handle_warrant_challenge(writer, hdrs, body, auth),
         ("POST", "/api/v1/submit") => handle_http_submit(writer, hdrs, body, surface, auth),
         ("GET", "/api/v1/snapshot") => match surface.snapshot(query_work_item(query_str)) {
-            Ok(snap) => {
-                let json = wire::encode_snapshot(&snap);
-                write_http_response(writer, "200 OK", "application/json", json.as_bytes())
-            }
-            Err(e) => write_http_response(
+            Ok(snap) => write_json(writer, "200 OK", wire::encode_snapshot(&snap).as_bytes()),
+            Err(e) => write_json(
                 writer,
                 "404 Not Found",
-                "application/json",
                 format!("{{\"ok\":false,\"error\":\"{e:?}\"}}").as_bytes(),
             ),
         },
@@ -91,14 +70,14 @@ where
                 since = n;
             }
             match surface.poll_deltas(wid, since, 128) {
-                Ok(batch) => {
-                    let json = wire::encode_delta_batch(&batch);
-                    write_http_response(writer, "200 OK", "application/json", json.as_bytes())
-                }
-                Err(e) => write_http_response(
+                Ok(batch) => write_json(
+                    writer,
+                    "200 OK",
+                    wire::encode_delta_batch(&batch).as_bytes(),
+                ),
+                Err(e) => write_json(
                     writer,
                     "400 Bad Request",
-                    "application/json",
                     format!("{{\"ok\":false,\"error\":\"{e:?}\"}}").as_bytes(),
                 ),
             }
@@ -122,66 +101,6 @@ where
     }
 }
 
-fn handle_passkey_register(
-    writer: &mut TcpStream,
-    hdrs: &ParsedHeaders,
-    body: &[u8],
-    auth: &PairingAuth,
-) -> std::io::Result<()> {
-    let Some(tok) = hdrs.auth_token.as_deref() else {
-        return write_http_response(
-            writer,
-            "401 Unauthorized",
-            "application/json",
-            b"{\"ok\":false,\"error\":\"paired_token_required\"}",
-        );
-    };
-    let raw = String::from_utf8_lossy(body);
-    let Ok(doc) = Json::parse(&raw) else {
-        return write_http_response(
-            writer,
-            "400 Bad Request",
-            "application/json",
-            b"{\"ok\":false,\"error\":\"invalid_json\"}",
-        );
-    };
-    let cred_id = doc.field("cred_id").and_then(Json::as_str).unwrap_or("");
-    let rp_id = doc.field("rp_id").and_then(Json::as_str).unwrap_or("");
-    let pk_b64 = doc
-        .field("pubkey_sec1_b64")
-        .and_then(Json::as_str)
-        .unwrap_or("");
-    let host_name = hdrs.host.as_deref().map(strip_host_port).unwrap_or("");
-    if rp_id.is_empty() || !host_name.eq_ignore_ascii_case(rp_id) {
-        return write_http_response(
-            writer,
-            "403 Forbidden",
-            "application/json",
-            b"{\"ok\":false,\"error\":\"rp_id_host_mismatch\"}",
-        );
-    }
-    let Ok(pk_bytes) = decode_base64url(pk_b64) else {
-        return write_http_response(
-            writer,
-            "400 Bad Request",
-            "application/json",
-            b"{\"ok\":false,\"error\":\"invalid_pubkey_base64\"}",
-        );
-    };
-    match auth.register_device_passkey(tok, cred_id, rp_id, &pk_bytes) {
-        Ok(()) => write_http_response(writer, "200 OK", "application/json", b"{\"ok\":true}"),
-        Err(e) => {
-            let msg = json_err_detail("passkey_rejected", &format!("{e:?}"));
-            write_http_response(
-                writer,
-                "400 Bad Request",
-                "application/json",
-                msg.as_bytes(),
-            )
-        }
-    }
-}
-
 fn handle_http_submit<P>(
     writer: &mut TcpStream,
     hdrs: &ParsedHeaders,
@@ -196,76 +115,45 @@ where
     let sub = match wire::decode_submission(&raw) {
         Ok(s) => s,
         Err(e) => {
-            let out = json_err_detail("bad_request", &e);
-            return write_http_response(
+            return write_json(
                 writer,
                 "400 Bad Request",
-                "application/json",
-                out.as_bytes(),
+                json_err_detail("bad_request", &e).as_bytes(),
             );
         }
     };
 
     if let Some(tok) = hdrs.auth_token.as_deref()
         && auth.device_requires_warrant(tok)
-        && let Some(challenge) = required_warrant_challenge(&sub.kind, tok)
+        && let Some(scope_res) = required_warrant_scope(&sub.kind)
     {
-        let Ok(expected) = challenge else {
-            return write_http_response(
+        let Ok(scope) = scope_res else {
+            return write_json(
                 writer,
                 "403 Forbidden",
-                "application/json",
                 b"{\"ok\":false,\"error\":\"approved_digest_required_for_passkey_warrant\"}",
             );
         };
         let Some(warrant_hdr) = hdrs.warrant.as_deref() else {
-            return write_http_response(
+            return write_json(
                 writer,
                 "403 Forbidden",
-                "application/json",
                 b"{\"ok\":false,\"error\":\"warrant_signature_required\"}",
             );
         };
-        if let Err(err) = auth.verify_device_warrant(tok, &expected, warrant_hdr) {
+        if let Err(err) = auth.consume_and_verify_warrant(tok, &scope, warrant_hdr) {
             let out = json_err_detail("warrant_verification_failed", &format!("{err:?}"));
-            return write_http_response(
-                writer,
-                "403 Forbidden",
-                "application/json",
-                out.as_bytes(),
-            );
+            return write_json(writer, "403 Forbidden", out.as_bytes());
         }
     }
 
     match surface.submit(sub) {
-        Ok(receipt) => {
-            let json = wire::encode_receipt(&receipt);
-            write_http_response(writer, "200 OK", "application/json", json.as_bytes())
-        }
-        Err(err) => {
-            let json = wire::encode_submission_error(&err);
-            write_http_response(writer, "409 Conflict", "application/json", json.as_bytes())
-        }
-    }
-}
-
-fn required_warrant_challenge(
-    kind: &SubmissionKind,
-    session_token: &str,
-) -> Option<Result<[u8; 32], ()>> {
-    match kind {
-        SubmissionKind::ResolvePark {
-            approved: true,
-            approved_digest,
-            ..
-        } => Some(approved_digest.ok_or(())),
-        SubmissionKind::Control(ControlCommand::SetPosture { posture, .. })
-            if posture.trim().eq_ignore_ascii_case("no-bars")
-                || posture.trim().eq_ignore_ascii_case("no_bars") =>
-        {
-            Some(Ok(compute_nobars_warrant_challenge(session_token)))
-        }
-        _ => None,
+        Ok(receipt) => write_json(writer, "200 OK", wire::encode_receipt(&receipt).as_bytes()),
+        Err(err) => write_json(
+            writer,
+            "409 Conflict",
+            wire::encode_submission_error(&err).as_bytes(),
+        ),
     }
 }
 
@@ -307,8 +195,7 @@ where
                     idle_ticks = 0;
                     cursor = head_seq;
                     for ev in &events {
-                        let frame = wire::encode_sse_frame(ev);
-                        writer.write_all(frame.as_bytes())?;
+                        writer.write_all(wire::encode_sse_frame(ev).as_bytes())?;
                         if let SurfaceEvent::TurnParked {
                             turn_id,
                             reason_summary,

@@ -2,6 +2,7 @@
 
 /// Complete semantic stylesheet built over `--hx-*` custom properties (`docs/01..06`, zero glow, `>= 44px` hit targets).
 pub const APP_STYLES_CSS: &str = r##"*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html { font-size: calc(15px * var(--hx-scale, 1)); }
 body {
   margin: 0;
@@ -155,6 +156,7 @@ button:disabled, [aria-disabled="true"] {
   padding: 0 14px;
   cursor: pointer;
 }
+.hx-inspector .tab-btn { flex: 1; padding: 0 8px; }
 .tab-btn.is-selected {
   color: var(--hx-primary-text);
   font-weight: 600;
@@ -212,7 +214,7 @@ button:disabled, [aria-disabled="true"] {
   border-radius: 12px;
   background: var(--hx-canvas);
   overflow: hidden;
-  touch-action: pan-x pinch-zoom;
+  touch-action: pan-y pinch-zoom;
 }
 .hx-hunk-top, .hx-hunk-hdr, .hx-hunk-nav {
   display: flex;
@@ -246,30 +248,36 @@ button:disabled, [aria-disabled="true"] {
   font-size: 0.82rem;
 }
 
-/* Pocket Deck Bottom Sheet */
-.hx-sheet-backdrop {
+/* Pocket Deck Bottom Sheet (native <dialog> top-layer modal) */
+dialog.hx-pocket-sheet {
   position: fixed;
-  inset: 0;
-  background: rgba(12, 9, 7, 0.62);
-  z-index: 45;
-  display: none;
-}
-.hx-sheet-backdrop.is-open { display: block; }
-.hx-pocket-sheet {
-  position: fixed;
-  left: 0;
-  right: 0;
-  bottom: 0;
+  inset: auto 0 0 0;
+  margin: auto 0 0 0;
+  width: 100%;
+  max-width: 100%;
   max-height: 78dvh;
   padding: 14px 16px calc(16px + env(safe-area-inset-bottom, 0px));
   background: var(--hx-surface);
+  color: var(--hx-text);
+  border: 0;
   border-top: 1.5px solid var(--hx-primary);
   border-radius: 18px 18px 0 0;
-  z-index: 50;
-  transform: translateY(105%);
-  transition: transform 0.2s ease;
 }
-.hx-pocket-sheet.is-open { transform: translateY(0); }
+dialog.hx-pocket-sheet:modal { overscroll-behavior: contain; }
+dialog.hx-pocket-sheet::backdrop {
+  background: rgba(12, 9, 7, 0.62);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.hx-sheet-search {
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1.5px solid var(--hx-border-strong);
+  background: var(--hx-canvas);
+  color: var(--hx-text);
+}
 #hx-pocket-sheet-body { display: flex; flex-direction: column; gap: 10px; }
 
 @keyframes hx-spin { to { transform: rotate(360deg); } }

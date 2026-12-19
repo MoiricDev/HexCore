@@ -21,8 +21,7 @@ use core::fmt::Write as _;
 use hexcore_ports::seam::SeamDirectory;
 use hexcore_ports::surface::WorkflowStepState;
 use hexcore_ui::{
-    HxComponent, InteractionState, NavSection, StatusTone, UiWorkspaceStore, emit_tokens_css,
-    project_workspace,
+    HxComponent, NavSection, StatusTone, UiWorkspaceStore, emit_tokens_css, project_workspace,
 };
 
 /// Dual-hexagon HexCore brand emblem SVG (`reference-html/desktop-dark.html`).
@@ -271,34 +270,15 @@ fn render_component(out: &mut String, comp: &HxComponent) {
             consequence,
             digest_hex,
             state,
-        } => {
-            let disabled = matches!(
-                state,
-                InteractionState::Pending | InteractionState::Disabled
-            );
-            let dis_attr = if disabled {
-                " disabled aria-disabled=\"true\""
-            } else {
-                ""
-            };
-            let d_str = digest_hex.as_deref().unwrap_or("");
-            let _ = write!(
-                out,
-                "<section class=\"sf approval-card\" data-park-turn=\"{turn_id}\"><div class=\"b pt\">Approval required</div><div>"
-            );
-            push_html_escaped(out, question);
-            out.push_str("</div><div class=\"mut\" style=\"font-size:0.87rem\">");
-            push_html_escaped(out, consequence);
-            let _ = write!(
-                out,
-                "</div><div style=\"display:flex;gap:8px;margin-top:10px;flex-wrap:wrap\"><button type=\"button\" class=\"btn btn-pri\" data-approve=\"{turn_id}\" data-digest=\"{d_str}\"{dis_attr}>{}Approve ✓</button><button type=\"button\" class=\"btn\" data-reject=\"{turn_id}\" data-digest=\"{d_str}\"{dis_attr}>Reject ✕</button><button type=\"button\" class=\"btn\" data-review=\"{turn_id}\">Review</button></div></section>",
-                if matches!(state, InteractionState::Pending) {
-                    "Applying… "
-                } else {
-                    ""
-                }
-            );
-        }
+        } => pocket_deck::render_approval_card(
+            out,
+            *turn_id,
+            question,
+            consequence,
+            digest_hex.as_deref(),
+            *state,
+            None,
+        ),
         HxComponent::EvidenceRow {
             turn_id,
             title,
@@ -428,7 +408,7 @@ pub fn render_workspace_html(store: &UiWorkspaceStore, seams: Option<&SeamDirect
             render_component(&mut html, pill);
         }
     }
-    html.push_str("<span class=\"hx-spacer\"></span><button type=\"button\" class=\"btn\" data-theme-toggle=\"1\" aria-label=\"Toggle theme\">Theme</button><button type=\"button\" class=\"btn\" data-scale-step=\"1\" aria-label=\"Adjust text size\">Aa</button><button type=\"button\" class=\"btn\" data-motion-toggle=\"1\" aria-label=\"Toggle reduced motion\">Motion</button><input type=\"search\" class=\"hx-search\" aria-label=\"Search workspace\" placeholder=\"Search…  Ctrl+K\"></header>");
+    html.push_str("<span class=\"hx-spacer\"></span><button type=\"button\" class=\"btn\" data-theme-toggle=\"1\" aria-label=\"Toggle theme\">Theme</button><button type=\"button\" class=\"btn\" data-scale-step=\"1\" aria-label=\"Adjust text size\">Aa</button><button type=\"button\" class=\"btn\" data-motion-toggle=\"1\" aria-label=\"Toggle reduced motion\">Motion</button><input type=\"search\" id=\"hx-search\" name=\"workspace_search\" class=\"hx-search\" aria-label=\"Search workspace\" placeholder=\"Search…  Ctrl+K\"></header>");
 
     // 2. Three-column responsive workspace
     html.push_str("<div class=\"hx-grid\"><nav class=\"hx-sidebar\" aria-label=\"Primary\">");
@@ -461,8 +441,28 @@ pub fn render_workspace_html(store: &UiWorkspaceStore, seams: Option<&SeamDirect
         render_component(&mut html, tab);
     }
     html.push_str("</div><div id=\"hx-timeline\" class=\"hx-timeline\">");
+    let active_ap = store.active_approval_payload();
     for item in &proj.stage_items {
-        render_component(&mut html, item);
+        if let HxComponent::ApprovalCard {
+            turn_id,
+            question,
+            consequence,
+            digest_hex,
+            state,
+        } = item
+        {
+            pocket_deck::render_approval_card(
+                &mut html,
+                *turn_id,
+                question,
+                consequence,
+                digest_hex.as_deref(),
+                *state,
+                active_ap,
+            );
+        } else {
+            render_component(&mut html, item);
+        }
     }
     html.push_str("</div>");
 

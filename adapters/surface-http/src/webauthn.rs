@@ -3,13 +3,38 @@
 //! W3C WebAuthn Level 2 `AuthenticatorAssertionResponse` warrant codec and verifier
 //! binding hardware Passkeys (e.g., Pixel Titan M2 `ES256`) to `ApprovalPayload` digests.
 
+use std::time::Instant;
+
 use hexcore_kernel::json::Json;
 use hexcore_ports::verification::sha256_bytes;
 
-use std::time::Instant;
+use crate::auth::ct_eq_32;
+use crate::p256::{U256, u256_from_be, verify_p256_sha256};
+use crate::server::strip_host_port;
 
-use crate::auth::{EnrolledPasskey, PairedDeviceRecord, PairingAuth, ct_eq_32};
-use crate::p256::{U256, u256_from_be, validate_p256_pubkey_sec1, verify_p256_sha256};
+/// Hardware Passkey (`ES256` / `P-256`) enrolled for a paired mobile/remote device.
+#[derive(Clone, Debug)]
+pub struct EnrolledPasskey {
+    pub credential_id: String,
+    pub rp_id: String,
+    pub pubkey_sec1: [u8; 65],
+    pub sign_count: u32,
+}
+
+/// High-risk action bound to a single-use WebAuthn Passkey warrant challenge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WarrantScope {
+    ResolvePark([u8; 32]),
+    NoBars,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingWarrantChallenge {
+    pub(crate) challenge: [u8; 32],
+    pub(crate) subject: String,
+    pub(crate) scope: WarrantScope,
+    pub(crate) expires_at: Instant,
+}
 
 /// Errors emitted when validating a `P-256` signature or WebAuthn Passkey warrant.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,10 +44,14 @@ pub enum WarrantVerifyError {
     SignatureMismatch,
     MalformedWebAuthnPayload,
     RpIdMismatch,
+    OriginMismatch,
+    CrossOriginRejected,
     UserPresenceMissing,
     UserVerificationMissing,
     ChallengeMismatch,
+    ChallengeNotFound,
     SignCountRegression,
+    AlreadyEnrolled,
 }
 
 /// Decoded WebAuthn assertion envelope transmitted in `X-HexCore-Warrant`.
@@ -116,16 +145,17 @@ pub fn verify_webauthn_warrant(
     if client_doc.field("type").and_then(Json::as_str) != Some("webauthn.get") {
         return Err(WarrantVerifyError::MalformedWebAuthnPayload);
     }
-    let chall_b64 = client_doc
-        .field("challenge")
-        .and_then(Json::as_str)
-        .ok_or(WarrantVerifyError::MalformedWebAuthnPayload)?;
-    let chall_bytes = decode_base64url(chall_b64)?;
-    if chall_bytes.len() != 32 {
-        return Err(WarrantVerifyError::ChallengeMismatch);
+    if client_doc.field("crossOrigin").and_then(Json::as_bool) == Some(true) {
+        return Err(WarrantVerifyError::CrossOriginRejected);
     }
-    let mut chall_arr = [0u8; 32];
-    chall_arr.copy_from_slice(&chall_bytes);
+    let origin = client_doc
+        .field("origin")
+        .and_then(Json::as_str)
+        .ok_or(WarrantVerifyError::OriginMismatch)?;
+    if !origin_matches_rp_id(origin, expected_rp_id) {
+        return Err(WarrantVerifyError::OriginMismatch);
+    }
+    let chall_arr = extract_challenge_from_doc(&client_doc)?;
     if !ct_eq_32(&chall_arr, expected_challenge_32) {
         return Err(WarrantVerifyError::ChallengeMismatch);
     }
@@ -136,6 +166,55 @@ pub fn verify_webauthn_warrant(
     signed_msg.extend_from_slice(&client_hash);
     verify_p256_sha256(pubkey_sec1, &signed_msg, &assertion.signature)?;
     Ok(new_count)
+}
+
+pub(crate) fn extract_client_challenge_32(
+    client_data_json: &[u8],
+) -> Result<[u8; 32], WarrantVerifyError> {
+    let client_str = core::str::from_utf8(client_data_json)
+        .map_err(|_| WarrantVerifyError::MalformedWebAuthnPayload)?;
+    let client_doc =
+        Json::parse(client_str).map_err(|_| WarrantVerifyError::MalformedWebAuthnPayload)?;
+    extract_challenge_from_doc(&client_doc)
+}
+
+fn extract_challenge_from_doc(client_doc: &Json) -> Result<[u8; 32], WarrantVerifyError> {
+    let chall_b64 = client_doc
+        .field("challenge")
+        .and_then(Json::as_str)
+        .ok_or(WarrantVerifyError::MalformedWebAuthnPayload)?;
+    let chall_bytes = decode_base64url(chall_b64)?;
+    if chall_bytes.len() != 32 {
+        return Err(WarrantVerifyError::ChallengeMismatch);
+    }
+    let mut chall_arr = [0u8; 32];
+    chall_arr.copy_from_slice(&chall_bytes);
+    Ok(chall_arr)
+}
+
+fn origin_matches_rp_id(origin: &str, expected_rp_id: &str) -> bool {
+    let rp = expected_rp_id.trim();
+    if rp.is_empty() {
+        return false;
+    }
+    let Some((scheme, authority)) = origin.trim().split_once("://") else {
+        return false;
+    };
+    if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
+        return false;
+    }
+    let host = strip_host_port(authority);
+    if !host.eq_ignore_ascii_case(rp) {
+        return false;
+    }
+    if scheme.eq_ignore_ascii_case("https") {
+        return true;
+    }
+    scheme.eq_ignore_ascii_case("http")
+        && (host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()))
 }
 
 /// Encodes bytes as unpadded RFC 4648 base64url.
@@ -168,9 +247,14 @@ pub fn encode_base64url(bytes: &[u8]) -> String {
     out
 }
 
-/// Decodes RFC 4648 URL-safe (or standard) Base64 with or without `=` padding.
+/// Decodes RFC 4648 URL-safe (or standard) Base64 with valid or omitted `=` padding.
 pub fn decode_base64url(input: &str) -> Result<Vec<u8>, WarrantVerifyError> {
-    let clean = input.trim().trim_end_matches('=');
+    let trimmed = input.trim();
+    let pad = trimmed.bytes().rev().take_while(|&b| b == b'=').count();
+    if pad > 2 || (pad > 0 && !trimmed.len().is_multiple_of(4)) {
+        return Err(WarrantVerifyError::MalformedWebAuthnPayload);
+    }
+    let clean = &trimmed[..trimmed.len() - pad];
     if clean.len() % 4 == 1 {
         return Err(WarrantVerifyError::MalformedWebAuthnPayload);
     }
@@ -193,18 +277,24 @@ pub fn decode_base64url(input: &str) -> Result<Vec<u8>, WarrantVerifyError> {
             out.push(((buf >> bits) & 0xff) as u8);
         }
     }
+    if bits > 0 && (buf & ((1u32 << bits) - 1)) != 0 {
+        return Err(WarrantVerifyError::MalformedWebAuthnPayload);
+    }
     Ok(out)
 }
 
 pub(crate) fn decode_ecdsa_sig(sig: &[u8]) -> Result<(U256, U256), WarrantVerifyError> {
+    if sig.len() >= 8 && sig[0] == 0x30 && usize::from(sig[1]) + 2 == sig.len() {
+        return decode_asn1_ecdsa_der(sig);
+    }
     if sig.len() == 64 {
         return Ok((u256_from_be(&sig[..32]), u256_from_be(&sig[32..64])));
     }
-    if sig.len() < 8 || sig[0] != 0x30 {
-        return Err(WarrantVerifyError::MalformedSignature);
-    }
-    let seq_len = usize::from(sig[1]);
-    if seq_len + 2 != sig.len() || sig[2] != 0x02 {
+    Err(WarrantVerifyError::MalformedSignature)
+}
+
+fn decode_asn1_ecdsa_der(sig: &[u8]) -> Result<(U256, U256), WarrantVerifyError> {
+    if sig[2] != 0x02 {
         return Err(WarrantVerifyError::MalformedSignature);
     }
     let r_len = usize::from(sig[3]);
@@ -240,95 +330,13 @@ fn parse_asn1_uint(bytes: &[u8]) -> Result<U256, WarrantVerifyError> {
     Ok(u256_from_be(&padded))
 }
 
-impl PairingAuth {
-    /// Enrolls a hardware WebAuthn `P-256` Passkey for the authenticated device `token`.
-    pub fn register_device_passkey(
-        &self,
-        token: &str,
-        credential_id: &str,
-        rp_id: &str,
-        pubkey_sec1: &[u8],
-    ) -> Result<(), WarrantVerifyError> {
-        let Some(subject) = self.verify_session_subject(token) else {
-            return Err(WarrantVerifyError::MalformedWebAuthnPayload);
-        };
-        let cred = credential_id.trim();
-        let rp = rp_id.trim();
-        if cred.is_empty() || rp.is_empty() {
-            return Err(WarrantVerifyError::MalformedWebAuthnPayload);
-        }
-        let valid_pk = validate_p256_pubkey_sec1(pubkey_sec1)?;
-        let ttl = self.device_ttl;
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard
-            .devices
-            .entry(subject)
-            .or_insert_with(|| PairedDeviceRecord {
-                label: String::from("Mobile Passkey Surface"),
-                expires_at: Instant::now() + ttl,
-                passkey: None,
-            });
-        entry.passkey = Some(EnrolledPasskey {
-            credential_id: cred.to_owned(),
-            rp_id: rp.to_owned(),
-            pubkey_sec1: valid_pk,
-            sign_count: 0,
-        });
-        Ok(())
-    }
-
-    /// Returns `true` when `token` has an enrolled Passkey and must sign high-risk warrants.
-    #[must_use]
-    pub fn device_requires_warrant(&self, token: &str) -> bool {
-        let Some(subject) = self.verify_session_subject(token) else {
-            return false;
-        };
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .devices
-            .get(&subject)
-            .is_some_and(|rec| rec.passkey.is_some())
-    }
-
-    /// Verifies a WebAuthn `P-256` warrant header over `challenge_32` and advances `signCount`.
-    pub fn verify_device_warrant(
-        &self,
-        token: &str,
-        challenge_32: &[u8; 32],
-        assertion_json: &str,
-    ) -> Result<(), WarrantVerifyError> {
-        let Some(subject) = self.verify_session_subject(token) else {
-            return Err(WarrantVerifyError::MalformedWebAuthnPayload);
-        };
-        let assertion = WebAuthnAssertion::parse_json(assertion_json)?;
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(rec) = guard.devices.get_mut(&subject) else {
-            return Err(WarrantVerifyError::MalformedWebAuthnPayload);
-        };
-        let Some(ref mut pk) = rec.passkey else {
-            return Err(WarrantVerifyError::MalformedWebAuthnPayload);
-        };
-        if pk.credential_id != assertion.credential_id {
-            return Err(WarrantVerifyError::SignatureMismatch);
-        }
-        pk.sign_count = verify_webauthn_warrant(
-            &pk.pubkey_sec1,
-            &pk.rp_id,
-            challenge_32,
-            pk.sign_count,
-            true,
-            &assertion,
-        )?;
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::PairingAuth;
 
     #[test]
-    fn base64url_roundtrips_and_rejects_invalid_remainder_length() {
+    fn base64url_and_64byte_der_signature_decoding_are_strict() {
         for sample in [
             b"".as_slice(),
             b"a",
@@ -344,6 +352,19 @@ mod tests {
             decode_base64url("abcde"),
             Err(WarrantVerifyError::MalformedWebAuthnPayload)
         );
+        assert_eq!(
+            decode_base64url("ab==="),
+            Err(WarrantVerifyError::MalformedWebAuthnPayload)
+        );
+        // 64-byte valid ASN.1 DER sequence (0x30 0x3e, two 29-byte positive ints) must parse as DER, not raw r||s.
+        let mut der64 = vec![0x30, 62, 0x02, 29];
+        der64.extend_from_slice(&[0x11; 29]);
+        der64.extend_from_slice(&[0x02, 29]);
+        der64.extend_from_slice(&[0x22; 29]);
+        assert_eq!(der64.len(), 64);
+        let (r, s) = decode_ecdsa_sig(&der64).expect("64-byte DER parses cleanly");
+        assert_eq!(r[3] >> 40, 0, "29-byte integer must be zero-padded at MSB");
+        assert_eq!(s[3] >> 40, 0);
     }
 
     #[test]
@@ -388,7 +409,19 @@ mod tests {
         let mut q = BoundedSurfaceQueue::new(wid, 16, 64);
         q.set_status(TurnStatus::Parked, Some(TurnId(7)));
         let surf = TestSurface(Arc::new(Mutex::new(q)));
-        let auth = Arc::new(PairingAuth::new([0xA7; 32], false));
+        let reg_path =
+            std::env::temp_dir().join(format!("hexcore-passkey-reg-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&reg_path);
+        let secret = [0xA7; 32];
+        let auth = Arc::new(
+            PairingAuth::with_persistence(
+                secret,
+                false,
+                std::time::Duration::from_secs(3600),
+                reg_path.clone(),
+            )
+            .expect("init persistent registry"),
+        );
         let mut daemon = SurfaceDaemonHandle::start(
             SurfaceDaemonConfig {
                 unix_socket_path: None,
@@ -407,6 +440,10 @@ mod tests {
             let mut r = String::new();
             s.read_to_string(&mut r).unwrap();
             r
+        };
+        let extract_json_body = |resp: &str| -> Json {
+            let (_, body) = resp.split_once("\r\n\r\n").expect("http body");
+            Json::parse(body).expect("json body")
         };
 
         // 1. Reverse-proxy forwarding (`X-Forwarded-Proto: https`) with `Host: localhost` MUST NOT bypass auth!
@@ -429,13 +466,7 @@ mod tests {
             .unwrap()
             .to_owned();
 
-        // 3. Paired token over `Host: blade.tailnet.ts.net` succeeds (`200 OK`).
-        let ok_home = send(&format!(
-            "GET / HTTP/1.1\r\nHost: blade.tailnet.ts.net\r\nX-Forwarded-Proto: https\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
-        ));
-        assert!(ok_home.starts_with("HTTP/1.1 200"), "{ok_home}");
-
-        // 4. Register RFC 6979 P-256 Passkey on `blade.tailnet.ts.net`.
+        // 3. Register RFC 6979 P-256 Passkey; second overwrite attempt MUST fail closed (`409 Conflict`).
         let priv_d =
             decode_hex_32("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")
                 .unwrap();
@@ -455,31 +486,27 @@ mod tests {
             encode_base64url(&pk_sec1)
         );
         let reg_res = send(&format!(
-            "POST /api/v1/passkey/register HTTP/1.1\r\nHost: blade.tailnet.ts.net\r\nAuthorization: Bearer {tok}\r\nContent-Length: {}\r\n\r\n{reg_body}",
+            "POST /api/v1/passkey/register HTTP/1.1\r\nHost: blade.tailnet.ts.net\r\nCookie: hx_session={tok}\r\nContent-Length: {}\r\n\r\n{reg_body}",
             reg_body.len()
         ));
         assert!(reg_res.starts_with("HTTP/1.1 200"), "{reg_res}");
-
-        // 5. Once Passkey is enrolled, `ResolvePark(approved=true)` WITHOUT `X-HexCore-Warrant` fails closed (`403`)!
-        let digest_hex = "9f4c2a1bc8047e31d520a69f01be44297c8310dfa24811ce90b3f7714a62e804";
-        let digest_bytes = decode_hex_32(digest_hex).unwrap();
-        let sub_body = format!(
-            "{{\"request_id\":\"501\",\"work_item_id\":\"1\",\"kind\":\"resolve_park\",\"turn_id\":7,\"approved\":true,\"approved_digest\":\"{digest_hex}\"}}"
-        );
-        let unsigned_park = send(&format!(
-            "POST /api/v1/submit HTTP/1.1\r\nHost: blade.tailnet.ts.net\r\nAuthorization: Bearer {tok}\r\nContent-Length: {}\r\n\r\n{sub_body}",
-            sub_body.len()
+        let overwrite_res = send(&format!(
+            "POST /api/v1/passkey/register HTTP/1.1\r\nHost: blade.tailnet.ts.net\r\nCookie: hx_session={tok}\r\nContent-Length: {}\r\n\r\n{reg_body}",
+            reg_body.len()
         ));
-        assert!(unsigned_park.starts_with("HTTP/1.1 403"), "{unsigned_park}");
+        assert!(overwrite_res.starts_with("HTTP/1.1 409"), "{overwrite_res}");
 
-        // 6. Sign real WebAuthn assertion (`UP | UV = 0x05`, `signCount = 1`) over `digest_bytes` -> `200 OK`!
-        let build_warrant = |chall: &[u8; 32], sign_cnt: u32| -> String {
+        let build_warrant = |chall: &[u8; 32],
+                             origin: &str,
+                             cross: bool,
+                             sign_cnt: u32|
+         -> String {
             let mut auth_data = Vec::with_capacity(37);
             auth_data.extend_from_slice(&sha256_bytes(b"blade.tailnet.ts.net"));
             auth_data.push(0x05);
             auth_data.extend_from_slice(&sign_cnt.to_be_bytes());
             let client_json = format!(
-                "{{\"type\":\"webauthn.get\",\"challenge\":\"{}\",\"origin\":\"https://blade.tailnet.ts.net\"}}",
+                "{{\"type\":\"webauthn.get\",\"challenge\":\"{}\",\"origin\":\"{origin}\",\"crossOrigin\":{cross}}}",
                 encode_base64url(chall)
             );
             let mut signed = auth_data.clone();
@@ -492,31 +519,119 @@ mod tests {
                 encode_base64url(&sig)
             )
         };
+        let mint_chall = |scope_json: &str| -> [u8; 32] {
+            let resp = send(&format!(
+                "POST /api/v1/warrant/challenge HTTP/1.1\r\nHost: blade.tailnet.ts.net\r\nCookie: hx_session={tok}\r\nContent-Length: {}\r\n\r\n{scope_json}",
+                scope_json.len()
+            ));
+            assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+            let doc = extract_json_body(&resp);
+            let raw =
+                decode_base64url(doc.field("challenge").and_then(Json::as_str).unwrap()).unwrap();
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&raw);
+            arr
+        };
 
-        let warrant_1 = build_warrant(&digest_bytes, 1);
-        let signed_park = send(&format!(
-            "POST /api/v1/submit HTTP/1.1\r\nHost: blade.tailnet.ts.net\r\nAuthorization: Bearer {tok}\r\nX-HexCore-Warrant: {warrant_1}\r\nContent-Length: {}\r\n\r\n{sub_body}",
+        // 4. Reject unsigned, wrong-origin, and crossOrigin:true assertions on ResolvePark!
+        let digest_hex = "9f4c2a1bc8047e31d520a69f01be44297c8310dfa24811ce90b3f7714a62e804";
+        let sub_body = format!(
+            "{{\"request_id\":\"501\",\"work_item_id\":\"1\",\"kind\":\"resolve_park\",\"turn_id\":7,\"approved\":true,\"approved_digest\":\"{digest_hex}\"}}"
+        );
+        let unsigned = send(&format!(
+            "POST /api/v1/submit HTTP/1.1\r\nHost: blade.tailnet.ts.net\r\nCookie: hx_session={tok}\r\nContent-Length: {}\r\n\r\n{sub_body}",
             sub_body.len()
         ));
-        assert!(signed_park.starts_with("HTTP/1.1 200"), "{signed_park}");
+        assert!(unsigned.starts_with("HTTP/1.1 403"), "{unsigned}");
 
-        // 7. Replaying `signCount = 1` on `no-bars` escalation MUST fail closed (`403 SignCountRegression`), while `signCount = 2` succeeds!
-        let nobars_chall = compute_nobars_warrant_challenge(&tok);
+        let park_scope = format!("{{\"scope\":\"resolve_park\",\"digest\":\"{digest_hex}\"}}");
+        let chall_evil = mint_chall(&park_scope);
+        let evil_origin_w = build_warrant(&chall_evil, "https://evil.example", false, 0);
+        let evil_res = send(&format!(
+            "POST /api/v1/submit HTTP/1.1\r\nHost: blade.tailnet.ts.net\r\nCookie: hx_session={tok}\r\nX-HexCore-Warrant: {evil_origin_w}\r\nContent-Length: {}\r\n\r\n{sub_body}",
+            sub_body.len()
+        ));
+        assert!(
+            evil_res.starts_with("HTTP/1.1 403") && evil_res.contains("OriginMismatch"),
+            "{evil_res}"
+        );
+
+        let chall_cross = mint_chall(&park_scope);
+        let cross_w = build_warrant(&chall_cross, "https://blade.tailnet.ts.net", true, 0);
+        let cross_res = send(&format!(
+            "POST /api/v1/submit HTTP/1.1\r\nHost: blade.tailnet.ts.net\r\nCookie: hx_session={tok}\r\nX-HexCore-Warrant: {cross_w}\r\nContent-Length: {}\r\n\r\n{sub_body}",
+            sub_body.len()
+        ));
+        assert!(
+            cross_res.starts_with("HTTP/1.1 403") && cross_res.contains("CrossOriginRejected"),
+            "{cross_res}"
+        );
+
+        // 5. Valid synced Passkey (`signCount = 0`) succeeds ONCE and cannot be replayed!
+        let chall_1 = mint_chall(&park_scope);
+        let warrant_1 = build_warrant(&chall_1, "https://blade.tailnet.ts.net", false, 0);
+        let ok_park = send(&format!(
+            "POST /api/v1/submit HTTP/1.1\r\nHost: blade.tailnet.ts.net\r\nCookie: hx_session={tok}\r\nX-HexCore-Warrant: {warrant_1}\r\nContent-Length: {}\r\n\r\n{sub_body}",
+            sub_body.len()
+        ));
+        assert!(ok_park.starts_with("HTTP/1.1 200"), "{ok_park}");
+
+        let replay_zero = send(&format!(
+            "POST /api/v1/submit HTTP/1.1\r\nHost: blade.tailnet.ts.net\r\nCookie: hx_session={tok}\r\nX-HexCore-Warrant: {warrant_1}\r\nContent-Length: {}\r\n\r\n{sub_body}",
+            sub_body.len()
+        ));
+        assert!(
+            replay_zero.starts_with("HTTP/1.1 403") && replay_zero.contains("ChallengeNotFound"),
+            "{replay_zero}"
+        );
+
+        // 6. `no-bars` works over HttpOnly Cookie via `/api/v1/warrant/challenge`, and enforces monotonic `signCount`!
         let nobars_body = "{\"request_id\":\"502\",\"work_item_id\":\"1\",\"kind\":\"control\",\"command\":{\"op\":\"set_posture\",\"posture\":\"no-bars\",\"confirmed_nobars\":true}}";
-        let replay_warrant = build_warrant(&nobars_chall, 1);
-        let replay_res = send(&format!(
-            "POST /api/v1/submit HTTP/1.1\r\nHost: blade.tailnet.ts.net\r\nAuthorization: Bearer {tok}\r\nX-HexCore-Warrant: {replay_warrant}\r\nContent-Length: {}\r\n\r\n{nobars_body}",
+        let chall_nb1 = mint_chall("{\"scope\":\"no_bars\"}");
+        let w_nb1 = build_warrant(&chall_nb1, "https://blade.tailnet.ts.net", false, 1);
+        let nb1_ok = send(&format!(
+            "POST /api/v1/submit HTTP/1.1\r\nHost: blade.tailnet.ts.net\r\nCookie: hx_session={tok}\r\nX-HexCore-Warrant: {w_nb1}\r\nContent-Length: {}\r\n\r\n{nobars_body}",
             nobars_body.len()
         ));
-        assert!(replay_res.starts_with("HTTP/1.1 403"), "{replay_res}");
+        assert!(nb1_ok.starts_with("HTTP/1.1 200"), "{nb1_ok}");
 
-        let fresh_warrant = build_warrant(&nobars_chall, 2);
-        let nobars_ok = send(&format!(
-            "POST /api/v1/submit HTTP/1.1\r\nHost: blade.tailnet.ts.net\r\nAuthorization: Bearer {tok}\r\nX-HexCore-Warrant: {fresh_warrant}\r\nContent-Length: {}\r\n\r\n{nobars_body}",
+        let chall_nb2 = mint_chall("{\"scope\":\"no_bars\"}");
+        let w_nb_regress = build_warrant(&chall_nb2, "https://blade.tailnet.ts.net", false, 1);
+        let regress_res = send(&format!(
+            "POST /api/v1/submit HTTP/1.1\r\nHost: blade.tailnet.ts.net\r\nCookie: hx_session={tok}\r\nX-HexCore-Warrant: {w_nb_regress}\r\nContent-Length: {}\r\n\r\n{nobars_body}",
             nobars_body.len()
         ));
-        assert!(nobars_ok.starts_with("HTTP/1.1 200"), "{nobars_ok}");
+        assert!(
+            regress_res.starts_with("HTTP/1.1 403") && regress_res.contains("SignCountRegression"),
+            "{regress_res}"
+        );
+
+        // 7. Remote paired device cannot revoke another subject over HTTP (`403`).
+        let revoke_other_body = "{\"subject\":\"dev-999\"}";
+        let revoke_other = send(&format!(
+            "POST /api/v1/devices/revoke HTTP/1.1\r\nHost: blade.tailnet.ts.net\r\nCookie: hx_session={tok}\r\nContent-Length: {}\r\n\r\n{revoke_other_body}",
+            revoke_other_body.len()
+        ));
+        assert!(revoke_other.starts_with("HTTP/1.1 403"), "{revoke_other}");
 
         daemon.shutdown();
+
+        // 8. Daemon restart preserves device + Passkey + signCount; unpersisted fresh daemon fails closed!
+        let reloaded = PairingAuth::with_persistence(
+            secret,
+            false,
+            std::time::Duration::from_secs(3600),
+            reg_path.clone(),
+        )
+        .expect("reload persisted registry");
+        assert!(reloaded.verify_session_token(&tok));
+        assert!(reloaded.device_requires_warrant(&tok));
+
+        let unpersisted = PairingAuth::new(secret, false);
+        assert!(
+            !unpersisted.verify_session_token(&tok),
+            "unknown device must fail closed"
+        );
+        let _ = std::fs::remove_file(&reg_path);
     }
 }

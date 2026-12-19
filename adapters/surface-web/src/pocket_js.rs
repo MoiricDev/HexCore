@@ -1,11 +1,15 @@
 //! Mobile Pocket Deck progressive module (`pocket.js`): Swipeable Diff Hunk Deck,
-//! Tap-Line-to-Steer (`@file:L#`), `@file` & Posture/`MAX` Bottom Sheets,
-//! WebAuthn `P-256` Passkey warrants, and durable offline Submission Outbox.
+//! Tap-Line-to-Steer (`@file:L#`), `@file` & Posture/`MAX` native `<dialog>` Bottom Sheets,
+//! server-challenged WebAuthn `P-256` Passkey warrants, and durable offline Submission Outbox.
 
 /// Self-contained ES2022 Pocket Deck controller (`window.__HX_POCKET__`).
 pub const POCKET_DECK_JS: &str = r##"(() => {
   const OUTBOX_KEY = "hx_pocket_outbox_v1";
   const PASSKEY_KEY = "hx_pocket_passkey_id";
+  const P256_SPKI_PREFIX = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+    0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04
+  ];
   let steerAnchor = "";
   let wsFiles = [];
   let passkeyCredId = "";
@@ -22,13 +26,12 @@ pub const POCKET_DECK_JS: &str = r##"(() => {
     for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
     return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   };
-  const hexToBytes = (hex) => {
-    const clean = String(hex || "").trim();
-    if (clean.length !== 64) return null;
-    const out = new Uint8Array(32);
-    for (let i = 0; i < 32; i++) out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
-    return out;
+  const fromB64u = (str) => {
+    const clean = String(str || "").trim().replace(/-/g, "+").replace(/_/g, "/");
+    const padded = clean + "=".repeat((4 - (clean.length % 4)) % 4);
+    return Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
   };
+  const isHex64 = (hex) => /^[0-9a-fA-F]{64}$/.test(String(hex || "").trim());
 
   function readOutbox() {
     try { return JSON.parse(localStorage.getItem(OUTBOX_KEY) || "[]"); } catch (_) { return []; }
@@ -94,6 +97,7 @@ pub const POCKET_DECK_JS: &str = r##"(() => {
   }
 
   function stepDeck(deck, delta) {
+    if (!deck) return;
     const count = Number(deck.dataset.hunkCount || "1");
     const next = Math.max(0, Math.min(count - 1, Number(deck.dataset.hunkIdx || "0") + delta));
     deck.dataset.hunkIdx = String(next);
@@ -112,11 +116,15 @@ pub const POCKET_DECK_JS: &str = r##"(() => {
     }
   }
 
+  function closeSheet() {
+    const sheet = document.getElementById("hx-pocket-sheet");
+    if (sheet && sheet.open) sheet.close();
+  }
+
   function openSheet(mode, submitCmd) {
     const sheet = document.getElementById("hx-pocket-sheet");
-    const back = document.getElementById("hx-sheet-backdrop");
     const body = document.getElementById("hx-pocket-sheet-body");
-    if (!sheet || !back || !body) return;
+    if (!sheet || !body) return;
     if (mode === "files") {
       const renderFiles = (q) => {
         const low = q.trim().toLowerCase();
@@ -132,15 +140,14 @@ pub const POCKET_DECK_JS: &str = r##"(() => {
           `<div style="display:flex;gap:6px"><button type="button" class="btn" style="flex:1;text-align:left;overflow:hidden;text-overflow:ellipsis" data-pick-file="${esc(f)}">@${esc(f)}</button><button type="button" class="btn" data-pin-file="${esc(f)}">Pin</button></div>`
         ).join("") || `<div class="mut">No matching workspace files.</div>`;
       };
-      body.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center"><strong>@file Workspace Picker</strong><button type="button" class="btn" data-sheet-close="1">Done</button></div><input id="hx-file-q" type="search" placeholder="Fuzzy filter files…" class="hx-search" style="width:100%"><div id="hx-file-results" style="display:flex;flex-direction:column;gap:6px;max-height:46dvh;overflow-y:auto"></div>`;
+      body.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center"><h2 style="margin:0;font-size:1rem">@file Workspace Picker</h2><button type="button" class="btn" data-sheet-close="1">Done</button></div><input id="hx-file-q" type="search" autofocus placeholder="Fuzzy filter files…" class="hx-sheet-search" aria-label="Filter workspace files"><div id="hx-file-results" style="display:flex;flex-direction:column;gap:6px;max-height:46dvh;overflow-y:auto"></div>`;
       renderFiles("");
       const qInp = document.getElementById("hx-file-q");
-      if (qInp) { qInp.addEventListener("input", () => renderFiles(qInp.value)); setTimeout(() => qInp.focus(), 20); }
+      if (qInp) qInp.addEventListener("input", () => renderFiles(qInp.value));
     } else {
-      body.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center"><strong>Pocket Deck Controls</strong><button type="button" class="btn" data-sheet-close="1">Done</button></div><div class="mut" style="font-size:0.82rem">Reasoning Strength</div><div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px">${["low","medium","high","max"].map((e) => `<button type="button" class="btn" data-quick-cmd="reasoning" data-val="${e}">${e.toUpperCase()}</button>`).join("")}</div><div class="mut" style="font-size:0.82rem">Edit Posture</div><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:6px">${["read-only","ask-edits","auto-workspace","no-bars"].map((p) => `<button type="button" class="btn" data-quick-cmd="posture" data-val="${p}">${p}</button>`).join("")}</div><div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px"><button type="button" class="btn" data-quick-cmd="compact">Compact 45%</button><button type="button" class="btn" data-quick-cmd="fork">Fork Session</button><button type="button" class="btn" data-quick-cmd="undo">Undo Turn</button></div>`;
+      body.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center"><h2 style="margin:0;font-size:1rem">Pocket Deck Controls</h2><button type="button" class="btn" data-sheet-close="1" autofocus>Done</button></div><div class="mut" style="font-size:0.82rem">Reasoning Strength</div><div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px">${["low","medium","high","max"].map((e) => `<button type="button" class="btn" data-quick-cmd="reasoning" data-val="${e}">${e.toUpperCase()}</button>`).join("")}</div><div class="mut" style="font-size:0.82rem">Edit Posture</div><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:6px">${["read-only","ask-edits","auto-workspace","no-bars"].map((p) => `<button type="button" class="btn" data-quick-cmd="posture" data-val="${p}">${p}</button>`).join("")}</div><div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px"><button type="button" class="btn" data-quick-cmd="compact">Compact 45%</button><button type="button" class="btn" data-quick-cmd="fork">Fork Session</button><button type="button" class="btn" data-quick-cmd="undo">Undo Turn</button></div>`;
     }
-    sheet.classList.add("is-open");
-    back.classList.add("is-open");
+    if (!sheet.open) sheet.showModal();
     body.onclick = async (ev) => {
       const b = ev.target.closest("button");
       if (!b) return;
@@ -150,25 +157,18 @@ pub const POCKET_DECK_JS: &str = r##"(() => {
         if (inp) { inp.value = (inp.value.replace(/@$/, "") + (inp.value && !inp.value.endsWith(" ") && !inp.value.endsWith("@") ? " " : "") + "@" + b.dataset.pickFile + " "); inp.focus(); }
         closeSheet();
       } else if (b.dataset.pinFile && submitCmd) {
-        await submitCmd({ kind: "control", command: { op: "pin_fact", pin_kind: "file", value: b.dataset.pinFile } });
         closeSheet();
+        await submitCmd({ kind: "control", command: { op: "pin_fact", pin_kind: "file", value: b.dataset.pinFile } });
       } else if (b.dataset.quickCmd && submitCmd) {
         const c = b.dataset.quickCmd, v = b.dataset.val || "";
+        closeSheet();
         if (c === "reasoning") await submitCmd({ kind: "control", command: { op: "set_reasoning", effort: v } });
-        else if (c === "posture") await submitCmd({ kind: "control", command: { op: "set_posture", posture: v, confirmed_nobars: v === "no-bars" } });
+        else if (c === "posture") await submitCmd({ kind: "control", command: { op: "set_posture", posture: v, confirmed_nobars: v === "no-bars" } }, v === "no-bars" ? { scope: "no_bars" } : null);
         else if (c === "compact") await submitCmd({ kind: "control", command: { op: "compact_zone2", target_pct: 45 } });
         else if (c === "fork") await submitCmd({ kind: "control", command: { op: "session_fork", name: `fork-${Date.now() % 1000}` } });
         else if (c === "undo") await submitCmd({ kind: "control", command: { op: "undo_turn" } });
-        closeSheet();
       }
     };
-  }
-
-  function closeSheet() {
-    const sheet = document.getElementById("hx-pocket-sheet");
-    const back = document.getElementById("hx-sheet-backdrop");
-    if (sheet) sheet.classList.remove("is-open");
-    if (back) back.classList.remove("is-open");
   }
 
   async function enrollPasskey() {
@@ -177,17 +177,26 @@ pub const POCKET_DECK_JS: &str = r##"(() => {
     crypto.getRandomValues(chall);
     const uid = new Uint8Array(16);
     crypto.getRandomValues(uid);
-    const cred = await navigator.credentials.create({
-      publicKey: {
-        rp: { name: "HexCore Pocket Deck", id: location.hostname },
-        user: { id: uid, name: "operator", displayName: "HexCore Operator" },
-        challenge: chall,
-        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
-        authenticatorSelection: { authenticatorAttachment: "platform", userVerification: "required" }
-      }
-    });
-    const spki = new Uint8Array(cred.response.getPublicKey());
-    const sec1 = spki.slice(spki.length - 65);
+    let cred;
+    try {
+      cred = await navigator.credentials.create({
+        publicKey: {
+          rp: { name: "HexCore Pocket Deck", id: location.hostname },
+          user: { id: uid, name: "operator", displayName: "HexCore Operator" },
+          challenge: chall,
+          pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+          authenticatorSelection: { authenticatorAttachment: "platform", userVerification: "required" }
+        }
+      });
+    } catch (err) {
+      return { ok: false, error: err && err.name === "NotAllowedError" ? "Passkey enrollment cancelled" : String(err && err.message || err) };
+    }
+    const rawSpki = cred && cred.response && typeof cred.response.getPublicKey === "function" ? cred.response.getPublicKey() : null;
+    if (!rawSpki) return { ok: false, error: "Browser did not expose P-256 SPKI public key" };
+    const spki = new Uint8Array(rawSpki);
+    const prefixOk = spki.length === 91 && P256_SPKI_PREFIX.every((v, i) => spki[i] === v);
+    if (!prefixOk) return { ok: false, error: "Authenticator returned non-P256 public key" };
+    const sec1 = spki.slice(26);
     const credId = b64u(cred.rawId);
     const res = await fetch("/api/v1/passkey/register", {
       method: "POST",
@@ -202,24 +211,54 @@ pub const POCKET_DECK_JS: &str = r##"(() => {
     return body;
   }
 
-  async function signWarrantHeader(digestHex) {
-    if (!passkeyCredId || !window.PublicKeyCredential) return null;
-    const challenge = hexToBytes(digestHex);
-    if (!challenge) return null;
-    const assertion = await navigator.credentials.get({
-      publicKey: {
-        challenge,
-        rpId: location.hostname,
-        allowCredentials: [{ type: "public-key", id: Uint8Array.from(atob(passkeyCredId.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0)) }],
-        userVerification: "required"
-      }
+  async function signWarrantHeader(spec) {
+    if (!spec || !spec.scope) return { needed: false, header: null };
+    if (spec.scope === "resolve_park" && !isHex64(spec.digest)) return { needed: false, header: null };
+    const chRes = await fetch("/api/v1/warrant/challenge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(spec.scope === "resolve_park" ? { scope: "resolve_park", digest: spec.digest } : { scope: "no_bars" })
     });
-    return JSON.stringify({
-      cred_id: passkeyCredId,
-      auth_data: b64u(assertion.response.authenticatorData),
-      client_data: b64u(assertion.response.clientDataJSON),
-      sig: b64u(assertion.response.signature)
-    });
+    if (chRes.status === 404 || chRes.status === 401) return { needed: false, header: null };
+    const ch = await chRes.json();
+    if (!ch || !ch.ok || !ch.challenge || !ch.rp_id || !ch.cred_id) {
+      return { needed: true, error: (ch && ch.error) || "Failed to mint warrant challenge" };
+    }
+    if (!window.PublicKeyCredential || !navigator.credentials) {
+      return { needed: true, error: "WebAuthn unavailable for enrolled Passkey" };
+    }
+    try {
+      const assertion = await navigator.credentials.get({
+        publicKey: {
+          challenge: fromB64u(ch.challenge),
+          rpId: ch.rp_id,
+          allowCredentials: [{ type: "public-key", id: fromB64u(ch.cred_id) }],
+          userVerification: "required"
+        }
+      });
+      return {
+        needed: true,
+        header: JSON.stringify({
+          cred_id: ch.cred_id,
+          auth_data: b64u(assertion.response.authenticatorData),
+          client_data: b64u(assertion.response.clientDataJSON),
+          sig: b64u(assertion.response.signature)
+        })
+      };
+    } catch (err) {
+      return { needed: true, error: err && err.name === "NotAllowedError" ? "Passkey biometric cancelled" : String(err && err.message || err) };
+    }
+  }
+
+  const sheetEl = document.getElementById("hx-pocket-sheet");
+  if (sheetEl && !("closedBy" in HTMLDialogElement.prototype)) {
+    const outside = (e) => {
+      const r = sheetEl.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOut = false;
+    sheetEl.addEventListener("pointerdown", (e) => { pressedOut = outside(e); });
+    sheetEl.addEventListener("pointerup", (e) => { if (pressedOut && outside(e)) sheetEl.close(); });
   }
 
   let touchStartX = 0, touchStartY = 0, activeDeck = null;
@@ -245,7 +284,6 @@ pub const POCKET_DECK_JS: &str = r##"(() => {
     if (e.target.closest("[data-hunk-prev]")) stepDeck(e.target.closest("[data-hunk-deck]"), -1);
     else if (e.target.closest("[data-hunk-next]")) stepDeck(e.target.closest("[data-hunk-deck]"), 1);
     else if (e.target.closest("[data-clear-anchor]")) setSteerAnchor("");
-    else if (e.target.id === "hx-sheet-backdrop") closeSheet();
   });
 
   writeOutbox(readOutbox());
