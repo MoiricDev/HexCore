@@ -156,3 +156,12 @@ pub fn build_improve_prompt(target: &str) -> String {
          (4) verify via `cargo_verify` or `shell_exec` and cite exact cryptographic `ExecutionReceipt`s."
     )
 }
+
+/// Drops the runtime's leading `[Mode switched to ...]` model cue so chat shows only what the user typed.
+#[must_use]
+pub fn strip_mode_cue(text: &str) -> &str {
+    match text.strip_prefix("[Mode switched to ") {
+        Some(rest) => rest.split_once("]\n").map_or(text, |(_, user)| user),
+        None => text,
+    }
+}

@@ -856,7 +856,7 @@ impl UiWorkspaceStore {
                         is_user: true,
                         author_label: String::from("You"),
                         age_label: String::from("earlier"),
-                        body: content,
+                        body: crate::autocomplete::strip_mode_cue(&content).to_owned(),
                         reasoning: None,
                         artifact_count: 0,
                         streaming: false,

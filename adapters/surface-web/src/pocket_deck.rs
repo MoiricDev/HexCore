@@ -4,7 +4,10 @@
 //! and deterministic A2UI Swipeable Hunk Deck HTML emitter (`hexcore_surface_web::pocket_deck`).
 
 use hexcore_ports::seam::SeamDirectory;
-use hexcore_ports::surface::{ApprovalPayload, SurfaceEvent, SurfaceSnapshot};
+use hexcore_ports::surface::{
+    ApprovalPayload, DeltaBatch, EventStreamPort, SurfaceEvent, SurfaceSnapshot, TurnStatus,
+    WorkItemId,
+};
 use hexcore_ui::{
     DiffHunk, DiffLineKind, InteractionState, MobileTab, UiConfig, UiWorkspaceStore,
     filter_at_candidates, format_line_steer_anchor, mount_default_ui_seams, parse_unified_diff,
@@ -46,6 +49,25 @@ impl PocketDeckEngine {
     /// Applies an authoritative [`SurfaceSnapshot`] resync.
     pub fn apply_snapshot(&mut self, snapshot: SurfaceSnapshot) {
         self.store.apply_snapshot(snapshot);
+    }
+
+    /// Re-applies retained `RuntimeTelemetry` and `WorkflowProgress` so a fresh page load shows the
+    /// last turn's tokens, cache hits, zone pressure, and workflow steps (snapshots carry records only).
+    pub fn replay_run_state(&mut self, stream: &mut dyn EventStreamPort, wi: WorkItemId) {
+        let Ok(DeltaBatch::Events { events, .. }) = stream.poll_deltas(wi, 0, 4_096) else {
+            return;
+        };
+        let mut replayed_workflow = false;
+        for ev in events {
+            let wf = matches!(ev.payload, SurfaceEvent::WorkflowProgress { .. });
+            if wf || matches!(ev.payload, SurfaceEvent::RuntimeTelemetry { .. }) {
+                replayed_workflow |= wf;
+                self.store.apply_surface_event(ev.payload);
+            }
+        }
+        if replayed_workflow && self.store.turn_status == TurnStatus::Sealed {
+            self.store.runtime.progress_pct = 100;
+        }
     }
 
     /// Applies a sequenced [`SurfaceEvent`] delta identically to `surface-tui`.

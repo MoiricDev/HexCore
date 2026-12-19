@@ -318,7 +318,20 @@ pub const APP_CLIENT_JS: &str = r##"(() => {
   });
 
   const wfSel = $("hx-workflow-select");
+  const actPill = document.querySelector(".hx-appbar .pill-accent");
+  const actM = actPill && /Active:\s*(\w+)/.exec(actPill.textContent);
+  if (actM && wfSel) { wfSel.value = actM[1]; activeWorkflow = actM[1]; }
+  setInterval(() => { document.documentElement.dataset.turnStatus = turnStatus; }, 300);
   if (wfSel) wfSel.addEventListener("change", () => { activeWorkflow = wfSel.value; });
+  document.addEventListener("click", (e) => {
+    const card = e.target.closest && e.target.closest("[data-wf-pick]");
+    if (!card) return;
+    activeWorkflow = card.dataset.wfPick;
+    if (wfSel) wfSel.value = activeWorkflow;
+    document.querySelectorAll("[data-wf-pick]").forEach((c) => c.classList.toggle("is-picked", c === card));
+    const box = $("hx-composer-input");
+    if (box) { if (activeWorkflow === "bounded_rsi" && !box.value) box.value = "/improve "; box.focus(); }
+  });
   const inp = $("hx-composer-input");
   if (inp) {
     inp.addEventListener("input", () => { const pk = pocket(); if (pk && inp.value.endsWith("@")) pk.openSheet("files", (p, w) => submitPayload(p, w)); });
