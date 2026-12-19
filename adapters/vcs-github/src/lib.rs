@@ -837,17 +837,23 @@ mod tests {
             .expect("grandchild pid recorded")
             .trim()
             .to_owned();
-        std::thread::sleep(Duration::from_millis(40));
-        let terminated = if let Ok(stat) = std::fs::read_to_string(format!("/proc/{gpid}/stat"))
-            && let Some((_, rest)) = stat.rsplit_once(") ")
-        {
-            rest.starts_with('Z') || rest.starts_with('X')
-        } else {
-            !Command::new("sh")
-                .args(["-c", r#"kill -0 "$1" 2>/dev/null"#, "sh", &gpid])
-                .status()
-                .expect("probe grandchild")
-                .success()
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let terminated = loop {
+            let dead = if let Ok(stat) = std::fs::read_to_string(format!("/proc/{gpid}/stat"))
+                && let Some((_, rest)) = stat.rsplit_once(") ")
+            {
+                rest.starts_with('Z') || rest.starts_with('X')
+            } else {
+                !Command::new("sh")
+                    .args(["-c", r#"kill -0 "$1" 2>/dev/null"#, "sh", &gpid])
+                    .status()
+                    .expect("probe grandchild")
+                    .success()
+            };
+            if dead || std::time::Instant::now() >= deadline {
+                break dead;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         };
         assert!(
             terminated,
