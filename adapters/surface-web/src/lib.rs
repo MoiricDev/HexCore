@@ -67,9 +67,11 @@ self.addEventListener('fetch', (e) => {
 "##;
 
 mod client_js;
+mod launchpad;
 pub mod pocket_deck;
 mod pocket_js;
 mod styles_css;
+mod styles_polish;
 
 pub use client_js::APP_CLIENT_JS;
 pub use pocket_deck::{PocketDeckEngine, render_diff_hunk_deck_html};
@@ -80,7 +82,7 @@ pub use styles_css::APP_STYLES_CSS;
 #[derive(Clone, Debug)]
 pub struct WebStaticBundle {
     pub tokens_css: String,
-    pub app_css: &'static str,
+    pub app_css: String,
     pub pocket_js: &'static str,
     pub app_js: &'static str,
     pub manifest_json: &'static str,
@@ -93,7 +95,7 @@ pub struct WebStaticBundle {
 pub fn build_static_bundle() -> WebStaticBundle {
     WebStaticBundle {
         tokens_css: emit_tokens_css(),
-        app_css: APP_STYLES_CSS,
+        app_css: format!("{APP_STYLES_CSS}\n{}", styles_polish::APP_POLISH_CSS),
         pocket_js: POCKET_DECK_JS,
         app_js: APP_CLIENT_JS,
         manifest_json: PWA_MANIFEST_JSON,
@@ -397,7 +399,6 @@ pub fn render_workspace_html(store: &UiWorkspaceStore, seams: Option<&SeamDirect
         store.cursor_seq
     );
 
-    // 1. App Bar (56 px)
     html.push_str("<header class=\"hx-appbar\"><svg width=\"28\" height=\"28\" viewBox=\"0 0 28 28\" aria-hidden=\"true\"><polygon points=\"14,2 25,8 25,20 14,26 3,20 3,8\" fill=\"none\" stroke=\"var(--hx-primary)\" stroke-width=\"2.5\"/><polygon points=\"14,8 20,11.5 20,16.5 14,20 8,16.5 8,11.5\" fill=\"var(--hx-primary)\"/></svg><span class=\"hx-wordmark\">HexCore</span>");
     for (idx, pill) in proj.app_bar_pills.iter().enumerate() {
         if idx == 0 {
@@ -410,7 +411,6 @@ pub fn render_workspace_html(store: &UiWorkspaceStore, seams: Option<&SeamDirect
     }
     html.push_str("<span class=\"hx-spacer\"></span><button type=\"button\" class=\"btn\" data-theme-toggle=\"1\" aria-label=\"Toggle theme\">Theme</button><button type=\"button\" class=\"btn\" data-scale-step=\"1\" aria-label=\"Adjust text size\">Aa</button><button type=\"button\" class=\"btn\" data-motion-toggle=\"1\" aria-label=\"Toggle reduced motion\">Motion</button><input type=\"search\" id=\"hx-search\" name=\"workspace_search\" class=\"hx-search\" aria-label=\"Search workspace\" placeholder=\"Search…  Ctrl+K\"></header>");
 
-    // 2. Three-column responsive workspace
     html.push_str("<div class=\"hx-grid\"><nav class=\"hx-sidebar\" aria-label=\"Primary\">");
     for item in &proj.nav_items {
         if let HxComponent::NavItem {
@@ -425,14 +425,15 @@ pub fn render_workspace_html(store: &UiWorkspaceStore, seams: Option<&SeamDirect
     render_component(&mut html, &proj.health_card);
     html.push_str("</nav>");
 
-    // Center Stage + Mobile Chip Row + Timeline + Lane-Aware Composer
     html.push_str("<main class=\"hx-stage\"><div class=\"hx-mobile-chips\"><select id=\"hx-workflow-select\" class=\"pill pill-accent\" aria-label=\"Workflow composite\"><option value=\"generalist\">Generalist</option><option value=\"planning\">Planning</option><option value=\"research\">Research</option><option value=\"engineering\">Engineering</option><option value=\"bounded_rsi\">Bounded RSI</option></select><button type=\"button\" class=\"pill\" data-sheet-open=\"files\">@file</button><button type=\"button\" class=\"pill\" data-sheet-open=\"controls\">/cmd · MAX</button><button type=\"button\" class=\"pill\" data-passkey-enroll=\"1\">Passkey</button><button type=\"button\" class=\"pill\" data-mobile-nav=\"system\">Inspector ▴</button><span id=\"hx-outbox-pill\" class=\"pill warn-txt\" hidden></span></div>");
 
-    html.push_str("<section class=\"sf hx-desktop-only\" style=\"display:flex;justify-content:space-between;align-items:center;gap:12px\"><div><div class=\"b\" style=\"font-size:1.13rem\">");
+    html.push_str(
+        "<section class=\"sf hx-sessbar hx-desktop-only\"><div><div class=\"b hx-sess-t\">",
+    );
     push_html_escaped(&mut html, &store.task_title);
-    html.push_str("</div><div class=\"mut\" style=\"font-size:0.93rem\">");
+    html.push_str("</div><div class=\"mut hx-sess-s\">");
     push_html_escaped(&mut html, &store.task_subtitle);
-    html.push_str("</div></div><div style=\"display:flex;align-items:center;gap:8px\"><span id=\"hx-run-status\" class=\"pill pill-accent\">");
+    html.push_str("</div></div><div class=\"hx-sess-r\"><span id=\"hx-run-status\" class=\"pill pill-accent\">");
     push_html_escaped(&mut html, turn_str);
     html.push_str("</span><button type=\"button\" id=\"hx-stop-btn\" class=\"btn\" aria-label=\"Stop active run\">Stop</button></div></section>");
 
@@ -441,6 +442,7 @@ pub fn render_workspace_html(store: &UiWorkspaceStore, seams: Option<&SeamDirect
         render_component(&mut html, tab);
     }
     html.push_str("</div><div id=\"hx-timeline\" class=\"hx-timeline\">");
+    launchpad::push_launchpad_if_empty(&mut html, proj.stage_items.is_empty(), store.stage_tab);
     let active_ap = store.active_approval_payload();
     for item in &proj.stage_items {
         if let HxComponent::ApprovalCard {
@@ -466,10 +468,8 @@ pub fn render_workspace_html(store: &UiWorkspaceStore, seams: Option<&SeamDirect
     }
     html.push_str("</div>");
 
-    // Composer (Steer, Follow-up, Send)
-    html.push_str("<section class=\"sf\" style=\"padding:10px\"><div id=\"hx-steer-anchor\" class=\"hx-anchor-bar\" hidden><span><strong class=\"pt\">Steer Anchor:</strong> <code id=\"hx-steer-anchor-txt\"></code></span><button type=\"button\" class=\"btn\" style=\"min-height:28px;padding:0 8px\" data-clear-anchor=\"1\">✕</button></div><textarea id=\"hx-composer-input\" rows=\"1\" aria-label=\"Message\" placeholder=\"Ask a follow-up, tap a diff line, or steer the workflow…\" style=\"width:100%;min-height:44px;max-height:112px;border:0;background:transparent;padding:6px;resize:none\"></textarea><div style=\"display:flex;gap:8px;justify-content:space-between;align-items:center;flex-wrap:wrap;margin-top:6px\"><div style=\"display:flex;gap:8px;flex-wrap:wrap\"><button type=\"button\" class=\"btn\" data-lane=\"steer\">Steer</button><button type=\"button\" class=\"btn\" data-lane=\"followup\">Follow-up</button><button type=\"button\" class=\"btn\" data-sheet-open=\"files\">@file</button><button type=\"button\" class=\"btn\" data-sheet-open=\"controls\">/cmd</button></div><button type=\"button\" id=\"hx-send-btn\" class=\"btn btn-pri\">Send</button></div></section></main>");
+    launchpad::push_composer(&mut html);
 
-    // Right Inspector / Mobile Swipe-Up Sheet
     let sheet_cls = if store.inspector_sheet != hexcore_ui::InspectorSheetState::Closed {
         " is-sheet-open"
     } else {

@@ -7,7 +7,7 @@
 //! Space complexity: `O(C_visible)` projected component descriptors.
 
 use hexcore_ports::seam::{CapabilitySeam, SeamDirectory, ServiceBase, UiViewSeam};
-use hexcore_ports::surface::{WorkflowStepSnapshot, WorkflowStepState};
+use hexcore_ports::surface::{TurnStatus, WorkflowStepSnapshot, WorkflowStepState};
 
 use crate::store::{
     InspectorTab, InteractionState, NavSection, StageTab, StatusTone, TimelineCard,
@@ -426,7 +426,7 @@ pub fn project_workspace(
         vec![
             WorkflowStepSnapshot {
                 label: String::from("Plan"),
-                state: WorkflowStepState::Done,
+                state: WorkflowStepState::Queued,
             },
             WorkflowStepSnapshot {
                 label: String::from("Analyze"),
@@ -441,53 +441,26 @@ pub fn project_workspace(
         store.active_steps.clone()
     };
 
+    let run_label = match store.turn_status {
+        TurnStatus::Active => "Running",
+        TurnStatus::Parked => "Awaiting approval",
+        TurnStatus::Sealed => "Sealed",
+        TurnStatus::Interrupted => "Interrupted",
+        TurnStatus::Idle => "Idle",
+    };
     let inspector_items = match store.inspector_tab {
-        InspectorTab::Execution => vec![
-            HxComponent::ProgressBar {
-                label: format!("Running · {}%", store.runtime.progress_pct),
-                pct: store.runtime.progress_pct,
-                amber_meter: false,
-            },
-            HxComponent::KeyValueList {
-                rows: vec![
-                    (String::from("Started"), store.runtime.started_label.clone()),
-                    (String::from("ETA"), store.runtime.eta_label.clone()),
-                ],
-            },
-            HxComponent::DagNodeList { nodes: dag_nodes },
-            HxComponent::KeyValueList {
-                rows: vec![
-                    (
-                        String::from("Turn"),
-                        format!("#{}", store.runtime.turn_number),
-                    ),
-                    (
-                        String::from("Tokens"),
-                        format!(
-                            "{} · {}/s",
-                            store.runtime.total_tokens, store.runtime.tokens_per_sec
-                        ),
-                    ),
-                    (
-                        String::from("KV cache"),
-                        format!("{}%", store.runtime.kv_total_pct),
-                    ),
-                ],
-            },
-            HxComponent::ProgressBar {
-                label: format!("KV cache {}%", store.runtime.kv_total_pct),
-                pct: store.runtime.kv_total_pct,
-                amber_meter: true,
-            },
-            HxComponent::EventList {
+        InspectorTab::Execution => {
+            let mut v = crate::run_rows::execution_rows(store, run_label, dag_nodes);
+            v.push(HxComponent::EventList {
                 rows: store
                     .recent_events
                     .iter()
                     .take(5)
                     .map(|e| (e.tone, e.text.clone(), e.age_label.clone()))
                     .collect(),
-            },
-        ],
+            });
+            v
+        }
         InspectorTab::Resources => vec![
             HxComponent::KeyValueList {
                 rows: vec![

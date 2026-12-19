@@ -22,6 +22,7 @@ mod control_parse;
 pub mod daily_driver;
 pub mod diff_deck;
 pub mod fenwick;
+mod run_rows;
 pub mod store;
 pub mod tokens;
 pub mod view;

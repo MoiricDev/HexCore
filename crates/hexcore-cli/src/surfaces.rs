@@ -34,7 +34,7 @@ pub fn build_http_asset_map() -> BTreeMap<String, StaticWebAsset> {
             "text/css; charset=utf-8",
             b.tokens_css.as_str(),
         ),
-        ("/app.css", "text/css; charset=utf-8", b.app_css),
+        ("/app.css", "text/css; charset=utf-8", b.app_css.as_str()),
         (
             "/pocket.js",
             "application/javascript; charset=utf-8",
@@ -163,6 +163,7 @@ where
             engine.apply_snapshot(snap);
         }
         engine.store_mut().poll_events(&mut stream, 4_096);
+        engine.replay_run_state(&mut stream, work_item_id);
         engine.render_html()
     });
 
