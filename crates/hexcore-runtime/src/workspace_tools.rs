@@ -553,6 +553,7 @@ pub(crate) struct WorkspacePolicyEvaluator {
     interactive_confirm: bool,
     session_writes_approved: Arc<AtomicBool>,
     forge_writes_approved: Arc<AtomicBool>,
+    session_net_approved: Arc<AtomicBool>,
     edit_posture_handle: Option<Arc<AtomicU8>>,
     engineering_phase_handle: Option<Arc<AtomicU8>>,
     edit_posture_override: Option<EditPosture>,
@@ -838,8 +839,11 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
                         }
                     }
                 }
-                let net_unlocked = posture != EditPosture::ReadOnly && process_allow_net();
-                if args.tool_name == "web_fetch_external" && !net_unlocked {
+                let net_unlocked = posture == EditPosture::NoBars
+                    || (posture != EditPosture::ReadOnly
+                        && (process_allow_net()
+                            || self.session_net_approved.load(Ordering::Acquire)));
+                if !net_unlocked {
                     if posture != EditPosture::ReadOnly && self.interactive_confirm {
                         return InterventionVerdict::Confirm {
                             rule_id: String::from("net-egress-approval"),
@@ -999,6 +1003,7 @@ pub fn build_workspace_policy_gate_with_phase(
         interactive_confirm,
         session_writes_approved,
         Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
         None,
         None,
         hierarchy,
@@ -1017,6 +1022,7 @@ pub fn build_workspace_policy_gate_session(
     interactive_confirm: bool,
     session_writes_approved: Arc<AtomicBool>,
     forge_writes_approved: Arc<AtomicBool>,
+    session_net_approved: Arc<AtomicBool>,
     edit_posture_handle: Option<Arc<AtomicU8>>,
     engineering_phase_handle: Option<Arc<AtomicU8>>,
     hierarchy: Option<&ContextHierarchy>,
@@ -1037,6 +1043,7 @@ pub fn build_workspace_policy_gate_session(
         interactive_confirm,
         session_writes_approved,
         forge_writes_approved,
+        session_net_approved,
         edit_posture_handle,
         engineering_phase_handle,
         edit_posture_override,
@@ -1317,52 +1324,6 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
     }
 }
 
-/// Executes a workspace tool backed by `WorkspaceTools<LinuxConfinedFs>`, `StepArena`,
-/// `SessionSpillStore`, `OsSandboxPort`, and optional persistent `W16-H2` shell state.
-///
-/// Returns `(result_json, ok, schema_error)`.
-#[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn execute_workspace_tool<S, G>(
-    name: &str,
-    args_json: &str,
-    repos: &BTreeMap<String, PathBuf>,
-    default_search_roots: &[String],
-    hierarchy: Option<&ContextHierarchy>,
-    step_arena: &StepArena,
-    spill: &mut SessionSpillStore,
-    sandbox: &mut S,
-    lease_proof: &ActiveLeaseProof,
-    gate_proof: RuntimeGatedProof,
-    mint_extra_gate: G,
-    verified_read_paths: &mut BTreeSet<String>,
-    usable_input_tokens: u64,
-) -> (String, bool, bool)
-where
-    S: OsSandboxPort,
-    G: FnMut() -> Result<RuntimeGatedProof, String>,
-{
-    let mut local_shell = PersistentShellState::default();
-    let mut local_receipts = Vec::new();
-    execute_workspace_tool_with_shell(
-        name,
-        args_json,
-        repos,
-        default_search_roots,
-        hierarchy,
-        step_arena,
-        spill,
-        sandbox,
-        lease_proof,
-        gate_proof,
-        mint_extra_gate,
-        verified_read_paths,
-        usable_input_tokens,
-        false,
-        &mut local_shell,
-        &mut local_receipts,
-    )
-}
-
 /// Executes any registered workspace, shell, forge, or plane tool with persistent shell state
 /// and execution receipt collection (`W16-H2`).
 #[allow(clippy::too_many_arguments)]
@@ -1381,6 +1342,7 @@ pub(crate) fn execute_workspace_tool_with_shell<S, G>(
     verified_read_paths: &mut BTreeSet<String>,
     usable_input_tokens: u64,
     allow_write_or_session: bool,
+    allow_net_or_session: bool,
     shell_state: &mut PersistentShellState,
     receipts: &mut Vec<ExecutionReceipt>,
 ) -> (String, bool, bool)
@@ -1401,12 +1363,10 @@ where
         return res;
     }
     if name == "web_verify_fact" {
-        return exec_web_verify_fact_runtime(
-            args_json,
-            repos,
-            process_allow_net() || process_edit_posture() == EditPosture::NoBars,
-            true,
-        );
+        let net_ok = allow_net_or_session
+            || process_allow_net()
+            || process_edit_posture() == EditPosture::NoBars;
+        return exec_web_verify_fact_runtime(args_json, repos, net_ok, true);
     }
     let masked_rel_paths: &[String] = hierarchy
         .map(|h| h.out_of_scope_prefixes.as_slice())
@@ -2591,6 +2551,49 @@ mod tests {
     use hexcore_sandbox::LinuxOsSandbox;
 
     use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_workspace_tool<S, G>(
+        name: &str,
+        args_json: &str,
+        repos: &BTreeMap<String, PathBuf>,
+        default_search_roots: &[String],
+        hierarchy: Option<&ContextHierarchy>,
+        step_arena: &StepArena,
+        spill: &mut SessionSpillStore,
+        sandbox: &mut S,
+        lease_proof: &ActiveLeaseProof,
+        gate_proof: RuntimeGatedProof,
+        mint_extra_gate: G,
+        verified_read_paths: &mut BTreeSet<String>,
+        usable_input_tokens: u64,
+    ) -> (String, bool, bool)
+    where
+        S: OsSandboxPort,
+        G: FnMut() -> Result<RuntimeGatedProof, String>,
+    {
+        let mut local_shell = PersistentShellState::default();
+        let mut local_receipts = Vec::new();
+        execute_workspace_tool_with_shell(
+            name,
+            args_json,
+            repos,
+            default_search_roots,
+            hierarchy,
+            step_arena,
+            spill,
+            sandbox,
+            lease_proof,
+            gate_proof,
+            mint_extra_gate,
+            verified_read_paths,
+            usable_input_tokens,
+            false,
+            false,
+            &mut local_shell,
+            &mut local_receipts,
+        )
+    }
 
     #[test]
     fn workspace_tools_gate_and_execute_read_search_and_patch_validate() {

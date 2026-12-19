@@ -19,7 +19,6 @@ use hexcore_ports::telemetry::{SessionObservation, TelemetryPort, ToolObservatio
 use hexcore_ports::verification::sha256_bytes;
 use hexcore_sandbox::LinuxConfinedFs;
 
-use hexcore_kernel::json::Json;
 use hexcore_ports::surface::ApprovalPayload;
 
 use crate::hierarchy::execute_verify_milestone;
@@ -104,6 +103,18 @@ impl PersistentSession {
         self.state.parked_checkpoint.as_ref()
     }
 
+    /// Returns whether local confined workspace writes have been session-approved (`O(1)`).
+    #[must_use]
+    pub fn session_writes_approved(&self) -> bool {
+        self.session_writes_approved.load(Ordering::Acquire)
+    }
+
+    /// Returns whether external GitHub Forge writes (`gh_pr_create`/`gh_pr_comment`) are approved (`O(1)`).
+    #[must_use]
+    pub fn forge_writes_approved(&self) -> bool {
+        self.forge_writes_approved.load(Ordering::Acquire)
+    }
+
     /// Returns the 32-byte SHA-256 `prompt_digest` required to approve a parked `HumanConfirm` turn (`O(1)`).
     #[must_use]
     pub fn parked_confirm_digest(&self) -> Option<[u8; 32]> {
@@ -122,89 +133,10 @@ impl PersistentSession {
             .parked_checkpoint
             .as_ref()
             .and_then(|cp| cp.pending_tool.as_ref())?;
-        let parsed = Json::parse(&pending.args_json).ok();
-        let target_path = parsed
-            .as_ref()
-            .and_then(|j| {
-                j.field("rel_path")
-                    .or_else(|| j.field("url"))
-                    .or_else(|| j.field("repo"))
-            })
-            .and_then(Json::as_str)
-            .map(ToOwned::to_owned);
-        let command_preview = parsed
-            .as_ref()
-            .and_then(|j| {
-                j.field("cmd")
-                    .or_else(|| j.field("program"))
-                    .or_else(|| j.field("title"))
-            })
-            .and_then(Json::as_str)
-            .map(|s| s.chars().take(160).collect());
-        let unified_diff = parsed.as_ref().and_then(|j| {
-            const MAX_DIFF_LINES: usize = 24;
-            const MAX_DIFF_BYTES: usize = 2_048;
-
-            let mut preview = String::new();
-            let mut emitted_lines = 0usize;
-            let mut truncated = false;
-            let mut push_diff_line = |prefix: &str, line: &str| -> bool {
-                if emitted_lines >= MAX_DIFF_LINES || preview.len() >= MAX_DIFF_BYTES {
-                    truncated = true;
-                    return false;
-                }
-                let room = MAX_DIFF_BYTES.saturating_sub(preview.len());
-                let entry = format!("{prefix}{line}\n");
-                if entry.len() > room {
-                    let safe_end = entry.floor_char_boundary(room);
-                    preview.push_str(&entry[..safe_end]);
-                    truncated = true;
-                    return false;
-                }
-                preview.push_str(&entry);
-                emitted_lines += 1;
-                true
-            };
-
-            if let Some(hunks) = j.field("hunks").and_then(Json::as_array) {
-                'outer: for (idx, h) in hunks.iter().enumerate() {
-                    if !push_diff_line("@@ ", &format!("hunk {} @@", idx + 1)) {
-                        break;
-                    }
-                    if let Some(s) = h.field("search").and_then(Json::as_str) {
-                        for line in s.lines() {
-                            if !push_diff_line("- ", line) {
-                                break 'outer;
-                            }
-                        }
-                    }
-                    if let Some(r) = h.field("replace").and_then(Json::as_str) {
-                        for line in r.lines() {
-                            if !push_diff_line("+ ", line) {
-                                break 'outer;
-                            }
-                        }
-                    }
-                }
-            } else if let Some(content) = j.field("content").and_then(Json::as_str) {
-                for line in content.lines() {
-                    if !push_diff_line("+ ", line) {
-                        break;
-                    }
-                }
-            }
-            if truncated {
-                preview.push_str("... (diff preview truncated)");
-            }
-            let trimmed = preview.trim_end();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        });
-        Some(ApprovalPayload {
-            tool_name: pending.tool_name.clone(),
-            target_path,
-            unified_diff,
-            command_preview,
-        })
+        Some(super::approval_payload::build_approval_payload(
+            &pending.tool_name,
+            &pending.args_json,
+        ))
     }
 
     /// Resumes a parked turn after human `Confirm` approval or denial, enforcing `S1` epoch,
@@ -312,7 +244,9 @@ impl PersistentSession {
             .map(|t| t.tool_name.as_str())
             .unwrap_or("");
         if approved && note_is_session {
-            if matches!(resumed_tool_name, "gh_pr_create" | "gh_pr_comment") {
+            if matches!(resumed_tool_name, "web_verify_fact" | "web_fetch_external") {
+                self.session_net_approved.store(true, Ordering::Release);
+            } else if matches!(resumed_tool_name, "gh_pr_create" | "gh_pr_comment") {
                 self.forge_writes_approved.store(true, Ordering::Release);
             } else {
                 self.session_writes_approved.store(true, Ordering::Release);
@@ -320,6 +254,9 @@ impl PersistentSession {
         }
         let allow_write_or_session =
             self.cfg.allow_write || self.session_writes_approved.load(Ordering::Relaxed);
+        let allow_net_or_session =
+            matches!(resumed_tool_name, "web_verify_fact" | "web_fetch_external")
+                || self.session_net_approved.load(Ordering::Acquire);
 
         if approved
             && let Some(EffectCommand::DispatchSandboxedTool {
@@ -461,6 +398,7 @@ impl PersistentSession {
                     &mut self.verified_read_paths,
                     self.cfg.usable_input_tokens,
                     allow_write_or_session,
+                    allow_net_or_session,
                     &mut self.shell_state,
                     &mut self.execution_receipts,
                 );

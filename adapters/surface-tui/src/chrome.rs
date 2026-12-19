@@ -161,6 +161,27 @@ pub(crate) fn render_composer(
     let bg_primary = tok_color(theme, HxToken::Primary);
     let fg_on_primary = tok_color(theme, HxToken::OnPrimary);
 
+    if let Some((turn_id, _, _)) = store.active_approval() {
+        let bg_warn = tok_color(theme, HxToken::Warn);
+        fb.fill_rect(composer_rect, Style::new().fg(fg_text).bg(bg_elev));
+        let title = format!(" ⚠ APPROVAL REQUIRED · Turn #{turn_id} Parked ");
+        draw_titled_box_focused(fb, composer_rect, &title, theme, bg_elev, true);
+        let comp_inner = composer_rect.inner(1);
+        if comp_inner.width > 4 && comp_inner.height > 0 {
+            let banner = ellipsize(
+                " WAITING FOR YOUR INPUT: Press [y] Allow once · [a] Allow session · [n] Deny ",
+                usize::from(comp_inner.width),
+            );
+            let st = Style::new().fg(fg_on_primary).bg(bg_warn).bold();
+            fb.fill_rect(
+                Rect::new(comp_inner.x, comp_inner.y, comp_inner.width, 1),
+                st,
+            );
+            fb.draw_text(comp_inner.x, comp_inner.y, comp_inner.width, &banner, st);
+        }
+        return;
+    }
+
     fb.fill_rect(composer_rect, Style::new().fg(fg_text).bg(bg_elev));
     let focus_tag = if focused {
         "● INPUT"
@@ -416,122 +437,6 @@ pub(crate) fn render_autocomplete_popup(
                 (&clipped, Style::new().fg(rfg).bg(rbg)),
             ],
         );
-    }
-}
-
-pub(crate) fn render_approval_modal(
-    store: &UiWorkspaceStore,
-    fb: &mut FrameBuffer,
-    stage_rect: Rect,
-    theme: HxTheme,
-    hit_map: &mut UiHitMap,
-) {
-    let Some((turn_id, _digest, reason)) = store.active_approval() else {
-        return;
-    };
-    let bg_elev = tok_color(theme, HxToken::Elev);
-    let fg_text = tok_color(theme, HxToken::Text);
-    let fg_ok = tok_color(theme, HxToken::Ok);
-    let fg_info = tok_color(theme, HxToken::Info);
-    let fg_warn = tok_color(theme, HxToken::Warn);
-    let fg_crit = tok_color(theme, HxToken::Crit);
-
-    let approval_detail = store.active_approval_payload();
-    let mut detail_lines: Vec<String> = Vec::new();
-    if let Some(detail) = approval_detail {
-        if let Some(ref target_path) = detail.target_path {
-            detail_lines.push(format!("path: {target_path}"));
-        }
-        if let Some(ref cmd_prev) = detail.command_preview {
-            detail_lines.push(format!("cmd : {cmd_prev}"));
-        }
-        if let Some(ref diff) = detail.unified_diff {
-            for line in diff.lines().take(8) {
-                detail_lines.push(line.to_owned());
-            }
-        }
-    }
-    let desired_h = (5u16)
-        .saturating_add(detail_lines.len().min(10) as u16)
-        .max(6);
-    let modal_w = stage_rect.width.saturating_sub(4).min(78);
-    let modal_h = stage_rect
-        .height
-        .saturating_sub(2)
-        .clamp(5, desired_h.min(16));
-    let mx = stage_rect.x + stage_rect.width.saturating_sub(modal_w) / 2;
-    let my = stage_rect.y + stage_rect.height.saturating_sub(modal_h) / 2;
-    let modal = Rect::new(mx, my, modal_w, modal_h);
-    fb.fill_rect(modal, Style::new().fg(fg_text).bg(bg_elev));
-    draw_titled_box(fb, modal, " PolicyGate Confirm ", theme, bg_elev);
-    let inner = modal.inner(1);
-    if inner.height >= 3 && inner.width >= 28 {
-        let hdr = if inner.width >= 48 {
-            format!("Turn #{turn_id} · [y] Approve once / [a] Session / [n] Deny")
-        } else {
-            format!("Turn #{turn_id} [y] Approve:")
-        };
-        fb.draw_text(
-            inner.x + 1,
-            inner.y,
-            inner.width.saturating_sub(2),
-            &ellipsize(&hdr, usize::from(inner.width.saturating_sub(2))),
-            Style::new().fg(fg_warn).bg(bg_elev).bold(),
-        );
-        fb.draw_text(
-            inner.x + 1,
-            inner.y + 1,
-            inner.width.saturating_sub(2),
-            &ellipsize(reason, usize::from(inner.width.saturating_sub(2))),
-            Style::new().fg(fg_text).bg(bg_elev),
-        );
-        let btn_y = inner.y + inner.height.saturating_sub(1);
-        let fg_muted = tok_color(theme, HxToken::Muted);
-        for (idx, dline) in detail_lines.iter().enumerate() {
-            let dy = inner.y + 2 + idx as u16;
-            if dy >= btn_y {
-                break;
-            }
-            fb.draw_text(
-                inner.x + 1,
-                dy,
-                inner.width.saturating_sub(2),
-                &ellipsize(dline, usize::from(inner.width.saturating_sub(2))),
-                Style::new().fg(fg_muted).bg(bg_elev),
-            );
-        }
-        let (app_lbl, ses_lbl, den_lbl) = ("[y] allow", "[a] session", "[n] deny");
-        let mut bx = inner.x + 1;
-        fb.draw_text(
-            bx,
-            btn_y,
-            inner.width.saturating_sub(2),
-            app_lbl,
-            Style::new().fg(fg_ok).bg(bg_elev).bold(),
-        );
-        hit_map.modal_approve = Some(Rect::new(bx, btn_y, app_lbl.len() as u16, 1));
-        bx = bx.saturating_add(app_lbl.len() as u16 + 2);
-        if bx + (ses_lbl.len() as u16) < inner.x + inner.width {
-            fb.draw_text(
-                bx,
-                btn_y,
-                (inner.x + inner.width).saturating_sub(bx),
-                ses_lbl,
-                Style::new().fg(fg_info).bg(bg_elev).bold(),
-            );
-            hit_map.modal_session = Some(Rect::new(bx, btn_y, ses_lbl.len() as u16, 1));
-            bx = bx.saturating_add(ses_lbl.len() as u16 + 2);
-        }
-        if bx + (den_lbl.len() as u16) <= inner.x + inner.width {
-            fb.draw_text(
-                bx,
-                btn_y,
-                (inner.x + inner.width).saturating_sub(bx),
-                den_lbl,
-                Style::new().fg(fg_crit).bg(bg_elev).bold(),
-            );
-            hit_map.modal_deny = Some(Rect::new(bx, btn_y, den_lbl.len() as u16, 1));
-        }
     }
 }
 

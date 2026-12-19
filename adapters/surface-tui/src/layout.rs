@@ -13,9 +13,9 @@ use hexcore_ui::daily_driver::{WorkbenchTab, format_usd_cents};
 use hexcore_ui::tokens::{HxTheme, HxToken, token_rgb};
 use hexcore_ui::{NavSection, OperatingMode, UiWorkspaceStore};
 
+use crate::approval_modal::render_approval_modal;
 use crate::chrome::{
-    render_approval_modal, render_autocomplete_popup, render_command_palette, render_composer,
-    render_footer,
+    render_autocomplete_popup, render_command_palette, render_composer, render_footer,
 };
 use crate::graphics::{ImagePlacement, TerminalGraphicsCap};
 use crate::panes::{
