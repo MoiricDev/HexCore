@@ -692,33 +692,11 @@ fn render_trace_tab(store: &UiWorkspaceStore, fb: &mut FrameBuffer, area: Rect, 
     let warn = tok_color(theme, HxToken::Warn);
     let crit = tok_color(theme, HxToken::Crit);
 
-    let mut row = area.y;
     let max_row = area.y + area.height;
     let val_w = usize::from(area.width.saturating_sub(12));
-
-    // Zone 2 KV gauge (distinct filled vs dim empty cells so utilization is unambiguous).
-    let z2_pct = store.daily.zone2_usage_pct.min(100);
-    let filled = usize::from(z2_pct) / 10;
-    let z2_fg = if z2_pct >= 80 { warn } else { ok };
-    if row < max_row {
-        let pct_str = format!("{z2_pct}% ");
-        let filled_str = "█".repeat(filled);
-        let empty_str = "░".repeat(10usize.saturating_sub(filled));
-        fb.draw_spans(
-            area.x + 1,
-            row,
-            area.width.saturating_sub(2),
-            &[
-                ("Zone 2:   ", Style::new().fg(muted).bg(bg)),
-                (&pct_str, Style::new().fg(z2_fg).bg(bg).bold()),
-                ("[", Style::new().fg(muted).bg(bg)),
-                (&filled_str, Style::new().fg(z2_fg).bg(bg).bold()),
-                (&empty_str, Style::new().fg(border).bg(bg)),
-                ("]", Style::new().fg(muted).bg(bg)),
-            ],
-        );
-        row += 1;
-    }
+    let mut row = crate::trace_metrics::render_trace_telemetry_rows(
+        store, fb, area, theme, area.y, max_row, val_w,
+    );
 
     let mut kv = |label: &str, val: &str, val_fg: Color| {
         if row < max_row {
@@ -740,21 +718,27 @@ fn render_trace_tab(store: &UiWorkspaceStore, fb: &mut FrameBuffer, area: Rect, 
         store.cfg.provider_label.as_str(),
         "local" | "acumen" | "acumen-uds"
     );
-    if is_local {
-        kv("Compute:  ", store.cfg.vram_label.as_str(), ok);
-    } else {
-        kv("Compute:  ", "cloud (remote)", muted);
-    }
+    kv(
+        "Compute:  ",
+        if is_local {
+            store.cfg.vram_label.as_str()
+        } else {
+            "cloud (remote)"
+        },
+        if is_local { ok } else { muted },
+    );
     if let Some(ref esc) = store.daily.moe_escalation {
         let route = format!(
             "L{} {}bps -> {}",
             esc.layer, esc.score_bps, esc.recommended_model
         );
         kv("Routing:  ", &route, warn);
-    } else if is_local {
-        kv("Routing:  ", "local g15-01", ok);
     } else {
-        kv("Routing:  ", "direct", muted);
+        kv(
+            "Routing:  ",
+            if is_local { "local g15-01" } else { "direct" },
+            if is_local { ok } else { muted },
+        );
     }
     let wf = format!("{} pinned facts", store.daily.pinned_warranted_facts.len());
     kv("Custody:  ", &wf, primary);

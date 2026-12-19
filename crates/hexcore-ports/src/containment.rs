@@ -55,7 +55,7 @@ impl EditPosture {
             "read-only" | "readonly" | "ro" => Ok(Self::ReadOnly),
             "ask-edits" | "ask" => Ok(Self::AskEdits),
             "auto-workspace" | "auto" | "workspace" => Ok(Self::AutoWorkspace),
-            "no-bars" | "nobars" => Ok(Self::NoBars),
+            "no-bars" | "no_bars" | "nobars" => Ok(Self::NoBars),
             other => Err(format!(
                 "invalid edit mode `{other}`; expected `read-only`, `ask-edits`, `auto-workspace`, or `no-bars`"
             )),

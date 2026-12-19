@@ -312,15 +312,20 @@ fn emit_turn_telemetry_and_evidence(
         .saturating_add(outcome.tokens.billed_output);
     let secs_ms = elapsed.as_millis().max(1) as u64;
     let tok_per_sec = ((outcome.tokens.billed_output.saturating_mul(1_000)) / secs_ms) as u32;
+    let turn_cost_uusd = outcome.cost_nusd.div_ceil(1_000);
     channel.push_event(SurfaceEvent::RuntimeTelemetry {
         turn_id,
         total_tokens: total_tok,
+        input_tokens: outcome.tokens.billed_input,
+        cached_tokens: outcome.tokens.cached_read,
+        output_tokens: outcome.tokens.billed_output,
         tokens_per_sec: tok_per_sec,
         kv_z1_pct,
         kv_z2_pct,
         kv_z3_pct,
         kv_total_pct,
         zone2_ctx_pct,
+        turn_cost_uusd,
     });
 
     if outcome.verified_citations > 0 || outcome.tool_calls > 0 {

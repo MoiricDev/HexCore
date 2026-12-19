@@ -447,10 +447,10 @@ pub const APP_CLIENT_JS: &str = r##"(() => {
       else { appendCard(`<section class="sf" data-wf-turn="${ev.turn_id}">${inner}</section>`); }
     } else if (ev.type === "runtime_telemetry") {
       const tok = $("hx-kv-tokens");
-      if (tok) tok.textContent = `${ev.total_tokens} · ${ev.tokens_per_sec}/s`;
+      if (tok) tok.textContent = `${typeof ev.input_tokens === "number" ? `${ev.input_tokens} in / ${ev.output_tokens || 0} out` : ev.total_tokens} · ${ev.tokens_per_sec}/s`;
       const kv = $("hx-kv-pct");
       const z2Ctx = typeof ev.zone2_ctx_pct === "number" ? ` · Ctx ${ev.zone2_ctx_pct}%` : "";
-      if (kv) kv.textContent = `${ev.kv_total_pct}% (Z1 ${ev.kv_z1_pct}% · Z2 ${ev.kv_z2_pct}% · Z3 ${ev.kv_z3_pct}%${z2Ctx})`;
+      if (kv) kv.textContent = `${ev.kv_total_pct}% (${typeof ev.cached_tokens === "number" ? `${ev.cached_tokens} hit · ` : ""}Z1 ${ev.kv_z1_pct}% · Z2 ${ev.kv_z2_pct}% · Z3 ${ev.kv_z3_pct}%${z2Ctx})`;
       const kvBar = $("hx-kv-bar");
       if (kvBar) kvBar.style.width = `${ev.kv_total_pct}%`;
     } else if (ev.type === "evidence_published") {
