@@ -1,8 +1,6 @@
 //! Real-daemon scenario harness for `crates/hexcore-protocol/vectors/scenarios/*.json`.
 
 pub mod json;
-#[cfg(target_os = "linux")]
-pub mod pty;
 
 use std::collections::BTreeMap;
 use std::fs;

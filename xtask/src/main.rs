@@ -91,7 +91,6 @@ const AVAILABLE_COMMANDS: &[&str] = &[
     "tests",
     "ci",
     "verify",
-    "build-web",
     "prove",
     "profile",
     "bench",
@@ -109,7 +108,6 @@ enum Subcommand {
     Tests,
     Ci,
     Verify,
-    BuildWeb,
     Prove,
     Profile,
     Bench,
@@ -128,7 +126,6 @@ impl Subcommand {
             Some("tests") => Some(Self::Tests),
             Some("ci") => Some(Self::Ci),
             Some("verify") => Some(Self::Verify),
-            Some("build-web") => Some(Self::BuildWeb),
             Some("prove") => Some(Self::Prove),
             Some("profile") => Some(Self::Profile),
             Some("bench") => Some(Self::Bench),
@@ -164,7 +161,6 @@ fn main() -> ExitCode {
         Some(Subcommand::Prove) => run_prove_cmd(&mut args),
         Some(Subcommand::Profile) => run_profile_cmd(&mut args),
         Some(Subcommand::Eval) => run_eval_cmd(&mut args),
-        Some(Subcommand::BuildWeb) => run_build_web(),
         None => {
             eprintln!("{}", unknown_command_message(raw_cmd.as_deref()));
             return ExitCode::FAILURE;
@@ -404,32 +400,6 @@ fn run_ci() -> Result<(), String> {
     report_results("HexCore Fast-Lane CI Receipt", &results)
 }
 
-fn run_build_web() -> Result<(), String> {
-    let root = repo_root()?;
-    let locked = env::var_os("CI").is_some();
-    let mut args = vec![
-        "check",
-        "-p",
-        "hexcore-kernel",
-        "-p",
-        "hexcore-ui",
-        "-p",
-        "hexcore-surface-web",
-        "--target",
-        "wasm32-unknown-unknown",
-    ];
-    if locked {
-        args.push("--locked");
-    }
-    run_cargo(&root, &args)?;
-    let results = vec![CheckResult {
-        name: "build_web",
-        status: Status::Passed,
-        scope: "verified wasm32-unknown-unknown target portability for hexcore-ui and hexcore-surface-web".into(),
-    }];
-    report_results("HexCore Web/PWA Build Receipt", &results)
-}
-
 fn run_verify() -> Result<(), String> {
     let root = repo_root()?;
     let locked = env::var_os("CI").is_some();
@@ -441,10 +411,6 @@ fn run_verify() -> Result<(), String> {
         "hexcore-kernel",
         "-p",
         "hexcore-protocol",
-        "-p",
-        "hexcore-ui",
-        "-p",
-        "hexcore-surface-web",
         "--target",
         "wasm32-unknown-unknown",
     ];
@@ -455,7 +421,7 @@ fn run_verify() -> Result<(), String> {
     results.push(CheckResult {
         name: "wasm32_no_std",
         status: Status::Passed,
-        scope: "hexcore-kernel, hexcore-protocol, hexcore-ui, and hexcore-surface-web compiled for wasm32-unknown-unknown".into(),
+        scope: "hexcore-kernel and hexcore-protocol compiled for wasm32-unknown-unknown".into(),
     });
 
     let test_scope = run_tests(&root, &["--workspace"], locked)?;

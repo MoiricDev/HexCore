@@ -27,7 +27,6 @@ enum Ring {
     Protocol,
     Ports,
     App,
-    Ui,
     Adapter,
     Runtime,
     Cli,
@@ -93,7 +92,7 @@ pub fn run_arch_with_options(root: &Path, tighten_baseline: bool) -> Result<Stri
     let formal_summary = crate::prove::verify_formal_mirror_and_anticheat(root)?;
     verify_negative_ambient_fixture(root)?;
     Ok(format!(
-        "7/7 edge, pure hexcore-app & UI-disjointness rules verified across {members_count} workspace crates; inner no_std/dev-deps, allowlisted zero-dep foundation crates, unsafe allowlist, single-brain boundaries, model-agnostic inner crates, {capabilities_count}/{capabilities_count} 1:1 capabilities, {ratchet_summary}, {formal_summary}, and negative ambient-effect fixture verified"
+        "edge, pure hexcore-app & UDS-only rules verified across {members_count} workspace crates; inner no_std/dev-deps, allowlisted zero-dep foundation crates, unsafe allowlist, single-brain boundaries, model-agnostic inner crates, {capabilities_count}/{capabilities_count} 1:1 capabilities, {ratchet_summary}, {formal_summary}, and negative ambient-effect fixture verified"
     ))
 }
 
@@ -346,7 +345,6 @@ fn classify_ring(root: &Path, name: &str, manifest: &Path) -> Result<Ring, Strin
         "hexcore-protocol" => Ok(Ring::Protocol),
         "hexcore-ports" => Ok(Ring::Ports),
         "hexcore-app" => Ok(Ring::App),
-        "hexcore-ui" => Ok(Ring::Ui),
         "hexcore-runtime" => Ok(Ring::Runtime),
         "hexcore-cli" => Ok(Ring::Cli),
         "xtask" => Ok(Ring::Xtask),
@@ -357,15 +355,18 @@ fn classify_ring(root: &Path, name: &str, manifest: &Path) -> Result<Ring, Strin
     }
 }
 
-fn is_surface_adapter(name: &str) -> bool {
-    name.starts_with("hexcore-surface-")
-}
-
 fn validate_edge_rules(
     graph: &BTreeMap<String, MemberNode>,
     allowed_kernel_ext: &BTreeSet<String>,
     external_pkg_deps: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<(), String> {
+    for banned in ["hexcore-ui", "hexcore-surface-web", "hexcore-surface-tui"] {
+        if graph.contains_key(banned) {
+            return Err(format!(
+                "M5 retirement violation: banned legacy UI crate `{banned}` must not exist in workspace"
+            ));
+        }
+    }
     for required in [
         "hexcore-kernel",
         "hexcore-protocol",
@@ -485,39 +486,14 @@ fn validate_edge_rules(
                     ));
                 }
             }
-            Ring::Ui => {
-                // Rule 6: Disjoint Sans-I/O UI core (`hexcore-ui`) depends strictly on
-                // hexcore-kernel and hexcore-ports, with zero external dependencies and zero
-                // edge to hexcore-runtime or adapters/*.
-                let invalid_ws: Vec<&String> = node
-                    .workspace_deps
-                    .iter()
-                    .filter(|d| !matches!(d.as_str(), "hexcore-kernel" | "hexcore-ports"))
-                    .collect();
-                let invalid_dev: Vec<&String> = node
-                    .dev_deps
-                    .iter()
-                    .filter(|d| !matches!(d.as_str(), "hexcore-kernel" | "hexcore-ports"))
-                    .collect();
-                if !invalid_ws.is_empty()
-                    || !node.external_normal_deps.is_empty()
-                    || !invalid_dev.is_empty()
-                {
-                    return Err(format!(
-                        "rule 6 violation: disjoint UI core '{}' must depend only on hexcore-kernel/hexcore-ports with zero external deps (workspace={:?}, external={:?}, dev={:?})",
-                        node.name, node.workspace_deps, node.external_normal_deps, node.dev_deps
-                    ));
-                }
-            }
             Ring::Adapter => {
-                // Rule 3: adapters/* depend only inward on hexcore-ports and optionally hexcore-kernel
-                // (surface-* adapters may also depend inward on disjoint hexcore-ui), never laterally or on runtime.
-                let allow_ui = is_surface_adapter(&node.name);
+                // Rule 3: adapters/* depend only inward on hexcore-ports, hexcore-kernel, or hexcore-protocol,
+                // never laterally or on runtime.
                 for dep in &node.workspace_deps {
                     let ok = matches!(
                         dep.as_str(),
                         "hexcore-ports" | "hexcore-kernel" | "hexcore-protocol"
-                    ) || (allow_ui && dep == "hexcore-ui");
+                    );
                     if !ok {
                         return Err(format!(
                             "rule 3 violation: adapter '{}' has forbidden workspace edge to '{}'",
@@ -525,22 +501,11 @@ fn validate_edge_rules(
                         ));
                     }
                 }
-                if node.name == "hexcore-surface-tui" && !node.external_normal_deps.is_empty() {
-                    return Err(format!(
-                        "sovereign zero-dep violation: hexcore-surface-tui has external normal deps {:?}",
-                        node.external_normal_deps
-                    ));
-                }
             }
             Ring::Runtime => {
-                // Rule 4 & 6: hexcore-runtime may depend inward on kernel, ports, app, and non-UI adapters,
-                // never cli, hexcore-ui, or surface-* adapters (preserves Runtime <-> UI disjointness).
+                // Rule 4: hexcore-runtime may depend inward on kernel, protocol, ports, app, and adapters,
+                // never cli.
                 for dep in &node.workspace_deps {
-                    if is_surface_adapter(dep) {
-                        return Err(format!(
-                            "rule 6 violation: hexcore-runtime must remain disjoint from UI surface adapter '{dep}'"
-                        ));
-                    }
                     if let Some(target) = graph.get(dep)
                         && !matches!(
                             target.ring,
@@ -548,7 +513,7 @@ fn validate_edge_rules(
                         )
                     {
                         return Err(format!(
-                            "rule 4 violation: hexcore-runtime has non-inward or UI-coupled edge to '{}'",
+                            "rule 4 violation: hexcore-runtime has non-inward edge to '{}'",
                             dep
                         ));
                     }
@@ -659,14 +624,16 @@ fn verify_crate_invariants(root: &Path) -> Result<(), String> {
     }
     verify_app_no_ambient_io(root)?;
 
-    let ui_lib_path = root.join("crates/hexcore-ui/src/lib.rs");
-    if ui_lib_path.is_file() {
-        let ui_lib = fs::read_to_string(&ui_lib_path)
-            .map_err(|e| format!("failed to read crates/hexcore-ui/src/lib.rs: {e}"))?;
-        if !ui_lib.contains("#![forbid(unsafe_code)]") {
-            return Err(
-                "crates/hexcore-ui/src/lib.rs must declare `#![forbid(unsafe_code)]`".into(),
-            );
+    for retired in [
+        "crates/hexcore-ui",
+        "adapters/surface-web",
+        "adapters/surface-tui",
+        "crates/hexcore-ports/src/visual.rs",
+    ] {
+        if root.join(retired).exists() {
+            return Err(format!(
+                "M5 retirement violation: `{retired}` must be deleted"
+            ));
         }
     }
 
@@ -740,7 +707,6 @@ fn verify_unsafe_allowlist(root: &Path) -> Result<(), String> {
         "adapters/arena/",
         "adapters/sandbox/",
         "adapters/surface-http/src/peercred.rs",
-        "adapters/surface-tui/src/tty.rs",
         "crates/hexcore-cli/",
     ];
     for top in ["crates", "adapters"] {
@@ -1364,12 +1330,6 @@ mod tests {
                 Ring::App,
                 &["hexcore-kernel", "hexcore-ports"],
             ),
-            node("hexcore-ui", Ring::Ui, &["hexcore-kernel", "hexcore-ports"]),
-            node(
-                "hexcore-surface-web",
-                Ring::Adapter,
-                &["hexcore-ports", "hexcore-ui"],
-            ),
             node(
                 "llm-fake",
                 Ring::Adapter,
@@ -1383,12 +1343,7 @@ mod tests {
             node(
                 "hexcore-cli",
                 Ring::Cli,
-                &[
-                    "hexcore-app",
-                    "hexcore-runtime",
-                    "hexcore-ui",
-                    "hexcore-surface-web",
-                ],
+                &["hexcore-app", "hexcore-runtime", "hexcore-protocol"],
             ),
             node("xtask", Ring::Xtask, &[]),
         ])
@@ -1459,39 +1414,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_ui_depending_on_runtime_or_runtime_depending_on_ui() {
-        let mut g1 = valid_graph();
-        g1.get_mut("hexcore-ui")
-            .unwrap()
-            .workspace_deps
-            .insert("hexcore-runtime".into());
-        assert!(
-            validate_edge_rules(&g1, &allowed_kernel_ext(), &valid_ext_deps())
-                .unwrap_err()
-                .contains("rule 6")
-        );
-
-        let mut g2 = valid_graph();
-        g2.get_mut("hexcore-runtime")
-            .unwrap()
-            .workspace_deps
-            .insert("hexcore-ui".into());
-        assert!(
-            validate_edge_rules(&g2, &allowed_kernel_ext(), &valid_ext_deps())
-                .unwrap_err()
-                .contains("rule 4")
-        );
-
-        let mut g3 = valid_graph();
-        g3.get_mut("hexcore-runtime")
-            .unwrap()
-            .workspace_deps
-            .insert("hexcore-surface-web".into());
-        assert!(
-            validate_edge_rules(&g3, &allowed_kernel_ext(), &valid_ext_deps())
-                .unwrap_err()
-                .contains("rule 6")
-        );
+    fn rejects_retired_legacy_ui_crates_in_graph() {
+        for banned in ["hexcore-ui", "hexcore-surface-web", "hexcore-surface-tui"] {
+            let mut g = valid_graph();
+            g.insert(
+                banned.to_string(),
+                node(banned, Ring::Adapter, &["hexcore-ports"]).1,
+            );
+            assert!(
+                validate_edge_rules(&g, &allowed_kernel_ext(), &valid_ext_deps())
+                    .unwrap_err()
+                    .contains("M5 retirement violation")
+            );
+        }
     }
 
     #[test]

@@ -6,7 +6,6 @@
 //!   automatically binds confined `hexagent` home and exits `0`.
 //! - Mode-aware grounded system prompts (`--mode chat|research|engineer`) and `--improve`
 //!   replace the 10-word placeholder and incorporate Platonic Reasoning (`arXiv:2611.41696`).
-//! - `hexcore ui walkthrough --offline` produces >= 4 populated Wave 16 TUI PNGs.
 
 use std::fs;
 use std::path::PathBuf;
@@ -80,7 +79,7 @@ fn home_init_and_omitted_repo_run_bind_confined_agent_home() {
 }
 
 #[test]
-fn mode_prompts_are_grounded_and_platonic_and_walkthrough_emits_4_plus_frames() {
+fn mode_prompts_are_grounded_and_platonic() {
     let chat = mode_system_prompt(OperatingPosture::Chat, None);
     let research = mode_system_prompt(OperatingPosture::Research, None);
     let engineer = mode_system_prompt(OperatingPosture::Engineer, None);
@@ -114,39 +113,5 @@ fn mode_prompts_are_grounded_and_platonic_and_walkthrough_emits_4_plus_frames() 
         .output()
         .expect("run --mode research");
     assert_eq!(res.status.code(), Some(0));
-
-    // `ui walkthrough --offline` emits >= 4 Wave 16 populated TUI PNGs
-    let walk_dir = temp_dir("walkthrough-w16");
-    let walk = Command::new(hexcore_bin())
-        .args([
-            "ui",
-            "walkthrough",
-            "--offline",
-            "--out-dir",
-            walk_dir.to_str().expect("utf8 path"),
-        ])
-        .output()
-        .expect("run ui walkthrough");
-    assert_eq!(
-        walk.status.code(),
-        Some(0),
-        "walkthrough failed: {}",
-        String::from_utf8_lossy(&walk.stderr)
-    );
-    for png in [
-        "pass1_80x24.png",
-        "pass1_120x36.png",
-        "pass1_160x45.png",
-        "pass1_160x45_realms.png",
-        "pass1_160x45_tool_diff.png",
-        "pass1_160x45_approval.png",
-    ] {
-        assert!(
-            walk_dir.join(png).is_file(),
-            "missing walkthrough PNG {png}"
-        );
-    }
-
     let _ = fs::remove_dir_all(&home_dir);
-    let _ = fs::remove_dir_all(&walk_dir);
 }

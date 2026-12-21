@@ -26,7 +26,7 @@ use hexcore_runtime::platonic::{PlatonicWarrantStatus, assess_platonic_handoff};
 use hexcore_runtime::{ModelRouter, PersistentSession, SessionConfig};
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
 
-const EXPECTED_14_CANONICAL_TOOLS: [&str; 14] = [
+const EXPECTED_13_CANONICAL_TOOLS: [&str; 13] = [
     "find_files",
     "read_file",
     "read_batch",
@@ -40,7 +40,6 @@ const EXPECTED_14_CANONICAL_TOOLS: [&str; 14] = [
     "cargo_verify",
     "verify_probe",
     "web_verify_fact",
-    "emit_visual_graph",
 ];
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -152,10 +151,11 @@ fn omitted_repo_never_strips_tools_and_registers_all_16_w16_h2_tools() {
 
     let session = PersistentSession::open(cfg, &router, None).expect("open session");
     let registered: BTreeSet<String> = session.tool_names().into_iter().collect();
-    assert_eq!(registered.len(), 14, "got {:?}", registered);
-    for tool in EXPECTED_14_CANONICAL_TOOLS {
+    assert_eq!(registered.len(), 13, "got {:?}", registered);
+    for tool in EXPECTED_13_CANONICAL_TOOLS {
         assert!(registered.contains(tool), "missing canonical tool `{tool}`");
     }
+    assert!(!registered.contains("emit_visual_graph"));
     assert!(!registered.contains("read_slice"));
     assert!(!registered.contains("patch_apply"));
     let _ = fs::remove_dir_all(&home_root);

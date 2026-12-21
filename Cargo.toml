@@ -5,7 +5,6 @@ members = [
     "crates/hexcore-protocol",
     "crates/hexcore-ports",
     "crates/hexcore-app",
-    "crates/hexcore-ui",
     "adapters/verification",
     "crates/hexcore-runtime",
     "crates/hexcore-cli",
@@ -20,8 +19,6 @@ members = [
     "adapters/memory",
     "adapters/sandbox",
     "adapters/surface-http",
-    "adapters/surface-tui",
-    "adapters/surface-web",
     "adapters/topology",
     "adapters/vcs-github",
     "adapters/web-knowledge",
@@ -45,7 +42,6 @@ default-members = [
     "adapters/cloud-compute",
     "adapters/memory",
     "adapters/sandbox",
-    "adapters/surface-tui",
     "adapters/topology",
     "adapters/vcs-github",
     "adapters/web-knowledge",
@@ -68,7 +64,6 @@ hexcore-kernel = { path = "crates/hexcore-kernel" }
 hexcore-protocol = { path = "crates/hexcore-protocol" }
 hexcore-ports = { path = "crates/hexcore-ports" }
 hexcore-app = { path = "crates/hexcore-app" }
-hexcore-ui = { path = "crates/hexcore-ui" }
 hexcore-runtime = { path = "crates/hexcore-runtime" }
 llm-fake = { path = "adapters/llm-fake" }
 llm-acumen = { path = "adapters/llm-acumen" }
@@ -81,8 +76,6 @@ hexcore-cloud-compute = { path = "adapters/cloud-compute" }
 hexcore-memory = { path = "adapters/memory" }
 hexcore-sandbox = { path = "adapters/sandbox" }
 hexcore-surface-http = { path = "adapters/surface-http" }
-hexcore-surface-tui = { path = "adapters/surface-tui" }
-hexcore-surface-web = { path = "adapters/surface-web" }
 hexcore-topology = { path = "adapters/topology" }
 hexcore-vcs-github = { path = "adapters/vcs-github" }
 hexcore-verification = { path = "adapters/verification" }
