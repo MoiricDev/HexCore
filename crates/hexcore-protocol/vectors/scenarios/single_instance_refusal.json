@@ -1,0 +1,69 @@
+{
+  "name": "single_instance_refusal",
+  "description": "Starting a second daemon against the same $XDG_RUNTIME_DIR/hexcore/daemon.lock fails with 'daemon already running' without disturbing the live daemon.",
+  "given": "Running daemon instance 1 holding exclusive flock on $XDG_RUNTIME_DIR/hexcore/daemon.lock.",
+  "steps": [
+    {
+      "op": "connect",
+      "conn": "c1"
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"verifier-harness\",\"caps\":[\"soft_interrupt\"]}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 1,
+        "ok": true
+      }
+    },
+    {
+      "op": "expect_second_daemon_refused",
+      "error_contains": "daemon already running"
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":2,\"op\":\"list_sessions\"}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 2,
+        "ok": true
+      }
+    },
+    {
+      "op": "close",
+      "conn": "c1"
+    },
+    {
+      "op": "connect",
+      "conn": "c2"
+    },
+    {
+      "op": "send",
+      "conn": "c2",
+      "line": "{\"v\":1,\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"verifier-harness\",\"caps\":[\"soft_interrupt\"]}"
+    },
+    {
+      "op": "expect",
+      "conn": "c2",
+      "match": {
+        "v": 1,
+        "id": 1,
+        "ok": true
+      }
+    },
+    {
+      "op": "close",
+      "conn": "c2"
+    }
+  ]
+}

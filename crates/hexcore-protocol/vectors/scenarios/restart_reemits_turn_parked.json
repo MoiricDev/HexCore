@@ -1,0 +1,199 @@
+{
+  "name": "restart_reemits_turn_parked",
+  "description": "Restarting while parked re-emits turn_parked with new stream_epoch, full approval fields, and fresh seq; resolving with new seq succeeds.",
+  "given": "Fresh daemon in ask-edits posture backed by durable WAL. adapters/llm-fake is scripted for work item 1 to stream a text_delta then propose write_file (so pre-restart turn_parked has seq >= 3), and after restart to finish with an assistant text response once resumed.",
+  "steps": [
+    {
+      "op": "connect",
+      "conn": "c1"
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"verifier-harness\",\"caps\":[\"soft_interrupt\"]}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 1,
+        "ok": true
+      },
+      "capture": {
+        "epoch_1": "stream_epoch"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":2,\"op\":\"submit\",\"submission\":{\"request_id\":\"7001\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"new_turn\",\"text\":\"Park across restart\"}}}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 2,
+        "ok": true,
+        "lane": "immediate"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":3,\"op\":\"poll_deltas\",\"work_item_id\":\"1\",\"since_seq\":0,\"stream_epoch\":\"${epoch_1}\",\"max_batch\":64,\"wait_ms\":5000}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 3,
+        "ok": true,
+        "kind": "events",
+        "events": {
+          "$contains_event": {
+            "type": "turn_parked"
+          }
+        }
+      },
+      "capture": {
+        "turn_id": "events[type=turn_parked].turn_id",
+        "park_digest": "events[type=turn_parked].approval.digest"
+      }
+    },
+    {
+      "op": "close",
+      "conn": "c1"
+    },
+    {
+      "op": "restart_daemon"
+    },
+    {
+      "op": "connect",
+      "conn": "c2"
+    },
+    {
+      "op": "send",
+      "conn": "c2",
+      "line": "{\"v\":1,\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"verifier-harness\",\"caps\":[\"soft_interrupt\"]}"
+    },
+    {
+      "op": "expect",
+      "conn": "c2",
+      "match": {
+        "v": 1,
+        "id": 1,
+        "ok": true,
+        "stream_epoch": {
+          "$ne": "${epoch_1}"
+        },
+        "active_work_item_id": "1"
+      },
+      "capture": {
+        "epoch_2": "stream_epoch"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c2",
+      "line": "{\"v\":1,\"id\":2,\"op\":\"snapshot\",\"work_item_id\":\"1\"}"
+    },
+    {
+      "op": "expect",
+      "conn": "c2",
+      "match": {
+        "v": 1,
+        "id": 2,
+        "ok": true,
+        "stream_epoch": "${epoch_2}",
+        "turn_status": "parked",
+        "parked": {
+          "type": "turn_parked",
+          "turn_id": "${turn_id}",
+          "approval": {
+            "tool_name": "write_file",
+            "rule_id": {
+              "$any": true
+            },
+            "canonical_args_json": {
+              "$any": true
+            },
+            "confirm_prompt": {
+              "$any": true
+            },
+            "digest": "${park_digest}"
+          }
+        }
+      },
+      "capture": {
+        "park_seq_2": "parked.seq"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c2",
+      "line": "{\"v\":1,\"id\":3,\"op\":\"poll_deltas\",\"work_item_id\":\"1\",\"since_seq\":0,\"stream_epoch\":\"${epoch_2}\",\"max_batch\":64}"
+    },
+    {
+      "op": "expect",
+      "conn": "c2",
+      "match": {
+        "v": 1,
+        "id": 3,
+        "ok": true,
+        "kind": "events",
+        "events": {
+          "$contains_event": {
+            "type": "turn_parked",
+            "seq": "${park_seq_2}",
+            "turn_id": "${turn_id}"
+          }
+        }
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c2",
+      "line": "{\"v\":1,\"id\":4,\"op\":\"submit\",\"submission\":{\"request_id\":\"7002\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"resolve_park\",\"turn_id\":${turn_id},\"expected_seq\":${park_seq_2},\"approved\":true,\"approved_digest\":\"${park_digest}\",\"scope\":\"once\"}}}"
+    },
+    {
+      "op": "expect",
+      "conn": "c2",
+      "match": {
+        "v": 1,
+        "id": 4,
+        "ok": true,
+        "lane": "control"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c2",
+      "line": "{\"v\":1,\"id\":5,\"op\":\"poll_deltas\",\"work_item_id\":\"1\",\"since_seq\":${park_seq_2},\"stream_epoch\":\"${epoch_2}\",\"max_batch\":64,\"wait_ms\":5000}"
+    },
+    {
+      "op": "expect",
+      "conn": "c2",
+      "match": {
+        "v": 1,
+        "id": 5,
+        "ok": true,
+        "kind": "events",
+        "events": {
+          "$contains_event": {
+            "type": "turn_done",
+            "turn_id": "${turn_id}",
+            "success": true,
+            "stop_reason": "completed"
+          }
+        }
+      }
+    },
+    {
+      "op": "close",
+      "conn": "c2"
+    }
+  ]
+}

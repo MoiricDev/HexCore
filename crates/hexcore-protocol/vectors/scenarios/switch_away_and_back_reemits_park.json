@@ -1,0 +1,206 @@
+{
+  "name": "switch_away_and_back_reemits_park",
+  "description": "Switching away while parked leaves the park persisted; switching back re-emits turn_parked with a new seq; old seq returns stale_park and new seq succeeds.",
+  "given": "Fresh daemon in ask-edits posture starting on session 'default' (work item 1). adapters/llm-fake is scripted for work item 1 to emit a write_file call that parks for HumanConfirm, and to complete the turn once approved.",
+  "steps": [
+    {
+      "op": "connect",
+      "conn": "c1"
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"verifier-harness\",\"caps\":[\"soft_interrupt\"]}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 1,
+        "ok": true,
+        "active_work_item_id": "1"
+      },
+      "capture": {
+        "epoch": "stream_epoch"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":2,\"op\":\"submit\",\"submission\":{\"request_id\":\"14001\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"new_turn\",\"text\":\"Park then switch away\"}}}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 2,
+        "ok": true
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":3,\"op\":\"poll_deltas\",\"work_item_id\":\"1\",\"since_seq\":0,\"stream_epoch\":\"${epoch}\",\"max_batch\":64,\"wait_ms\":5000}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 3,
+        "ok": true,
+        "kind": "events",
+        "events": {
+          "$contains_event": {
+            "type": "turn_parked"
+          }
+        }
+      },
+      "capture": {
+        "park_seq_1": "events[type=turn_parked].seq",
+        "turn_id": "events[type=turn_parked].turn_id",
+        "park_digest": "events[type=turn_parked].approval.digest"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":4,\"op\":\"submit\",\"submission\":{\"request_id\":\"14002\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"session_new\",\"name\":\"scratch\"}}}}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 4,
+        "ok": true,
+        "lane": "control"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":5,\"op\":\"list_sessions\"}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 5,
+        "ok": true,
+        "sessions": {
+          "$contains_item": {
+            "name": "scratch",
+            "active": true
+          }
+        }
+      },
+      "capture": {
+        "wid_2": "sessions[name=scratch].work_item_id"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":6,\"op\":\"submit\",\"submission\":{\"request_id\":\"14003\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"resolve_park\",\"turn_id\":${turn_id},\"expected_seq\":${park_seq_1},\"approved\":true,\"approved_digest\":\"${park_digest}\",\"scope\":\"once\"}}}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 6,
+        "ok": false,
+        "error": {
+          "code": "inactive_work_item",
+          "active_work_item_id": "${wid_2}"
+        }
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":7,\"op\":\"submit\",\"submission\":{\"request_id\":\"14004\",\"work_item_id\":\"${wid_2}\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"session_switch\",\"name\":\"default\"}}}}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 7,
+        "ok": true,
+        "lane": "control"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":8,\"op\":\"poll_deltas\",\"work_item_id\":\"1\",\"since_seq\":${park_seq_1},\"stream_epoch\":\"${epoch}\",\"max_batch\":64,\"wait_ms\":5000}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 8,
+        "ok": true,
+        "kind": "events",
+        "events": {
+          "$contains_event": {
+            "type": "turn_parked",
+            "turn_id": "${turn_id}",
+            "seq": {
+              "$gt": "${park_seq_1}"
+            },
+            "approval": {
+              "digest": "${park_digest}"
+            }
+          }
+        }
+      },
+      "capture": {
+        "park_seq_2": "events[type=turn_parked].seq"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":9,\"op\":\"submit\",\"submission\":{\"request_id\":\"14005\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"resolve_park\",\"turn_id\":${turn_id},\"expected_seq\":${park_seq_1},\"approved\":true,\"approved_digest\":\"${park_digest}\",\"scope\":\"once\"}}}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 9,
+        "ok": false,
+        "error": {
+          "code": "stale_park",
+          "current_park_seq": "${park_seq_2}"
+        }
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":10,\"op\":\"submit\",\"submission\":{\"request_id\":\"14006\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"resolve_park\",\"turn_id\":${turn_id},\"expected_seq\":${park_seq_2},\"approved\":true,\"approved_digest\":\"${park_digest}\",\"scope\":\"once\"}}}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 10,
+        "ok": true,
+        "lane": "control"
+      }
+    },
+    {
+      "op": "close",
+      "conn": "c1"
+    }
+  ]
+}

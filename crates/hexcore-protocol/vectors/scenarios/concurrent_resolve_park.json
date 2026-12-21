@@ -1,0 +1,133 @@
+{
+  "name": "concurrent_resolve_park",
+  "description": "Two clients concurrently resolving the same park get exactly one ok:true and one stale_park or not_parked.",
+  "given": "Fresh daemon in ask-edits posture. adapters/llm-fake is scripted for work item 1 to emit a single tool_call write_file with args {\"rel_path\":\"src/lib.rs\",\"content\":\"pub fn ok() -> bool { true }\\n\"} (triggering PolicyGate HumanConfirm park with rule_id='confirm-workspace-write' and confirm_prompt='Allow write_file on src/lib.rs?'), followed by a final assistant text turn after tool settlement.",
+  "steps": [
+    {
+      "op": "connect",
+      "conn": "c1"
+    },
+    {
+      "op": "connect",
+      "conn": "c2"
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"verifier-harness\",\"caps\":[\"soft_interrupt\"]}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 1,
+        "ok": true
+      },
+      "capture": {
+        "epoch": "stream_epoch"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c2",
+      "line": "{\"v\":1,\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"verifier-harness\",\"caps\":[\"soft_interrupt\"]}"
+    },
+    {
+      "op": "expect",
+      "conn": "c2",
+      "match": {
+        "v": 1,
+        "id": 1,
+        "ok": true
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":2,\"op\":\"submit\",\"submission\":{\"request_id\":\"5001\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"new_turn\",\"text\":\"Write src/lib.rs\"}}}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 2,
+        "ok": true,
+        "lane": "immediate"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":3,\"op\":\"poll_deltas\",\"work_item_id\":\"1\",\"since_seq\":0,\"stream_epoch\":\"${epoch}\",\"max_batch\":64,\"wait_ms\":5000}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 3,
+        "ok": true,
+        "kind": "events",
+        "events": {
+          "$contains_event": {
+            "type": "turn_parked",
+            "approval": {
+              "tool_name": "write_file"
+            }
+          }
+        }
+      },
+      "capture": {
+        "park_seq": "events[type=turn_parked].seq",
+        "turn_id": "events[type=turn_parked].turn_id",
+        "park_digest": "events[type=turn_parked].approval.digest"
+      }
+    },
+    {
+      "op": "concurrent",
+      "steps": [
+        {
+          "op": "send",
+          "conn": "c1",
+          "line": "{\"v\":1,\"id\":4,\"op\":\"submit\",\"submission\":{\"request_id\":\"5002\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"resolve_park\",\"turn_id\":${turn_id},\"expected_seq\":${park_seq},\"approved\":true,\"approved_digest\":\"${park_digest}\",\"scope\":\"once\"}}}"
+        },
+        {
+          "op": "send",
+          "conn": "c2",
+          "line": "{\"v\":1,\"id\":4,\"op\":\"submit\",\"submission\":{\"request_id\":\"5003\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"resolve_park\",\"turn_id\":${turn_id},\"expected_seq\":${park_seq},\"approved\":true,\"approved_digest\":\"${park_digest}\",\"scope\":\"once\"}}}"
+        }
+      ],
+      "expect_set": [
+        {
+          "v": 1,
+          "id": 4,
+          "ok": true,
+          "lane": "control"
+        },
+        {
+          "v": 1,
+          "id": 4,
+          "ok": false,
+          "error": {
+            "code": {
+              "$one_of": [
+                "stale_park",
+                "not_parked"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "op": "close",
+      "conn": "c1"
+    },
+    {
+      "op": "close",
+      "conn": "c2"
+    }
+  ]
+}

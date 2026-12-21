@@ -1,0 +1,50 @@
+{
+  "cases": [
+    {
+      "name": "mint_pair_request",
+      "json": "{\"v\":1,\"id\":30,\"op\":\"mint_pair\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "mint_pair_response",
+      "json": "{\"v\":1,\"id\":30,\"ok\":true,\"code\":\"HX-9421-K7Q3\",\"expires_ms\":1766270300000}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "list_devices_request",
+      "json": "{\"v\":1,\"id\":31,\"op\":\"list_devices\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "list_devices_response_nonempty",
+      "json": "{\"v\":1,\"id\":31,\"ok\":true,\"devices\":[{\"subject\":\"dev-01\",\"label\":\"Pixel 11 Pro XL\"},{\"subject\":\"dev-02\",\"label\":\"Workstation Attach\"}]}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "list_devices_response_empty",
+      "json": "{\"v\":1,\"id\":32,\"ok\":true,\"devices\":[]}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "revoke_device_request",
+      "json": "{\"v\":1,\"id\":33,\"op\":\"revoke_device\",\"subject\":\"dev-01\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "revoke_device_response_true",
+      "json": "{\"v\":1,\"id\":33,\"ok\":true,\"revoked\":true}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "revoke_device_response_false",
+      "json": "{\"v\":1,\"id\":34,\"ok\":true,\"revoked\":false}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "revoke_device_reject_missing_subject",
+      "json": "{\"v\":1,\"id\":35,\"op\":\"revoke_device\"}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    }
+  ]
+}

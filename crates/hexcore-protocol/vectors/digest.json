@@ -1,0 +1,77 @@
+{
+  "cases": [
+    {
+      "name": "simple_ascii_write_file",
+      "rule_id": "confirm-workspace-write",
+      "tool_name": "write_file",
+      "canonical_args_json": "{\"rel_path\":\"src/lib.rs\",\"content\":\"pub fn ok() -> bool { true }\\n\"}",
+      "confirm_prompt": "Allow write_file on src/lib.rs?",
+      "digest": "170d421b597a90fc88731ae33b7f072e537c66c9a36cef1aee125be5b42f9128"
+    },
+    {
+      "name": "non_canonical_args_whitespace_and_key_order_preserved",
+      "rule_id": "confirm-shell-exec",
+      "tool_name": "shell_exec",
+      "canonical_args_json": "{  \"z_flag\" : true , \"cmd\" : \"cargo test --locked\" , \"a_cwd\" : \".\"  }",
+      "confirm_prompt": "Allow shell_exec in workspace root?",
+      "digest": "5af3eeed7faa425d1e82a8da7164e2a56b9359fea484fb9586265d07068a8fe2"
+    },
+    {
+      "name": "non_canonical_args_compacted_differs",
+      "rule_id": "confirm-shell-exec",
+      "tool_name": "shell_exec",
+      "canonical_args_json": "{\"a_cwd\":\".\",\"cmd\":\"cargo test --locked\",\"z_flag\":true}",
+      "confirm_prompt": "Allow shell_exec in workspace root?",
+      "digest": "282991b0802aec5f8057c0a772152e5f53d113dbd17692bac6674c639f0ce57e"
+    },
+    {
+      "name": "non_ascii_utf8",
+      "rule_id": "confirm-workspace-write",
+      "tool_name": "write_file",
+      "canonical_args_json": "{\"rel_path\":\"docs/résumé-日本語.md\",\"content\":\"こんにちは 🚀 — café\"}",
+      "confirm_prompt": "Approve UTF-8 write to docs/résumé-日本語.md?",
+      "digest": "17dddd246dbe0ddd3033f5fcae0bd6dcf63ddaed6169ab265063d9c85b4634b9"
+    },
+    {
+      "name": "embedded_control_chars",
+      "rule_id": "confirm-shell-exec",
+      "tool_name": "shell_exec",
+      "canonical_args_json": "{\n\t\"cmd\": \"printf \\\"a\\tb\\nc\\\"\"\n}",
+      "confirm_prompt": "Run command:\n\tprintf \"a\\tb\\nc\"\u0007",
+      "digest": "9231539effc3f9dcebfa309d8d62291cdc8d06a6fa6064800098e752cf32eeb3"
+    },
+    {
+      "name": "empty_confirm_prompt",
+      "rule_id": "confirm-net-egress",
+      "tool_name": "web_fetch_external",
+      "canonical_args_json": "{\"url\":\"https://docs.rs/hexcore\"}",
+      "confirm_prompt": "",
+      "digest": "ae969af34e7db74d253744c53eadc412b37bd792fa475416486f75aa23a139b7"
+    },
+    {
+      "name": "multi_block_sha256_boundary",
+      "rule_id": "confirm-workspace-edit-hunk",
+      "tool_name": "edit_file",
+      "canonical_args_json": "{\"rel_path\":\"crates/hexcore-protocol/src/codec.rs\",\"hunks\":[{\"search\":\"pub fn decode(line: &str) -> Result<Frame, Error> { todo!() }\",\"replace\":\"pub fn decode(line: &str) -> Result<Frame, Error> { decode_v1(line) }\"}]}",
+      "confirm_prompt": "Apply single-hunk edit to crates/hexcore-protocol/src/codec.rs?",
+      "digest": "d801e979a2086dcd14a91cf6846838c9170307fb57b39d3536bd7c638e362d27"
+    }
+  ],
+  "sha256_reference": [
+    {
+      "name": "fips_180_4_empty",
+      "input": "",
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "fips_180_4_abc",
+      "input": "abc",
+      "digest": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    },
+    {
+      "name": "fips_180_4_448bit_two_block",
+      "input": "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+      "digest": "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    }
+  ]
+}

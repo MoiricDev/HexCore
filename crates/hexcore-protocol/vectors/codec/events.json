@@ -1,0 +1,232 @@
+{
+  "cases": [
+    {
+      "name": "turn_started",
+      "json": "{\"seq\":1,\"work_item_id\":\"1\",\"type\":\"turn_started\",\"turn_id\":12}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "reasoning_delta",
+      "json": "{\"seq\":2,\"work_item_id\":\"1\",\"type\":\"reasoning_delta\",\"turn_id\":12,\"delta\":\"Checking policy rules.\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "text_delta_ascii",
+      "json": "{\"seq\":3,\"work_item_id\":\"1\",\"type\":\"text_delta\",\"turn_id\":12,\"delta\":\"Applying patch to src/lib.rs.\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "text_delta_non_ascii_and_control_escapes",
+      "json": "{\"seq\":4,\"work_item_id\":\"1\",\"type\":\"text_delta\",\"turn_id\":12,\"delta\":\"日本語 🚀 café / \\\"q\\\" \\\\ \\n\\r\\t\\u0000\\u0007\\u0008\\u000c\\u001b\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "text_delta_escape_normalization",
+      "json": "{\"seq\":5,\"work_item_id\":\"1\",\"type\":\"text_delta\",\"turn_id\":12,\"delta\":\"\\u0041\\/\\b\\f\\uD83D\\uDE80\"}",
+      "expect": "roundtrip",
+      "canonical": "{\"seq\":5,\"work_item_id\":\"1\",\"type\":\"text_delta\",\"turn_id\":12,\"delta\":\"A/\\u0008\\u000c🚀\"}"
+    },
+    {
+      "name": "tool_progress",
+      "json": "{\"seq\":6,\"work_item_id\":\"1\",\"type\":\"tool_progress\",\"tool_call_id\":42,\"preview\":\"running 14 tests...\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "tool_call_card_running_without_truncated",
+      "json": "{\"seq\":7,\"work_item_id\":\"1\",\"type\":\"tool_call_card\",\"turn_id\":12,\"running\":true,\"call_id\":\"call-1\",\"tool_name\":\"cargo_verify\",\"args_preview\":\"{\\\"package\\\":\\\"hexcore-protocol\\\"}\",\"output_preview\":\"\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "tool_call_card_settled_with_truncated",
+      "json": "{\"seq\":8,\"work_item_id\":\"1\",\"type\":\"tool_call_card\",\"turn_id\":12,\"running\":false,\"call_id\":\"call-1\",\"tool_name\":\"cargo_verify\",\"args_preview\":\"{\\\"package\\\":\\\"hexcore-protocol\\\"}\",\"exit_code\":0,\"duration_ms\":1842,\"stdout_sha256\":\"c6e1b9e0a9f35a214eeb55a3a299bbcedb8ded067e440a09576f932a4998f115\",\"diff_preview\":\"+ pub fn ok() -> bool { true }\",\"output_preview\":\"test result: ok. 42 passed; 0 failed\",\"truncated\":{\"spilled_ref\":\"spill://w1/t12/c1\",\"omitted_bytes\":49152}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "workflow_progress",
+      "json": "{\"seq\":9,\"work_item_id\":\"1\",\"type\":\"workflow_progress\",\"turn_id\":12,\"workflow\":\"research\",\"label\":\"verify_protocol_vectors\",\"completed_steps\":1,\"total_steps\":3,\"steps\":[{\"label\":\"Plan\",\"state\":\"done\"},{\"label\":\"Verify\",\"state\":\"active\"},{\"label\":\"Report\",\"state\":\"queued\"}]}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "evidence_published_checked_exit_code",
+      "json": "{\"seq\":10,\"work_item_id\":\"1\",\"type\":\"evidence_published\",\"turn_id\":12,\"title\":\"cargo test -p hexcore-protocol\",\"summary\":\"All 64 conformance vectors passed\",\"artifact_ref\":\"evidence://w1/t12/e1\",\"admission\":\"checked\",\"exit\":{\"code\":0}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "evidence_published_assumed_exit_signal",
+      "json": "{\"seq\":11,\"work_item_id\":\"1\",\"type\":\"evidence_published\",\"turn_id\":12,\"title\":\"child sandbox killed\",\"summary\":\"Subprocess terminated by SIGKILL\",\"admission\":\"assumed\",\"exit\":{\"signal\":9}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "evidence_published_trusted_from_cache_no_exit",
+      "json": "{\"seq\":12,\"work_item_id\":\"1\",\"type\":\"evidence_published\",\"turn_id\":12,\"title\":\"cached build digest\",\"summary\":\"Matched clean input hash\",\"admission\":\"trusted_from_cache\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "evidence_published_external_nonzero_exit",
+      "json": "{\"seq\":13,\"work_item_id\":\"1\",\"type\":\"evidence_published\",\"turn_id\":12,\"title\":\"external lint\",\"summary\":\"Clippy reported 1 warning\",\"admission\":\"external\",\"exit\":{\"code\":1}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "runtime_telemetry_with_cost",
+      "json": "{\"seq\":14,\"work_item_id\":\"1\",\"type\":\"runtime_telemetry\",\"turn_id\":12,\"total_tokens\":4200,\"input_tokens\":3500,\"cached_tokens\":2800,\"output_tokens\":700,\"tokens_per_sec\":68,\"kv_z1_pct\":100,\"kv_z2_pct\":80,\"kv_z3_pct\":0,\"kv_total_pct\":85,\"zone2_ctx_pct\":14,\"turn_cost_uusd\":4250}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "runtime_telemetry_unknown_cost_omitted",
+      "json": "{\"seq\":15,\"work_item_id\":\"1\",\"type\":\"runtime_telemetry\",\"turn_id\":12,\"total_tokens\":1200,\"input_tokens\":1000,\"cached_tokens\":500,\"output_tokens\":200,\"tokens_per_sec\":92,\"kv_z1_pct\":100,\"kv_z2_pct\":50,\"kv_z3_pct\":0,\"kv_total_pct\":62,\"zone2_ctx_pct\":5}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "turn_parked_full",
+      "json": "{\"seq\":140,\"work_item_id\":\"1\",\"type\":\"turn_parked\",\"turn_id\":12,\"reason_summary\":\"PolicyGate requires confirmation for write_file on src/lib.rs\",\"expires_ms\":1766270600000,\"approval\":{\"tool_name\":\"write_file\",\"rule_id\":\"confirm-workspace-write\",\"canonical_args_json\":\"{\\\"rel_path\\\":\\\"src/lib.rs\\\",\\\"content\\\":\\\"pub fn ok() -> bool { true }\\\\n\\\"}\",\"confirm_prompt\":\"Allow write_file on src/lib.rs?\",\"target_path\":\"src/lib.rs\",\"unified_diff\":\"+ pub fn ok() -> bool { true }\",\"command_preview\":\"write_file src/lib.rs\",\"digest\":\"170d421b597a90fc88731ae33b7f072e537c66c9a36cef1aee125be5b42f9128\"}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "turn_parked_minimal",
+      "json": "{\"seq\":141,\"work_item_id\":\"1\",\"type\":\"turn_parked\",\"turn_id\":13,\"reason_summary\":\"PolicyGate requires confirmation for outbound fetch\",\"approval\":{\"tool_name\":\"web_fetch_external\",\"rule_id\":\"confirm-net-egress\",\"canonical_args_json\":\"{\\\"url\\\":\\\"https://docs.rs/hexcore\\\"}\",\"confirm_prompt\":\"\",\"digest\":\"ae969af34e7db74d253744c53eadc412b37bd792fa475416486f75aa23a139b7\"}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "control_applied_full_with_active_work_item_id",
+      "json": "{\"seq\":16,\"work_item_id\":\"1\",\"type\":\"control_applied\",\"ok\":true,\"command\":{\"op\":\"session_new\",\"name\":\"protocol-v1\"},\"active_session\":\"protocol-v1\",\"sessions\":[\"default\",\"protocol-v1\"],\"session_cards\":[{\"name\":\"default\",\"cards\":3},{\"name\":\"protocol-v1\",\"cards\":0}],\"summary\":\"Created and switched to session `protocol-v1`\",\"zone2_pct\":12,\"reasoning_effort\":\"HIGH\",\"active_work_item_id\":\"2\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "control_applied_minimal",
+      "json": "{\"seq\":17,\"work_item_id\":\"1\",\"type\":\"control_applied\",\"ok\":false,\"command\":{\"op\":\"set_posture\",\"posture\":\"no-bars\",\"confirmed_nobars\":false},\"active_session\":\"default\",\"sessions\":[\"default\"],\"session_cards\":[{\"name\":\"default\",\"cards\":0}],\"summary\":\"Refused NO_BARS without confirmation\",\"active_work_item_id\":\"1\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "backpressure_notice",
+      "json": "{\"seq\":18,\"work_item_id\":\"1\",\"type\":\"backpressure_notice\",\"dropped_or_lagged\":17}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "retract",
+      "json": "{\"seq\":19,\"work_item_id\":\"1\",\"type\":\"retract\",\"turn_id\":12,\"to_seq\":3}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "turn_stopped_aborted",
+      "json": "{\"seq\":20,\"work_item_id\":\"1\",\"type\":\"turn_stopped\",\"turn_id\":12,\"reason\":\"aborted\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "turn_stopped_error",
+      "json": "{\"seq\":21,\"work_item_id\":\"1\",\"type\":\"turn_stopped\",\"turn_id\":12,\"reason\":\"error\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "turn_stopped_budget",
+      "json": "{\"seq\":22,\"work_item_id\":\"1\",\"type\":\"turn_stopped\",\"turn_id\":12,\"reason\":\"budget\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "turn_stopped_shutdown",
+      "json": "{\"seq\":23,\"work_item_id\":\"1\",\"type\":\"turn_stopped\",\"turn_id\":12,\"reason\":\"shutdown\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "turn_stopped_park_expired",
+      "json": "{\"seq\":24,\"work_item_id\":\"1\",\"type\":\"turn_stopped\",\"turn_id\":12,\"reason\":\"park_expired\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "turn_done_completed_with_pending_soft_interrupts",
+      "json": "{\"seq\":25,\"work_item_id\":\"1\",\"type\":\"turn_done\",\"turn_id\":12,\"success\":true,\"stop_reason\":\"completed\",\"pending_soft_interrupts\":2,\"status\":\"sealed\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "turn_done_aborted",
+      "json": "{\"seq\":26,\"work_item_id\":\"1\",\"type\":\"turn_done\",\"turn_id\":12,\"success\":false,\"stop_reason\":\"aborted\",\"pending_soft_interrupts\":0,\"status\":\"interrupted\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "turn_done_error",
+      "json": "{\"seq\":27,\"work_item_id\":\"1\",\"type\":\"turn_done\",\"turn_id\":12,\"success\":false,\"stop_reason\":\"error\",\"pending_soft_interrupts\":0,\"status\":\"interrupted\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "turn_done_budget",
+      "json": "{\"seq\":28,\"work_item_id\":\"1\",\"type\":\"turn_done\",\"turn_id\":12,\"success\":false,\"stop_reason\":\"budget\",\"pending_soft_interrupts\":0,\"status\":\"interrupted\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "turn_done_shutdown",
+      "json": "{\"seq\":29,\"work_item_id\":\"1\",\"type\":\"turn_done\",\"turn_id\":12,\"success\":false,\"stop_reason\":\"shutdown\",\"pending_soft_interrupts\":0,\"status\":\"interrupted\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "turn_done_park_rejected",
+      "json": "{\"seq\":30,\"work_item_id\":\"1\",\"type\":\"turn_done\",\"turn_id\":12,\"success\":false,\"stop_reason\":\"park_rejected\",\"pending_soft_interrupts\":0,\"status\":\"sealed\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "turn_done_park_expired",
+      "json": "{\"seq\":31,\"work_item_id\":\"1\",\"type\":\"turn_done\",\"turn_id\":12,\"success\":false,\"stop_reason\":\"park_expired\",\"pending_soft_interrupts\":0,\"status\":\"interrupted\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "soft_interrupt_user_steer",
+      "json": "{\"seq\":32,\"work_item_id\":\"1\",\"type\":\"soft_interrupt\",\"source\":\"user_steer\",\"client_id\":\"c-3f9a\",\"note\":\"focus on unit tests first\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "soft_interrupt_file_activity_no_client_id",
+      "json": "{\"seq\":33,\"work_item_id\":\"1\",\"type\":\"soft_interrupt\",\"source\":\"file_activity\",\"note\":\"Cargo.toml changed on disk\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "soft_interrupt_budget",
+      "json": "{\"seq\":34,\"work_item_id\":\"1\",\"type\":\"soft_interrupt\",\"source\":\"budget\",\"note\":\"approaching context watermark\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "gated_placeholder",
+      "json": "{\"seq\":35,\"work_item_id\":\"1\",\"type\":\"gated\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "reject_evidence_checked_with_signal_death",
+      "json": "{\"seq\":36,\"work_item_id\":\"1\",\"type\":\"evidence_published\",\"turn_id\":12,\"title\":\"signal death\",\"summary\":\"killed by SIGSEGV\",\"admission\":\"checked\",\"exit\":{\"signal\":11}}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_evidence_exit_both_code_and_signal",
+      "json": "{\"seq\":37,\"work_item_id\":\"1\",\"type\":\"evidence_published\",\"turn_id\":12,\"title\":\"ambiguous exit\",\"summary\":\"cannot carry both\",\"admission\":\"assumed\",\"exit\":{\"code\":0,\"signal\":9}}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_v0_removed_turn_finished",
+      "json": "{\"seq\":38,\"work_item_id\":\"1\",\"type\":\"turn_finished\",\"turn_id\":12,\"status\":\"sealed\"}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_turn_parked_missing_approval",
+      "json": "{\"seq\":39,\"work_item_id\":\"1\",\"type\":\"turn_parked\",\"turn_id\":12,\"reason_summary\":\"v0 shape without approval object\"}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_turn_stopped_invalid_reason_completed",
+      "json": "{\"seq\":40,\"work_item_id\":\"1\",\"type\":\"turn_stopped\",\"turn_id\":12,\"reason\":\"completed\"}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_turn_stopped_invalid_reason_park_rejected",
+      "json": "{\"seq\":41,\"work_item_id\":\"1\",\"type\":\"turn_stopped\",\"turn_id\":12,\"reason\":\"park_rejected\"}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_evidence_missing_admission",
+      "json": "{\"seq\":42,\"work_item_id\":\"1\",\"type\":\"evidence_published\",\"turn_id\":12,\"title\":\"v0 evidence\",\"summary\":\"missing admission field\"}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    }
+  ]
+}

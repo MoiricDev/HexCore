@@ -1,0 +1,58 @@
+{
+  "name": "over_long_line",
+  "description": "Daemon stops reading at 1 MiB + 1 byte, returns line_too_long, closes connection, and stays healthy for new clients.",
+  "given": "Fresh daemon listening on $XDG_RUNTIME_DIR/hexcore/daemon.sock with default fake model adapter.",
+  "steps": [
+    {
+      "op": "connect",
+      "conn": "c1"
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line_repeat": {
+        "prefix": "{\"v\":1,\"id\":1,\"op\":\"submit\",\"pad\":\"",
+        "char": "a",
+        "count": 1048577,
+        "suffix": "\"}"
+      }
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "line": "{\"ok\":false,\"error\":{\"code\":\"line_too_long\"}}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "eof": true
+    },
+    {
+      "op": "close",
+      "conn": "c1"
+    },
+    {
+      "op": "connect",
+      "conn": "c2"
+    },
+    {
+      "op": "send",
+      "conn": "c2",
+      "line": "{\"v\":1,\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"verifier-harness\",\"caps\":[\"soft_interrupt\"]}"
+    },
+    {
+      "op": "expect",
+      "conn": "c2",
+      "match": {
+        "v": 1,
+        "id": 1,
+        "ok": true,
+        "server_major": 1
+      }
+    },
+    {
+      "op": "close",
+      "conn": "c2"
+    }
+  ]
+}

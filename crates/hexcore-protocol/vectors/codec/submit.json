@@ -1,0 +1,227 @@
+{
+  "cases": [
+    {
+      "name": "submit_new_turn_minimal",
+      "json": "{\"v\":1,\"id\":100,\"op\":\"submit\",\"submission\":{\"request_id\":\"1001\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"new_turn\",\"text\":\"Run tests\"}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_new_turn_workflow_generalist",
+      "json": "{\"v\":1,\"id\":101,\"op\":\"submit\",\"submission\":{\"request_id\":\"1002\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"new_turn\",\"text\":\"Inspect repo\",\"workflow\":\"generalist\"}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_new_turn_workflow_planning",
+      "json": "{\"v\":1,\"id\":102,\"op\":\"submit\",\"submission\":{\"request_id\":\"1003\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"new_turn\",\"text\":\"Draft plan\",\"workflow\":\"planning\"}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_new_turn_workflow_engineering",
+      "json": "{\"v\":1,\"id\":103,\"op\":\"submit\",\"submission\":{\"request_id\":\"1004\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"new_turn\",\"text\":\"Audit scheduler\",\"workflow\":\"engineering\"}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_new_turn_workflow_bounded_rsi",
+      "json": "{\"v\":1,\"id\":104,\"op\":\"submit\",\"submission\":{\"request_id\":\"1005\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"new_turn\",\"text\":\"Optimize hot path\",\"workflow\":\"bounded_rsi\"}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_steer",
+      "json": "{\"v\":1,\"id\":105,\"op\":\"submit\",\"submission\":{\"request_id\":\"1006\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"steer\",\"text\":\"Skip benchmarks\"}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_followup",
+      "json": "{\"v\":1,\"id\":106,\"op\":\"submit\",\"submission\":{\"request_id\":\"1007\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"followup\",\"text\":\"Summarize the diff afterwards\"}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_abort_turn",
+      "json": "{\"v\":1,\"id\":107,\"op\":\"submit\",\"submission\":{\"request_id\":\"1008\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"abort_turn\",\"turn_id\":12}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_fork_session",
+      "json": "{\"v\":1,\"id\":108,\"op\":\"submit\",\"submission\":{\"request_id\":\"1009\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"fork_session\",\"from_event\":42}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_resolve_park_brief",
+      "json": "{\"v\":1,\"id\":109,\"op\":\"submit\",\"submission\":{\"request_id\":\"10090\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"resolve_park\",\"turn_id\":12,\"expected_seq\":140,\"approved\":true,\"approved_digest\":\"170d421b597a90fc88731ae33b7f072e537c66c9a36cef1aee125be5b42f9128\",\"scope\":\"once\"}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_control_session_new",
+      "json": "{\"v\":1,\"id\":110,\"op\":\"submit\",\"submission\":{\"request_id\":\"1010\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"session_new\",\"name\":\"protocol-v1\"}}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_control_session_switch",
+      "json": "{\"v\":1,\"id\":111,\"op\":\"submit\",\"submission\":{\"request_id\":\"1011\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"session_switch\",\"name\":\"default\"}}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_control_session_fork_without_from_event",
+      "json": "{\"v\":1,\"id\":112,\"op\":\"submit\",\"submission\":{\"request_id\":\"1012\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"session_fork\",\"name\":\"branch-a\"}}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_control_session_fork_with_from_event",
+      "json": "{\"v\":1,\"id\":113,\"op\":\"submit\",\"submission\":{\"request_id\":\"1013\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"session_fork\",\"name\":\"branch-b\",\"from_event\":19}}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_control_compact_zone2",
+      "json": "{\"v\":1,\"id\":114,\"op\":\"submit\",\"submission\":{\"request_id\":\"1014\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"compact_zone2\",\"target_pct\":75}}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_control_switch_model",
+      "json": "{\"v\":1,\"id\":115,\"op\":\"submit\",\"submission\":{\"request_id\":\"1015\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"switch_model\",\"model_id\":\"clotho-local\"}}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_control_set_reasoning",
+      "json": "{\"v\":1,\"id\":116,\"op\":\"submit\",\"submission\":{\"request_id\":\"1016\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"set_reasoning\",\"effort\":\"high\"}}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_control_set_posture_read_only",
+      "json": "{\"v\":1,\"id\":117,\"op\":\"submit\",\"submission\":{\"request_id\":\"1017\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"set_posture\",\"posture\":\"read-only\",\"confirmed_nobars\":false}}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_control_set_posture_ask_edits",
+      "json": "{\"v\":1,\"id\":118,\"op\":\"submit\",\"submission\":{\"request_id\":\"1018\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"set_posture\",\"posture\":\"ask-edits\",\"confirmed_nobars\":false}}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_control_set_posture_auto_workspace",
+      "json": "{\"v\":1,\"id\":119,\"op\":\"submit\",\"submission\":{\"request_id\":\"1019\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"set_posture\",\"posture\":\"auto-workspace\",\"confirmed_nobars\":false}}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_control_set_posture_no_bars_confirmed",
+      "json": "{\"v\":1,\"id\":120,\"op\":\"submit\",\"submission\":{\"request_id\":\"1020\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"set_posture\",\"posture\":\"no-bars\",\"confirmed_nobars\":true}}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_control_set_posture_no_bars_unconfirmed_valid_wire",
+      "json": "{\"v\":1,\"id\":121,\"op\":\"submit\",\"submission\":{\"request_id\":\"1021\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"set_posture\",\"posture\":\"no-bars\",\"confirmed_nobars\":false}}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_control_set_phase",
+      "json": "{\"v\":1,\"id\":122,\"op\":\"submit\",\"submission\":{\"request_id\":\"1022\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"set_phase\",\"phase\":\"spec-lock\"}}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_control_pin_fact",
+      "json": "{\"v\":1,\"id\":123,\"op\":\"submit\",\"submission\":{\"request_id\":\"1023\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"pin_fact\",\"pin_kind\":\"constraint\",\"value\":\"hexcore-protocol has zero dependencies\"}}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "submit_control_undo_turn",
+      "json": "{\"v\":1,\"id\":124,\"op\":\"submit\",\"submission\":{\"request_id\":\"1024\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"undo_turn\"}}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "receipt_lane_immediate_u128_max",
+      "json": "{\"v\":1,\"id\":100,\"ok\":true,\"request_id\":\"340282366920938463463374607431768211455\",\"accepted_seq\":1,\"lane\":\"immediate\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "receipt_lane_steer",
+      "json": "{\"v\":1,\"id\":103,\"ok\":true,\"request_id\":\"1004\",\"accepted_seq\":2,\"lane\":\"steer\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "receipt_lane_followup",
+      "json": "{\"v\":1,\"id\":104,\"ok\":true,\"request_id\":\"1005\",\"accepted_seq\":3,\"lane\":\"followup\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "receipt_lane_control",
+      "json": "{\"v\":1,\"id\":110,\"ok\":true,\"request_id\":\"1010\",\"accepted_seq\":4,\"lane\":\"control\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "reject_set_posture_alias_nobars",
+      "json": "{\"v\":1,\"id\":130,\"op\":\"submit\",\"submission\":{\"request_id\":\"1030\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"set_posture\",\"posture\":\"nobars\",\"confirmed_nobars\":true}}}}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_set_posture_alias_ro",
+      "json": "{\"v\":1,\"id\":131,\"op\":\"submit\",\"submission\":{\"request_id\":\"1031\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"set_posture\",\"posture\":\"ro\",\"confirmed_nobars\":false}}}}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_set_posture_missing_confirmed_nobars",
+      "json": "{\"v\":1,\"id\":132,\"op\":\"submit\",\"submission\":{\"request_id\":\"1032\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"set_posture\",\"posture\":\"ask-edits\"}}}}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_compact_zone2_target_pct_zero",
+      "json": "{\"v\":1,\"id\":133,\"op\":\"submit\",\"submission\":{\"request_id\":\"1033\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"compact_zone2\",\"target_pct\":0}}}}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_compact_zone2_target_pct_101",
+      "json": "{\"v\":1,\"id\":134,\"op\":\"submit\",\"submission\":{\"request_id\":\"1034\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"compact_zone2\",\"target_pct\":101}}}}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_switch_model_empty_model_id",
+      "json": "{\"v\":1,\"id\":135,\"op\":\"submit\",\"submission\":{\"request_id\":\"1035\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"switch_model\",\"model_id\":\"\"}}}}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_control_session_new_missing_name",
+      "json": "{\"v\":1,\"id\":136,\"op\":\"submit\",\"submission\":{\"request_id\":\"1036\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"session_new\"}}}}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_request_id_as_json_number",
+      "json": "{\"v\":1,\"id\":137,\"op\":\"submit\",\"submission\":{\"request_id\":1037,\"work_item_id\":\"1\",\"kind\":{\"type\":\"new_turn\",\"text\":\"hello\"}}}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_work_item_id_as_json_number",
+      "json": "{\"v\":1,\"id\":138,\"op\":\"submit\",\"submission\":{\"request_id\":\"1038\",\"work_item_id\":1,\"kind\":{\"type\":\"new_turn\",\"text\":\"hello\"}}}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_missing_submission_object",
+      "json": "{\"v\":1,\"id\":139,\"op\":\"submit\"}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_new_turn_missing_text",
+      "json": "{\"v\":1,\"id\":140,\"op\":\"submit\",\"submission\":{\"request_id\":\"1040\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"new_turn\"}}}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_v0_flat_kind_shape",
+      "json": "{\"v\":1,\"id\":141,\"op\":\"submit\",\"submission\":{\"request_id\":\"1041\",\"work_item_id\":\"1\",\"kind\":\"new_turn\",\"text\":\"hello\"}}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_new_turn_unknown_workflow",
+      "json": "{\"v\":1,\"id\":142,\"op\":\"submit\",\"submission\":{\"request_id\":\"1042\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"new_turn\",\"text\":\"hello\",\"workflow\":\"unknown_wf\"}}}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    }
+  ]
+}

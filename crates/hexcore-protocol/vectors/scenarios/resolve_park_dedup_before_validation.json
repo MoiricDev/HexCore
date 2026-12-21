@@ -1,0 +1,128 @@
+{
+  "name": "resolve_park_dedup_before_validation",
+  "description": "Retrying an already-accepted resolve_park with the same request_id returns the original receipt even after the turn is no longer parked (§7.3 dedup-first).",
+  "given": "Fresh daemon in ask-edits posture. adapters/llm-fake is scripted for work item 1 to emit a write_file tool call that parks for HumanConfirm, then complete the turn once approved.",
+  "steps": [
+    {
+      "op": "connect",
+      "conn": "c1"
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"verifier-harness\",\"caps\":[\"soft_interrupt\"]}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 1,
+        "ok": true
+      },
+      "capture": {
+        "epoch": "stream_epoch"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":2,\"op\":\"submit\",\"submission\":{\"request_id\":\"10001\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"new_turn\",\"text\":\"Write file once\"}}}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 2,
+        "ok": true
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":3,\"op\":\"poll_deltas\",\"work_item_id\":\"1\",\"since_seq\":0,\"stream_epoch\":\"${epoch}\",\"max_batch\":64,\"wait_ms\":5000}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 3,
+        "ok": true,
+        "kind": "events",
+        "events": {
+          "$contains_event": {
+            "type": "turn_parked"
+          }
+        }
+      },
+      "capture": {
+        "park_seq": "events[type=turn_parked].seq",
+        "turn_id": "events[type=turn_parked].turn_id",
+        "park_digest": "events[type=turn_parked].approval.digest"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":4,\"op\":\"submit\",\"submission\":{\"request_id\":\"10002\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"resolve_park\",\"turn_id\":${turn_id},\"expected_seq\":${park_seq},\"approved\":true,\"approved_digest\":\"${park_digest}\",\"scope\":\"once\"}}}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 4,
+        "ok": true,
+        "request_id": "10002",
+        "lane": "control"
+      },
+      "capture": {
+        "orig_accepted_seq": "accepted_seq"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":5,\"op\":\"poll_deltas\",\"work_item_id\":\"1\",\"since_seq\":${park_seq},\"stream_epoch\":\"${epoch}\",\"max_batch\":64,\"wait_ms\":5000}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 5,
+        "ok": true,
+        "kind": "events",
+        "events": {
+          "$contains_event": {
+            "type": "turn_done",
+            "turn_id": "${turn_id}"
+          }
+        }
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":6,\"op\":\"submit\",\"submission\":{\"request_id\":\"10002\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"resolve_park\",\"turn_id\":${turn_id},\"expected_seq\":${park_seq},\"approved\":true,\"approved_digest\":\"${park_digest}\",\"scope\":\"once\"}}}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 6,
+        "ok": true,
+        "request_id": "10002",
+        "accepted_seq": "${orig_accepted_seq}",
+        "lane": "control"
+      }
+    },
+    {
+      "op": "close",
+      "conn": "c1"
+    }
+  ]
+}

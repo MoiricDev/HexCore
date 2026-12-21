@@ -1,0 +1,125 @@
+{
+  "cases": [
+    {
+      "name": "request_id_zero",
+      "json": "{\"v\":1,\"id\":0,\"op\":\"list_sessions\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "request_id_max_safe_u53",
+      "json": "{\"v\":1,\"id\":9007199254740991,\"op\":\"list_models\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "response_ok",
+      "json": "{\"v\":1,\"id\":7,\"ok\":true,\"revoked\":true}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "response_error_with_id",
+      "json": "{\"v\":1,\"id\":7,\"ok\":false,\"error\":{\"code\":\"unknown_op\",\"detail\":\"operation is not defined in protocol v1\"}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "response_error_null_id",
+      "json": "{\"v\":1,\"id\":null,\"ok\":false,\"error\":{\"code\":\"bad_json\",\"detail\":\"unexpected EOF in JSON\"}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "request_unknown_fields_and_whitespace_canonicalized",
+      "json": " { \"op\" : \"session_info\" , \"extra_field\" : {\"nested\": [1, 2]} , \"work_item_id\" : \"1\" , \"id\" : 12 , \"v\" : 1 } ",
+      "expect": "roundtrip",
+      "canonical": "{\"v\":1,\"id\":12,\"op\":\"session_info\",\"work_item_id\":\"1\"}"
+    },
+    {
+      "name": "response_unknown_fields_stripped",
+      "json": "{\"v\":1,\"id\":12,\"ok\":true,\"code\":\"HX-1029-AB\",\"expires_ms\":1766270300000,\"server_hint\":\"ignored\"}",
+      "expect": "roundtrip",
+      "canonical": "{\"v\":1,\"id\":12,\"ok\":true,\"code\":\"HX-1029-AB\",\"expires_ms\":1766270300000}"
+    },
+    {
+      "name": "request_optional_null_omitted",
+      "json": "{\"v\":1,\"id\":13,\"op\":\"poll_deltas\",\"work_item_id\":\"1\",\"since_seq\":0,\"stream_epoch\":\"9a41b2c3d4e5f60718293a4b5c6d7e8f\",\"max_batch\":32,\"wait_ms\":null}",
+      "expect": "roundtrip",
+      "canonical": "{\"v\":1,\"id\":13,\"op\":\"poll_deltas\",\"work_item_id\":\"1\",\"since_seq\":0,\"stream_epoch\":\"9a41b2c3d4e5f60718293a4b5c6d7e8f\",\"max_batch\":32}"
+    },
+    {
+      "name": "reject_version_2",
+      "json": "{\"v\":2,\"id\":1,\"op\":\"list_sessions\"}",
+      "expect": "reject",
+      "error_code": "unsupported_version"
+    },
+    {
+      "name": "reject_version_0",
+      "json": "{\"v\":0,\"id\":1,\"op\":\"list_sessions\"}",
+      "expect": "reject",
+      "error_code": "unsupported_version"
+    },
+    {
+      "name": "reject_missing_id",
+      "json": "{\"v\":1,\"op\":\"list_sessions\"}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_null_id_in_request",
+      "json": "{\"v\":1,\"id\":null,\"op\":\"list_sessions\"}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_non_integral_float_id",
+      "json": "{\"v\":1,\"id\":1.5,\"op\":\"list_sessions\"}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_negative_id",
+      "json": "{\"v\":1,\"id\":-1,\"op\":\"list_sessions\"}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_string_id",
+      "json": "{\"v\":1,\"id\":\"7\",\"op\":\"list_sessions\"}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_id_at_2_pow_53",
+      "json": "{\"v\":1,\"id\":9007199254740992,\"op\":\"list_sessions\"}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_unknown_op",
+      "json": "{\"v\":1,\"id\":8,\"op\":\"subscribe\"}",
+      "expect": "reject",
+      "error_code": "unknown_op"
+    },
+    {
+      "name": "reject_missing_op",
+      "json": "{\"v\":1,\"id\":9}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_bad_json_truncated",
+      "json": "{\"v\":1,\"id\":1,\"op\":\"hello\"",
+      "expect": "reject",
+      "error_code": "bad_json"
+    },
+    {
+      "name": "reject_bad_json_trailing_tokens",
+      "json": "{\"v\":1,\"id\":1,\"op\":\"list_sessions\"} junk",
+      "expect": "reject",
+      "error_code": "bad_json"
+    },
+    {
+      "name": "reject_bad_json_bare_identifier",
+      "json": "not_valid_json",
+      "expect": "reject",
+      "error_code": "bad_json"
+    }
+  ]
+}
