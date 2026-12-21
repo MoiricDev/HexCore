@@ -1,0 +1,97 @@
+{
+  "cases": [
+    {
+      "name": "list_sessions_request",
+      "json": "{\"v\":1,\"id\":10,\"op\":\"list_sessions\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "list_sessions_response",
+      "json": "{\"v\":1,\"id\":10,\"ok\":true,\"sessions\":[{\"work_item_id\":\"2\",\"name\":\"fix-park\",\"model_id\":\"clotho-local\",\"active\":true,\"turn_status\":\"parked\",\"created_ms\":1766270000000,\"last_activity_ms\":1766270123456,\"parked_seq\":140},{\"work_item_id\":\"1\",\"name\":\"default\",\"model_id\":\"clotho-local\",\"active\":false,\"turn_status\":\"idle\",\"created_ms\":1766260000000,\"last_activity_ms\":1766265000000}]}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "session_info_request",
+      "json": "{\"v\":1,\"id\":11,\"op\":\"session_info\",\"work_item_id\":\"1\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "session_info_response",
+      "json": "{\"v\":1,\"id\":11,\"ok\":true,\"session\":{\"work_item_id\":\"1\",\"name\":\"default\",\"model_id\":\"clotho-local\",\"active\":true,\"turn_status\":\"sealed\",\"created_ms\":1766260000000,\"last_activity_ms\":1766265000000}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "session_info_reject_numeric_work_item_id",
+      "json": "{\"v\":1,\"id\":12,\"op\":\"session_info\",\"work_item_id\":1}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "session_info_reject_missing_work_item_id",
+      "json": "{\"v\":1,\"id\":13,\"op\":\"session_info\"}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "list_models_request",
+      "json": "{\"v\":1,\"id\":14,\"op\":\"list_models\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "list_models_response",
+      "json": "{\"v\":1,\"id\":14,\"ok\":true,\"models\":[{\"model_id\":\"clotho-local\",\"display_name\":\"Clotho Edge Local\",\"context_window\":32768},{\"model_id\":\"lachesis-router\",\"display_name\":\"Lachesis Escalation Router\",\"context_window\":131072}],\"active_model_id\":\"clotho-local\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "poll_deltas_request_with_wait_ms",
+      "json": "{\"v\":1,\"id\":15,\"op\":\"poll_deltas\",\"work_item_id\":\"1\",\"since_seq\":10,\"stream_epoch\":\"9a41b2c3d4e5f60718293a4b5c6d7e8f\",\"max_batch\":64,\"wait_ms\":5000}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "poll_deltas_request_without_wait_ms",
+      "json": "{\"v\":1,\"id\":16,\"op\":\"poll_deltas\",\"work_item_id\":\"1\",\"since_seq\":10,\"stream_epoch\":\"9a41b2c3d4e5f60718293a4b5c6d7e8f\",\"max_batch\":32}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "poll_deltas_reject_missing_stream_epoch",
+      "json": "{\"v\":1,\"id\":17,\"op\":\"poll_deltas\",\"work_item_id\":\"1\",\"since_seq\":10,\"max_batch\":32}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "poll_deltas_response_events",
+      "json": "{\"v\":1,\"id\":15,\"ok\":true,\"kind\":\"events\",\"head_seq\":12,\"events\":[{\"seq\":11,\"work_item_id\":\"1\",\"type\":\"turn_started\",\"turn_id\":4},{\"seq\":12,\"work_item_id\":\"1\",\"type\":\"text_delta\",\"turn_id\":4,\"delta\":\"Done.\"}]}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "poll_deltas_response_events_empty",
+      "json": "{\"v\":1,\"id\":16,\"ok\":true,\"kind\":\"events\",\"head_seq\":12,\"events\":[]}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "poll_deltas_response_snapshot_required",
+      "json": "{\"v\":1,\"id\":17,\"ok\":true,\"kind\":\"snapshot_required\",\"earliest_retained_seq\":50,\"head_seq\":140}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "snapshot_request",
+      "json": "{\"v\":1,\"id\":18,\"op\":\"snapshot\",\"work_item_id\":\"1\"}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "snapshot_response_parked_with_in_flight_and_all_6_visible_records",
+      "json": "{\"v\":1,\"id\":18,\"ok\":true,\"snapshot_seq\":140,\"stream_epoch\":\"9a41b2c3d4e5f60718293a4b5c6d7e8f\",\"work_item_id\":\"1\",\"turn_status\":\"parked\",\"active_head\":6,\"visible_records\":[{\"id\":1,\"seq\":1,\"turn_id\":11,\"kind\":\"user_message\",\"content\":\"Add ok() helper to src/lib.rs\"},{\"id\":2,\"seq\":2,\"parent_id\":1,\"turn_id\":11,\"kind\":\"steer_injected\",\"request_id\":\"9001\",\"content\":\"Keep it pure no_std\"},{\"id\":3,\"seq\":3,\"parent_id\":2,\"turn_id\":11,\"kind\":\"assistant_message\",\"visible_text\":\"Inspecting src/lib.rs first.\",\"reasoning_content\":\"Need to check current exports before editing.\",\"interrupted\":false},{\"id\":4,\"seq\":4,\"parent_id\":3,\"turn_id\":11,\"kind\":\"tool_call_proposed\",\"tool_call_id\":10,\"tool_name\":\"read_file\",\"concrete_args_json\":\"{\\\"rel_path\\\":\\\"src/lib.rs\\\"}\"},{\"id\":5,\"seq\":5,\"parent_id\":4,\"turn_id\":11,\"kind\":\"tool_call_settled\",\"tool_call_id\":10,\"inline_preview\":\"// empty lib\",\"handle_ref\":\"spill://w1/t11/c10\",\"is_error\":false},{\"id\":6,\"seq\":6,\"parent_id\":5,\"kind\":\"compaction_summary\",\"summary_text\":\"Turn 11 inspected src/lib.rs; ready to write.\",\"covered_through_event\":5}],\"in_flight\":{\"turn_id\":12,\"text\":\"Writing src/lib.rs now.\",\"reasoning\":\"Awaiting human confirmation for workspace write.\"},\"parked\":{\"seq\":140,\"work_item_id\":\"1\",\"type\":\"turn_parked\",\"turn_id\":12,\"reason_summary\":\"PolicyGate requires confirmation for write_file on src/lib.rs\",\"expires_ms\":1766270600000,\"approval\":{\"tool_name\":\"write_file\",\"rule_id\":\"confirm-workspace-write\",\"canonical_args_json\":\"{\\\"rel_path\\\":\\\"src/lib.rs\\\",\\\"content\\\":\\\"pub fn ok() -> bool { true }\\\\n\\\"}\",\"confirm_prompt\":\"Allow write_file on src/lib.rs?\",\"target_path\":\"src/lib.rs\",\"unified_diff\":\"+ pub fn ok() -> bool { true }\",\"command_preview\":\"write_file src/lib.rs\",\"digest\":\"170d421b597a90fc88731ae33b7f072e537c66c9a36cef1aee125be5b42f9128\"}}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "snapshot_response_idle_empty",
+      "json": "{\"v\":1,\"id\":19,\"ok\":true,\"snapshot_seq\":0,\"stream_epoch\":\"9a41b2c3d4e5f60718293a4b5c6d7e8f\",\"work_item_id\":\"1\",\"turn_status\":\"idle\",\"active_head\":null,\"visible_records\":[]}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "snapshot_response_visible_record_optional_fields_omitted",
+      "json": "{\"v\":1,\"id\":20,\"ok\":true,\"snapshot_seq\":22,\"stream_epoch\":\"9a41b2c3d4e5f60718293a4b5c6d7e8f\",\"work_item_id\":\"1\",\"turn_status\":\"interrupted\",\"active_head\":8,\"visible_records\":[{\"id\":7,\"seq\":7,\"parent_id\":6,\"turn_id\":12,\"kind\":\"assistant_message\",\"visible_text\":\"Partial output before abort\",\"interrupted\":true},{\"id\":8,\"seq\":8,\"parent_id\":7,\"turn_id\":12,\"kind\":\"tool_call_settled\",\"tool_call_id\":11,\"inline_preview\":\"permission denied\",\"is_error\":true}]}",
+      "expect": "roundtrip"
+    }
+  ]
+}

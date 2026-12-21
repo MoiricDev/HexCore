@@ -1,0 +1,140 @@
+{
+  "name": "inactive_work_item",
+  "description": "Submissions and poll_deltas targeting an inactive work item return inactive_work_item with active_work_item_id, while session_info and snapshot succeed.",
+  "given": "Fresh daemon starting with active work item 1 (default session).",
+  "steps": [
+    {
+      "op": "connect",
+      "conn": "c1"
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"verifier-harness\",\"caps\":[\"soft_interrupt\"]}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 1,
+        "ok": true,
+        "active_work_item_id": "1"
+      },
+      "capture": {
+        "epoch": "stream_epoch"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":2,\"op\":\"submit\",\"submission\":{\"request_id\":\"13001\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"control\",\"command\":{\"op\":\"session_new\",\"name\":\"second\"}}}}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 2,
+        "ok": true,
+        "lane": "control"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":3,\"op\":\"list_sessions\"}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 3,
+        "ok": true,
+        "sessions": {
+          "$contains_item": {
+            "name": "second",
+            "active": true
+          }
+        }
+      },
+      "capture": {
+        "wid_2": "sessions[name=second].work_item_id"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":4,\"op\":\"submit\",\"submission\":{\"request_id\":\"13002\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"new_turn\",\"text\":\"Inactive submit\"}}}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 4,
+        "ok": false,
+        "error": {
+          "code": "inactive_work_item",
+          "active_work_item_id": "${wid_2}"
+        }
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":5,\"op\":\"poll_deltas\",\"work_item_id\":\"1\",\"since_seq\":0,\"stream_epoch\":\"${epoch}\",\"max_batch\":32}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 5,
+        "ok": false,
+        "error": {
+          "code": "inactive_work_item",
+          "active_work_item_id": "${wid_2}"
+        }
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":6,\"op\":\"session_info\",\"work_item_id\":\"1\"}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 6,
+        "ok": true,
+        "session": {
+          "work_item_id": "1",
+          "active": false
+        }
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":7,\"op\":\"snapshot\",\"work_item_id\":\"1\"}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 7,
+        "ok": true,
+        "work_item_id": "1"
+      }
+    },
+    {
+      "op": "close",
+      "conn": "c1"
+    }
+  ]
+}

@@ -17,6 +17,7 @@ paths = [
     "xtask/",
     "crates/*/tests/",
     "adapters/*/tests/",
+    "crates/hexcore-protocol/vectors/",
     "verification/",
     "crates/hexcore-kernel/PURITY.toml",
     ".github/workflows/",

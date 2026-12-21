@@ -1,0 +1,117 @@
+{
+  "name": "detach_mid_turn",
+  "description": "Closing the submitting client connection mid-turn never cancels or pauses the turn; a second client observes turn_done.",
+  "given": "Fresh daemon. adapters/llm-fake is scripted for work item 1 to stream multiple text_delta chunks with a short inter-chunk delay (e.g. 50 ms) and finish with EndTurn.",
+  "steps": [
+    {
+      "op": "connect",
+      "conn": "c1"
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"verifier-harness\",\"caps\":[\"soft_interrupt\"]}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 1,
+        "ok": true
+      },
+      "capture": {
+        "epoch": "stream_epoch"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":2,\"op\":\"submit\",\"submission\":{\"request_id\":\"8001\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"new_turn\",\"text\":\"Stream slowly\"}}}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 2,
+        "ok": true,
+        "lane": "immediate"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":3,\"op\":\"poll_deltas\",\"work_item_id\":\"1\",\"since_seq\":0,\"stream_epoch\":\"${epoch}\",\"max_batch\":2,\"wait_ms\":5000}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 3,
+        "ok": true,
+        "kind": "events",
+        "events": {
+          "$contains_event": {
+            "type": "turn_started"
+          }
+        }
+      },
+      "capture": {
+        "turn_id": "events[type=turn_started].turn_id"
+      }
+    },
+    {
+      "op": "close",
+      "conn": "c1"
+    },
+    {
+      "op": "connect",
+      "conn": "c2"
+    },
+    {
+      "op": "send",
+      "conn": "c2",
+      "line": "{\"v\":1,\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"verifier-harness\",\"caps\":[\"soft_interrupt\"]}"
+    },
+    {
+      "op": "expect",
+      "conn": "c2",
+      "match": {
+        "v": 1,
+        "id": 1,
+        "ok": true,
+        "stream_epoch": "${epoch}"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c2",
+      "line": "{\"v\":1,\"id\":2,\"op\":\"poll_deltas\",\"work_item_id\":\"1\",\"since_seq\":0,\"stream_epoch\":\"${epoch}\",\"max_batch\":64,\"wait_ms\":5000}"
+    },
+    {
+      "op": "expect",
+      "conn": "c2",
+      "match": {
+        "v": 1,
+        "id": 2,
+        "ok": true,
+        "kind": "events",
+        "events": {
+          "$contains_event": {
+            "type": "turn_done",
+            "turn_id": "${turn_id}",
+            "success": true,
+            "stop_reason": "completed",
+            "status": "sealed"
+          }
+        }
+      }
+    },
+    {
+      "op": "close",
+      "conn": "c2"
+    }
+  ]
+}

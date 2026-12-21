@@ -1,0 +1,116 @@
+{
+  "name": "stream_epoch_changed_after_restart",
+  "description": "Polling with an earlier daemon run's stream_epoch returns stream_epoch_changed with the new epoch; snapshot + poll_deltas recovers.",
+  "given": "Fresh daemon with default work item 1.",
+  "steps": [
+    {
+      "op": "connect",
+      "conn": "c1"
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"verifier-harness\",\"caps\":[\"soft_interrupt\"]}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 1,
+        "ok": true,
+        "active_work_item_id": "1"
+      },
+      "capture": {
+        "epoch_1": "stream_epoch"
+      }
+    },
+    {
+      "op": "close",
+      "conn": "c1"
+    },
+    {
+      "op": "restart_daemon"
+    },
+    {
+      "op": "connect",
+      "conn": "c2"
+    },
+    {
+      "op": "send",
+      "conn": "c2",
+      "line": "{\"v\":1,\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"verifier-harness\",\"caps\":[\"soft_interrupt\"]}"
+    },
+    {
+      "op": "expect",
+      "conn": "c2",
+      "match": {
+        "v": 1,
+        "id": 1,
+        "ok": true,
+        "stream_epoch": {
+          "$ne": "${epoch_1}"
+        }
+      },
+      "capture": {
+        "epoch_2": "stream_epoch"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c2",
+      "line": "{\"v\":1,\"id\":2,\"op\":\"poll_deltas\",\"work_item_id\":\"1\",\"since_seq\":0,\"stream_epoch\":\"${epoch_1}\",\"max_batch\":32}"
+    },
+    {
+      "op": "expect",
+      "conn": "c2",
+      "match": {
+        "v": 1,
+        "id": 2,
+        "ok": false,
+        "error": {
+          "code": "stream_epoch_changed",
+          "stream_epoch": "${epoch_2}"
+        }
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c2",
+      "line": "{\"v\":1,\"id\":3,\"op\":\"snapshot\",\"work_item_id\":\"1\"}"
+    },
+    {
+      "op": "expect",
+      "conn": "c2",
+      "match": {
+        "v": 1,
+        "id": 3,
+        "ok": true,
+        "stream_epoch": "${epoch_2}",
+        "work_item_id": "1"
+      },
+      "capture": {
+        "snap_seq": "snapshot_seq"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c2",
+      "line": "{\"v\":1,\"id\":4,\"op\":\"poll_deltas\",\"work_item_id\":\"1\",\"since_seq\":${snap_seq},\"stream_epoch\":\"${epoch_2}\",\"max_batch\":32}"
+    },
+    {
+      "op": "expect",
+      "conn": "c2",
+      "match": {
+        "v": 1,
+        "id": 4,
+        "ok": true,
+        "kind": "events"
+      }
+    },
+    {
+      "op": "close",
+      "conn": "c2"
+    }
+  ]
+}

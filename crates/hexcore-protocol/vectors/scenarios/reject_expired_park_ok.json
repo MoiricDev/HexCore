@@ -1,0 +1,119 @@
+{
+  "name": "reject_expired_park_ok",
+  "description": "Sending approved:false on a park whose expires_ms has passed returns ok:true (step 3 runs before step 4 expiry check) and emits turn_done without turn_stopped.",
+  "given": "Fresh daemon in ask-edits posture with controllable test clock and automatic park-expiry reaper paused/manual so the park remains observable immediately after now_ms > expires_ms. adapters/llm-fake is scripted for work item 1 to emit a write_file call that parks with expires_ms = now_ms + 500.",
+  "steps": [
+    {
+      "op": "connect",
+      "conn": "c1"
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"verifier-harness\",\"caps\":[\"soft_interrupt\"]}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 1,
+        "ok": true
+      },
+      "capture": {
+        "epoch": "stream_epoch"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":2,\"op\":\"submit\",\"submission\":{\"request_id\":\"12001\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"new_turn\",\"text\":\"Write file then expire\"}}}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 2,
+        "ok": true
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":3,\"op\":\"poll_deltas\",\"work_item_id\":\"1\",\"since_seq\":0,\"stream_epoch\":\"${epoch}\",\"max_batch\":64,\"wait_ms\":5000}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 3,
+        "ok": true,
+        "kind": "events",
+        "events": {
+          "$contains_event": {
+            "type": "turn_parked",
+            "expires_ms": {
+              "$any": true
+            }
+          }
+        }
+      },
+      "capture": {
+        "park_seq": "events[type=turn_parked].seq",
+        "turn_id": "events[type=turn_parked].turn_id"
+      }
+    },
+    {
+      "op": "advance_clock",
+      "ms": 1000
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":4,\"op\":\"submit\",\"submission\":{\"request_id\":\"12002\",\"work_item_id\":\"1\",\"kind\":{\"type\":\"resolve_park\",\"turn_id\":${turn_id},\"expected_seq\":${park_seq},\"approved\":false}}}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 4,
+        "ok": true,
+        "request_id": "12002",
+        "lane": "control"
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c1",
+      "line": "{\"v\":1,\"id\":5,\"op\":\"poll_deltas\",\"work_item_id\":\"1\",\"since_seq\":${park_seq},\"stream_epoch\":\"${epoch}\",\"max_batch\":64,\"wait_ms\":5000}"
+    },
+    {
+      "op": "expect",
+      "conn": "c1",
+      "match": {
+        "v": 1,
+        "id": 5,
+        "ok": true,
+        "kind": "events",
+        "events": {
+          "$contains_event": {
+            "type": "turn_done",
+            "turn_id": "${turn_id}",
+            "success": false,
+            "stop_reason": "park_rejected"
+          },
+          "$forbids_event": {
+            "type": "turn_stopped"
+          }
+        }
+      }
+    },
+    {
+      "op": "close",
+      "conn": "c1"
+    }
+  ]
+}

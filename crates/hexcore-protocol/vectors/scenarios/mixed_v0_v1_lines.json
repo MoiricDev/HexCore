@@ -1,0 +1,76 @@
+{
+  "name": "mixed_v0_v1_lines",
+  "description": "First line locks connection mode: v1 connection rejects v0 line with bad_request; v0 connection rejects v1 line with v0 unknown_op.",
+  "given": "Fresh daemon with v0 compatibility enabled on UDS.",
+  "steps": [
+    {
+      "op": "connect",
+      "conn": "c_v1"
+    },
+    {
+      "op": "send",
+      "conn": "c_v1",
+      "line": "{\"v\":1,\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"verifier-harness\",\"caps\":[\"soft_interrupt\"]}"
+    },
+    {
+      "op": "expect",
+      "conn": "c_v1",
+      "match": {
+        "v": 1,
+        "id": 1,
+        "ok": true
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c_v1",
+      "line": "{\"op\":\"list_devices\"}"
+    },
+    {
+      "op": "expect",
+      "conn": "c_v1",
+      "match": {
+        "v": 1,
+        "id": null,
+        "ok": false,
+        "error": {
+          "code": "bad_request"
+        }
+      }
+    },
+    {
+      "op": "close",
+      "conn": "c_v1"
+    },
+    {
+      "op": "connect",
+      "conn": "c_v0"
+    },
+    {
+      "op": "send",
+      "conn": "c_v0",
+      "line": "{\"op\":\"list_devices\"}"
+    },
+    {
+      "op": "expect",
+      "conn": "c_v0",
+      "match": {
+        "ok": true
+      }
+    },
+    {
+      "op": "send",
+      "conn": "c_v0",
+      "line": "{\"v\":1,\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"verifier-harness\",\"caps\":[\"soft_interrupt\"]}"
+    },
+    {
+      "op": "expect",
+      "conn": "c_v0",
+      "line": "{\"ok\":false,\"error\":\"unknown_op\"}"
+    },
+    {
+      "op": "close",
+      "conn": "c_v0"
+    }
+  ]
+}

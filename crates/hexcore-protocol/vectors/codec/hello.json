@@ -1,0 +1,54 @@
+{
+  "cases": [
+    {
+      "name": "hello_request_with_caps",
+      "json": "{\"v\":1,\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"milieu-bridge\",\"caps\":[\"soft_interrupt\"]}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "hello_request_empty_caps",
+      "json": "{\"v\":1,\"id\":2,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"hexcore-attach\",\"caps\":[]}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "hello_request_unknown_field_stripped",
+      "json": "{\"v\":1,\"id\":3,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"milieu-bridge\",\"caps\":[\"soft_interrupt\"],\"client_version\":\"0.1.0\"}",
+      "expect": "roundtrip",
+      "canonical": "{\"v\":1,\"id\":3,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"milieu-bridge\",\"caps\":[\"soft_interrupt\"]}"
+    },
+    {
+      "name": "hello_response_single_session",
+      "json": "{\"v\":1,\"id\":1,\"ok\":true,\"client_id\":\"c-3f9a\",\"server_major\":1,\"server_minor\":0,\"stream_epoch\":\"9a41b2c3d4e5f60718293a4b5c6d7e8f\",\"server_caps\":[\"soft_interrupt\"],\"active_work_item_id\":\"1\",\"head_seq\":{\"1\":118}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "hello_response_multi_session",
+      "json": "{\"v\":1,\"id\":2,\"ok\":true,\"client_id\":\"c-88c1\",\"server_major\":1,\"server_minor\":0,\"stream_epoch\":\"0123456789abcdef0123456789abcdef\",\"server_caps\":[\"soft_interrupt\"],\"active_work_item_id\":\"2\",\"head_seq\":{\"1\":118,\"2\":4}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "hello_reject_major_2_mismatch",
+      "json": "{\"v\":1,\"id\":4,\"op\":\"hello\",\"major\":2,\"minor\":0,\"client_kind\":\"milieu-bridge\",\"caps\":[]}",
+      "expect": "reject",
+      "error_code": "unsupported_version"
+    },
+    {
+      "name": "hello_reject_major_0_mismatch",
+      "json": "{\"v\":1,\"id\":5,\"op\":\"hello\",\"major\":0,\"minor\":9,\"client_kind\":\"legacy\",\"caps\":[]}",
+      "expect": "reject",
+      "error_code": "unsupported_version"
+    },
+    {
+      "name": "hello_reject_missing_caps",
+      "json": "{\"v\":1,\"id\":6,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"milieu-bridge\"}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "hello_reject_missing_client_kind",
+      "json": "{\"v\":1,\"id\":7,\"op\":\"hello\",\"major\":1,\"minor\":0,\"caps\":[]}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    }
+  ]
+}

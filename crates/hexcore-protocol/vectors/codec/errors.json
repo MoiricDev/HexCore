@@ -1,0 +1,128 @@
+{
+  "cases": [
+    {
+      "name": "error_bad_json",
+      "json": "{\"v\":1,\"id\":null,\"ok\":false,\"error\":{\"code\":\"bad_json\",\"detail\":\"expected ',' or '}' at offset 18\"}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "error_bad_request_with_detail",
+      "json": "{\"v\":1,\"id\":1,\"ok\":false,\"error\":{\"code\":\"bad_request\",\"detail\":\"missing required field `work_item_id`\"}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "error_bad_request_null_id_without_detail",
+      "json": "{\"v\":1,\"id\":null,\"ok\":false,\"error\":{\"code\":\"bad_request\"}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "error_unknown_op",
+      "json": "{\"v\":1,\"id\":2,\"ok\":false,\"error\":{\"code\":\"unknown_op\",\"detail\":\"unknown op `subscribe`\"}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "error_unsupported_version",
+      "json": "{\"v\":1,\"id\":3,\"ok\":false,\"error\":{\"code\":\"unsupported_version\",\"detail\":\"protocol major mismatch\",\"server_major\":1}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "error_line_too_long",
+      "json": "{\"v\":1,\"id\":null,\"ok\":false,\"error\":{\"code\":\"line_too_long\"}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "error_unknown_work_item",
+      "json": "{\"v\":1,\"id\":4,\"ok\":false,\"error\":{\"code\":\"unknown_work_item\",\"detail\":\"no work item with id 999\"}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "error_inactive_work_item",
+      "json": "{\"v\":1,\"id\":5,\"ok\":false,\"error\":{\"code\":\"inactive_work_item\",\"detail\":\"work item is not active\",\"active_work_item_id\":\"2\"}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "error_invalid_cursor",
+      "json": "{\"v\":1,\"id\":6,\"ok\":false,\"error\":{\"code\":\"invalid_cursor\",\"detail\":\"since_seq exceeds head_seq\",\"head_seq\":118}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "error_stream_epoch_changed",
+      "json": "{\"v\":1,\"id\":7,\"ok\":false,\"error\":{\"code\":\"stream_epoch_changed\",\"detail\":\"cursor belongs to a previous daemon run\",\"stream_epoch\":\"9a41b2c3d4e5f60718293a4b5c6d7e8f\"}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "error_queue_full",
+      "json": "{\"v\":1,\"id\":8,\"ok\":false,\"error\":{\"code\":\"queue_full\",\"detail\":\"followup lane at capacity\",\"lane\":\"followup\",\"capacity\":16}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "error_turn_in_progress",
+      "json": "{\"v\":1,\"id\":9,\"ok\":false,\"error\":{\"code\":\"turn_in_progress\",\"detail\":\"a turn is already active\"}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "error_no_active_turn",
+      "json": "{\"v\":1,\"id\":10,\"ok\":false,\"error\":{\"code\":\"no_active_turn\",\"detail\":\"cannot steer while idle\"}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "error_empty_payload",
+      "json": "{\"v\":1,\"id\":11,\"ok\":false,\"error\":{\"code\":\"empty_payload\",\"detail\":\"text must not be empty\"}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "error_not_parked",
+      "json": "{\"v\":1,\"id\":12,\"ok\":false,\"error\":{\"code\":\"not_parked\",\"detail\":\"no parked turn matches turn_id\"}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "error_stale_park_with_current_park_seq",
+      "json": "{\"v\":1,\"id\":13,\"ok\":false,\"error\":{\"code\":\"stale_park\",\"detail\":\"expected_seq does not match active park\",\"current_park_seq\":140}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "error_stale_park_without_current_park_seq",
+      "json": "{\"v\":1,\"id\":14,\"ok\":false,\"error\":{\"code\":\"stale_park\"}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "error_park_expired",
+      "json": "{\"v\":1,\"id\":15,\"ok\":false,\"error\":{\"code\":\"park_expired\",\"detail\":\"park confirmation window elapsed\"}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "error_digest_mismatch",
+      "json": "{\"v\":1,\"id\":16,\"ok\":false,\"error\":{\"code\":\"digest_mismatch\",\"detail\":\"approved_digest does not match parked approval digest\"}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "error_internal_with_escaped_detail",
+      "json": "{\"v\":1,\"id\":17,\"ok\":false,\"error\":{\"code\":\"internal\",\"detail\":\"wal flush failed: \\\"disk\\\"\\n\\tcode=\\\\5\"}}",
+      "expect": "roundtrip"
+    },
+    {
+      "name": "reject_unknown_error_code",
+      "json": "{\"v\":1,\"id\":18,\"ok\":false,\"error\":{\"code\":\"not_in_closed_set\",\"detail\":\"invalid error code\"}}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_queue_full_missing_capacity",
+      "json": "{\"v\":1,\"id\":19,\"ok\":false,\"error\":{\"code\":\"queue_full\",\"lane\":\"steer\"}}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_unsupported_version_missing_server_major",
+      "json": "{\"v\":1,\"id\":20,\"ok\":false,\"error\":{\"code\":\"unsupported_version\"}}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    },
+    {
+      "name": "reject_inactive_work_item_numeric_id",
+      "json": "{\"v\":1,\"id\":21,\"ok\":false,\"error\":{\"code\":\"inactive_work_item\",\"active_work_item_id\":2}}",
+      "expect": "reject",
+      "error_code": "bad_request"
+    }
+  ]
+}
