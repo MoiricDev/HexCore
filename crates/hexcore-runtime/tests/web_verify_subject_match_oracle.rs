@@ -101,8 +101,14 @@ fn make_fake_hn() -> FakeWebKnowledgeAdapter {
 }
 
 fn assert_no_envelope_noise(json_text: &str) {
-    assert!(!json_text.contains("\"predicate\":\"nbHits\""), "{json_text}");
-    assert!(!json_text.contains("\"predicate\":\"nbPages\""), "{json_text}");
+    assert!(
+        !json_text.contains("\"predicate\":\"nbHits\""),
+        "{json_text}"
+    );
+    assert!(
+        !json_text.contains("\"predicate\":\"nbPages\""),
+        "{json_text}"
+    );
     assert!(
         !json_text.contains("\"predicate\":\"processingTimeMS\""),
         "{json_text}"
@@ -204,7 +210,10 @@ fn exact_subject_and_predicate_returns_exact_points_claim() {
         facts[0].field("predicate").and_then(Json::as_str),
         Some("points")
     );
-    assert_eq!(facts[0].field("object").and_then(Json::as_str), Some("2373"));
+    assert_eq!(
+        facts[0].field("object").and_then(Json::as_str),
+        Some("2373")
+    );
     assert_no_envelope_noise(&out);
     fs::remove_dir_all(&root).expect("cleanup temp dir");
 }
