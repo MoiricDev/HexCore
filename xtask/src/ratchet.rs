@@ -958,8 +958,10 @@ fn count_error_masks(non_test_src: &str) -> usize {
         if trimmed.starts_with("//") {
             continue;
         }
+        // `arch::verify_unsafe_allowlist` is the single authority on `#[allow(unsafe_code)]`.
+        let sanitized = trimmed.replace("#[allow(unsafe_code)]", "");
         for pat in ERROR_MASK_PATTERNS {
-            total = total.saturating_add(trimmed.matches(pat).count());
+            total = total.saturating_add(sanitized.matches(pat).count());
         }
     }
     total.saturating_add(count_drop_expression_masks(non_test_src))
@@ -1910,5 +1912,18 @@ fn exercise(g: Guard) {
             delta, 3,
             "inline `#[cfg(test)]` lines must not inflate net production LOC delta"
         );
+    }
+
+    #[test]
+    fn count_error_masks_exempts_exact_allow_unsafe_code_only() {
+        let sample = "\
+#[allow(unsafe_code)]
+fn audited() {}
+#[allow(unsafe_code, unused)]
+fn smuggled_allow() {}
+#[allow(clippy::unwrap_used)]
+fn masked() {}
+";
+        assert_eq!(count_error_masks(sample), 2);
     }
 }

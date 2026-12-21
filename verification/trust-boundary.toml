@@ -31,6 +31,7 @@ paths = [
 [implementation]
 paths = [
     "crates/hexcore-kernel/src/",
+    "crates/hexcore-protocol/src/",
     "crates/hexcore-ports/src/",
     "crates/hexcore-app/src/",
     "crates/hexcore-ui/src/",

@@ -24,6 +24,7 @@ use hexcore_kernel::json::Json;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ring {
     Kernel,
+    Protocol,
     Ports,
     App,
     Ui,
@@ -342,6 +343,7 @@ fn classify_ring(root: &Path, name: &str, manifest: &Path) -> Result<Ring, Strin
     }
     match name {
         "hexcore-kernel" => Ok(Ring::Kernel),
+        "hexcore-protocol" => Ok(Ring::Protocol),
         "hexcore-ports" => Ok(Ring::Ports),
         "hexcore-app" => Ok(Ring::App),
         "hexcore-ui" => Ok(Ring::Ui),
@@ -366,6 +368,7 @@ fn validate_edge_rules(
 ) -> Result<(), String> {
     for required in [
         "hexcore-kernel",
+        "hexcore-protocol",
         "hexcore-ports",
         "hexcore-app",
         "hexcore-runtime",
@@ -415,6 +418,18 @@ fn validate_edge_rules(
                     }
                 }
             }
+            Ring::Protocol => {
+                // Zero-dep protocol wire crate: `#![no_std]` + `alloc` with zero workspace/external/dev deps.
+                if !node.workspace_deps.is_empty()
+                    || !node.external_normal_deps.is_empty()
+                    || !node.dev_deps.is_empty()
+                {
+                    return Err(format!(
+                        "rule 1 violation: hexcore-protocol must have zero dependencies (workspace={:?}, external={:?}, dev={:?})",
+                        node.workspace_deps, node.external_normal_deps, node.dev_deps
+                    ));
+                }
+            }
             Ring::Ports => {
                 // Rule 2: hexcore-ports depends only on hexcore-kernel (including dev-dependencies).
                 let invalid_ws: Vec<&String> = node
@@ -438,17 +453,27 @@ fn validate_edge_rules(
                 }
             }
             Ring::App => {
-                // Rule 7: Pure Layer-3 Sans-I/O `hexcore-app` depends ONLY on `hexcore-kernel`
-                // and `hexcore-ports`, with zero external dependencies and zero adapter/runtime edges.
+                // Rule 7: Pure Layer-3 Sans-I/O `hexcore-app` depends ONLY on `hexcore-kernel`,
+                // `hexcore-ports`, and `hexcore-protocol`, with zero external dependencies and zero adapter/runtime edges.
                 let invalid_ws: Vec<&String> = node
                     .workspace_deps
                     .iter()
-                    .filter(|d| !matches!(d.as_str(), "hexcore-kernel" | "hexcore-ports"))
+                    .filter(|d| {
+                        !matches!(
+                            d.as_str(),
+                            "hexcore-kernel" | "hexcore-ports" | "hexcore-protocol"
+                        )
+                    })
                     .collect();
                 let invalid_dev: Vec<&String> = node
                     .dev_deps
                     .iter()
-                    .filter(|d| !matches!(d.as_str(), "hexcore-kernel" | "hexcore-ports"))
+                    .filter(|d| {
+                        !matches!(
+                            d.as_str(),
+                            "hexcore-kernel" | "hexcore-ports" | "hexcore-protocol"
+                        )
+                    })
                     .collect();
                 if !invalid_ws.is_empty()
                     || !node.external_normal_deps.is_empty()
@@ -489,8 +514,10 @@ fn validate_edge_rules(
                 // (surface-* adapters may also depend inward on disjoint hexcore-ui), never laterally or on runtime.
                 let allow_ui = is_surface_adapter(&node.name);
                 for dep in &node.workspace_deps {
-                    let ok = matches!(dep.as_str(), "hexcore-ports" | "hexcore-kernel")
-                        || (allow_ui && dep == "hexcore-ui");
+                    let ok = matches!(
+                        dep.as_str(),
+                        "hexcore-ports" | "hexcore-kernel" | "hexcore-protocol"
+                    ) || (allow_ui && dep == "hexcore-ui");
                     if !ok {
                         return Err(format!(
                             "rule 3 violation: adapter '{}' has forbidden workspace edge to '{}'",
@@ -517,7 +544,7 @@ fn validate_edge_rules(
                     if let Some(target) = graph.get(dep)
                         && !matches!(
                             target.ring,
-                            Ring::Kernel | Ring::Ports | Ring::App | Ring::Adapter
+                            Ring::Kernel | Ring::Protocol | Ring::Ports | Ring::App | Ring::Adapter
                         )
                     {
                         return Err(format!(
@@ -585,6 +612,20 @@ fn verify_crate_invariants(root: &Path) -> Result<(), String> {
         if !kernel_lib.contains(required) {
             return Err(format!(
                 "crates/hexcore-kernel/src/lib.rs must declare `{required}`"
+            ));
+        }
+    }
+
+    let protocol_lib = fs::read_to_string(root.join("crates/hexcore-protocol/src/lib.rs"))
+        .map_err(|e| format!("failed to read crates/hexcore-protocol/src/lib.rs: {e}"))?;
+    for required in [
+        "#![no_std]",
+        "#![forbid(unsafe_code)]",
+        "extern crate alloc;",
+    ] {
+        if !protocol_lib.contains(required) {
+            return Err(format!(
+                "crates/hexcore-protocol/src/lib.rs must declare `{required}`"
             ));
         }
     }
@@ -698,6 +739,7 @@ fn verify_unsafe_allowlist(root: &Path) -> Result<(), String> {
     const ALLOWED_PREFIXES: &[&str] = &[
         "adapters/arena/",
         "adapters/sandbox/",
+        "adapters/surface-http/src/peercred.rs",
         "adapters/surface-tui/src/tty.rs",
         "crates/hexcore-cli/",
     ];
@@ -1315,6 +1357,7 @@ mod tests {
         kernel.1.external_normal_deps.insert("signet-kernel".into());
         BTreeMap::from([
             kernel,
+            node("hexcore-protocol", Ring::Protocol, &[]),
             node("hexcore-ports", Ring::Ports, &["hexcore-kernel"]),
             node(
                 "hexcore-app",
@@ -1630,5 +1673,47 @@ api_surface = "hexcore_app::parse_json_document"
         fs::write(rt_src.join("leak.rs"), "pub const BAD: &str = \"lfm2\";\n").unwrap();
         let err2 = verify_model_agnostic_inner_crates(&guard.path).unwrap_err();
         assert!(err2.contains("model-agnostic inner-crate violation"));
+    }
+
+    #[test]
+    fn protocol_ring_enforces_zero_deps_and_allows_outer_callers_except_ports() {
+        let mut g_ok = valid_graph();
+        g_ok.get_mut("hexcore-app")
+            .unwrap()
+            .workspace_deps
+            .insert("hexcore-protocol".into());
+        g_ok.get_mut("hexcore-runtime")
+            .unwrap()
+            .workspace_deps
+            .insert("hexcore-protocol".into());
+        g_ok.get_mut("hexcore-cli")
+            .unwrap()
+            .workspace_deps
+            .insert("hexcore-protocol".into());
+        assert!(validate_edge_rules(&g_ok, &allowed_kernel_ext(), &valid_ext_deps()).is_ok());
+
+        let mut g_proto_dep = valid_graph();
+        g_proto_dep
+            .get_mut("hexcore-protocol")
+            .unwrap()
+            .workspace_deps
+            .insert("hexcore-kernel".into());
+        assert!(
+            validate_edge_rules(&g_proto_dep, &allowed_kernel_ext(), &valid_ext_deps())
+                .unwrap_err()
+                .contains("hexcore-protocol must have zero dependencies")
+        );
+
+        let mut g_ports_dep = valid_graph();
+        g_ports_dep
+            .get_mut("hexcore-ports")
+            .unwrap()
+            .workspace_deps
+            .insert("hexcore-protocol".into());
+        assert!(
+            validate_edge_rules(&g_ports_dep, &allowed_kernel_ext(), &valid_ext_deps())
+                .unwrap_err()
+                .contains("rule 2")
+        );
     }
 }
