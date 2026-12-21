@@ -12,13 +12,12 @@ use hexcore_ports::model::ModelBackendPort;
 use hexcore_ports::provider::ReasoningEffort;
 use hexcore_ports::telemetry::TelemetryPort;
 
-pub use crate::profile_arbiter::{
-    MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS, ResolvedLaneModels, RouteReceipt,
-    turn_is_clean_synthesis_seam,
-};
+pub use crate::profile_arbiter::{MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS};
 use crate::profile_arbiter::{
-    kv_hit_pct_from, run_bounded_arbiter_pass, run_sidecar_query_plan, should_run_arbiter,
+    run_arbiter_repair_on_runner, run_bounded_arbiter_pass, should_run_arbiter,
 };
+pub use crate::profile_sidecar::{ResolvedLaneModels, RouteReceipt, turn_is_clean_synthesis_seam};
+use crate::profile_sidecar::{kv_hit_pct_from, run_sidecar_query_plan};
 use crate::session::attempt::AttemptCallback;
 use crate::session::{ModelRouter, PersistentSession, SessionOutcome};
 
@@ -228,7 +227,7 @@ impl ProfilePoolRouter {
                 on_attempt,
                 sandbox,
             );
-            let receipt = Self::receipt(
+            let receipt = RouteReceipt::from_outcome(
                 profile,
                 "runner",
                 self.resolved.runner.clone(),
@@ -242,6 +241,8 @@ impl ProfilePoolRouter {
             self.decider_lane.as_mut(),
             self.resolved.synthesis.as_deref(),
             user_text,
+            session.config(),
+            spent_nusd,
         );
         let plan_intent = sidecar.intent;
         let sidecar_summary = sidecar.summary;
@@ -253,22 +254,24 @@ impl ProfilePoolRouter {
             )
         });
 
-        let (primary_lane, primary_model, outcome) =
+        let (primary_lane, primary_model, mut outcome) =
             if clean_seam && let Some(synth) = self.synthesis_lane.as_mut() {
-                let mut router = ModelRouter::from_backend(synth.as_mut());
-                let out = session.run_user_turn_v1(
-                    user_text,
+                let model = self
+                    .resolved
+                    .synthesis
+                    .clone()
+                    .unwrap_or_else(|| self.resolved.runner.clone());
+                session.sync_lane_model_params(&model);
+                let mut router = ModelRouter::new(synth.as_deliberative_mut());
+                let out = session.run_user_turn_with_plan(
+                    (user_text, sidecar.plan),
                     &mut router,
                     spent_nusd,
                     telemetry,
                     on_attempt,
                     sandbox,
                 );
-                let model = self
-                    .resolved
-                    .synthesis
-                    .clone()
-                    .unwrap_or_else(|| self.resolved.runner.clone());
+                session.sync_lane_model_params(&self.resolved.runner);
                 ("synthesis", model, out)
             } else {
                 let mut router = ModelRouter::new(self.runner_lane.as_deliberative_mut());
@@ -282,8 +285,8 @@ impl ProfilePoolRouter {
                 {
                     router = router.with_compressor(comp);
                 }
-                let out = session.run_user_turn_v1(
-                    user_text,
+                let out = session.run_user_turn_with_plan(
+                    (user_text, sidecar.plan),
                     &mut router,
                     spent_nusd,
                     telemetry,
@@ -293,7 +296,9 @@ impl ProfilePoolRouter {
                 ("runner", self.resolved.runner.clone(), out)
             };
 
-        let mut receipt = Self::receipt(
+        outcome.tokens.accum_assign(&sidecar.usage);
+        outcome.cost_nusd = outcome.cost_nusd.saturating_add(sidecar.cost_nusd);
+        let mut receipt = RouteReceipt::from_outcome(
             profile,
             primary_lane,
             primary_model,
@@ -306,36 +311,34 @@ impl ProfilePoolRouter {
         {
             let res = run_bounded_arbiter_pass(
                 arb.as_mut(),
-                &self.resolved.runner,
-                self.resolved.arbiter.as_deref(),
+                &self.resolved,
                 user_text,
                 &outcome,
                 session,
+                spent_nusd,
             );
+            outcome.tokens.accum_assign(&res.usage);
+            outcome.cost_nusd = outcome.cost_nusd.saturating_add(res.cost_nusd);
             receipt.arbiter_summary = res.summary;
             receipt.arbiter_packet_tokens = res.packet_tokens;
             receipt.council_disagreement = res.council_disagreement;
+            if res.council_disagreement
+                && outcome.error.is_none()
+                && let Some(ref directive) = res.directive
+                && let Some((repaired, rep_usage, rep_cost)) = run_arbiter_repair_on_runner(
+                    self.runner_lane.as_mut(),
+                    session,
+                    directive,
+                    spent_nusd,
+                )
+            {
+                outcome.final_visible = repaired;
+                outcome.tokens.accum_assign(&rep_usage);
+                outcome.cost_nusd = outcome.cost_nusd.saturating_add(rep_cost);
+                receipt.kv_hit_pct = kv_hit_pct_from(&outcome);
+                receipt.cached_tokens = outcome.tokens.cached_read;
+            }
         }
         (outcome, receipt)
-    }
-
-    fn receipt(
-        profile: SystemProfileId,
-        primary_lane: &'static str,
-        primary_model: String,
-        sidecar_summary: Option<String>,
-        outcome: &SessionOutcome,
-    ) -> RouteReceipt {
-        RouteReceipt {
-            profile,
-            primary_lane,
-            primary_model,
-            sidecar_summary,
-            arbiter_summary: None,
-            kv_hit_pct: kv_hit_pct_from(outcome),
-            cached_tokens: outcome.tokens.cached_read,
-            arbiter_packet_tokens: None,
-            council_disagreement: false,
-        }
     }
 }

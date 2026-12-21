@@ -1,26 +1,95 @@
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
-use hexcore_kernel::ledger::AttemptId;
+use hexcore_kernel::ledger::{AttemptId, RequestId, TurnId, TurnStatus};
 use hexcore_kernel::step::{CoreInput, StepPhase};
 use hexcore_kernel::telemetry::TokenBreakdown;
 use hexcore_ports::telemetry::{SessionObservation, TelemetryPort};
 
 use crate::pricing::reconcile_budget_nusd;
-use crate::transducer::{TransducerIntent, transduce_query_plan};
+use crate::transducer::{QueryPlan, TransducerIntent, transduce_query_plan};
 
 use super::PersistentSession;
 use super::effects::{flush_ledger_events, kernel_step};
 use super::epistemic::run_grounded_transducer_pregrounding;
-use super::types::{ModelRouter, NeurosymbolicArm, SessionOutcome};
+use super::types::{ModelRouter, NeurosymbolicArm, SessionOutcome, failed_outcome};
+use super::wal_sync;
 
 impl PersistentSession {
+    pub(super) fn prepare_user_turn_extras(
+        &mut self,
+        user_text: &str,
+        router: &mut ModelRouter<'_>,
+        spent_nusd: &AtomicU64,
+        t_start: Instant,
+        precomputed_plan: Option<QueryPlan>,
+    ) -> Result<wal_sync::TurnRunExtras, Box<SessionOutcome>> {
+        let (custody, fidelity, conv) = (
+            self.dialect.custody.as_str(),
+            self.dialect.fidelity.as_str(),
+            self.convergence.as_str(),
+        );
+        if self.state.turn_status == TurnStatus::Parked {
+            return Err(Box::new(failed_outcome(
+                custody,
+                fidelity,
+                conv,
+                String::from(
+                    "turn_parked: resolve parked turn via resume_parked_turn before submitting a new turn",
+                ),
+                t_start.elapsed().as_millis(),
+            )));
+        }
+        if self.state.phase != StepPhase::Phase1DeduplicateFence
+            && let Err(err) = kernel_step(&mut self.state, CoreInput::UserAbort)
+        {
+            eprintln!("pre-submit abort cleanup skipped: {err}");
+        }
+        self.human_turn_count = self.human_turn_count.saturating_add(1);
+        self.next_request_id = self.next_request_id.saturating_add(1);
+        let cur_request_id = self.next_request_id;
+        let (transducer_enabled, initial_user_text, transducer_tokens, transducer_cost) = self
+            .build_initial_user_text(
+                user_text,
+                router,
+                spent_nusd,
+                cur_request_id,
+                precomputed_plan,
+            );
+        let grounded_prompt_snapshot = initial_user_text.clone();
+        if let Err(err) = kernel_step(
+            &mut self.state,
+            CoreInput::Submit {
+                request_id: RequestId(self.next_request_id),
+                turn_id: TurnId(self.human_turn_count),
+                text: initial_user_text,
+            },
+        ) {
+            return Err(Box::new(failed_outcome(
+                custody,
+                fidelity,
+                conv,
+                err,
+                t_start.elapsed().as_millis(),
+            )));
+        }
+        Ok(wal_sync::TurnRunExtras {
+            user_text: user_text.to_owned(),
+            transducer_enabled,
+            cur_request_id,
+            grounded_prompt_snapshot,
+            transducer_tokens,
+            transducer_cost,
+            pre_tool_execs: Vec::new(),
+        })
+    }
     pub(super) fn build_initial_user_text(
         &mut self,
         user_text: &str,
         router: &mut ModelRouter<'_>,
         spent_nusd: &AtomicU64,
         cur_request_id: u128,
+        precomputed_plan: Option<crate::transducer::QueryPlan>,
     ) -> (bool, String, TokenBreakdown, u64) {
         let transducer_enabled = self
             .cfg
@@ -46,7 +115,9 @@ impl PersistentSession {
         let mut plan_extra_files: Vec<String> = Vec::new();
         let mut plan_extra_symbols: Vec<String> = Vec::new();
         let mut skip_pregrounding = false;
-        if transducer_enabled
+        let resolved_plan = if let Some(plan) = precomputed_plan {
+            Some(plan)
+        } else if transducer_enabled
             && let Some(decider) = router.decider_mut()
             && let Ok((plan, usage)) = transduce_query_plan(
                 decider,
@@ -64,6 +135,11 @@ impl PersistentSession {
             );
             transducer_cost = transducer_cost.saturating_add(p1_cost);
             reconcile_budget_nusd(spent_nusd, self.cfg.limit_nusd, 0, p1_cost);
+            Some(plan)
+        } else {
+            None
+        };
+        if let Some(plan) = resolved_plan {
             plan_extra_files = plan.target_files;
             plan_extra_symbols = plan.target_symbols;
             if plan.intent == TransducerIntent::Chat

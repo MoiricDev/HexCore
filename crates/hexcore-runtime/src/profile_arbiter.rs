@@ -1,97 +1,24 @@
 //! Bounded-Blackboard cross-family arbitration helper for [`crate::profile_router::ProfilePoolRouter`].
 
+use std::sync::atomic::AtomicU64;
+
 use hexcore_app::grade_council_disagreement;
-use hexcore_app::lineage::SystemProfileId;
 use hexcore_kernel::council::{DeterministicVerifierRules, TeacherTrace, sha256_digest};
 use hexcore_kernel::json::Json;
+use hexcore_kernel::telemetry::TokenBreakdown;
 use hexcore_kernel::tool_call::JsonObjectToolCallParser;
-use hexcore_ports::model::{
-    ModelBackendPort, ModelStreamDelta, SamplingPolicy, StratifiedPrompt, ToolGrammarMode,
-};
+use hexcore_ports::model::{ModelBackendPort, SamplingPolicy, StratifiedPrompt, ToolGrammarMode};
 
+use crate::catalog::default_pricing_for_model_and_tier;
+use crate::pricing::reconcile_budget_nusd;
+use crate::profile_sidecar::{drain_visible_and_usage, short_slug};
 use crate::session::{PersistentSession, SessionOutcome, ToolExecTrace};
-use crate::transducer::{TransducerIntent, transduce_query_plan};
-
-pub(crate) struct SidecarPlanOutcome {
-    pub intent: Option<TransducerIntent>,
-    pub tools_needed: bool,
-    pub summary: Option<String>,
-}
-
-pub(crate) fn run_sidecar_query_plan(
-    decider_lane: Option<&mut Box<dyn ModelBackendPort + Send>>,
-    synth_model: Option<&str>,
-    user_text: &str,
-) -> SidecarPlanOutcome {
-    let mut out = SidecarPlanOutcome {
-        intent: None,
-        tools_needed: true,
-        summary: None,
-    };
-    if let Some(dec_box) = decider_lane
-        && let Some(decider) = dec_box.as_decider_mut()
-    {
-        let dialect = decider.descriptor().dialect;
-        if let Ok((plan, usage)) = transduce_query_plan(decider, user_text, &[], dialect, 1) {
-            out.intent = Some(plan.intent);
-            out.tools_needed = !plan.target_files.is_empty() || !plan.target_symbols.is_empty();
-            let slug = synth_model.map_or("synthesis", short_slug);
-            let tok = usage.billed_input.saturating_add(usage.billed_output);
-            out.summary = Some(format!("plan={slug}(low, {tok} tok)"));
-        }
-    }
-    out
-}
+use crate::transducer::TransducerIntent;
 
 /// Hard token ceiling on bounded Blackboard packets sent to the cross-family `arbiter` lane.
 pub const MAX_ARBITER_BLACKBOARD_TOKENS: usize = 8_192;
 /// Conservative byte ceiling (`3 B/tok`) guaranteeing `<= 8,192` tokens for arbiter packets.
 pub const MAX_ARBITER_BLACKBOARD_BYTES: usize = MAX_ARBITER_BLACKBOARD_TOKENS * 3;
-
-/// Latest healthy backing model identifiers resolved per specialist lane.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedLaneModels {
-    pub runner: String,
-    pub synthesis: Option<String>,
-    pub arbiter: Option<String>,
-    pub tie_breaker: Option<String>,
-}
-
-/// Glass-box attribution receipt emitted after a routed turn completes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RouteReceipt {
-    pub profile: SystemProfileId,
-    pub primary_lane: &'static str,
-    pub primary_model: String,
-    pub sidecar_summary: Option<String>,
-    pub arbiter_summary: Option<String>,
-    pub kv_hit_pct: u8,
-    pub cached_tokens: u64,
-    pub arbiter_packet_tokens: Option<u64>,
-    pub council_disagreement: bool,
-}
-
-/// Returns `true` when routing primary output to `synthesis_lane` incurs zero KV switch tax.
-#[must_use]
-pub const fn turn_is_clean_synthesis_seam(
-    intent: TransducerIntent,
-    sealed_zone2_bytes_len: usize,
-    tools_needed: bool,
-) -> bool {
-    matches!(intent, TransducerIntent::Chat) && !tools_needed && sealed_zone2_bytes_len == 0
-}
-
-pub(crate) fn kv_hit_pct_from(outcome: &SessionOutcome) -> u8 {
-    match outcome
-        .tokens
-        .cached_read
-        .saturating_mul(100)
-        .checked_div(outcome.tokens.billed_input)
-    {
-        Some(pct) => pct.min(100) as u8,
-        None => 0,
-    }
-}
 
 const ARBITER_ZONE1_PREFIX: &[u8] = b"You are HexCore's cross-family Arbiter verifier. \
 Inspect ONLY the bounded EpistemicBlackboard packet, failed tool witnesses, and draft. \
@@ -102,10 +29,16 @@ pub(crate) struct ArbiterPassOutcome {
     pub summary: Option<String>,
     pub packet_tokens: Option<u64>,
     pub council_disagreement: bool,
+    pub directive: Option<String>,
+    pub usage: TokenBreakdown,
+    pub cost_nusd: u64,
 }
 
-fn short_slug(raw: &str) -> &str {
-    raw.rsplit('/').next().unwrap_or(raw)
+fn short_hex8(bytes: &[u8; 32]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3]
+    )
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
@@ -213,12 +146,22 @@ fn build_bounded_arbiter_packet(
 
 pub(crate) fn run_bounded_arbiter_pass(
     arbiter: &mut dyn ModelBackendPort,
-    runner_model: &str,
-    arbiter_model: Option<&str>,
+    lanes: &crate::profile_sidecar::ResolvedLaneModels,
     user_text: &str,
     outcome: &SessionOutcome,
     session: &mut PersistentSession,
+    spent_nusd: &AtomicU64,
 ) -> ArbiterPassOutcome {
+    let runner_model = lanes.runner.as_str();
+    let arbiter_model = lanes.arbiter.as_deref();
+    let empty_fail = |pkt_tokens| ArbiterPassOutcome {
+        summary: None,
+        packet_tokens: Some(pkt_tokens),
+        council_disagreement: false,
+        directive: None,
+        usage: TokenBreakdown::default(),
+        cost_nusd: 0,
+    };
     let packet = build_bounded_arbiter_packet(user_text, outcome, session);
     let pkt_tokens = (packet.len() as u64).div_ceil(3);
     let pkt_sha = sha256_digest(packet.as_bytes());
@@ -231,43 +174,39 @@ pub(crate) fn run_bounded_arbiter_pass(
         1,
     );
     prompt.dialect = arbiter.as_deliberative().descriptor().dialect;
-    let stream = match arbiter.as_deliberative_mut().stream_turn_dyn(
+    let Ok(stream) = arbiter.as_deliberative_mut().stream_turn_dyn(
         &prompt,
         ToolGrammarMode::None,
         SamplingPolicy::deterministic(),
-    ) {
-        Ok(s) => s,
-        Err(_) => {
-            return ArbiterPassOutcome {
-                summary: None,
-                packet_tokens: Some(pkt_tokens),
-                council_disagreement: false,
-            };
-        }
+    ) else {
+        return empty_fail(pkt_tokens);
     };
-    let mut directive = String::new();
-    for item in stream {
-        match item {
-            Ok(ModelStreamDelta::VisibleTextDelta(chunk)) => directive.push_str(&chunk),
-            Ok(_) => {}
-            Err(_) => {
-                return ArbiterPassOutcome {
-                    summary: None,
-                    packet_tokens: Some(pkt_tokens),
-                    council_disagreement: false,
-                };
-            }
-        }
-    }
+    let Some((directive, usage)) = drain_visible_and_usage(stream) else {
+        return empty_fail(pkt_tokens);
+    };
+    let arb_full = arbiter_model.unwrap_or("glm-5p3");
+    let pricing = default_pricing_for_model_and_tier(arb_full, session.config().service_tier);
+    let cost_nusd = pricing.cost_nusd(usage.billed_input, usage.cached_read, usage.billed_output);
+    reconcile_budget_nusd(spent_nusd, session.config().limit_nusd, 0, cost_nusd);
 
-    let arb_slug = arbiter_model.map_or("arbiter", short_slug);
+    let arb_slug = short_slug(arb_full);
+    let mut runner_claims = Vec::new();
+    if consecutive_tool_failures(outcome) >= 2 {
+        runner_claims.push(String::from("unverified_tool_deadlock"));
+    }
+    if outcome.invalid_citations > 0 {
+        runner_claims.push(String::from("invalid_citations"));
+    }
+    if outcome.error.is_some() {
+        runner_claims.push(String::from("turn_error"));
+    }
     let runner_trace = TeacherTrace {
         teacher_id: String::from("runner"),
         model_revision: String::from(runner_model),
         reasoning_trace: String::new(),
         output_text: outcome.final_visible.clone(),
         tool_calls_raw: None,
-        claimed_facts: Vec::new(),
+        claimed_facts: runner_claims,
         abstained: outcome.final_visible.is_empty(),
     };
     let arbiter_trace = TeacherTrace {
@@ -282,7 +221,7 @@ pub(crate) fn run_bounded_arbiter_pass(
     let rules = DeterministicVerifierRules {
         required_tool_grammar: None,
         grounded_facts: session.verified_paths_snapshot(),
-        required_substrings: vec![String::from("[ARBITER_DIRECTIVE]")],
+        required_substrings: Vec::new(),
         forbidden_substrings: Vec::new(),
         expect_abstention: false,
         min_approval_score_bps: 7_000,
@@ -291,7 +230,7 @@ pub(crate) fn run_bounded_arbiter_pass(
     };
     let draft_sha = sha256_digest(outcome.final_visible.as_bytes());
     let parser = JsonObjectToolCallParser;
-    let council_disagreement = match grade_council_disagreement(
+    let (council_disagreement, digest_tag) = match grade_council_disagreement(
         pkt_sha,
         draft_sha,
         1,
@@ -299,18 +238,52 @@ pub(crate) fn run_bounded_arbiter_pass(
         &[runner_trace, arbiter_trace],
         &parser,
     ) {
-        Ok(report) => !report.contrasts.is_empty(),
-        Err(_) => false,
+        Ok(report) => (
+            !report.contrasts.is_empty(),
+            format!(" · sgntcoun={}", short_hex8(&report.receipt.receipt_sha256)),
+        ),
+        Err(_) => (false, String::new()),
     };
     if !directive.is_empty() {
         session.record_arbiter_counterexample("ARBITER_DIRECTIVE", &directive);
     }
     ArbiterPassOutcome {
         summary: Some(format!(
-            "arbiter={arb_slug}(blackboard {:.1}k tok)",
+            "arbiter={arb_slug}(blackboard {:.1}k tok{digest_tag})",
             pkt_tokens as f64 / 1000.0
         )),
         packet_tokens: Some(pkt_tokens),
         council_disagreement,
+        directive: (!directive.trim().is_empty()).then_some(directive),
+        usage,
+        cost_nusd,
     }
+}
+
+pub(crate) fn run_arbiter_repair_on_runner(
+    runner: &mut dyn ModelBackendPort,
+    session: &PersistentSession,
+    directive: &str,
+    spent_nusd: &AtomicU64,
+) -> Option<(String, TokenBreakdown, u64)> {
+    let prompt = session.build_arbiter_repair_prompt(directive)?;
+    let stream = runner
+        .as_deliberative_mut()
+        .stream_turn_dyn(
+            &prompt,
+            ToolGrammarMode::None,
+            SamplingPolicy::deterministic(),
+        )
+        .ok()?;
+    let (visible, usage) = drain_visible_and_usage(stream)?;
+    if visible.trim().is_empty() {
+        return None;
+    }
+    let cost = session.config().pricing.cost_nusd(
+        usage.billed_input,
+        usage.cached_read,
+        usage.billed_output,
+    );
+    reconcile_budget_nusd(spent_nusd, session.config().limit_nusd, 0, cost);
+    Some((visible, usage, cost))
 }

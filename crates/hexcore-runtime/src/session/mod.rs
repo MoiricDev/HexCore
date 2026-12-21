@@ -25,9 +25,7 @@ use hexcore_kernel::context::{
     SessionPrefix, ToolCallPrior, VolatileTail, project_context_in,
 };
 use hexcore_kernel::json::push_json_escaped;
-use hexcore_kernel::ledger::{
-    AttemptId, EventId, RequestId, ToolCallId, TurnId, TurnStatus, WorkItemId,
-};
+use hexcore_kernel::ledger::{AttemptId, EventId, ToolCallId, TurnStatus, WorkItemId};
 use hexcore_kernel::step::{
     CoreInput, CoreState, EffectCommand, InterventionVerdict as KernelVerdict, StepPhase,
     recover_from_persisted,
@@ -79,7 +77,6 @@ use self::effects::{
 };
 use self::epistemic::update_blackboard_after_tool;
 pub use self::park::compute_confirm_prompt_digest;
-use self::types::failed_outcome;
 pub use self::types::{
     DEFAULT_SPILL_QUOTA_BYTES, DEFAULT_STEP_ARENA_BYTES, DeltaCallback, ExtraToolHandler,
     ExtraToolOutput, ModelRouter, NeurosymbolicArm, SessionConfig, SessionOutcome, ToolExecTrace,
@@ -694,11 +691,16 @@ impl PersistentSession {
         on_delta: Option<DeltaCallback<'_>>,
         sandbox: &mut S,
     ) -> SessionOutcome {
-        let extras =
-            match self.prepare_user_turn_extras(user_text, router, spent_nusd, Instant::now()) {
-                Ok(e) => e,
-                Err(early) => return *early,
-            };
+        let extras = match self.prepare_user_turn_extras(
+            user_text,
+            router,
+            spent_nusd,
+            Instant::now(),
+            None,
+        ) {
+            Ok(e) => e,
+            Err(early) => return *early,
+        };
         self.run_turn_loop(
             router,
             spent_nusd,
@@ -713,64 +715,6 @@ impl PersistentSession {
         )
     }
 
-    fn prepare_user_turn_extras(
-        &mut self,
-        user_text: &str,
-        router: &mut ModelRouter<'_>,
-        spent_nusd: &AtomicU64,
-        t_start: Instant,
-    ) -> Result<wal_sync::TurnRunExtras, Box<SessionOutcome>> {
-        let (custody, fidelity, conv) = (
-            self.dialect.custody.as_str(),
-            self.dialect.fidelity.as_str(),
-            self.convergence.as_str(),
-        );
-        if self.state.turn_status == TurnStatus::Parked {
-            return Err(Box::new(failed_outcome(
-                custody,
-                fidelity,
-                conv,
-                String::from(
-                    "turn_parked: resolve parked turn via resume_parked_turn before submitting a new turn",
-                ),
-                t_start.elapsed().as_millis(),
-            )));
-        }
-        if self.state.phase != StepPhase::Phase1DeduplicateFence {
-            let _ = kernel_step(&mut self.state, CoreInput::UserAbort);
-        }
-        self.human_turn_count = self.human_turn_count.saturating_add(1);
-        self.next_request_id = self.next_request_id.saturating_add(1);
-        let cur_request_id = self.next_request_id;
-        let (transducer_enabled, initial_user_text, transducer_tokens, transducer_cost) =
-            self.build_initial_user_text(user_text, router, spent_nusd, cur_request_id);
-        let grounded_prompt_snapshot = initial_user_text.clone();
-        if let Err(err) = kernel_step(
-            &mut self.state,
-            CoreInput::Submit {
-                request_id: RequestId(self.next_request_id),
-                turn_id: TurnId(self.human_turn_count),
-                text: initial_user_text,
-            },
-        ) {
-            return Err(Box::new(failed_outcome(
-                custody,
-                fidelity,
-                conv,
-                err,
-                t_start.elapsed().as_millis(),
-            )));
-        }
-        Ok(wal_sync::TurnRunExtras {
-            user_text: user_text.to_owned(),
-            transducer_enabled,
-            cur_request_id,
-            grounded_prompt_snapshot,
-            transducer_tokens,
-            transducer_cost,
-            pre_tool_execs: Vec::new(),
-        })
-    }
     pub(super) fn run_turn_loop<S: OsSandboxPort>(
         &mut self,
         router: &mut ModelRouter<'_>,

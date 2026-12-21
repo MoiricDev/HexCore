@@ -26,6 +26,7 @@ mod profile_arbiter;
 mod profile_control;
 pub mod profile_driver;
 pub mod profile_router;
+mod profile_sidecar;
 pub mod protocol_uds;
 pub mod session;
 pub mod shell_tools;

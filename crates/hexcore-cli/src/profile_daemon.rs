@@ -15,9 +15,7 @@ use hexcore_ports::containment::SecretLeaseMaterial;
 #[cfg(feature = "cloud-openai")]
 use hexcore_ports::provider::{FIREWORKS_DEFAULT_MODEL, ProviderPreset, ReasoningEffort};
 #[cfg(feature = "cloud-openai")]
-use hexcore_runtime::{
-    FIREWORKS_GLM_ARBITER_MODEL, FIREWORKS_GLM_FLASH_MODEL, SpecialistRole, resolve_latest_for_role,
-};
+use hexcore_runtime::{FIREWORKS_GLM_ARBITER_MODEL, FIREWORKS_GLM_FLASH_MODEL};
 #[cfg(feature = "cloud-openai")]
 use llm_openai_compat::{OpenAiCompatAdapter, OpenAiCompatConfig};
 
@@ -31,11 +29,9 @@ pub(crate) fn run_pool_resident_daemon(
     health_probe: Option<ModelHealthProbe>,
 ) -> Result<(), String> {
     let channel = SurfaceChannel::new(WorkItemId(1), 64, 4_096);
+    let has_probe = health_probe.is_some();
     if let Some(probe) = health_probe {
         channel.set_model_health_probe(probe);
-        if let Some(Err(err)) = channel.refresh_model_health() {
-            eprintln!("initial model health poll failed (failing safe to active profile): {err}");
-        }
     }
     let v1_port = crate::bootstrap::build_daemon_v1_port(&channel);
     let unix_socket_path = sock_path.to_path_buf();
@@ -45,6 +41,23 @@ pub(crate) fn run_pool_resident_daemon(
         "HexCore daemon UDS (0600): {}",
         handle.endpoints().unix_socket.display()
     );
+    // Warm model health asynchronously after UDS socket bind so downstream gateways connect
+    // immediately without waiting on an upstream HTTPS `/models` round-trip.
+    if has_probe {
+        let warm_chan = channel.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name(String::from("hexcore-health-warm"))
+            .spawn(move || {
+                if let Some(Err(poll_err)) = warm_chan.refresh_model_health() {
+                    eprintln!(
+                        "initial model health poll failed (failing safe to active profile): {poll_err}"
+                    );
+                }
+            })
+        {
+            eprintln!("failed to spawn async health warm thread: {err}");
+        }
+    }
     run_profile_pool_loop(&channel, pool, session_cfg, spent_nusd, telemetry);
     handle.shutdown();
     Ok(())
@@ -81,13 +94,9 @@ fn build_lane_adapter(
 pub(crate) fn build_cloud_profile_pool(
     base_cfg: &OpenAiCompatConfig,
     preset: ProviderPreset,
-    probe: Option<&ModelHealthProbe>,
+    _probe: Option<&ModelHealthProbe>,
 ) -> Result<ProfilePoolRouter, String> {
-    let live_ids = probe.and_then(|p| p().ok()).unwrap_or_else(Vec::new);
-    let runner_model = if !live_ids.is_empty() {
-        resolve_latest_for_role(&live_ids, SpecialistRole::Runner, preset.as_str())
-            .unwrap_or_else(|| base_cfg.model.clone())
-    } else if preset == ProviderPreset::Fireworks {
+    let runner_model = if preset == ProviderPreset::Fireworks {
         String::from(FIREWORKS_DEFAULT_MODEL)
     } else {
         base_cfg.model.clone()
@@ -97,9 +106,7 @@ pub(crate) fn build_cloud_profile_pool(
     let mut pool = ProfilePoolRouter::single(Box::new(runner_adapter), runner_model);
 
     if preset == ProviderPreset::Fireworks {
-        let synth_model =
-            resolve_latest_for_role(&live_ids, SpecialistRole::Synthesis, "fireworks")
-                .unwrap_or_else(|| String::from(FIREWORKS_GLM_FLASH_MODEL));
+        let synth_model = String::from(FIREWORKS_GLM_FLASH_MODEL);
         let synth = build_lane_adapter(base_cfg, &synth_model, base_cfg.reasoning_effort)?;
         let decider = build_lane_adapter(base_cfg, &synth_model, ReasoningEffort::Low)?;
         let compressor = build_lane_adapter(base_cfg, &synth_model, ReasoningEffort::Low)?;
@@ -110,8 +117,7 @@ pub(crate) fn build_cloud_profile_pool(
             synth_model,
         );
 
-        let arb_model = resolve_latest_for_role(&live_ids, SpecialistRole::Arbiter, "fireworks")
-            .unwrap_or_else(|| String::from(FIREWORKS_GLM_ARBITER_MODEL));
+        let arb_model = String::from(FIREWORKS_GLM_ARBITER_MODEL);
         let arbiter = build_lane_adapter(base_cfg, &arb_model, base_cfg.reasoning_effort)?;
         pool = pool.with_arbiter_lane(Box::new(arbiter), arb_model);
     }
