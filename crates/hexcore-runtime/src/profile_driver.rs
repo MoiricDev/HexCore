@@ -202,7 +202,6 @@ pub fn run_profile_pool_loop_with_sandbox<S: OsSandboxPort>(
                     telemetry,
                     sandbox,
                 );
-                drop(router);
                 if let Some((steer_text, wf)) = next_steer {
                     active_workflow = wf;
                     let usable_in = supervisor.usable_input_tokens();
