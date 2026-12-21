@@ -17,6 +17,7 @@ use hexcore_ports::knowledge::{
 use hexcore_ports::verification::sha256_bytes;
 
 use crate::handlers::{PrimarySourceKind, classify_primary_source};
+use crate::json_extract::extract_from_generic_json;
 use crate::sanitize::contains_prompt_injection_directive;
 
 /// Maximum claims emitted from a single [`UntrustedEvidenceChunk`].
@@ -103,7 +104,7 @@ pub fn extract_claims_from_chunk(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_anchored_claim(
+pub(crate) fn push_anchored_claim(
     chunk: &UntrustedEvidenceChunk,
     text: &str,
     computed_sha256: [u8; 32],
@@ -332,7 +333,7 @@ fn extract_hf_model_object(
     }
 }
 
-fn find_verifiable_quote<'a>(text: &str, val: &'a str) -> Option<&'a str> {
+pub(crate) fn find_verifiable_quote<'a>(text: &str, val: &'a str) -> Option<&'a str> {
     let trimmed = val.trim();
     if trimmed.is_empty() {
         return None;
@@ -514,72 +515,6 @@ fn extract_from_duckduckgo_json(
                 }
             }
         }
-    }
-}
-
-fn extract_from_generic_json(
-    chunk: &UntrustedEvidenceChunk,
-    text: &str,
-    sha: [u8; 32],
-    root: &Json,
-    out: &mut Vec<ClaimCandidate>,
-) {
-    if let Some(items) = root.as_array() {
-        for entry in items.iter().take(8) {
-            if out.len() >= MAX_CLAIMS_PER_CHUNK {
-                break;
-            }
-            extract_from_generic_json_object(chunk, text, sha, entry, out);
-        }
-        return;
-    }
-    extract_from_generic_json_object(chunk, text, sha, root, out);
-}
-
-fn extract_from_generic_json_object(
-    chunk: &UntrustedEvidenceChunk,
-    text: &str,
-    sha: [u8; 32],
-    root: &Json,
-    out: &mut Vec<ClaimCandidate>,
-) {
-    let Some(obj) = root.as_object() else {
-        return;
-    };
-    let subject = root
-        .field("subject")
-        .or_else(|| root.field("id"))
-        .or_else(|| root.field("modelId"))
-        .or_else(|| root.field("name"))
-        .or_else(|| root.field("title"))
-        .and_then(Json::as_str)
-        .unwrap_or(&chunk.final_url);
-    for (k, v) in obj {
-        if out.len() >= MAX_CLAIMS_PER_CHUNK {
-            break;
-        }
-        let val_str = match v {
-            Json::Str(s) => s.clone(),
-            Json::Uint(u) => u.to_string(),
-            Json::Int(i) => i.to_string(),
-            Json::Bool(b) => b.to_string(),
-            _ => continue,
-        };
-        let Some(quote) = find_verifiable_quote(text, &val_str) else {
-            continue;
-        };
-        push_anchored_claim(
-            chunk,
-            text,
-            sha,
-            subject,
-            k,
-            &val_str,
-            quote,
-            chunk.fetched_at_epoch_s,
-            false,
-            out,
-        );
     }
 }
 
@@ -824,7 +759,7 @@ fn is_informative_prose_sentence(sentence: &str) -> bool {
     total_chars > 0 && alpha_or_space.saturating_mul(2) >= total_chars
 }
 
-fn derive_subject_from_url(url: &str) -> String {
+pub(crate) fn derive_subject_from_url(url: &str) -> String {
     let trimmed = url.trim_end_matches('/');
     if let Some((_, rest)) = trimmed.split_once("://") {
         if let Some(last) = rest.rsplit('/').next()
