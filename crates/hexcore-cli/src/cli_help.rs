@@ -222,6 +222,7 @@ pub(crate) fn resolve_effective_toolbelt_profile(
                 || (toolbelt.preset != ToolbeltCliPreset::Minimal
                     && effective_posture == OperatingPosture::Research)),
         enable_profiling: !toolbelt.no_profiling && (base.enable_profiling || enable_profiling),
+        enable_visual: base.enable_visual,
     }
 }
 

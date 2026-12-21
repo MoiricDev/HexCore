@@ -168,6 +168,7 @@ pub fn mode_system_prompt_for_profile(
             " Cloud Spot tools (`cloud_budget_status`, `cloud_lease_audit`, `cloud_offload_plan`) are mounted under fail-closed budget and orphan-lease gates.",
         );
     }
+    crate::visual_tool::append_visual_prompt_note(&mut prompt, profile.enable_visual);
     if let Some(note) = extra_scope_note
         && !note.trim().is_empty()
     {

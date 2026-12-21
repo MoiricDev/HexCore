@@ -31,8 +31,10 @@ pub mod protocol_uds;
 pub mod session;
 pub mod shell_tools;
 pub mod surface_driver;
+pub mod toolbelt_profile;
 pub mod transducer;
 pub mod verify_tools;
+pub mod visual_tool;
 pub mod warrant_gate;
 pub mod workspace_tools;
 mod write_tools;
@@ -95,6 +97,9 @@ pub use transducer::{
     CegisReportOutcome, ClaimEpistemicStatus, GroundedClaim, GroundedReport,
     MAX_CEGIS_REPORT_REPAIR_STEPS, QueryPlan, TransducerIntent, detect_output_integrity_fault,
     resolve_observed_symbol_matches, synthesize_grounded_report_with_cegis_repair,
+};
+pub use visual_tool::{
+    emit_v1_visual_evidence, emit_visual_tool_spec, exec_emit_visual, extract_visual_evidence,
 };
 pub use warrant_gate::{
     CegisSlotRepairOutcome, MAX_CEGIS_SLOT_REPAIR_STEPS, ToolSlotEnforcement,

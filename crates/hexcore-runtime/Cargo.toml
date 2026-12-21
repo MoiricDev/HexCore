@@ -12,6 +12,7 @@ cloud-openai = ["dep:llm-openai-compat"]
 experimental-world-model = ["hexcore-memory/experimental-world-model"]
 
 [dependencies]
+graph-ir.workspace = true
 hexcore-app.workspace = true
 hexcore-arena.workspace = true
 hexcore-cloud-compute.workspace = true

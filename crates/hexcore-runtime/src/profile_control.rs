@@ -13,13 +13,13 @@ use hexcore_protocol::TurnStopReason;
 
 use crate::profile_router::ProfilePoolRouter;
 use crate::protocol_uds::helpers::DeltaStageCtx;
-use crate::protocol_uds::route_evidence::emit_v1_route_evidence;
 use crate::protocol_uds::{driver_bridge, emit, reconcile, telemetry as uds_tel};
 use crate::session::PersistentSession;
 use crate::surface_driver::{
     SessionSupervisor, SurfaceChannel, build_workflow_progress, classify_tool_workflow_stage,
     emit_parked_turn, emit_turn_telemetry_and_evidence_bridge, workflow_stage_labels,
 };
+use crate::visual_tool::emit_v1_post_turn_cards;
 
 pub(crate) struct PoolTurnDeps<'a, S: OsSandboxPort> {
     pub channel: &'a SurfaceChannel,
@@ -249,7 +249,7 @@ pub(crate) fn execute_pool_prompt_loop<S: OsSandboxPort>(
             t0.elapsed(),
             session.config().pricing.is_known,
         );
-        emit_v1_route_evidence(channel.v1_state(), wi, turn_id.0, &receipt);
+        emit_v1_post_turn_cards(channel.v1_state(), wi, turn_id.0, &receipt, &outcome);
 
         if session.parked_checkpoint().is_some() || outcome.status == "parked" {
             let prompt = "Approval required for tool execution";

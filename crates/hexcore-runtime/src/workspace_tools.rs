@@ -32,17 +32,17 @@ use hexcore_workspace::search::{self, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_HITS, 
 use hexcore_workspace::{SpillHandle, SpillLineWindow, SpillStore, WorkspaceError, WorkspaceTools};
 
 use crate::agent_home::is_forbidden_operator_path;
-use crate::cloud_tools::{cloud_tool_specs, exec_cloud_tool};
+use crate::cloud_tools::exec_cloud_tool;
 use crate::fs_tools::exec_fs_tool;
-use crate::github_tools::{exec_github_tool, github_tool_specs};
+use crate::github_tools::exec_github_tool;
 use crate::hierarchy::{ContextHierarchy, HierarchyPolicyEvaluator};
 use crate::knowledge_tools::exec_web_verify_fact_runtime;
 use crate::plane_tools::exec_plane_tool;
-use crate::probes::{
-    exec_profile_probe, exec_verify_probe, profile_probe_tool_spec, verify_probe_tool_spec,
-};
+use crate::probes::{exec_profile_probe, exec_verify_probe, verify_probe_tool_spec};
 use crate::shell_tools::{ExecutionReceipt, PersistentShellState, exec_shell_exec};
+pub use crate::toolbelt_profile::{ToolbeltProfile, workspace_tool_specs_with_profile};
 use crate::verify_tools::{exec_cargo_verify, exec_diff_status};
+use crate::visual_tool::exec_emit_visual;
 
 pub(crate) use crate::posture::ScopedSessionPostureGuard;
 pub use crate::posture::{
@@ -114,32 +114,6 @@ impl SpillStore for ArenaSpillBridge<'_> {
                 truncated: s.truncated,
                 content: s.content,
             })
-    }
-}
-
-/// Session-lifetime optional capability mounts for Zone-1 tool declarations (`HX-SPEC-09`).
-///
-/// Mounted once at [`crate::PersistentSession::open`] so Zone-1 tool schemas remain
-/// byte-immutable across mid-session `/mode` transitions (preserving KV prefix caches).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ToolbeltProfile {
-    pub enable_forge: bool,
-    pub enable_cloud: bool,
-    pub enable_planes: bool,
-    pub enable_profiling: bool,
-}
-
-impl ToolbeltProfile {
-    /// Full 27-tool single-brain capability profile (workspace, verification, knowledge, visual,
-    /// GitHub Forge, Nomos Cloud, Sovereign Planes, and profiling), governed at Tier 0 by `EditPosture`.
-    #[must_use]
-    pub const fn full() -> Self {
-        Self {
-            enable_forge: true,
-            enable_cloud: true,
-            enable_planes: true,
-            enable_profiling: true,
-        }
     }
 }
 
@@ -316,31 +290,6 @@ pub fn plane_tool_specs() -> Vec<ToolSpec> {
     ]
 }
 
-/// Builds the session-lifetime Zone-1 tool specification vector from the 13 canonical defaults
-/// plus any explicitly opted-in capability packs in [`ToolbeltProfile`] (`O(T_tools)`).
-#[must_use]
-pub fn workspace_tool_specs_with_profile(
-    allow_write: bool,
-    profile: ToolbeltProfile,
-) -> Vec<ToolSpec> {
-    let mut specs = workspace_tool_specs(allow_write);
-    if profile.enable_forge {
-        specs.extend(github_tool_specs());
-    }
-    if profile.enable_cloud {
-        specs.extend(cloud_tool_specs());
-    }
-    if profile.enable_planes {
-        specs.extend(plane_tool_specs());
-    }
-    if profile.enable_profiling {
-        specs.push(profile_probe_tool_spec());
-    }
-    let mut seen = BTreeSet::new();
-    specs.retain(|t| seen.insert(t.name.clone()));
-    specs
-}
-
 const WORKSPACE_TOOL_NAMES: &[&str] = &[
     "list_dir",
     "find_files",
@@ -376,6 +325,7 @@ const WORKSPACE_TOOL_NAMES: &[&str] = &[
     "arena_slice",
     "verify_probe",
     "profile_probe",
+    "emit_visual",
     "gh_issue_list",
     "gh_pr_status",
     "gh_pr_checks",
@@ -659,7 +609,8 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
             | "gh_issue_list"
             | "gh_pr_status"
             | "gh_pr_checks"
-            | "gh_pr_comment" => {}
+            | "gh_pr_comment"
+            | "emit_visual" => {}
             "gh_pr_create" => {
                 if let Some(head) = parsed.field("head_branch").and_then(Json::as_str)
                     && is_protected_branch(head)
@@ -1229,6 +1180,9 @@ where
         .or_else(|| exec_github_tool(name, args_json))
     {
         return res;
+    }
+    if name == "emit_visual" {
+        return exec_emit_visual(args_json);
     }
     if name == "web_verify_fact" {
         let net_ok = allow_net_or_session
