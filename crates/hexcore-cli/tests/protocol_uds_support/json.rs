@@ -1,5 +1,5 @@
 //! Self-contained JSON parser, variable interpolator, path capture, and
-//! `$...` pattern matcher for `protocol_v1_scenarios`.
+//! `$...` pattern matcher for `protocol_uds_scenarios`.
 
 use std::collections::BTreeMap;
 

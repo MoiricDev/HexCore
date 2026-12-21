@@ -692,3 +692,26 @@ fn web_verify_fact_pins_warranted_facts_into_session_blackboard() {
 
     fs::remove_dir_all(&base).expect("cleanup temp dir");
 }
+
+#[test]
+fn v1_disconnect_prunes_clients_and_revokes_soft_interrupt_capability() {
+    let ch = SurfaceChannel::new(WorkItemId(99), 16, 64);
+    let ResponseResult::Hello { client_id: c1, .. } =
+        ch.v1_hello(&[String::from("soft_interrupt")])
+    else {
+        panic!("expected hello c1");
+    };
+    let ResponseResult::Hello { client_id: c2, .. } = ch.v1_hello(&[]) else {
+        panic!("expected hello c2");
+    };
+    assert_eq!(ch.v1_connected_client_count(), 2);
+    assert!(ch.v1_client_allows_soft_interrupt(Some(&c1)));
+
+    assert!(ch.v1_disconnect(&c1));
+    assert!(!ch.v1_disconnect(&c1));
+    assert_eq!(ch.v1_connected_client_count(), 1);
+    assert!(!ch.v1_client_allows_soft_interrupt(Some(&c1)));
+
+    assert!(ch.v1_disconnect(&c2));
+    assert_eq!(ch.v1_connected_client_count(), 0);
+}

@@ -7,7 +7,7 @@
 //! - Durable `/undo` (`checkout_branch_head` + WAL `head_checkout`) surviving process restart
 //! - `Parked` turn `AbortTurn` clearing WAL `parked_checkpoint`
 //! - Non-`SIGPIPE` `600 KiB` pipe drain, `wall_timeout_ms` (`exit 124`), `NoBars` Forge isolation,
-//!   live `CEGIS_ORACLE` counterexample feedback, and 14-tool prompt-to-schema alignment.
+//!   live `CEGIS_ORACLE` counterexample feedback, and 13-tool prompt-to-schema alignment.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -495,7 +495,7 @@ fn nobars_drains_chatty_pipes_without_sigpipe_enforces_timeout_blocks_unapproved
 }
 
 #[test]
-fn canonical_14_tool_zone1_toolbelt_matches_system_prompts_with_zero_orphan_tool_references() {
+fn canonical_13_tool_zone1_toolbelt_matches_system_prompts_with_zero_orphan_tool_references() {
     let default_specs = workspace_tool_specs(false);
     let default_names: BTreeSet<String> = default_specs.iter().map(|s| s.name.clone()).collect();
     assert_eq!(default_specs.len(), 13);

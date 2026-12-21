@@ -736,6 +736,7 @@ workspace = true
 
     let mut cmd = Command::new("cargo");
     cmd.current_dir(&stage.path)
+        .env("TMPDIR", &stage.path)
         .env_remove("CARGO_TARGET_DIR")
         .args(["kani", "-p", "hexcore-kernel", "-p", "hexcore-ports"]);
     for harness in harnesses {

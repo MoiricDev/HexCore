@@ -17,8 +17,11 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hexcore_kernel::json::Json;
+
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Hexagonal ring classification of a workspace crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,16 +55,50 @@ pub(crate) struct TempDirGuard {
     pub(crate) path: PathBuf,
 }
 
+fn candidate_scratch_bases(
+    tmpdir_env: Option<&std::ffi::OsStr>,
+    data_tmp: &Path,
+    fallback: PathBuf,
+) -> Vec<PathBuf> {
+    let mut bases = Vec::with_capacity(3);
+    if let Some(dir) = tmpdir_env
+        && !dir.is_empty()
+    {
+        bases.push(PathBuf::from(dir));
+    }
+    if data_tmp.is_dir() && !bases.iter().any(|p| p == data_tmp) {
+        bases.push(data_tmp.to_path_buf());
+    }
+    if !bases.iter().any(|p| p == &fallback) {
+        bases.push(fallback);
+    }
+    bases
+}
+
 impl TempDirGuard {
     pub(crate) fn create(prefix: &str) -> Result<Self, String> {
-        let path = env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
-        if path.exists() {
-            fs::remove_dir_all(&path)
-                .map_err(|e| format!("failed to clear probe dir {}: {e}", path.display()))?;
+        let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir_name = format!("{prefix}-{}-{seq}", std::process::id());
+        let env_tmp = env::var_os("TMPDIR");
+        let bases =
+            candidate_scratch_bases(env_tmp.as_deref(), Path::new("/data/tmp"), env::temp_dir());
+        let mut last_err = String::from("no scratch directory candidates available");
+        for base in bases {
+            let path = base.join(&dir_name);
+            if path.exists()
+                && let Err(e) = fs::remove_dir_all(&path)
+            {
+                last_err = format!("failed to clear probe dir {}: {e}", path.display());
+                continue;
+            }
+            match fs::create_dir_all(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(e) => {
+                    last_err = format!("failed to create probe dir {}: {e}", path.display());
+                }
+            }
         }
-        fs::create_dir_all(&path)
-            .map_err(|e| format!("failed to create probe dir {}: {e}", path.display()))?;
-        Ok(Self { path })
+        Err(last_err)
     }
 }
 
@@ -811,6 +848,12 @@ fn verify_evergreen_file_naming(root: &Path) -> Result<(), String> {
         {
             return true;
         }
+        if let Some((_, suffix)) = lower.rsplit_once("_v")
+            && !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
         false
     }
 
@@ -839,12 +882,12 @@ fn verify_evergreen_file_naming(root: &Path) -> Result<(), String> {
 }
 
 /// Enforces `HX-SPEC-09` / `HX-SPEC-10`: default Zone 1 toolbelt (`workspace_tool_specs`)
-/// must stay `<= 14` canonical tools and `<= 12_288` serialized schema bytes with zero duplicate wave aliases.
+/// must stay `<= 13` canonical tools and `<= 12_288` serialized schema bytes with zero duplicate wave aliases.
 fn verify_zone1_toolbelt_budget() -> Result<(), String> {
     let core_specs = hexcore_runtime::workspace_tool_specs(true);
-    if core_specs.is_empty() || core_specs.len() > 14 {
+    if core_specs.is_empty() || core_specs.len() > 13 {
         return Err(format!(
-            "Zone-1 core toolbelt budget violation: expected 1..=14 core tools, found {}",
+            "Zone-1 core toolbelt budget violation: expected 1..=13 core tools, found {}",
             core_specs.len()
         ));
     }
@@ -1275,6 +1318,7 @@ pub fn forbidden_clock_and_fs() -> bool {
     let target_dir = probe_dir.join("target");
     let output = Command::new("cargo")
         .current_dir(probe_dir)
+        .env("TMPDIR", probe_dir)
         .arg("clippy")
         .arg("--offline")
         .arg("--target-dir")
@@ -1650,5 +1694,51 @@ api_surface = "hexcore_app::parse_json_document"
                 .unwrap_err()
                 .contains("rule 2")
         );
+    }
+
+    #[test]
+    fn rejects_version_suffixed_rust_filenames_in_evergreen_gate() {
+        let guard = TempDirGuard::create("hexcore-evergreen-v-suffix").unwrap();
+        let rt_src = guard.path.join("crates/hexcore-runtime/src");
+        fs::create_dir_all(&rt_src).unwrap();
+        fs::write(rt_src.join("protocol_uds.rs"), "pub fn ok() {}\n").unwrap();
+        assert!(verify_evergreen_file_naming(&guard.path).is_ok());
+
+        for bad in ["uds_v1.rs", "protocol_v2.rs", "turn_v10.rs"] {
+            let p = rt_src.join(bad);
+            fs::write(&p, "pub fn bad() {}\n").unwrap();
+            let err = verify_evergreen_file_naming(&guard.path).unwrap_err();
+            assert!(
+                err.contains("evergreen naming violation"),
+                "expected rejection for {bad}, got: {err}"
+            );
+            fs::remove_file(&p).unwrap();
+        }
+    }
+
+    #[test]
+    fn scratch_base_prefers_tmpdir_then_data_tmp_then_fallback() {
+        let guard = TempDirGuard::create("hexcore-scratch-order").unwrap();
+        let fake_data = guard.path.join("data-tmp");
+        let fake_env = guard.path.join("env-tmp");
+        let fake_fallback = guard.path.join("sys-tmp");
+        fs::create_dir_all(&fake_data).unwrap();
+
+        let with_env = candidate_scratch_bases(
+            Some(fake_env.as_os_str()),
+            &fake_data,
+            fake_fallback.clone(),
+        );
+        assert_eq!(
+            with_env,
+            vec![fake_env, fake_data.clone(), fake_fallback.clone()]
+        );
+
+        let without_env = candidate_scratch_bases(None, &fake_data, fake_fallback.clone());
+        assert_eq!(without_env, vec![fake_data, fake_fallback.clone()]);
+
+        let missing_data = guard.path.join("does-not-exist");
+        let fallback_only = candidate_scratch_bases(None, &missing_data, fake_fallback.clone());
+        assert_eq!(fallback_only, vec![fake_fallback]);
     }
 }
