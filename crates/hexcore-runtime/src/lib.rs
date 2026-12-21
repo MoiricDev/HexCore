@@ -15,6 +15,7 @@ pub mod fs_tools;
 pub mod github_tools;
 pub mod hierarchy;
 mod home_path_guard;
+mod knowledge_match;
 pub mod knowledge_tools;
 pub mod plane_tools;
 pub mod platonic;
