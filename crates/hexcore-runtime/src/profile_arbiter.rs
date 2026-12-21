@@ -138,8 +138,9 @@ fn build_bounded_arbiter_packet(
         pkt.push_str("\n## Runner Draft\n");
         pkt.push_str(truncate_utf8(&outcome.final_visible, 4_000));
     }
-    if pkt.len() > MAX_ARBITER_BLACKBOARD_BYTES {
-        String::from(truncate_utf8(&pkt, MAX_ARBITER_BLACKBOARD_BYTES))
+    let max_pkt_bytes = MAX_ARBITER_BLACKBOARD_BYTES.saturating_sub(ARBITER_ZONE1_PREFIX.len());
+    if pkt.len() > max_pkt_bytes {
+        String::from(truncate_utf8(&pkt, max_pkt_bytes))
     } else {
         pkt
     }
@@ -224,6 +225,7 @@ pub(crate) fn run_bounded_arbiter_pass(
     if outcome.error.is_some() {
         runner_claims.push(String::from("turn_error"));
     }
+    let runner_abstained = outcome.final_visible.is_empty() && runner_claims.is_empty();
     let runner_trace = TeacherTrace {
         teacher_id: String::from("runner"),
         model_revision: String::from(runner_model),
@@ -231,7 +233,7 @@ pub(crate) fn run_bounded_arbiter_pass(
         output_text: outcome.final_visible.clone(),
         tool_calls_raw: None,
         claimed_facts: runner_claims,
-        abstained: outcome.final_visible.is_empty(),
+        abstained: runner_abstained,
     };
     let arbiter_trace = TeacherTrace {
         teacher_id: String::from("arbiter"),
@@ -240,7 +242,7 @@ pub(crate) fn run_bounded_arbiter_pass(
         output_text: directive.clone(),
         tool_calls_raw: None,
         claimed_facts: Vec::new(),
-        abstained: directive.is_empty(),
+        abstained: directive.trim().is_empty(),
     };
     let rules = DeterministicVerifierRules {
         required_tool_grammar: None,
