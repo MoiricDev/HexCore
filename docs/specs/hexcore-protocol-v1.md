@@ -2,7 +2,7 @@
 
 - **Status:** Accepted r5 (three cold-context audits resolved; see Appendix A; r5 corrects §7.2 field names to match v0 and §10 field order)
 - **Owner:** `HexCore`
-- **Consumers:** `MoiricDev/Milieu` (`milieu-bridge`), `hexcore attach`
+- **Consumers:** `MoiricDev/Milieu` (`milieu-bridge`, `milieu-gateway`); M5 retired in-tree `hexcore attach`, `surface-tui`, `surface-web`, `hexcore-ui`, and the interim HTTP/WebAuthn surface to `MoiricDev/Milieu` (`HexCore` daemon is UDS-only)
 - **Supersedes:** the unversioned ("v0") UDS JSON-lines protocol in `adapters/surface-http/src/server.rs` (`dispatch_uds_json_line`) and the `wire` module in `crates/hexcore-ports/src/surface.rs`, as of `develop@1404c41`
 
 The key words MUST, MUST NOT, SHOULD, and MAY are normative.
@@ -19,7 +19,7 @@ The `HexCore` daemon is the only process that holds durable session truth, evalu
 - digest binding to the exact arguments (§8.5);
 - the single-winner rule (§7.3).
 
-Which actions park at all is decided by `PolicyGate` and the session posture, not by this protocol. The existing WebAuthn code on the HTTP surface stays frozen and is not used by v1 (§12, §13).
+Which actions park at all is decided by `PolicyGate` and the session posture, not by this protocol. As of M5, the legacy in-tree UI, TCP/HTTP, and WebAuthn crates/routes (`hexcore-ui`, `surface-tui`, `surface-web`, and HTTP/WebAuthn modules on `surface-http`) are deleted and retired to `MoiricDev/Milieu`; the `HexCore` daemon is strictly UDS-only (`hexcore-protocol` v1) (§12).
 
 **Non-goals for v1:**
 
@@ -52,7 +52,7 @@ Which actions park at all is decided by `PolicyGate` and the session posture, no
 | Line limits | Request lines ≤ 1 MiB; response lines ≤ 8 MiB. On a request line > 1 MiB the daemon stops reading at 1 MiB + 1 byte, writes `{"ok":false,"error":{"code":"line_too_long"}}` verbatim (pre-parse transport abort, without `"v"` or `"id"`), and closes. (The v1 codec `ErrorEnvelope` type for `line_too_long` still encodes `"v":1,"id":null` per §4.1.) |
 | Ordering | Persistent connection. Requests on one connection are processed strictly in order, with exactly one response line per request, written in request order. |
 | Timeouts | The daemon MAY close a connection idle for ≥ 300 s. Time inside a `poll_deltas` wait is not idle. |
-| Mixing | The first valid JSON object fixes the connection mode. If line 1 is unparseable JSON, the daemon replies `bad_json` with `"id":null`, keeps the connection open, and leaves the mode unlocked. A valid JSON object with a `"v"` field (even `!= 1`) locks the connection to v1 (and replies `unsupported_version` with `server_major:1` and closes if `v != 1`). On a locked v1 connection, any later line without `"v"` gets `bad_request` (carrying the request's valid `id` or `null`). Otherwise the first valid JSON object without `"v"` locks the connection to v0, and any later line with `"v"` gets the v0 `unknown_op` reply. |
+| Mixing | M5 removed v0 compatibility per §11, so the daemon is strictly v1-only. Unparseable JSON returns `bad_json` with `"id":null` and keeps the connection open. Any valid JSON object missing `"v"` (including on line 1) receives v1 `bad_request` (carrying the request's valid `id` or `null`) instead of latching a v0 mode. A valid JSON object with `"v"` != `1` returns `unsupported_version` with `server_major:1` and closes. |
 | Detach | Closing a connection MUST NOT cancel, pause, or alter any turn. Only `abort_turn` cancels. |
 
 ## 4. Envelope and Scalars
@@ -273,13 +273,13 @@ Because the checks and the state change happen atomically under one lock, two cl
 
 **Park reasons.** v1 daemons park only for human confirmation (`HumanConfirm`). A persisted park with any other reason (`ChildAgent`, `ExternalSignal`) is rejected at load with a startup error naming the work item.
 
-### 7.4 Device administration ops (kept from v0)
+### 7.4 Device administration ops (retired to `milieu-gateway` in M5; codecs preserved)
 
-- `mint_pair` takes `{}` and returns `{"code","expires_ms"}` (`expires_ms` is new in v1).
-- `list_devices` takes `{}` and returns `{"devices":[{"subject","label"}]}` (strictly `"subject"` and `"label"`; omits v0 HTTP passkey fields such as `passkey_enrolled` and `rp_id`).
-- `revoke_device` takes `{"subject"}` and returns `{"revoked":bool}`.
-
-These manage pairing for the HTTP surface (§12) and run only over the same-UID socket.
+- Wire codecs preserved in `hexcore-protocol` (`crates/hexcore-protocol/vectors/codec/device_admin.json`) for §11 compatibility:
+  - `mint_pair` `{}` <-> `{"code","expires_ms"}`;
+  - `list_devices` `{}` <-> `{"devices":[{"subject","label"}]}` (strictly `"subject"` and `"label"`);
+  - `revoke_device` `{"subject"}` <-> `{"revoked":bool}`.
+- **M5 server retirement:** Once HTTP pairing moved to `MoiricDev/Milieu` (`milieu-gateway`) and HTTP/pairing state was deleted from `HexCore`, daemon-side `mint_pair`, `list_devices`, and `revoke_device` handlers are retired; the UDS daemon returns `unknown_op` with detail citing retirement to `milieu-gateway`.
 
 ## 8. Events
 
@@ -355,7 +355,7 @@ SHA-256( "hexcore.confirm.v1" 0x00 rule_id 0x00 tool_name 0x00 canonical_args_js
 2. **Scenario tests** live in `vectors/scenarios/*.json`. They run against the **real daemon** built with the fake model adapter (`adapters/llm-fake`). Steps are directives: `connect{conn}`, `send{conn, line}`, `expect{conn, line_or_pattern}`, `close{conn}`, `restart_daemon`, `concurrent{steps}`. Required scenarios include:
    - an over-long line;
    - an op before `hello`;
-   - mixed v0/v1 lines;
+   - mixed v0/v1 lines (historical M1 transition oracle in `vectors/scenarios/mixed_v0_v1_lines.json`; M5 v1-only daemon rejects all unversioned lines with `bad_request`);
    - `stream_epoch_changed` after restart;
    - two concurrent `resolve_park` (exactly one `ok`);
    - park expiry;
@@ -370,7 +370,7 @@ SHA-256( "hexcore.confirm.v1" 0x00 rule_id 0x00 tool_name 0x00 canonical_args_js
 ## 11. Versioning and v0 Removal
 
 - New optional fields, new gated events and new ops bump `minor`. Removals, renames, type or meaning changes, and optional→required changes bump `major` and need a new vector set.
-- **v0 removal criterion:** v0 support is deleted in the first HexCore release where `hexcore attach` and all in-tree surfaces speak v1. This is checked by an `xtask` grep showing zero occurrences of v0-only markers (`"submission_json"`, `"mode":` in delta batches, flat `"error":"<code>"` strings) outside `server.rs` compatibility code.
+- **v0 removal status (completed in M5):** v0 compatibility and all in-tree legacy surfaces (`hexcore attach`, `surface-tui`, `surface-web`, `hexcore-ui`, and HTTP/WebAuthn routes on `surface-http`) are deleted. Enforced by an `xtask` UDS-only and v0-marker ratchet across all `crates/` and `adapters/` verifying zero occurrences of `"submission_json"`, `"mode":` in delta batches, flat `"error":"<code>"` strings, `TcpListener`, `PairingAuth`, or `webauthn`.
 
 ## 12. Known v0 Deviations Fixed by v1
 
@@ -397,7 +397,7 @@ SHA-256( "hexcore.confirm.v1" 0x00 rule_id 0x00 tool_name 0x00 canonical_args_js
 - v0 `{"mode":…}` becomes v1 `{"kind":…}`.
 - v0 `{"ok":false,"error":"queue_full","lane":…,"capacity":…}` becomes v1 `{"ok":false,"error":{"code":"queue_full","lane":…,"capacity":…}}`.
 
-**HTTP surface (interim).** The TCP/HTTP surface (`/api/v1/submit`, `/api/v1/events`, pairing, and the frozen WebAuthn routes) is outside v1. Until it is removed (when the Milieu gateway replaces it), its submit route MUST call the same daemon-side `submit` path, so it gets the identical §7.3 checks. The WebAuthn `no_bars` and `ResolvePark` warrant checks on that route stay as they are and are not extended to the UDS.
+**HTTP surface (retired in M5).** The interim TCP/HTTP/SSE surface (`/api/v1/submit`, `/api/v1/events`, pairing, and WebAuthn routes) has been deleted from `HexCore` and replaced by `MoiricDev/Milieu` (`milieu-gateway`). The `HexCore` daemon serves strictly same-UID UDS (`hexcore-protocol` v1).
 
 ## 13. Kernel and Runtime Changes Required
 
