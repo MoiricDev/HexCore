@@ -146,6 +146,7 @@ struct LaneTelemetry {
     cache_mutation_failures: u64,
     last_zone2_bytes: usize,
     last_prompt_text: String,
+    last_dialect_folds_reasoning: Option<bool>,
 }
 
 struct InstrumentedFakeBackend {
@@ -201,6 +202,7 @@ impl DeliberativeStreamPort for InstrumentedFakeBackend {
             g.max_prompt_bytes = g.max_prompt_bytes.max(total);
             g.last_zone2_bytes = prompt.zone2_event_surface.len();
             g.last_prompt_text = text;
+            g.last_dialect_folds_reasoning = Some(prompt.dialect.user_msg_folds_prior_reasoning);
         }
         let stream = self
             .inner
@@ -1103,4 +1105,429 @@ fn uds_catalog_exposes_only_system_profiles_hides_unavailable_and_migrates_legac
 
     fs::remove_dir_all(&base).expect("cleanup");
     fs::remove_dir_all(&ac_base).expect("cleanup");
+}
+
+#[test]
+fn lineage_enforces_cross_family_arbiter_and_prunes_short_spot_prefix_aliases() {
+    // 1. Single-model non-DeepSeek catalog (e.g. glm-5p3 only) MUST NOT expose Arbiter or TieBreaker!
+    let single_glm = vec![String::from("accounts/fireworks/models/glm-5p3")];
+    assert_eq!(
+        resolve_latest_for_role(&single_glm, SpecialistRole::Runner, "fireworks").as_deref(),
+        Some("accounts/fireworks/models/glm-5p3")
+    );
+    assert_eq!(
+        resolve_latest_for_role(&single_glm, SpecialistRole::Synthesis, "fireworks"),
+        None,
+        "single-model glm-5p3 daemon must not resolve a distinct synthesis lane"
+    );
+    assert_eq!(
+        resolve_latest_for_role(&single_glm, SpecialistRole::Arbiter, "fireworks"),
+        None,
+        "single-model glm-5p3 daemon must NOT self-arbitrate with the same family"
+    );
+    assert_eq!(
+        resolve_latest_for_role(&single_glm, SpecialistRole::TieBreaker, "fireworks"),
+        None,
+        "single-model glm-5p3 daemon must not resolve tie-breaker"
+    );
+
+    // 2. When Arbiter falls back to minimax (glm/kimi unavailable), TieBreaker must NOT duplicate Arbiter!
+    let ds_and_mm = vec![
+        String::from("accounts/fireworks/models/deepseek-v4p1-flash-1214"),
+        String::from("accounts/fireworks/models/minimax-m4-1209"),
+    ];
+    assert_eq!(
+        resolve_latest_for_role(&ds_and_mm, SpecialistRole::Arbiter, "fireworks").as_deref(),
+        Some("accounts/fireworks/models/minimax-m4-1209")
+    );
+    assert_eq!(
+        resolve_latest_for_role(&ds_and_mm, SpecialistRole::TieBreaker, "fireworks"),
+        None,
+        "tie-breaker must be strictly distinct from both runner and arbiter families"
+    );
+
+    // 3. Short leading `spot-` alias must lose to canonical `accounts/fireworks/models/...` even though shorter!
+    let spot_race = vec![
+        String::from("spot-deepseek-v4p1-flash-1214"),
+        String::from("accounts/fireworks/models/deepseek-v4p1-flash-1214"),
+    ];
+    let pruned = prune_superseded_increments(&spot_race);
+    assert_eq!(
+        pruned,
+        vec![String::from(
+            "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+        )],
+        "canonical model path must win over shorter `spot-` router alias; got {pruned:?}"
+    );
+}
+
+#[test]
+fn tandem_synthesis_applies_glm_dialect_and_pricing_and_bills_sidecar_once() {
+    let base = isolated_temp_dir("tandem-synth-billing");
+    let (repo_dir, mut cfg) = make_cfg(
+        &base,
+        "tandem-synth-billing",
+        FIREWORKS_BASE_URL,
+        FIREWORKS_DEFAULT_MODEL,
+        false,
+    );
+    cfg.provider_preset = Some(ProviderPreset::Fireworks);
+    cfg.set_service_tier(ServiceTier::Flex, false);
+    // Enable GROUNDED_TRANSDUCER to verify decider_lane is NOT called twice per turn!
+    cfg.neurosymbolic_arm = hexcore_runtime::NeurosymbolicArm::GROUNDED_TRANSDUCER;
+    fs::write(repo_dir.join("lib.rs"), "pub fn k() -> u32 { 7 }\n").expect("write lib.rs");
+
+    let runner_dialect = resolve_model_dialect(FIREWORKS_BASE_URL, FIREWORKS_DEFAULT_MODEL);
+    let synth_dialect = resolve_model_dialect(FIREWORKS_BASE_URL, FIREWORKS_GLM_FLASH_MODEL);
+    assert!(!runner_dialect.user_msg_folds_prior_reasoning);
+    assert!(synth_dialect.user_msg_folds_prior_reasoning);
+
+    let mk_desc = |dialect| ModelDescriptor {
+        custody: ServingCustody::ManagedOpenWeights,
+        fidelity: WeightFidelity::CompressedOrDistilled,
+        capabilities: CapabilityMask::ALL_LANGUAGE,
+        supports_logit_tool_subset: false,
+        dialect,
+    };
+
+    let runner_log = Arc::new(Mutex::new(LaneTelemetry::default()));
+    let synth_log = Arc::new(Mutex::new(LaneTelemetry::default()));
+    let decider_log = Arc::new(Mutex::new(LaneTelemetry::default()));
+
+    // Turn 1: clean-seam Chat -> synthesis_lane (GLM-5.3-Flash) with large output to discriminate $0.25 vs $0.60/1M!
+    let long_prose = "kv cache reuse avoids redundant prefill compute. ".repeat(200);
+    let mut synth_fake = FakeLlmAdapter::new(32).with_descriptor(mk_desc(synth_dialect));
+    synth_fake.push_script(FakeTurnScript::text(long_prose));
+
+    let mut runner_fake = FakeLlmAdapter::new(32).with_descriptor(mk_desc(runner_dialect));
+    runner_fake.push_script(FakeTurnScript::text("Verified demo:lib.rs returns 7."));
+
+    let mut decider_fake = FakeLlmAdapter::new(32).with_descriptor(mk_desc(synth_dialect));
+    // Turn 1: Chat (clean seam)
+    decider_fake.push_script(FakeTurnScript::text(
+        r#"{"intent":"chat","target_files":[],"target_symbols":[],"questions":[],"needs_clarification":false}"#,
+    ));
+    // Turn 2: Inspect (runner_lane) — only ONE decider script queued; duplicate call would fail!
+    decider_fake.push_script(FakeTurnScript::text(
+        r#"{"intent":"inspect","target_files":["lib.rs"],"target_symbols":["k"],"questions":[],"needs_clarification":false}"#,
+    ));
+    // Grounded report synthesis script (Pass 3) when GROUNDED_TRANSDUCER pre-grounds lib.rs:
+    decider_fake.push_script(FakeTurnScript::text(
+        r#"{"findings":[{"citation":"demo:lib.rs:1","symbol":"k","claim":"returns 7"}],"summary":"Verified demo:lib.rs."}"#,
+    ));
+
+    let mut pool = ProfilePoolRouter::single(
+        Box::new(InstrumentedFakeBackend::new(
+            runner_fake,
+            Arc::clone(&runner_log),
+        )),
+        FIREWORKS_DEFAULT_MODEL,
+    )
+    .with_synthesis_lanes(
+        Box::new(InstrumentedFakeBackend::new(
+            synth_fake,
+            Arc::clone(&synth_log),
+        )),
+        Box::new(InstrumentedFakeBackend::new(
+            decider_fake,
+            Arc::clone(&decider_log),
+        )),
+        Box::new(FakeLlmAdapter::new(16)),
+        FIREWORKS_GLM_FLASH_MODEL,
+    );
+    pool.set_active_profile(SystemProfileId::Tandem)
+        .expect("tandem");
+
+    let mut session =
+        PersistentSession::open(cfg, &pool.runner_router(), None).expect("open session");
+    session.apply_profile_selection(SystemProfileId::Tandem, FIREWORKS_DEFAULT_MODEL);
+
+    let spent = AtomicU64::new(0);
+    let tel = NoopTelemetryPort;
+    let mut sbx = hexcore_sandbox::LinuxOsSandbox::default();
+
+    // Turn 1: Clean-seam Chat on synthesis_lane
+    let (out1, rec1) = pool.run_user_turn_direct(
+        &mut session,
+        "Explain KV prefix caching briefly.",
+        &spent,
+        &tel,
+        &mut sbx,
+    );
+    assert_eq!(out1.error, None);
+    assert_eq!(rec1.primary_lane, "synthesis");
+    let s_stats = synth_log.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(
+        s_stats.last_dialect_folds_reasoning,
+        Some(true),
+        "synthesis_lane must receive GLM-5.3-Flash dialect (user_msg_folds_prior_reasoning=true), not DeepSeek's false"
+    );
+    // Verify GLM-5.3-Flash pricing ($0.25/1M out) rather than DeepSeek pricing ($0.60/1M out),
+    // AND verify sidecar tokens were billed into spent_nusd!
+    let glm_pricing = hexcore_runtime::catalog::default_pricing_for_model_and_tier(
+        FIREWORKS_GLM_FLASH_MODEL,
+        ServiceTier::Flex,
+    );
+    let ds_pricing = hexcore_runtime::catalog::default_pricing_for_model_and_tier(
+        FIREWORKS_DEFAULT_MODEL,
+        ServiceTier::Flex,
+    );
+    let expected_glm_cost = glm_pricing.cost_nusd(
+        out1.tokens.billed_input,
+        out1.tokens.cached_read,
+        out1.tokens.billed_output,
+    );
+    let wrong_ds_cost = ds_pricing.cost_nusd(
+        out1.tokens.billed_input,
+        out1.tokens.cached_read,
+        out1.tokens.billed_output,
+    );
+    assert!(
+        wrong_ds_cost > expected_glm_cost,
+        "test output must be large enough to distinguish GLM ($0.25) vs DeepSeek ($0.60)"
+    );
+    assert_eq!(
+        out1.cost_nusd, expected_glm_cost,
+        "clean-seam synthesis turn must be billed at GLM-5.3-Flash rate ({expected_glm_cost}), not DeepSeek ({wrong_ds_cost})"
+    );
+    assert_eq!(
+        spent.load(Ordering::SeqCst),
+        out1.cost_nusd,
+        "spent_nusd must reconcile sidecar + synthesis costs accurately"
+    );
+    // After synthesis turn returns, session dialect must be restored to runner's DeepSeek dialect!
+    assert!(
+        !session.config().dialect.user_msg_folds_prior_reasoning,
+        "session dialect must be restored to runner_lane after clean-seam synthesis turn"
+    );
+
+    // Turn 2: Inspect turn under GROUNDED_TRANSDUCER -> decider_lane QueryPlan must run ONCE, not twice!
+    let dec_before = decider_log
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .decide_calls;
+    let (out2, rec2) = pool.run_user_turn_direct(
+        &mut session,
+        "Inspect demo:lib.rs and check k().",
+        &spent,
+        &tel,
+        &mut sbx,
+    );
+    assert_eq!(out2.error, None, "turn 2 failed: {:?}", out2.error);
+    assert_eq!(rec2.primary_lane, "runner");
+    let dec_after = decider_log
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .decide_calls;
+    // Expect at most 2 decider calls for Turn 2: 1 for QueryPlan + 1 for Pass-3 GroundedReport (NOT 2 for QueryPlan + 1 for Report = 3!).
+    assert!(
+        dec_after - dec_before <= 2,
+        "decider_lane must NOT run QueryPlan twice under GROUNDED_TRANSDUCER; delta={}",
+        dec_after - dec_before
+    );
+
+    fs::remove_dir_all(&base).expect("cleanup");
+}
+
+#[test]
+fn arbiter_council_agrees_on_clean_verify_and_bills_arbiter_tokens_with_sgntcoun_digest() {
+    let base = isolated_temp_dir("arbiter-clean-verify");
+    let (repo_dir, mut cfg) = make_cfg(
+        &base,
+        "arbiter-clean-verify",
+        FIREWORKS_BASE_URL,
+        FIREWORKS_DEFAULT_MODEL,
+        false,
+    );
+    cfg.provider_preset = Some(ProviderPreset::Fireworks);
+    cfg.set_service_tier(ServiceTier::Flex, false);
+    fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let mut runner_fake = FakeLlmAdapter::new(32);
+    runner_fake.push_script(FakeTurnScript::reasoning_with_tools(
+        "Read main.rs",
+        None,
+        vec![FakeToolCall {
+            call_id: String::from("ok-1"),
+            tool_name: String::from("read_batch"),
+            args_json: String::from(
+                r#"{"requests":[{"repo":"demo","rel_path":"main.rs","start_line":1,"end_line":5}]}"#,
+            ),
+        }],
+    ));
+    runner_fake.push_script(FakeTurnScript::text("Verified demo:main.rs cleanly."));
+
+    let mut decider_fake = FakeLlmAdapter::new(32);
+    decider_fake.push_script(FakeTurnScript::text(
+        r#"{"intent":"verify","target_files":["main.rs"],"target_symbols":["main"],"questions":[],"needs_clarification":false}"#,
+    ));
+
+    let mut arbiter_fake = FakeLlmAdapter::new(32);
+    arbiter_fake.push_script(FakeTurnScript::text(
+        "[ARBITER_DIRECTIVE] Confirmed clean: demo:main.rs verified with zero defects.",
+    ));
+
+    let mut pool = ProfilePoolRouter::single(Box::new(runner_fake), FIREWORKS_DEFAULT_MODEL)
+        .with_synthesis_lanes(
+            Box::new(FakeLlmAdapter::new(16)),
+            Box::new(decider_fake),
+            Box::new(FakeLlmAdapter::new(16)),
+            FIREWORKS_GLM_FLASH_MODEL,
+        )
+        .with_arbiter_lane(Box::new(arbiter_fake), "accounts/fireworks/models/glm-5p3");
+    pool.set_active_profile(SystemProfileId::Arbiter)
+        .expect("arbiter");
+
+    let mut session =
+        PersistentSession::open(cfg, &pool.runner_router(), None).expect("open session");
+    session.apply_profile_selection(SystemProfileId::Arbiter, FIREWORKS_DEFAULT_MODEL);
+
+    let spent = AtomicU64::new(0);
+    let tel = NoopTelemetryPort;
+    let mut sbx = hexcore_sandbox::LinuxOsSandbox::default();
+    let (out, receipt) = pool.run_user_turn_direct(
+        &mut session,
+        "Verify demo:main.rs compiles cleanly.",
+        &spent,
+        &tel,
+        &mut sbx,
+    );
+    assert_eq!(out.error, None);
+    assert!(
+        !receipt.council_disagreement,
+        "clean Verify turn with zero tool failures must NOT mark council_disagreement=true"
+    );
+    let arb_sum = receipt.arbiter_summary.as_deref().unwrap_or("");
+    assert!(
+        arb_sum.contains("sgntcoun="),
+        "arbiter receipt must surface audited SGNTCOUN digest; got `{arb_sum}`"
+    );
+    assert!(
+        spent.load(Ordering::SeqCst) > 0 && spent.load(Ordering::SeqCst) == out.cost_nusd,
+        "arbiter + sidecar + runner token costs must all reconcile into spent_nusd and out.cost_nusd (spent={}, out={})",
+        spent.load(Ordering::SeqCst),
+        out.cost_nusd
+    );
+
+    fs::remove_dir_all(&base).expect("cleanup");
+}
+
+#[test]
+fn arbiter_deadlock_steers_runner_with_directive_and_records_sgntcoun() {
+    let base = isolated_temp_dir("arbiter-steer-repair");
+    let (repo_dir, mut cfg) = make_cfg(
+        &base,
+        "arbiter-steer-repair",
+        FIREWORKS_BASE_URL,
+        FIREWORKS_DEFAULT_MODEL,
+        false,
+    );
+    cfg.provider_preset = Some(ProviderPreset::Fireworks);
+    cfg.set_service_tier(ServiceTier::Flex, false);
+    fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let runner_log = Arc::new(Mutex::new(LaneTelemetry::default()));
+    let mut runner_fake = FakeLlmAdapter::new(32);
+    runner_fake.push_script(FakeTurnScript::reasoning_with_tools(
+        "Try missing a.rs",
+        None,
+        vec![FakeToolCall {
+            call_id: String::from("f1"),
+            tool_name: String::from("read_batch"),
+            args_json: String::from(
+                r#"{"requests":[{"repo":"demo","rel_path":"missing_a.rs","start_line":1,"end_line":5}]}"#,
+            ),
+        }],
+    ));
+    runner_fake.push_script(FakeTurnScript::reasoning_with_tools(
+        "Try missing b.rs",
+        None,
+        vec![FakeToolCall {
+            call_id: String::from("f2"),
+            tool_name: String::from("read_batch"),
+            args_json: String::from(
+                r#"{"requests":[{"repo":"demo","rel_path":"missing_b.rs","start_line":1,"end_line":5}]}"#,
+            ),
+        }],
+    ));
+    runner_fake.push_script(FakeTurnScript::text("Broken draft after two failed reads."));
+    // 4th script: runner_lane repair pass after receiving surgical [ARBITER_DIRECTIVE]!
+    runner_fake.push_script(FakeTurnScript::text(
+        "Repaired answer: demo:main.rs is the real entry point.",
+    ));
+
+    let mut decider_fake = FakeLlmAdapter::new(32);
+    decider_fake.push_script(FakeTurnScript::text(
+        r#"{"intent":"code_edit","target_files":["main.rs"],"target_symbols":["main"],"questions":[],"needs_clarification":false}"#,
+    ));
+
+    let mut arbiter_fake = FakeLlmAdapter::new(32);
+    arbiter_fake.push_script(FakeTurnScript::text(
+        "[ARBITER_DIRECTIVE] Inspect demo:main.rs instead of missing_a.rs/missing_b.rs.",
+    ));
+
+    let mut pool = ProfilePoolRouter::single(
+        Box::new(InstrumentedFakeBackend::new(
+            runner_fake,
+            Arc::clone(&runner_log),
+        )),
+        FIREWORKS_DEFAULT_MODEL,
+    )
+    .with_synthesis_lanes(
+        Box::new(FakeLlmAdapter::new(16)),
+        Box::new(decider_fake),
+        Box::new(FakeLlmAdapter::new(16)),
+        FIREWORKS_GLM_FLASH_MODEL,
+    )
+    .with_arbiter_lane(Box::new(arbiter_fake), "accounts/fireworks/models/glm-5p3");
+    pool.set_active_profile(SystemProfileId::Arbiter)
+        .expect("arbiter");
+
+    let mut session =
+        PersistentSession::open(cfg, &pool.runner_router(), None).expect("open session");
+    session.apply_profile_selection(SystemProfileId::Arbiter, FIREWORKS_DEFAULT_MODEL);
+
+    let spent = AtomicU64::new(0);
+    let tel = NoopTelemetryPort;
+    let mut sbx = hexcore_sandbox::LinuxOsSandbox::default();
+    let (out, receipt) = pool.run_user_turn_direct(
+        &mut session,
+        "Fix main.rs entry point.",
+        &spent,
+        &tel,
+        &mut sbx,
+    );
+    assert_eq!(out.error, None);
+    assert!(
+        receipt.council_disagreement,
+        "2-failure deadlock must register council_disagreement=true"
+    );
+    assert!(
+        receipt
+            .arbiter_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("sgntcoun=")),
+        "arbiter summary must record SGNTCOUN digest: {:?}",
+        receipt.arbiter_summary
+    );
+    let r_stats = runner_log.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(
+        r_stats.stream_calls, 4,
+        "runner_lane must execute 1 bounded repair pass after [ARBITER_DIRECTIVE]"
+    );
+    assert!(
+        r_stats.last_prompt_text.contains("[ARBITER_DIRECTIVE]"),
+        "runner_lane repair prompt must contain injected [ARBITER_DIRECTIVE]"
+    );
+    assert_eq!(
+        r_stats.cache_mutation_failures, 0,
+        "arbiter repair steer must preserve runner_lane KV prefix with zero mutations"
+    );
+    assert!(
+        out.final_visible.contains("Repaired answer"),
+        "turn outcome must return repaired runner output; got `{}`",
+        out.final_visible
+    );
+
+    fs::remove_dir_all(&base).expect("cleanup");
 }
