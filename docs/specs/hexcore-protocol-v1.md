@@ -1,6 +1,6 @@
 # HexCore Protocol v1 Specification (`hexcore-protocol`)
 
-- **Status:** Accepted r4 (three cold-context audits resolved; see Appendix A)
+- **Status:** Accepted r5 (three cold-context audits resolved; see Appendix A; r5 corrects §7.2 field names to match v0 and §10 field order)
 - **Owner:** `HexCore`
 - **Consumers:** `MoiricDev/Milieu` (`milieu-bridge`), `hexcore attach`
 - **Supersedes:** the unversioned ("v0") UDS JSON-lines protocol in `adapters/surface-http/src/server.rs` (`dispatch_uds_json_line`) and the `wire` module in `crates/hexcore-ports/src/surface.rs`, as of `develop@1404c41`
@@ -224,16 +224,18 @@ Result: `{"request_id","accepted_seq","lane"}`.
 
 ### 7.2 `control` commands (all fields required unless marked `?`)
 
-| `command.kind` | Fields |
+The command object is tagged by `"op"`, and field names are identical to v0 (`surface.rs` `encode_control_command`). Only the silent defaults are removed, and posture aliases are rejected.
+
+| `command.op` | Fields |
 | --- | --- |
 | `session_new` / `session_switch` | `name` |
 | `session_fork` | `name`, `from_event?` |
 | `compact_zone2` | `target_pct` (1–100) |
 | `switch_model` | `model_id` (non-empty) |
 | `set_reasoning` | `effort` |
-| `set_posture` | `posture` ∈ canonical posture strings (`EditPosture` wire names, e.g. `no-bars`); aliases such as `nobars` are rejected with `bad_request` |
+| `set_posture` | `posture` ∈ canonical posture strings (`EditPosture` wire names, e.g. `no-bars`; aliases such as `nobars` are rejected with `bad_request`), `confirmed_nobars` (bool; when `posture` is `no-bars` and this is `false`, the daemon refuses the change exactly as v0 does) |
 | `set_phase` | `phase` |
-| `pin_fact` | `kind`, `value` |
+| `pin_fact` | `pin_kind`, `value` |
 | `undo_turn` | (none) |
 
 ### 7.3 `resolve_park`
@@ -342,6 +344,13 @@ SHA-256( "hexcore.confirm.v1" 0x00 rule_id 0x00 tool_name 0x00 canonical_args_js
 1. **Codec vectors** live in `crates/hexcore-protocol/vectors/codec/*.json` as `{"cases":[{"name","json","expect":"roundtrip"|"reject","error_code?","canonical?"}]}`.
    - `roundtrip` means `encode(decode(json))` equals `canonical`, or equals `json` when `canonical` is absent, byte for byte.
    - Cases with unknown fields supply `canonical`.
+   - **Encoder output format is normative and defined by the vectors:**
+     - object keys appear in the order shown in the vectors;
+     - no whitespace;
+     - integers are plain decimal;
+     - strings are escaped exactly as `hexcore_kernel::json::push_json_escaped` does today (`\"`, `\\`, `\n`, `\r`, `\t`, other U+0000–U+001F as lowercase `\u00xx`, everything else raw);
+     - optional fields that are absent are omitted, not written as `null`.
+     - For fields carried over unchanged from v0, key order follows the v0 encoders on `develop@1404c41`.
 2. **Scenario tests** live in `vectors/scenarios/*.json`. They run against the **real daemon** built with the fake model adapter (`adapters/llm-fake`). Steps are directives: `connect{conn}`, `send{conn, line}`, `expect{conn, line_or_pattern}`, `close{conn}`, `restart_daemon`, `concurrent{steps}`. Required scenarios include:
    - an over-long line;
    - an op before `hello`;
