@@ -531,7 +531,11 @@ fn verify_m5_uds_only_and_v0_removal(root: &Path) -> Result<(), String> {
                 if lower.contains("webauthn") || prod_code.contains("PairingAuth") {
                     return Err(format!("M5 WebAuthn/pairing removal violation in `{rel}`"));
                 }
-                for marker in ["\"submission_json\"", "\"error\":\""] {
+                for marker in [
+                    "\"submission_json\"",
+                    "\\\"submission_json\\\"",
+                    "\"error\":\"",
+                ] {
                     if prod_code.contains(marker) {
                         return Err(format!(
                             "M5 v0 UDS marker violation (`{marker}`) in `{rel}`"
@@ -1928,7 +1932,7 @@ fn verification_helper() {
 
         fs::write(
             http_dir.join("lib.rs"),
-            "pub fn v0() -> &'static str { \"{\\\"submission_json\\\":\\\"x\\\"}\" }\n",
+            r###"pub fn v0() -> &'static str { r#"{"submission_json":"x"}"# }"###,
         )
         .unwrap();
         let v0_err =

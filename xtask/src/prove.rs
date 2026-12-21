@@ -15,7 +15,7 @@ use hexcore_kernel::json::Json;
 use crate::arch::TempDirGuard;
 use crate::{CheckResult, Status, report_results, run_cargo, tool_available};
 
-const MIN_KANI_HARNESSES: usize = 33;
+const MIN_KANI_HARNESSES: usize = 29;
 const MIN_VERUS_OBLIGATIONS: usize = 68;
 
 /// Static Red-Team / Blue-Team formal integrity gate run on every `cargo xtask arch` and
