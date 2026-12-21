@@ -7,6 +7,7 @@ mod cmd_composable;
 mod cmd_home;
 mod config;
 mod credentials;
+mod model_health;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -24,15 +25,14 @@ use hexcore_dialect_qwen4::Qwen4DialectAdapter;
 use hexcore_ports::containment::{EditPosture, SandboxBootstrapPort};
 use hexcore_ports::model::{ModelBackendPort as _, ModelStreamDelta, StopReason};
 use hexcore_ports::provider::{ProviderPreset, ReasoningEffort, ServiceTier, SpotFallback};
-use hexcore_ports::surface::WorkItemId;
 use hexcore_ports::telemetry::{NoopTelemetryPort, TelemetryPort};
 use hexcore_runtime::{
     AcumenClient, AcumenConfig, AcumenTransportMode, ContextHierarchy, DialectRegistry,
-    InteractiveSurfaceDriver, ModelRouter, NeurosymbolicArm, OperatingPosture, SessionConfig,
-    SessionDriver, SurfaceChannel, ToolbeltProfile, WalLedgerStore,
-    canonicalize_repos_with_posture, mode_system_prompt_for_profile, scaffold_context_dir,
+    ModelRouter, NeurosymbolicArm, OperatingPosture, SessionConfig, SessionDriver, ToolbeltProfile,
+    WalLedgerStore, canonicalize_repos_with_posture, mode_system_prompt_for_profile,
+    scaffold_context_dir,
 };
-use hexcore_surface_http::{SurfaceDaemonConfig, SurfaceDaemonHandle, resolve_daemon_socket_path};
+use hexcore_surface_http::resolve_daemon_socket_path;
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
 #[cfg(feature = "cloud-openai")]
 use llm_openai_compat::{OpenAiCompatAdapter, OpenAiCompatConfig, RetryPolicy, suggest_models};
@@ -1346,35 +1346,6 @@ fn drive_and_render(
     Ok(())
 }
 
-fn run_resident_daemon<M>(
-    sock_path: &Path,
-    session_cfg: &SessionConfig,
-    spent_nusd: &AtomicU64,
-    telemetry: &dyn TelemetryPort,
-    model_port: &mut M,
-) -> Result<(), String>
-where
-    M: hexcore_ports::model::ModelBackendPort + Send,
-{
-    let work_item_id = WorkItemId(1);
-    let channel = SurfaceChannel::new(work_item_id, 64, 4_096);
-    let v1_port = crate::bootstrap::build_daemon_v1_port(&channel);
-    let mut handle = SurfaceDaemonHandle::start_v1(
-        SurfaceDaemonConfig {
-            unix_socket_path: sock_path.to_path_buf(),
-        },
-        v1_port,
-    )?;
-    println!(
-        "HexCore daemon UDS (0600): {}",
-        handle.endpoints().unix_socket.display()
-    );
-    let mut router = ModelRouter::from_backend(model_port);
-    InteractiveSurfaceDriver::run_loop(&channel, &mut router, session_cfg, spent_nusd, telemetry);
-    handle.shutdown();
-    Ok(())
-}
-
 fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(), String> {
     let sock_path = resolve_daemon_socket_path(dopts.socket_path.as_deref())?;
     let opts = dopts.session;
@@ -1487,13 +1458,15 @@ fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(
             dialects,
         );
         apply_interactive_extras(&mut session_cfg, extras);
+        session_cfg.provider_preset = opts.provider;
         let mut fake = apply_interactive_fake_env(&mut session_cfg)?;
-        let res = run_resident_daemon(
+        let res = model_health::run_resident_daemon(
             &sock_path,
             &session_cfg,
             &spent_nusd,
             &*telemetry,
             &mut fake,
+            None,
         );
         let _ = telemetry.flush();
         return res;
@@ -1527,12 +1500,19 @@ fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(
             dialects,
         );
         apply_interactive_extras(&mut session_cfg, extras);
-        let res = run_resident_daemon(
+        session_cfg.provider_preset = Some(ProviderPreset::Acumen);
+        let probe = Some(model_health::acumen_uds_health_probe(
+            &acumen_sock,
+            &model_id,
+            &saved,
+        ));
+        let res = model_health::run_resident_daemon(
             &sock_path,
             &session_cfg,
             &spent_nusd,
             &*telemetry,
             &mut client,
+            probe,
         );
         let _ = telemetry.flush();
         return res;
@@ -1562,6 +1542,8 @@ fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(
                 "missing ACUMEN_API_KEY: set ACUMEN_API_KEY env or run `hexcore auth set acumen`",
             )
         })?;
+        let probe =
+            model_health::acumen_http_health_probe(&endpoint, &bearer_token, &model_id, &saved);
         let mut client = AcumenClient::new(AcumenConfig {
             transport: AcumenTransportMode::AuthenticatedMeshHttp {
                 endpoint: endpoint.clone(),
@@ -1585,12 +1567,14 @@ fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(
             dialects,
         );
         apply_interactive_extras(&mut session_cfg, extras);
-        let res = run_resident_daemon(
+        session_cfg.provider_preset = Some(ProviderPreset::Acumen);
+        let res = model_health::run_resident_daemon(
             &sock_path,
             &session_cfg,
             &spent_nusd,
             &*telemetry,
             &mut client,
+            probe,
         );
         let _ = telemetry.flush();
         return res;
@@ -1618,6 +1602,7 @@ fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(
         };
         let requested_model = cfg.model.clone();
         let provider_url = cfg.base_url.clone();
+        let probe = model_health::openai_health_probe(&cfg);
 
         let mut adapter =
             OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
@@ -1635,13 +1620,15 @@ fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(
             dialects,
         );
         apply_interactive_extras(&mut session_cfg, extras);
+        session_cfg.provider_preset = Some(preset);
 
-        let res = run_resident_daemon(
+        let res = model_health::run_resident_daemon(
             &sock_path,
             &session_cfg,
             &spent_nusd,
             &*telemetry,
             &mut adapter,
+            probe,
         );
         let _ = telemetry.flush();
         res

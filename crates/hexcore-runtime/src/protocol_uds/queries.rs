@@ -2,13 +2,14 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use hexcore_kernel::ledger::{SessionEvent, SessionLedger, WorkItemId};
-use hexcore_ports::provider::{ACUMEN_DEFAULT_MODEL, FIREWORKS_DEFAULT_MODEL, ProviderPreset};
+use hexcore_ports::provider::{ACUMEN_DEFAULT_MODEL, ProviderPreset, ServiceTier};
 use hexcore_protocol::{
     ModelInfo, ResponseResult, SessionInfo, VisibleRecord, VisibleRecordKind, WireError,
     WireErrorKind,
 };
 
 use super::helpers::wire_err;
+use super::model_health::{curated_models_for_provider, is_model_live};
 use super::state::{V1ChannelState, V1SessionState, read_active_session_file};
 use crate::catalog::default_usable_input_tokens;
 use crate::config::UserConfig;
@@ -176,30 +177,34 @@ pub fn disconnect(v1: &V1ChannelState, client_id: &str) -> bool {
     st.clients.remove(client_id).is_some()
 }
 
-/// Extracts sorted, deduplicated model IDs from top-level defaults and named `[profiles.*]`
-/// entries, adding the sovereign Acumen default when an Acumen profile is present (`O(P log P)`).
 #[must_use]
-pub fn configured_model_ids(cfg: &UserConfig) -> Vec<String> {
+pub fn configured_model_ids(
+    cfg: &UserConfig,
+    active_provider: Option<ProviderPreset>,
+) -> Vec<String> {
     let mut ids = Vec::new();
     let mut has_acumen = cfg.provider == Some(ProviderPreset::Acumen);
-    if let Some(ref m) = cfg.model {
-        let t = m.trim();
-        if !t.is_empty() {
+    let mut push_if = |provider: ProviderPreset, model: Option<&str>| {
+        if (active_provider.is_none() || active_provider == Some(provider))
+            && let Some(t) = model.map(str::trim).filter(|s| !s.is_empty())
+        {
             ids.push(t.to_owned());
         }
-    }
+    };
+    push_if(
+        cfg.provider.unwrap_or(ProviderPreset::Fireworks),
+        cfg.model.as_deref(),
+    );
     for profile in cfg.profiles.values() {
-        if profile.provider == Some(ProviderPreset::Acumen) {
-            has_acumen = true;
-        }
-        if let Some(ref m) = profile.model {
-            let t = m.trim();
-            if !t.is_empty() {
-                ids.push(t.to_owned());
-            }
-        }
+        has_acumen |= profile.provider == Some(ProviderPreset::Acumen);
+        let p = profile
+            .provider
+            .or(cfg.provider)
+            .unwrap_or(ProviderPreset::Fireworks);
+        push_if(p, profile.model.as_deref());
     }
-    if has_acumen {
+    if active_provider == Some(ProviderPreset::Acumen) || (active_provider.is_none() && has_acumen)
+    {
         ids.push(String::from(ACUMEN_DEFAULT_MODEL));
     }
     ids.sort();
@@ -208,30 +213,41 @@ pub fn configured_model_ids(cfg: &UserConfig) -> Vec<String> {
 }
 
 pub fn list_models(v1: &V1ChannelState) -> ResponseResult {
-    let st = v1.inner.lock().unwrap_or_else(|e| e.into_inner());
-    let active_model_id = st
-        .sessions
-        .get(&st.active_work_item_id)
-        .map_or_else(|| String::from("default"), |s| s.model_id.clone());
-    let mut ids = vec![
-        active_model_id.clone(),
-        String::from(ACUMEN_DEFAULT_MODEL),
-        String::from(FIREWORKS_DEFAULT_MODEL),
-        String::from("accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b"),
-    ];
-    for sess in st.sessions.values() {
-        if !sess.model_id.trim().is_empty() && sess.model_id != "unconfigured" {
-            ids.push(sess.model_id.clone());
+    let (active_model_id, prov_label, tier, mut ids) = {
+        let st = v1.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let active = st
+            .sessions
+            .get(&st.active_work_item_id)
+            .map_or_else(|| String::from("default"), |s| s.model_id.clone());
+        let cfg = st.clock_cfg.as_ref();
+        let preset = cfg.and_then(|c| c.provider_preset);
+        let prov = cfg.map_or_else(String::new, |c| c.provider_label.clone());
+        let tier = cfg.map_or(ServiceTier::Standard, |c| c.service_tier);
+        let mut ids = vec![active.clone()];
+        ids.extend(
+            curated_models_for_provider(preset)
+                .iter()
+                .map(|&s| s.to_owned()),
+        );
+        ids.extend(st.configured_models.iter().cloned());
+        if preset.is_none() {
+            ids.extend(st.sessions.values().map(|s| s.model_id.clone()));
         }
-    }
-    for model in &st.configured_models {
-        if !model.trim().is_empty() && model != "unconfigured" {
-            ids.push(model.clone());
-        }
-    }
+        (active, prov, tier, ids)
+    };
     ids.retain(|id| !id.trim().is_empty() && (id != "unconfigured" || *id == active_model_id));
     ids.sort();
     ids.dedup();
+    match v1.model_health.live_models_cached() {
+        Some(Ok(live)) => ids.retain(|id| is_model_live(id, &live, &prov_label, tier)),
+        Some(Err(_)) => {
+            ids = (!active_model_id.trim().is_empty())
+                .then(|| active_model_id.clone())
+                .into_iter()
+                .collect()
+        }
+        None => {}
+    }
     let models = ids
         .into_iter()
         .map(|id| ModelInfo {

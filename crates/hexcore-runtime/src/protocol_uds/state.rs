@@ -12,6 +12,7 @@ use hexcore_protocol::{
     VisibleRecord, hex_encode_lower,
 };
 
+use super::model_health::ModelHealthRegistry;
 use crate::SessionConfig;
 use crate::session::wal_sync::SharedWalStore;
 
@@ -230,6 +231,7 @@ pub struct V1State {
 pub struct V1ChannelState {
     pub inner: Mutex<V1State>,
     pub cvar: Condvar,
+    pub model_health: Arc<ModelHealthRegistry>,
 }
 
 impl core::fmt::Debug for V1ChannelState {
@@ -266,6 +268,7 @@ impl V1ChannelState {
                 sync_waiters: BTreeMap::new(),
             }),
             cvar: Condvar::new(),
+            model_health: Arc::new(ModelHealthRegistry::new()),
         }
     }
 

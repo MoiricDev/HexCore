@@ -69,7 +69,7 @@ pub use platonic::{
 };
 pub use pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nusd};
 pub use probes::{profile_probe_tool_spec, verify_probe_tool_spec};
-pub use protocol_uds::configured_model_ids;
+pub use protocol_uds::{FIREWORKS_GLM_FLASH_MODEL, ModelHealthProbe, configured_model_ids};
 pub use session::{
     ExtraToolHandler, ExtraToolOutput, ModelRouter, NeurosymbolicArm, PersistentSession,
     SessionConfig, SessionDriver, SessionOutcome, ToolExecTrace, TurnTrace,
