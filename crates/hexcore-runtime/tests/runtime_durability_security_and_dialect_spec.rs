@@ -517,6 +517,7 @@ fn canonical_13_tool_zone1_toolbelt_matches_system_prompts_with_zero_orphan_tool
             enable_cloud: true,
             enable_planes: true,
             enable_profiling: true,
+            enable_visual: true,
         },
     )
     .into_iter()
@@ -535,6 +536,7 @@ fn canonical_13_tool_zone1_toolbelt_matches_system_prompts_with_zero_orphan_tool
             enable_cloud: true,
             enable_planes: true,
             enable_profiling: true,
+            enable_visual: true,
         },
     ] {
         let mounted: BTreeSet<String> = workspace_tool_specs_with_profile(true, profile)
