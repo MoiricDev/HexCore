@@ -12,3 +12,4 @@ workspace = true
 [dependencies]
 hexcore-kernel.workspace = true
 hexcore-ports.workspace = true
+hexcore-protocol.workspace = true

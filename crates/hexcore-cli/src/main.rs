@@ -209,6 +209,76 @@ fn default_sessions_wal_dir() -> Option<std::path::PathBuf> {
     }
 }
 
+struct InteractiveExtras {
+    interactive_confirm: bool,
+    llm_fake: bool,
+    mode: Option<OperatingPosture>,
+    allow_forge_write: bool,
+    tier: ServiceTier,
+    reasoning: ReasoningEffort,
+    toolbelt: ToolbeltProfile,
+    allow_net: bool,
+    limit_nusd: u64,
+    hierarchy: Option<ContextHierarchy>,
+    posture: EditPosture,
+    phase: hexcore_runtime::EngineeringPhase,
+    wal_dir: Option<std::path::PathBuf>,
+}
+
+fn apply_interactive_extras(cfg: &mut SessionConfig, ex: InteractiveExtras) {
+    cfg.interactive_confirm = ex.interactive_confirm;
+    cfg.set_service_tier(ex.tier, ex.llm_fake);
+    cfg.reasoning_effort = ex.reasoning;
+    cfg.toolbelt_profile = ex.toolbelt;
+    if ex.mode.unwrap_or_default() == OperatingPosture::Chat {
+        cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
+    }
+    cfg.allow_net = ex.allow_net;
+    cfg.preapprove_forge_writes = ex.allow_forge_write;
+    cfg.limit_nusd = ex.limit_nusd;
+    cfg.hierarchy = ex.hierarchy;
+    cfg.edit_posture = Some(ex.posture);
+    cfg.engineering_phase = Some(ex.phase);
+    cfg.wal_dir = ex.wal_dir;
+}
+
+fn apply_interactive_fake_env(session_cfg: &mut SessionConfig) -> Result<FakeLlmAdapter, String> {
+    let fake = match env::var("HEXCORE_FAKE_SCRIPT_PATH") {
+        Ok(path) if !path.trim().is_empty() => {
+            let raw = fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read HEXCORE_FAKE_SCRIPT_PATH `{path}`: {e}"))?;
+            FakeLlmAdapter::from_script_json(&raw)?
+        }
+        _ => {
+            let mut f = FakeLlmAdapter::new(32);
+            for idx in 1..=32u32 {
+                f.push_script(FakeTurnScript::text(format!(
+                    "[hexcore interactive llm-fake] response #{idx}"
+                )));
+            }
+            f
+        }
+    };
+    if let Ok(ttl_raw) = env::var("HEXCORE_FAKE_PARK_TTL_MS")
+        && !ttl_raw.trim().is_empty()
+    {
+        let ttl = ttl_raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| format!("invalid HEXCORE_FAKE_PARK_TTL_MS `{ttl_raw}`: {e}"))?;
+        session_cfg.park_ttl_ms = Some(ttl);
+    }
+    if env::var("HEXCORE_FAKE_DISABLE_AUTO_EXPIRY").ok().as_deref() == Some("1") {
+        session_cfg.auto_park_expiry = false;
+    }
+    if let Ok(clk) = env::var("HEXCORE_FAKE_CLOCK_OFFSET_FILE")
+        && !clk.trim().is_empty()
+    {
+        session_cfg.clock_offset_file = Some(std::path::PathBuf::from(clk));
+    }
+    Ok(fake)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_session_config(
     work_item_label: &str,
@@ -1169,6 +1239,22 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         0
     };
 
+    let run_extras = InteractiveExtras {
+        interactive_confirm: false,
+        llm_fake: opts.llm_fake,
+        mode: opts.mode,
+        allow_forge_write: opts.allow_forge_write,
+        tier: resolved_tier,
+        reasoning: reasoning_effort,
+        toolbelt: toolbelt_profile,
+        allow_net: session_allow_net,
+        limit_nusd,
+        hierarchy,
+        posture: edit_posture,
+        phase: active_phase,
+        wal_dir: None,
+    };
+
     if opts.llm_fake {
         let mut fake = build_fake_run_adapter(&opts, &repos);
         let mut cfg = build_session_config(
@@ -1185,18 +1271,7 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
             dialects,
         );
         let _ = fake.set_reasoning_effort(reasoning_effort);
-        cfg.set_service_tier(resolved_tier, true);
-        cfg.reasoning_effort = reasoning_effort;
-        cfg.toolbelt_profile = toolbelt_profile;
-        if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
-            cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
-        }
-        cfg.allow_net = session_allow_net;
-        cfg.preapprove_forge_writes = opts.allow_forge_write;
-        cfg.limit_nusd = limit_nusd;
-        cfg.hierarchy = hierarchy;
-        cfg.edit_posture = Some(edit_posture);
-        cfg.engineering_phase = Some(active_phase);
+        apply_interactive_extras(&mut cfg, run_extras);
         let mut router = ModelRouter::from_backend(&mut fake);
         let res = drive_and_render(&mut router, &cfg, &*telemetry, show_reasoning);
         let _ = telemetry.flush();
@@ -1231,18 +1306,7 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
             dialects,
         );
         let _ = client.set_reasoning_effort(reasoning_effort);
-        session_cfg.set_service_tier(resolved_tier, false);
-        session_cfg.reasoning_effort = reasoning_effort;
-        session_cfg.toolbelt_profile = toolbelt_profile;
-        if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
-            session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
-        }
-        session_cfg.allow_net = session_allow_net;
-        session_cfg.preapprove_forge_writes = opts.allow_forge_write;
-        session_cfg.limit_nusd = limit_nusd;
-        session_cfg.hierarchy = hierarchy;
-        session_cfg.edit_posture = Some(edit_posture);
-        session_cfg.engineering_phase = Some(active_phase);
+        apply_interactive_extras(&mut session_cfg, run_extras);
         let mut router = ModelRouter::from_backend(&mut client);
         let res = drive_and_render(&mut router, &session_cfg, &*telemetry, show_reasoning);
         let _ = telemetry.flush();
@@ -1296,18 +1360,7 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
             dialects,
         );
         let _ = client.set_reasoning_effort(reasoning_effort);
-        session_cfg.set_service_tier(resolved_tier, false);
-        session_cfg.reasoning_effort = reasoning_effort;
-        session_cfg.toolbelt_profile = toolbelt_profile;
-        if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
-            session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
-        }
-        session_cfg.allow_net = session_allow_net;
-        session_cfg.preapprove_forge_writes = opts.allow_forge_write;
-        session_cfg.limit_nusd = limit_nusd;
-        session_cfg.hierarchy = hierarchy;
-        session_cfg.edit_posture = Some(edit_posture);
-        session_cfg.engineering_phase = Some(active_phase);
+        apply_interactive_extras(&mut session_cfg, run_extras);
         let mut router = ModelRouter::from_backend(&mut client);
         let res = drive_and_render(&mut router, &session_cfg, &*telemetry, show_reasoning);
         let _ = telemetry.flush();
@@ -1352,18 +1405,7 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
             false,
             dialects,
         );
-        session_cfg.set_service_tier(resolved_tier, false);
-        session_cfg.reasoning_effort = reasoning_effort;
-        session_cfg.toolbelt_profile = toolbelt_profile;
-        if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
-            session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
-        }
-        session_cfg.allow_net = session_allow_net;
-        session_cfg.preapprove_forge_writes = opts.allow_forge_write;
-        session_cfg.limit_nusd = limit_nusd;
-        session_cfg.hierarchy = hierarchy;
-        session_cfg.edit_posture = Some(edit_posture);
-        session_cfg.engineering_phase = Some(active_phase);
+        apply_interactive_extras(&mut session_cfg, run_extras);
 
         let mut router = ModelRouter::from_backend(&mut adapter);
         let res = drive_and_render(&mut router, &session_cfg, &*telemetry, show_reasoning);
@@ -1386,6 +1428,7 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
     }
     #[cfg(not(feature = "cloud-openai"))]
     {
+        let _unused = run_extras;
         let _ = telemetry.flush();
         Err(String::from(CLOUD_OPENAI_DISABLED_MSG))
     }
@@ -1636,14 +1679,23 @@ fn dispatch_interactive_surface(
     let work_item_id = WorkItemId(1);
     let channel = SurfaceChannel::new(work_item_id, 64, 512);
     let spent_nusd = AtomicU64::new(0);
+    let extras = InteractiveExtras {
+        interactive_confirm: true,
+        llm_fake: opts.llm_fake,
+        mode: opts.mode,
+        allow_forge_write: opts.allow_forge_write,
+        tier: resolved_tier,
+        reasoning: reasoning_effort,
+        toolbelt: toolbelt_profile,
+        allow_net: session_allow_net,
+        limit_nusd,
+        hierarchy,
+        posture: edit_posture,
+        phase: active_phase,
+        wal_dir,
+    };
 
     if opts.llm_fake {
-        let mut fake = FakeLlmAdapter::new(32);
-        for idx in 1..=32u32 {
-            fake.push_script(FakeTurnScript::text(format!(
-                "[hexcore interactive llm-fake] response #{idx}"
-            )));
-        }
         let mut session_cfg = build_session_config(
             spindle_app,
             &system,
@@ -1657,20 +1709,8 @@ fn dispatch_interactive_surface(
             true,
             dialects,
         );
-        session_cfg.interactive_confirm = true;
-        session_cfg.set_service_tier(resolved_tier, opts.llm_fake);
-        session_cfg.reasoning_effort = reasoning_effort;
-        session_cfg.toolbelt_profile = toolbelt_profile;
-        if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
-            session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
-        }
-        session_cfg.allow_net = session_allow_net;
-        session_cfg.preapprove_forge_writes = opts.allow_forge_write;
-        session_cfg.limit_nusd = limit_nusd;
-        session_cfg.hierarchy = hierarchy;
-        session_cfg.edit_posture = Some(edit_posture);
-        session_cfg.engineering_phase = Some(active_phase);
-        session_cfg.wal_dir = wal_dir.clone();
+        apply_interactive_extras(&mut session_cfg, extras);
+        let mut fake = apply_interactive_fake_env(&mut session_cfg)?;
 
         let res = if let Some((bind_addr, sock_path, req_auth)) = daemon_bind {
             surfaces::run_resident_daemon(
@@ -1736,20 +1776,7 @@ fn dispatch_interactive_surface(
             false,
             dialects,
         );
-        session_cfg.interactive_confirm = true;
-        session_cfg.set_service_tier(resolved_tier, opts.llm_fake);
-        session_cfg.reasoning_effort = reasoning_effort;
-        session_cfg.toolbelt_profile = toolbelt_profile;
-        if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
-            session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
-        }
-        session_cfg.allow_net = session_allow_net;
-        session_cfg.preapprove_forge_writes = opts.allow_forge_write;
-        session_cfg.limit_nusd = limit_nusd;
-        session_cfg.hierarchy = hierarchy;
-        session_cfg.edit_posture = Some(edit_posture);
-        session_cfg.engineering_phase = Some(active_phase);
-        session_cfg.wal_dir = wal_dir.clone();
+        apply_interactive_extras(&mut session_cfg, extras);
         let tui_cfg = TuiConfig {
             work_item_id: work_item_id.0,
             provider_label: String::from("acumen-uds"),
@@ -1818,20 +1845,7 @@ fn dispatch_interactive_surface(
             false,
             dialects,
         );
-        session_cfg.interactive_confirm = true;
-        session_cfg.set_service_tier(resolved_tier, opts.llm_fake);
-        session_cfg.reasoning_effort = reasoning_effort;
-        session_cfg.toolbelt_profile = toolbelt_profile;
-        if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
-            session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
-        }
-        session_cfg.allow_net = session_allow_net;
-        session_cfg.preapprove_forge_writes = opts.allow_forge_write;
-        session_cfg.limit_nusd = limit_nusd;
-        session_cfg.hierarchy = hierarchy;
-        session_cfg.edit_posture = Some(edit_posture);
-        session_cfg.engineering_phase = Some(active_phase);
-        session_cfg.wal_dir = wal_dir.clone();
+        apply_interactive_extras(&mut session_cfg, extras);
         let res = if let Some((bind_addr, sock_path, req_auth)) = daemon_bind {
             surfaces::run_resident_daemon(
                 bind_addr,
@@ -1907,20 +1921,7 @@ fn dispatch_interactive_surface(
             false,
             dialects,
         );
-        session_cfg.interactive_confirm = true;
-        session_cfg.set_service_tier(resolved_tier, false);
-        session_cfg.reasoning_effort = reasoning_effort;
-        session_cfg.toolbelt_profile = toolbelt_profile;
-        if opts.mode.unwrap_or_default() == OperatingPosture::Chat {
-            session_cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
-        }
-        session_cfg.allow_net = session_allow_net;
-        session_cfg.preapprove_forge_writes = opts.allow_forge_write;
-        session_cfg.limit_nusd = limit_nusd;
-        session_cfg.hierarchy = hierarchy;
-        session_cfg.edit_posture = Some(edit_posture);
-        session_cfg.engineering_phase = Some(active_phase);
-        session_cfg.wal_dir = wal_dir;
+        apply_interactive_extras(&mut session_cfg, extras);
 
         let res = if let Some((bind_addr, sock_path, req_auth)) = daemon_bind {
             surfaces::run_resident_daemon(
@@ -1960,8 +1961,7 @@ fn dispatch_interactive_surface(
     }
     #[cfg(not(feature = "cloud-openai"))]
     {
-        let _ = daemon_bind;
-        let _ = spindle_app;
+        let _unused = (daemon_bind, spindle_app, extras);
         let _ = telemetry.flush();
         Err(String::from(CLOUD_OPENAI_DISABLED_MSG))
     }
