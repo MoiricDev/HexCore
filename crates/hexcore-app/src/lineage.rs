@@ -34,18 +34,13 @@ impl SystemProfileId {
         }
     }
 
-    /// Strictly parses a canonical system profile slug (rejects raw vendor model IDs).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
-        let t = raw.trim();
-        if t.eq_ignore_ascii_case("runner") {
-            Some(Self::Runner)
-        } else if t.eq_ignore_ascii_case("tandem") {
-            Some(Self::Tandem)
-        } else if t.eq_ignore_ascii_case("arbiter") {
-            Some(Self::Arbiter)
-        } else {
-            None
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "runner" => Some(Self::Runner),
+            "tandem" => Some(Self::Tandem),
+            "arbiter" => Some(Self::Arbiter),
+            _ => None,
         }
     }
 
@@ -87,16 +82,7 @@ const ROUTING_SUFFIXES: &[&str] = &[
 ];
 
 fn strip_provider_prefix(raw: &str) -> &str {
-    let t = raw.trim();
-    let after_acct = t
-        .strip_prefix("accounts/")
-        .and_then(|r| r.split_once('/').map(|(_, rest)| rest))
-        .unwrap_or(t);
-    let body = after_acct
-        .strip_prefix("models/")
-        .or_else(|| after_acct.strip_prefix("routers/"))
-        .or_else(|| after_acct.strip_prefix("fireworks/"))
-        .unwrap_or(after_acct);
+    let body = raw.trim().rsplit('/').next().unwrap_or(raw.trim());
     body.strip_prefix("spot-")
         .or_else(|| body.strip_prefix("flex-"))
         .unwrap_or(body)
@@ -104,7 +90,11 @@ fn strip_provider_prefix(raw: &str) -> &str {
 
 fn is_router_alias(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
-    lower.contains("/routers/") || ROUTING_SUFFIXES.iter().any(|suf| lower.ends_with(suf))
+    let slug = lower.rsplit('/').next().unwrap_or(&lower);
+    lower.contains("/routers/")
+        || slug.starts_with("spot-")
+        || slug.starts_with("flex-")
+        || ROUTING_SUFFIXES.iter().any(|s| lower.ends_with(s))
 }
 
 fn strip_routing_suffixes(mut slug: &str) -> &str {
@@ -205,18 +195,9 @@ fn is_flagship_tier(tier: &str) -> bool {
 
 fn is_language_chat_model(model_id: &str) -> bool {
     let l = model_id.to_ascii_lowercase();
-    ![
-        "embed",
-        "bge-",
-        "whisper",
-        "flux",
-        "rerank",
-        "tts",
-        "health-probe",
-        "vision-only",
-    ]
-    .iter()
-    .any(|needle| l.contains(needle))
+    !"embed|bge-|whisper|flux|rerank|tts|health-probe|vision-only"
+        .split('|')
+        .any(|needle| l.contains(needle))
 }
 
 /// Prunes superseded model snapshots and router duplicates, keeping only latest increments.
@@ -281,15 +262,20 @@ fn best_match(
         .map(|(_, id)| id.clone())
 }
 
-fn best_flagship(entries: &[(ModelLineageKey, String)], stems: &[&str]) -> Option<String> {
-    for stem in stems {
-        if let Some(hit) = best_match(entries, |k, _| {
-            k.family_stem.starts_with(stem) && is_flagship_tier(&k.tier_tag)
-        }) {
-            return Some(hit);
-        }
-    }
-    None
+fn best_flagship(
+    entries: &[(ModelLineageKey, String)],
+    stems: &[&str],
+    excl: &[(Option<&str>, Option<&str>)],
+) -> Option<String> {
+    stems.iter().find_map(|stem| {
+        best_match(entries, |k, id| {
+            k.family_stem.starts_with(stem)
+                && is_flagship_tier(&k.tier_tag)
+                && !excl
+                    .iter()
+                    .any(|(eid, est)| *eid == Some(id) || *est == Some(k.family_stem.as_str()))
+        })
+    })
 }
 
 /// Resolves the latest healthy model identifier for `role` on `provider`.
@@ -321,26 +307,38 @@ pub fn resolve_latest_for_role(
     let r_stem = runner
         .as_deref()
         .map(|id| parse_model_increment(id).family_stem);
+    let r_ex = (runner.as_deref(), r_stem.as_deref());
+    let not_runner = |k: &ModelLineageKey, id: &str| {
+        r_ex.0 != Some(id) && r_ex.1 != Some(k.family_stem.as_str())
+    };
     match role {
         SpecialistRole::Runner => runner,
-        SpecialistRole::Synthesis => best_match(&pruned, |k, _| {
-            k.family_stem == "glm" && k.tier_tag == "flash"
+        SpecialistRole::Synthesis => best_match(&pruned, |k, id| {
+            not_runner(k, id) && k.family_stem == "glm" && k.tier_tag == "flash"
         })
         .or_else(|| {
-            best_match(&pruned, |k, _| {
-                k.family_stem.starts_with("kimi") && k.tier_tag.contains("flash")
+            best_match(&pruned, |k, id| {
+                not_runner(k, id)
+                    && k.family_stem.starts_with("kimi")
+                    && k.tier_tag.contains("flash")
             })
         })
         .or_else(|| {
             best_match(&pruned, |k, id| {
-                runner.as_deref() != Some(id)
-                    && r_stem.as_deref() != Some(k.family_stem.as_str())
+                not_runner(k, id)
                     && ["flash", "mini", "fast"]
                         .iter()
                         .any(|t| k.tier_tag.contains(t))
             })
         }),
-        SpecialistRole::Arbiter => best_flagship(&pruned, &["glm", "kimi", "minimax"]),
-        SpecialistRole::TieBreaker => best_flagship(&pruned, &["minimax", "kimi"]),
+        SpecialistRole::Arbiter => best_flagship(&pruned, &["glm", "kimi", "minimax"], &[r_ex]),
+        SpecialistRole::TieBreaker => {
+            let arb = best_flagship(&pruned, &["glm", "kimi", "minimax"], &[r_ex]);
+            let a_stem = arb
+                .as_deref()
+                .map(|id| parse_model_increment(id).family_stem);
+            let a_ex = (arb.as_deref(), a_stem.as_deref());
+            best_flagship(&pruned, &["minimax", "kimi", "glm"], &[r_ex, a_ex])
+        }
     }
 }
