@@ -118,8 +118,6 @@ impl DaemonEnv {
         let mut cmd = Command::new(hexcore_bin());
         cmd.args([
             "daemon",
-            "--bind",
-            "127.0.0.1:0",
             "--llm-fake",
             "--no-fabric",
             "--no-hierarchy",

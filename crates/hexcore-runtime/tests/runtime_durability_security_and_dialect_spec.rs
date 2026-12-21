@@ -498,7 +498,8 @@ fn nobars_drains_chatty_pipes_without_sigpipe_enforces_timeout_blocks_unapproved
 fn canonical_14_tool_zone1_toolbelt_matches_system_prompts_with_zero_orphan_tool_references() {
     let default_specs = workspace_tool_specs(false);
     let default_names: BTreeSet<String> = default_specs.iter().map(|s| s.name.clone()).collect();
-    assert_eq!(default_specs.len(), 14);
+    assert_eq!(default_specs.len(), 13);
+    assert!(!default_names.contains("emit_visual_graph"));
     for must_have in [
         "read_batch",
         "arena_slice",
