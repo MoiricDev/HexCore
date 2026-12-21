@@ -626,34 +626,34 @@ fn list_models_filters_strictly_by_provider_and_live_health_probe() {
         else {
             panic!("expected ListModels");
         };
-        assert_eq!(active_model_id, FIREWORKS_DEFAULT_MODEL);
+        assert_eq!(active_model_id, "runner");
         // Must have used the seeded cache within TTL (no extra HTTP hit).
         assert_eq!(poll_calls.load(Ordering::SeqCst), 1);
 
         let ids: Vec<&str> = models.iter().map(|m| m.model_id.as_str()).collect();
-        assert!(
-            ids.contains(&FIREWORKS_DEFAULT_MODEL),
-            "expected deepseek-v4p1-flash-1214 in {ids:?}"
+        assert_eq!(
+            ids,
+            vec!["runner", "tandem"],
+            "Fireworks Flex with runner+synthesis lanes must expose strictly [runner, tandem] (hiding arbiter without flagship): {ids:?}"
         );
-        assert!(
-            ids.contains(&FIREWORKS_GLM_FLASH_MODEL),
-            "expected glm-5p3-flash in {ids:?}"
-        );
-        let glm_info = models
+        let tandem_info = models
             .iter()
-            .find(|m| m.model_id == FIREWORKS_GLM_FLASH_MODEL)
-            .expect("glm-5p3-flash ModelInfo");
-        assert_eq!(glm_info.context_window, 983_040);
+            .find(|m| m.model_id == "tandem")
+            .expect("tandem ModelInfo");
+        assert_eq!(tandem_info.context_window, 983_040);
 
         for forbidden in [
             ACUMEN_DEFAULT_MODEL,
             "acumen-edge-local",
+            FIREWORKS_DEFAULT_MODEL,
+            FIREWORKS_GLM_FLASH_MODEL,
             "accounts/fireworks/models/retired-dead-model",
             "accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b",
+            "arbiter",
         ] {
             assert!(
                 !ids.contains(&forbidden),
-                "unhealthy/cross-provider model `{forbidden}` must not appear in Fireworks Flex list_models: {ids:?}"
+                "raw vendor SKU or unavailable profile `{forbidden}` must not appear in Fireworks Flex list_models: {ids:?}"
             );
         }
 
@@ -708,7 +708,7 @@ fn switch_model_rejects_unavailable_model_without_poisoning_router() {
         ])
     }));
 
-    // Attempt to switch to unavailable `acumen-sovereign`.
+    // Attempt to switch to unavailable raw SKU `acumen-sovereign`.
     let rejected = sup.apply_control(
         PortControlCommand::SwitchModel {
             model_id: String::from(ACUMEN_DEFAULT_MODEL),
@@ -717,11 +717,9 @@ fn switch_model_rejects_unavailable_model_without_poisoning_router() {
     );
     match rejected {
         SurfaceEvent::ControlApplied { ok, summary, .. } => {
-            assert!(!ok, "unavailable model switch must return ok=false");
+            assert!(!ok, "unavailable model/profile switch must return ok=false");
             assert!(
-                summary.contains(
-                    "Model `acumen-sovereign` is unavailable on active provider `fireworks`"
-                ),
+                summary.contains("acumen-sovereign") && summary.contains("unavailable"),
                 "unexpected rejection summary: {summary}"
             );
         }
@@ -732,12 +730,25 @@ fn switch_model_rejects_unavailable_model_without_poisoning_router() {
         format!("fake@{FIREWORKS_DEFAULT_MODEL}"),
         "rejected SwitchModel must NEVER mutate router"
     );
-    assert_eq!(sup.active().config().model_label, FIREWORKS_DEFAULT_MODEL);
+    assert_eq!(sup.active().config().model_label, "runner");
 
-    // Valid switch to healthy `glm-5p3-flash` succeeds and updates router.
+    // Attempt to switch to unavailable `arbiter` (no flagship arbiter model in probe).
+    let rejected_arb = sup.apply_control(
+        PortControlCommand::SwitchModel {
+            model_id: String::from("arbiter"),
+        },
+        &mut router,
+    );
+    assert!(matches!(
+        rejected_arb,
+        SurfaceEvent::ControlApplied { ok: false, .. }
+    ));
+    assert_eq!(sup.active().config().model_label, "runner");
+
+    // Valid switch to healthy system profile `tandem` succeeds and keeps router healthy.
     let accepted = sup.apply_control(
         PortControlCommand::SwitchModel {
-            model_id: String::from(FIREWORKS_GLM_FLASH_MODEL),
+            model_id: String::from("tandem"),
         },
         &mut router,
     );
@@ -747,9 +758,9 @@ fn switch_model_rejects_unavailable_model_without_poisoning_router() {
     ));
     assert_eq!(
         router.deliberative().model_fingerprint(),
-        format!("fake@{FIREWORKS_GLM_FLASH_MODEL}")
+        format!("fake@{FIREWORKS_DEFAULT_MODEL}")
     );
-    assert_eq!(sup.active().config().model_label, FIREWORKS_GLM_FLASH_MODEL);
+    assert_eq!(sup.active().config().model_label, "tandem");
 
     fs::remove_dir_all(&base).expect("cleanup");
 }
@@ -777,7 +788,7 @@ fn session_switch_syncs_router_and_falls_back_from_unavailable_model() {
         ])
     }));
 
-    // 1. Create `glm-work` and switch its model to `glm-5p3-flash`.
+    // 1. Create `glm-work` and switch its profile to `tandem`.
     let created = sup.apply_control(
         PortControlCommand::SessionNew {
             name: String::from("glm-work"),
@@ -788,22 +799,19 @@ fn session_switch_syncs_router_and_falls_back_from_unavailable_model() {
         created,
         SurfaceEvent::ControlApplied { ok: true, .. }
     ));
-    let sw_glm = sup.apply_control(
+    let sw_tandem = sup.apply_control(
         PortControlCommand::SwitchModel {
-            model_id: String::from(FIREWORKS_GLM_FLASH_MODEL),
+            model_id: String::from("tandem"),
         },
         &mut router,
     );
     assert!(matches!(
-        sw_glm,
+        sw_tandem,
         SurfaceEvent::ControlApplied { ok: true, .. }
     ));
-    assert_eq!(
-        router.deliberative().model_fingerprint(),
-        format!("fake@{FIREWORKS_GLM_FLASH_MODEL}")
-    );
+    assert_eq!(sup.active().config().model_label, "tandem");
 
-    // 2. Switch back to `default` — router MUST sync back to `deepseek-v4p1-flash-1214`!
+    // 2. Switch back to `default` — session MUST sync back to `runner`!
     let sw_default = sup.apply_control(
         PortControlCommand::SessionSwitch {
             name: String::from("default"),
@@ -814,14 +822,14 @@ fn session_switch_syncs_router_and_falls_back_from_unavailable_model() {
         sw_default,
         SurfaceEvent::ControlApplied { ok: true, .. }
     ));
-    assert_eq!(sup.active().config().model_label, FIREWORKS_DEFAULT_MODEL);
+    assert_eq!(sup.active().config().model_label, "runner");
     assert_eq!(
         router.deliberative().model_fingerprint(),
         format!("fake@{FIREWORKS_DEFAULT_MODEL}"),
-        "SessionSwitch must sync router back to the target session's healthy model"
+        "SessionSwitch must sync router back to the target session's healthy backing model"
     );
 
-    // 3. Create `stale-acumen`, poison its stored model to `acumen-sovereign`, switch away and back.
+    // 3. Create `stale-acumen`, poison its stored model to legacy raw `acumen-sovereign`, switch away and back.
     let _ = sup.apply_control(
         PortControlCommand::SessionNew {
             name: String::from("stale-acumen"),
@@ -846,21 +854,15 @@ fn session_switch_syncs_router_and_falls_back_from_unavailable_model() {
         sw_stale,
         SurfaceEvent::ControlApplied { ok: true, .. }
     ));
-    assert_ne!(
+    assert_eq!(
         sup.active().config().model_label,
-        ACUMEN_DEFAULT_MODEL,
-        "SessionSwitch must fall back from unavailable stored model"
+        "runner",
+        "SessionSwitch must migrate legacy unavailable stored model to default profile `runner`"
     );
     assert_ne!(
         router.deliberative().model_fingerprint(),
         format!("fake@{ACUMEN_DEFAULT_MODEL}"),
         "SessionSwitch must keep router healthy when stored session model is unavailable"
-    );
-    assert!(
-        sup.active().config().model_label == FIREWORKS_DEFAULT_MODEL
-            || sup.active().config().model_label == FIREWORKS_GLM_FLASH_MODEL,
-        "fallback model must be a healthy Fireworks model; got {}",
-        sup.active().config().model_label
     );
 
     fs::remove_dir_all(&base).expect("cleanup");
