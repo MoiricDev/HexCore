@@ -228,7 +228,9 @@ impl ProfilePoolRouter {
         sandbox: &mut S,
     ) -> (SessionOutcome, RouteReceipt) {
         let profile = self.active_profile;
-        if profile == SystemProfileId::Runner || !self.has_tandem() {
+        if profile == SystemProfileId::Runner
+            || (profile == SystemProfileId::Tandem && !self.has_tandem())
+        {
             let mut router = ModelRouter::from_backend(self.runner_lane.as_mut());
             let outcome = session.run_user_turn_v1(
                 user_text,

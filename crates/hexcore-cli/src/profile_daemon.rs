@@ -130,3 +130,61 @@ pub(crate) fn build_cloud_profile_pool(
 
     Ok(pool)
 }
+
+#[cfg(all(test, feature = "cloud-openai"))]
+mod tests {
+    use hexcore_app::SystemProfileId;
+    use hexcore_ports::provider::{FIREWORKS_BASE_URL, ServiceTier};
+    use llm_openai_compat::RetryPolicy;
+
+    use super::*;
+
+    fn test_base_cfg(model: &str) -> OpenAiCompatConfig {
+        OpenAiCompatConfig {
+            base_url: String::from(FIREWORKS_BASE_URL),
+            model: String::from(model),
+            api_key: None,
+            service_tier: ServiceTier::Flex,
+            reasoning_effort: ReasoningEffort::Auto,
+            retry_policy: RetryPolicy::default(),
+            timeout_secs: 30,
+        }
+    }
+
+    #[test]
+    fn build_cloud_profile_pool_wires_all_fireworks_lanes_and_tie_breaker() {
+        let cfg = test_base_cfg(FIREWORKS_DEFAULT_MODEL);
+        let pool = build_cloud_profile_pool(&cfg, ProviderPreset::Fireworks, None)
+            .expect("fireworks pool builds cleanly");
+        assert_eq!(pool.active_profile(), SystemProfileId::Runner);
+        assert!(pool.has_tandem());
+        assert!(pool.has_arbiter());
+        assert!(pool.has_tie_breaker());
+        let resolved = pool.resolved_models();
+        assert_eq!(resolved.runner, FIREWORKS_DEFAULT_MODEL);
+        assert_eq!(
+            resolved.synthesis.as_deref(),
+            Some(FIREWORKS_GLM_FLASH_MODEL)
+        );
+        assert_eq!(
+            resolved.arbiter.as_deref(),
+            Some(FIREWORKS_GLM_ARBITER_MODEL)
+        );
+        assert_eq!(
+            resolved.tie_breaker.as_deref(),
+            Some(FIREWORKS_MINIMAX_MODEL)
+        );
+    }
+
+    #[test]
+    fn build_cloud_profile_pool_stays_single_lane_for_non_fireworks_presets() {
+        let cfg = test_base_cfg("local-qwen-4b");
+        let pool = build_cloud_profile_pool(&cfg, ProviderPreset::Local, None)
+            .expect("local pool builds cleanly");
+        assert_eq!(pool.active_profile(), SystemProfileId::Runner);
+        assert!(!pool.has_tandem());
+        assert!(!pool.has_arbiter());
+        assert!(!pool.has_tie_breaker());
+        assert_eq!(pool.resolved_models().runner, "local-qwen-4b");
+    }
+}

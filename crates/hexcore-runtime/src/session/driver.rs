@@ -5,13 +5,14 @@ use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use hexcore_kernel::ledger::{AttemptId, SessionEvent, SessionEventRecord, TurnStatus, WorkerId};
+use hexcore_kernel::step::{CoreInput, StepPhase, TokenBudgetSnapshot};
 use hexcore_kernel::telemetry::TokenBreakdown;
 use hexcore_ports::containment::OsSandboxPort;
 use hexcore_ports::telemetry::TelemetryPort;
 use hexcore_sandbox::LinuxOsSandbox;
 
 use super::PersistentSession;
-use super::effects::flush_ledger_events;
+use super::effects::{flush_ledger_events, kernel_step};
 use super::types::{DeltaCallback, ExtraToolHandler, ModelRouter, SessionConfig, SessionOutcome};
 
 /// Canonical single-brain bounded multi-turn session driver.
@@ -114,12 +115,18 @@ pub(crate) fn failed_outcome(
 }
 
 impl PersistentSession {
-    /// Replaces the trailing sealed draft `AssistantMessage` on the active DAG branch with
-    /// the arbiter-repaired visible text and flushes the append-only frames to WAL.
+    /// Replaces the trailing draft `AssistantMessage` on a sealed turn (or seals an active
+    /// `max_turns`-exhausted turn via the kernel state machine) with the arbiter-repaired
+    /// visible text and flushes the append-only frames to WAL.
     pub(crate) fn persist_arbiter_repaired_message(
         &mut self,
         repaired_text: &str,
     ) -> Result<(), String> {
+        if self.state.turn_status == TurnStatus::Active
+            && self.state.phase == StepPhase::Phase2AuditTokenPressure
+        {
+            return self.seal_active_turn_with_repaired_message(repaired_text);
+        }
         if self.state.turn_status != TurnStatus::Sealed {
             return Ok(());
         }
@@ -134,7 +141,14 @@ impl PersistentSession {
                 break;
             }
             match &rec.kind {
-                SessionEvent::TurnSealed { .. } | SessionEvent::StepSealed { .. } => {
+                SessionEvent::TurnSealed { .. } => {
+                    rewind_target = rec.parent_id;
+                }
+                SessionEvent::StepSealed { .. } => {
+                    if step_id.is_some() {
+                        break;
+                    }
+                    step_id = rec.step_id;
                     rewind_target = rec.parent_id;
                 }
                 SessionEvent::AssistantMessage { .. } => {
@@ -212,6 +226,65 @@ impl PersistentSession {
             .map_err(|e| format!("arbiter repair lease commit failed: {e:?}"))?;
         self.active_epoch = self.state.lease.epoch;
         self.branch_rewind_epoch = self.branch_rewind_epoch.saturating_add(1);
+        flush_ledger_events(self.ledger_store.as_mut(), &self.state)?;
+        self.recompute_projected_pressure();
+        Ok(())
+    }
+
+    fn seal_active_turn_with_repaired_message(
+        &mut self,
+        repaired_text: &str,
+    ) -> Result<(), String> {
+        let usable = self.cfg.usable_input_tokens.max(1);
+        let epoch = self.state.lease.epoch;
+        kernel_step(
+            &mut self.state,
+            CoreInput::LeaseReady {
+                epoch,
+                budget: TokenBudgetSnapshot {
+                    usable_input_tokens: usable,
+                    pressure_tokens: 0,
+                    shadow_delta_tokens: 0,
+                },
+            },
+        )?;
+        let ledger_len = self.state.ledger.len() as u64;
+        let tail_seq = match self.state.last_zone2_tail_seq {
+            Some(prev) => ledger_len.max(prev),
+            None => ledger_len,
+        };
+        kernel_step(
+            &mut self.state,
+            CoreInput::ContextProjected {
+                zone1_prefix_hash: self.z1_prefix.prefix_hash,
+                zone2_tail_seq: tail_seq,
+            },
+        )?;
+        kernel_step(&mut self.state, CoreInput::PreModelCleared)?;
+        let attempt_id = AttemptId(u32::from(self.state.current_attempt_seq.max(1)));
+        kernel_step(
+            &mut self.state,
+            CoreInput::ModelDelta {
+                attempt_id,
+                reasoning_delta: None,
+                visible_delta: Some(repaired_text.to_owned()),
+            },
+        )?;
+        kernel_step(
+            &mut self.state,
+            CoreInput::ModelStreamFinished {
+                attempt_id,
+                proposed_tools: Vec::new(),
+            },
+        )?;
+        kernel_step(
+            &mut self.state,
+            CoreInput::InboxChecked {
+                steer: None,
+                completion_verified: true,
+            },
+        )?;
+        self.active_epoch = self.state.lease.epoch;
         flush_ledger_events(self.ledger_store.as_mut(), &self.state)?;
         self.recompute_projected_pressure();
         Ok(())

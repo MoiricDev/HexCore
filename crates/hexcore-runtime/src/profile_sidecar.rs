@@ -216,6 +216,9 @@ pub(crate) fn run_arbiter_repair_and_stream(
     {
         outcome.error = Some(err);
     }
+    if outcome.error.is_none() {
+        outcome.status = "ok";
+    }
     outcome.final_visible = repaired;
     outcome.tokens.accum_assign(&rep_usage);
     outcome.cost_nusd = outcome.cost_nusd.saturating_add(rep_cost);

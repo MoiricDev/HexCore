@@ -132,6 +132,14 @@ pub fn default_pricing_for_model(model_id: &str) -> PricingSchedule {
         PricingSchedule::known(75, 15, 250)
     } else if lower.contains("glm-5p3-flash") {
         PricingSchedule::known(150, 30, 500)
+    } else if lower.contains("glm-5p3") && lower.contains("flex") {
+        PricingSchedule::known(700, 130, 2_200)
+    } else if lower.contains("glm-5p3") {
+        PricingSchedule::known(1_400, 260, 4_400)
+    } else if lower.contains("minimax-m4") && lower.contains("flex") {
+        PricingSchedule::known(800, 50, 3_100)
+    } else if lower.contains("minimax-m4") {
+        PricingSchedule::known(1_600, 100, 6_200)
     } else if (lower.contains("deepseek-v4p1-flash-1214")
         || lower.contains("deepseek-v4.1-flash-1214")
         || lower.contains("deepseek-v4-1-flash-1214"))
