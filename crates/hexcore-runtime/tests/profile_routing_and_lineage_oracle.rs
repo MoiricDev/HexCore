@@ -205,12 +205,8 @@ impl DeliberativeStreamPort for InstrumentedFakeBackend {
             g.last_prompt_text = text;
             g.last_dialect_folds_reasoning = Some(prompt.dialect.user_msg_folds_prior_reasoning);
         }
-        let stream = self
-            .inner
-            .stream_turn(prompt, tool_grammar, sampling)
-            .map_err(ModelPortError::from)?;
-        let items: Vec<Result<ModelStreamDelta, ModelPortError>> =
-            stream.map(|r| r.map_err(ModelPortError::from)).collect();
+        let stream = self.inner.stream_turn(prompt, tool_grammar, sampling)?;
+        let items: Vec<Result<ModelStreamDelta, ModelPortError>> = stream.collect();
         self.sync_stats();
         Ok(items.into_iter())
     }
@@ -233,10 +229,7 @@ impl StructuredDecisionPort for InstrumentedFakeBackend {
             g.decide_calls += 1;
             g.max_prompt_bytes = g.max_prompt_bytes.max(total);
         }
-        let res = self
-            .inner
-            .decide(prompt, schema, sampling)
-            .map_err(ModelPortError::from);
+        let res = self.inner.decide(prompt, schema, sampling);
         self.sync_stats();
         res
     }
@@ -253,7 +246,7 @@ impl SpanCompressionPort for InstrumentedFakeBackend {
             let mut g = self.log.lock().unwrap_or_else(|e| e.into_inner());
             g.compress_calls += 1;
         }
-        let res = self.inner.compress_span(req).map_err(ModelPortError::from);
+        let res = self.inner.compress_span(req);
         self.sync_stats();
         res
     }
