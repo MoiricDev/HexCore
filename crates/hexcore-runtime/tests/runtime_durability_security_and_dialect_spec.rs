@@ -665,7 +665,7 @@ fn turn1_undo_then_turn2_and_out_of_order_multi_session_wal_recovery_hold() {
 
         let sw = sup.apply_control(
             ControlCommand::SwitchModel {
-                model_id: String::from("accounts/fireworks/models/deepseek-v4p1-flash-1214"),
+                model_id: String::from("runner"),
             },
             &mut router,
         );

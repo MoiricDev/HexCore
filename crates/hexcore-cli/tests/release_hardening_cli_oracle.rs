@@ -148,19 +148,28 @@ fn v1_list_models_includes_configured_profile_and_acumen_models() {
     let _ = child.wait();
     let _ = fs::remove_dir_all(&root);
 
-    let ResponseBody::Ok(ResponseResult::ListModels { models, .. }) = models_env.body else {
+    let ResponseBody::Ok(ResponseResult::ListModels {
+        models,
+        active_model_id,
+    }) = models_env.body
+    else {
         panic!("expected ok list_models, got {:?}", models_env.body);
     };
+    assert_eq!(active_model_id, "runner");
     let model_ids: Vec<&str> = models.iter().map(|m| m.model_id.as_str()).collect();
-    for expected in [
+    assert!(
+        model_ids.contains(&"runner"),
+        "list_models must expose default system profile `runner`; got {model_ids:?}"
+    );
+    for forbidden_raw in [
         "qwen3-4b-instruct-2507-q4k",
         "accounts/fireworks/models/custom-team-model",
         "acumen-sovereign",
         "accounts/fireworks/models/deepseek-v4p1-flash-1214",
     ] {
         assert!(
-            model_ids.contains(&expected),
-            "list_models missing configured/Acumen model `{expected}`; got {model_ids:?}"
+            !model_ids.contains(&forbidden_raw),
+            "list_models must never leak raw vendor SKU `{forbidden_raw}`; got {model_ids:?}"
         );
     }
 }
