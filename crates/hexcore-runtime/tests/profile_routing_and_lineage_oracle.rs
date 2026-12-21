@@ -293,6 +293,8 @@ fn fireworks_67_model_corpus() -> Vec<String> {
         "accounts/fireworks/routers/deepseek-v4p1-flash-1214-spot",
         "accounts/fireworks/models/deepseek-v4p1-flash-1017",
         "accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex",
+        "accounts/fireworks/routers/deepseek-v4p1-flash-1017-us-spot",
+        "accounts/fireworks/routers/deepseek-v4p1-flash-1214-us",
         "accounts/fireworks/models/deepseek-v4p1-flash",
         "accounts/fireworks/models/deepseek-v3p2",
         "accounts/fireworks/models/deepseek-v3p1",
@@ -356,7 +358,11 @@ fn fireworks_67_model_corpus() -> Vec<String> {
         "accounts/fireworks/models/accounts-router-health-probe",
         "accounts/fireworks/models/gemma-3-27b-it",
     ];
-    assert_eq!(raw.len(), 67, "expected 67-model Fireworks corpus");
+    assert_eq!(
+        raw.len(),
+        69,
+        "expected 69-model Fireworks corpus including regional routers"
+    );
     raw.iter().map(|s| (*s).to_owned()).collect()
 }
 
@@ -413,6 +419,8 @@ fn lineage_parser_and_pruner_select_latest_increments_across_67_fireworks_models
     for must_prune in [
         "accounts/fireworks/models/deepseek-v4p1-flash-1017",
         "accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex",
+        "accounts/fireworks/routers/deepseek-v4p1-flash-1017-us-spot",
+        "accounts/fireworks/routers/deepseek-v4p1-flash-1214-us",
         "accounts/fireworks/models/deepseek-v4p1-flash",
         "accounts/fireworks/models/glm-5p2-flash",
         "accounts/fireworks/models/glm-5p2",
