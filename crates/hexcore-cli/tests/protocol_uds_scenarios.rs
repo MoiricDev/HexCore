@@ -7,14 +7,14 @@
 //! unversioned lines and §7.4 retirement of HTTP pairing ops to `milieu-gateway`, and checks
 //! adversarial `resolve_park` invariants.
 
-mod protocol_v1_support;
+mod protocol_uds_support;
 
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use protocol_v1_support::json::{Val, parse_json};
-use protocol_v1_support::{Conn, DaemonEnv, ScenarioConfig, run_scenario};
+use protocol_uds_support::json::{Val, parse_json};
+use protocol_uds_support::{Conn, DaemonEnv, ScenarioConfig, run_scenario};
 
 const WRITE_FILE_PARK_AND_FINISH_SCRIPT: &str = r#"{"turns":[{"visible":"Preparing workspace write.","tool_calls":[{"call_id":"call-write-1","tool_name":"write_file","args_json":"{\"rel_path\":\"src/lib.rs\",\"content\":\"pub fn ok() -> bool { true }\\n\"}"}]},{"visible":"Write completed."}]}"#;
 

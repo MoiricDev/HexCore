@@ -42,6 +42,7 @@ default-members = [
     "adapters/cloud-compute",
     "adapters/memory",
     "adapters/sandbox",
+    "adapters/surface-http",
     "adapters/topology",
     "adapters/vcs-github",
     "adapters/web-knowledge",

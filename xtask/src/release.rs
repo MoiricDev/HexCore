@@ -235,13 +235,23 @@ pub(crate) fn package_release(root: &Path, tag: &str, out_dir: &Path) -> Result<
     }
 
     let status = Command::new("cargo")
-        .args(["build", "--release", "--locked", "-p", "hexcore-cli"])
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "hexcore-cli",
+            "--features",
+            "cloud-openai",
+        ])
         .env("RUSTFLAGS", &rustflags)
         .current_dir(root)
         .status()
         .map_err(|e| format!("failed to spawn cargo build --release: {e}"))?;
     if !status.success() {
-        return Err("cargo build --release --locked -p hexcore-cli failed".into());
+        return Err(
+            "cargo build --release --locked -p hexcore-cli --features cloud-openai failed".into(),
+        );
     }
 
     let target_dir = resolve_target_dir(root)?;

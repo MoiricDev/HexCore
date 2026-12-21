@@ -35,6 +35,18 @@ jobs:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
 
+      - name: Configure Signet read-only deploy key
+        env:
+          SIGNET_DEPLOY_KEY: ${{ secrets.SIGNET_DEPLOY_KEY }}
+        run: |
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$SIGNET_DEPLOY_KEY" > "$HOME/.ssh/signet_ro"
+          chmod 600 "$HOME/.ssh/signet_ro"
+          ssh-keyscan -t ed25519 github.com >> "$HOME/.ssh/known_hosts"
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
+          echo "GIT_SSH_COMMAND=ssh -i $HOME/.ssh/signet_ro -o IdentitiesOnly=yes" >> "$GITHUB_ENV"
+
       - name: Restore Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 # zizmor: ignore[cache-poisoning] -- read-only verification job; publishes no artifacts; release.yml builds uncached
         with:
