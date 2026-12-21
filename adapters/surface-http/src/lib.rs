@@ -8,11 +8,11 @@
 mod peercred;
 pub mod server;
 mod uds_fs;
-mod uds_v1;
+mod uds_server;
 
 pub use server::{
     DaemonEndpoints, SurfaceDaemonConfig, SurfaceDaemonHandle, default_daemon_socket_path,
     resolve_daemon_socket_path,
 };
 pub use uds_fs::dispatch_when_ready;
-pub use uds_v1::{FnV1Port, ProtocolV1Port};
+pub use uds_server::{FnV1Port, ProtocolV1Port};

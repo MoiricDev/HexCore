@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hexcore_kernel::json::push_json_escaped;
 use hexcore_kernel::ledger::{SessionEvent, ToolCallId};
 use hexcore_kernel::step::{CoreInput, CoreState, InterventionVerdict as KernelVerdict, StepPhase};
+use hexcore_kernel::telemetry::TokenBreakdown;
 use hexcore_ports::containment::{
     GateDecision, OsSandboxPort, PolicyGate, ResolvedArgs, RuntimeGatedProof,
 };
@@ -13,8 +14,8 @@ use crate::workspace_tools::json_error;
 use super::PersistentSession;
 use super::effects::{flush_ledger_events, kernel_step};
 use super::park::{ApprovedConfirmOnce, compute_confirm_prompt_digest};
-use super::types::{ExtraToolHandler, SessionOutcome, ToolExecTrace, failed_outcome};
-use super::wal_v1::v1_now_ms;
+use super::types::{ExtraToolHandler, SessionOutcome, ToolExecTrace, TurnTrace, failed_outcome};
+use super::wal_sync::v1_now_ms;
 
 pub(super) struct ResumeOutcomeMeta {
     pub(super) custody: &'static str,
@@ -82,12 +83,53 @@ impl PersistentSession {
             Ok(true) => {
                 let mut parked_out =
                     failed_outcome(custody, fidelity, conv, String::new(), elapsed_ms);
+                parked_out.status = "parked";
                 parked_out.error = None;
                 parked_out.tool_calls = tool_executions.len() as u64;
+                if !tool_executions.is_empty() {
+                    parked_out.trajectory.push(TurnTrace {
+                        turn_index: 0,
+                        tokens: TokenBreakdown::default(),
+                        ttft_ns: 0,
+                        stream_ns: 0,
+                        sse_frames: 0,
+                        capacity_retries: 0,
+                        cache_hit_bytes: 0,
+                        model_fingerprint: String::from("resume_parked"),
+                        reasoning_content: String::new(),
+                        visible_output: String::new(),
+                        tool_calls: Vec::new(),
+                        tool_executions: std::mem::take(tool_executions),
+                        model_inefficiencies: Vec::new(),
+                        harness_inefficiencies: Vec::new(),
+                    });
+                }
                 Some(parked_out)
             }
             Ok(false) => None,
-            Err(err) => Some(failed_outcome(custody, fidelity, conv, err, elapsed_ms)),
+            Err(err) => {
+                let mut err_out = failed_outcome(custody, fidelity, conv, err, elapsed_ms);
+                err_out.tool_calls = tool_executions.len() as u64;
+                if !tool_executions.is_empty() {
+                    err_out.trajectory.push(TurnTrace {
+                        turn_index: 0,
+                        tokens: TokenBreakdown::default(),
+                        ttft_ns: 0,
+                        stream_ns: 0,
+                        sse_frames: 0,
+                        capacity_retries: 0,
+                        cache_hit_bytes: 0,
+                        model_fingerprint: String::from("resume_parked"),
+                        reasoning_content: String::new(),
+                        visible_output: String::new(),
+                        tool_calls: Vec::new(),
+                        tool_executions: std::mem::take(tool_executions),
+                        model_inefficiencies: Vec::new(),
+                        harness_inefficiencies: Vec::new(),
+                    });
+                }
+                Some(err_out)
+            }
         }
     }
 

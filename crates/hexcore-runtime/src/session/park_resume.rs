@@ -16,14 +16,14 @@ use crate::workspace_tools::{
 };
 
 use super::PersistentSession;
-use super::attempt_v1::{AttemptCallback, TurnRunHooks};
+use super::attempt::{AttemptCallback, TurnRunHooks};
 use super::effects::{kernel_step, persist_pre_exec_claim, settle_pre_exec_claim};
 use super::epistemic::update_blackboard_after_tool;
 use super::park_queue::{ResumeOutcomeMeta, clear_resumed_once_gate, lookup_proposed_slot};
 use super::types::{
     ExtraToolHandler, ModelRouter, NeurosymbolicArm, SessionOutcome, ToolExecTrace, failed_outcome,
 };
-use super::wal_v1::{TurnRunExtras, validate_resolve_park_scope};
+use super::wal_sync::{TurnRunExtras, validate_resolve_park_scope};
 pub struct V1ParkResolutionRequest<'a> {
     pub approved: bool,
     pub approved_digest: Option<[u8; 32]>,
@@ -158,7 +158,7 @@ impl PersistentSession {
             spent_nusd,
             telemetry,
             TurnRunHooks {
-                extra_tools: None,
+                extra_tools,
                 on_delta: None,
                 on_attempt,
             },
@@ -264,6 +264,7 @@ impl PersistentSession {
                 allow_net,
                 &mut self.shell_state,
                 &mut self.execution_receipts,
+                &mut self.blackboard,
             );
             (r, ok)
         };

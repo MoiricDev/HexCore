@@ -307,6 +307,7 @@ pub struct SessionConfig {
     pub auto_park_expiry: bool,
     pub clock_offset_ms: Option<Arc<AtomicU64>>,
     pub clock_offset_file: Option<PathBuf>,
+    pub configured_models: Vec<String>,
 }
 
 impl SessionConfig {
@@ -389,9 +390,9 @@ impl SessionConfig {
             auto_park_expiry: true,
             clock_offset_ms: None,
             clock_offset_file: None,
+            configured_models: Vec::new(),
         }
     }
-
     pub fn set_service_tier(&mut self, tier: hexcore_ports::provider::ServiceTier, llm_fake: bool) {
         self.service_tier = tier;
         self.service_tier_label = tier.as_str().to_owned();
@@ -400,7 +401,6 @@ impl SessionConfig {
                 crate::catalog::default_pricing_for_model_and_tier(&self.model_label, tier);
         }
     }
-
     pub fn apply_dialect_registry(&mut self, registry: &crate::DialectRegistry) -> &mut Self {
         self.dialect = registry.resolve_dialect(&self.provider_label, &self.model_label);
         self.usable_input_tokens = registry.usable_input_tokens(&self.model_label);

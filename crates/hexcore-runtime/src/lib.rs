@@ -22,7 +22,7 @@ pub mod platonic;
 mod posture;
 pub mod pricing;
 pub mod probes;
-pub mod protocol_v1;
+pub mod protocol_uds;
 pub mod session;
 pub mod shell_tools;
 pub mod surface_driver;
@@ -69,6 +69,7 @@ pub use platonic::{
 };
 pub use pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nusd};
 pub use probes::{profile_probe_tool_spec, verify_probe_tool_spec};
+pub use protocol_uds::configured_model_ids;
 pub use session::{
     ExtraToolHandler, ExtraToolOutput, ModelRouter, NeurosymbolicArm, PersistentSession,
     SessionConfig, SessionDriver, SessionOutcome, ToolExecTrace, TurnTrace,

@@ -356,8 +356,7 @@ impl PersistentSession {
                 let default_roots = self
                     .hierarchy
                     .as_ref()
-                    .map(|h| h.allowed_paths.as_slice())
-                    .unwrap_or(&[]);
+                    .map_or(&[][..], |h| h.allowed_paths.as_slice());
                 let (r, ok, _) = execute_workspace_tool_with_shell(
                     &tool_name,
                     args_json,
@@ -395,6 +394,7 @@ impl PersistentSession {
                     allow_net_or_session,
                     &mut self.shell_state,
                     &mut self.execution_receipts,
+                    &mut self.blackboard,
                 );
                 (r, ok)
             };

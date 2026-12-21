@@ -26,17 +26,13 @@ use hexcore_ports::model::{ModelBackendPort as _, ModelStreamDelta, StopReason};
 use hexcore_ports::provider::{ProviderPreset, ReasoningEffort, ServiceTier, SpotFallback};
 use hexcore_ports::surface::WorkItemId;
 use hexcore_ports::telemetry::{NoopTelemetryPort, TelemetryPort};
-use hexcore_protocol::ResponseResult;
 use hexcore_runtime::{
     AcumenClient, AcumenConfig, AcumenTransportMode, ContextHierarchy, DialectRegistry,
     InteractiveSurfaceDriver, ModelRouter, NeurosymbolicArm, OperatingPosture, SessionConfig,
     SessionDriver, SurfaceChannel, ToolbeltProfile, WalLedgerStore,
     canonicalize_repos_with_posture, mode_system_prompt_for_profile, scaffold_context_dir,
 };
-use hexcore_surface_http::{
-    FnV1Port, SurfaceDaemonConfig, SurfaceDaemonHandle, dispatch_when_ready,
-    resolve_daemon_socket_path,
-};
+use hexcore_surface_http::{SurfaceDaemonConfig, SurfaceDaemonHandle, resolve_daemon_socket_path};
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
 #[cfg(feature = "cloud-openai")]
 use llm_openai_compat::{OpenAiCompatAdapter, OpenAiCompatConfig, RetryPolicy, suggest_models};
@@ -1362,13 +1358,7 @@ where
 {
     let work_item_id = WorkItemId(1);
     let channel = SurfaceChannel::new(work_item_id, 64, 4_096);
-    let v1_chan = channel.clone();
-    let v1_port = Arc::new(FnV1Port(move |cid: Option<&str>, op: &_| {
-        dispatch_when_ready(
-            || !matches!(v1_chan.v1_list_models(), ResponseResult::ListModels { active_model_id, .. } if active_model_id == "unconfigured"),
-            || v1_chan.v1_dispatch(cid, op),
-        )
-    }));
+    let v1_port = crate::bootstrap::build_daemon_v1_port(&channel);
     let mut handle = SurfaceDaemonHandle::start_v1(
         SurfaceDaemonConfig {
             unix_socket_path: sock_path.to_path_buf(),

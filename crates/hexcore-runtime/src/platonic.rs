@@ -87,7 +87,7 @@ pub fn assess_platonic_handoff(residual_ratio: f64, tau_warrant: f64) -> Platoni
     }
 }
 
-/// Builds the mode-aware grounded system prompt synchronized with the default 14-tool Zone-1
+/// Builds the mode-aware grounded system prompt synchronized with the default 13-tool Zone-1
 /// toolbelt (`O(1)`).
 #[must_use]
 pub fn mode_system_prompt(posture: OperatingPosture, extra_scope_note: Option<&str>) -> String {

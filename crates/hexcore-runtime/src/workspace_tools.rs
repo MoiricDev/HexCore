@@ -143,7 +143,7 @@ impl ToolbeltProfile {
     }
 }
 
-/// Returns the 14-tool canonical default Zone-1 toolbelt (`<= 12 KiB` serialized schema budget,
+/// Returns the 13-tool canonical default Zone-1 toolbelt (`<= 12 KiB` serialized schema budget,
 /// zero duplicate wave aliases; `HX-SPEC-09` & `HX-SPEC-10`).
 ///
 /// Includes `read_batch` (multi-file batched inspection), `arena_slice` (`SessionSpillStore`
@@ -316,7 +316,7 @@ pub fn plane_tool_specs() -> Vec<ToolSpec> {
     ]
 }
 
-/// Builds the session-lifetime Zone-1 tool specification vector from the 14 canonical defaults
+/// Builds the session-lifetime Zone-1 tool specification vector from the 13 canonical defaults
 /// plus any explicitly opted-in capability packs in [`ToolbeltProfile`] (`O(T_tools)`).
 #[must_use]
 pub fn workspace_tool_specs_with_profile(
@@ -1218,25 +1218,23 @@ pub(crate) fn execute_workspace_tool_with_shell<S, G>(
     allow_net_or_session: bool,
     shell_state: &mut PersistentShellState,
     receipts: &mut Vec<ExecutionReceipt>,
+    blackboard: &mut hexcore_memory::EpistemicBlackboard,
 ) -> (String, bool, bool)
 where
     S: OsSandboxPort,
     G: FnMut() -> Result<RuntimeGatedProof, String>,
 {
-    if let Some(res) = exec_plane_tool(name, args_json, repos) {
-        return res;
-    }
-    if let Some(res) = exec_cloud_tool(name, args_json) {
-        return res;
-    }
-    if let Some(res) = exec_github_tool(name, args_json) {
+    if let Some(res) = exec_plane_tool(name, args_json, repos)
+        .or_else(|| exec_cloud_tool(name, args_json))
+        .or_else(|| exec_github_tool(name, args_json))
+    {
         return res;
     }
     if name == "web_verify_fact" {
         let net_ok = allow_net_or_session
             || scoped_or_process_allow_net()
             || process_edit_posture() == EditPosture::NoBars;
-        return exec_web_verify_fact_runtime(args_json, repos, net_ok, true);
+        return exec_web_verify_fact_runtime(args_json, repos, net_ok, true, blackboard);
     }
     let masked_rel_paths: &[String] = hierarchy
         .map(|h| h.out_of_scope_prefixes.as_slice())
@@ -2444,6 +2442,7 @@ mod tests {
     {
         let mut local_shell = PersistentShellState::default();
         let mut local_receipts = Vec::new();
+        let mut local_bb = hexcore_memory::EpistemicBlackboard::new();
         execute_workspace_tool_with_shell(
             name,
             args_json,
@@ -2462,6 +2461,7 @@ mod tests {
             false,
             &mut local_shell,
             &mut local_receipts,
+            &mut local_bb,
         )
     }
 

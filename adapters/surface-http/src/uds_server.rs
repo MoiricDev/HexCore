@@ -21,6 +21,22 @@ pub trait ProtocolV1Port: Send + Sync {
         client_id: Option<&str>,
         op: &RequestOp,
     ) -> Option<Result<ResponseResult, WireError>>;
+
+    /// Notifies the backend when a greeted UDS client disconnects so client state can be pruned.
+    fn disconnect_v1(&self, _client_id: &str) {}
+}
+
+struct ClientDisconnectGuard<'a> {
+    client_id: Option<String>,
+    v1_port: &'a dyn ProtocolV1Port,
+}
+
+impl Drop for ClientDisconnectGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(ref cid) = self.client_id {
+            self.v1_port.disconnect_v1(cid);
+        }
+    }
 }
 
 /// Closure adapter implementing [`ProtocolV1Port`] for composition roots (`O(1)`).
@@ -164,7 +180,10 @@ pub(crate) fn serve_uds_connection(
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     let mut buf = Vec::with_capacity(4096);
-    let mut client_id: Option<String> = None;
+    let mut conn = ClientDisconnectGuard {
+        client_id: None,
+        v1_port,
+    };
     loop {
         match read_uds_line_bounded(&mut reader, &mut buf, MAX_REQUEST_LINE_BYTES)? {
             LineRead::Eof | LineRead::Timeout => break,
@@ -191,7 +210,7 @@ pub(crate) fn serve_uds_connection(
                         continue;
                     }
                 };
-                match process_uds_line(&mut client_id, raw, v1_port) {
+                match process_uds_line(&mut conn.client_id, raw, v1_port) {
                     UdsOutcome::Reply(resp) => {
                         writer.write_all(resp.as_bytes())?;
                         writer.write_all(b"\n")?;
@@ -285,5 +304,62 @@ mod tests {
             ver_err.contains(r#""code":"unsupported_version""#),
             "{ver_err}"
         );
+    }
+
+    #[test]
+    fn serve_uds_connection_notifies_disconnect_when_client_closes() {
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingPort {
+            disconnected: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl ProtocolV1Port for RecordingPort {
+            fn dispatch_v1(
+                &self,
+                _client_id: Option<&str>,
+                op: &RequestOp,
+            ) -> Option<Result<ResponseResult, WireError>> {
+                match op {
+                    RequestOp::Hello { .. } => Some(Ok(ResponseResult::Hello {
+                        client_id: String::from("c-42"),
+                        server_major: 1,
+                        server_minor: 0,
+                        stream_epoch: String::from("0123456789abcdef0123456789abcdef"),
+                        server_caps: vec![String::from("soft_interrupt")],
+                        active_work_item_id: 1,
+                        head_seq: BTreeMap::from([(1, 0)]),
+                    })),
+                    _ => None,
+                }
+            }
+
+            fn disconnect_v1(&self, client_id: &str) {
+                self.disconnected
+                    .lock()
+                    .expect("lock")
+                    .push(client_id.to_owned());
+            }
+        }
+
+        let (mut client_end, server_end) = UnixStream::pair().expect("unix pair");
+        let disconnected = Arc::new(Mutex::new(Vec::new()));
+        let port = RecordingPort {
+            disconnected: Arc::clone(&disconnected),
+        };
+        let srv = std::thread::spawn(move || serve_uds_connection(server_end, &port));
+        client_end
+            .write_all(
+                b"{\"v\":1,\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"client_kind\":\"test\",\"caps\":[]}\n",
+            )
+            .expect("write hello");
+        client_end.flush().expect("flush");
+        let mut reader = BufReader::new(client_end);
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut line).expect("read reply");
+        assert!(line.contains("\"client_id\":\"c-42\""), "{line}");
+        drop(reader);
+        srv.join().expect("join").expect("serve ok");
+        assert_eq!(*disconnected.lock().expect("lock"), vec!["c-42"]);
     }
 }

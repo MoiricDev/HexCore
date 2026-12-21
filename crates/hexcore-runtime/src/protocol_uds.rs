@@ -14,6 +14,7 @@ use hexcore_protocol::{RequestOp, ResponseResult, Submission, WireError};
 
 use crate::surface_driver::SurfaceChannel;
 
+pub use queries::configured_model_ids;
 pub use state::V1ChannelState;
 
 impl SurfaceChannel {
@@ -33,6 +34,22 @@ impl SurfaceChannel {
     #[must_use]
     pub fn v1_hello(&self, caps: &[String]) -> ResponseResult {
         queries::hello(self.v1_state(), caps)
+    }
+
+    /// Prunes a disconnected v1 client from `V1State::clients` (`O(log C)`).
+    pub fn v1_disconnect(&self, client_id: &str) -> bool {
+        queries::disconnect(self.v1_state(), client_id)
+    }
+
+    /// Returns the number of currently tracked v1 clients (`O(1)`).
+    #[must_use]
+    pub fn v1_connected_client_count(&self) -> usize {
+        self.v1_state()
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clients
+            .len()
     }
 
     /// Returns whether `client_id` negotiated the `soft_interrupt` capability.
@@ -159,7 +176,7 @@ mod tests {
     use llm_fake::FakeLlmAdapter;
 
     use crate::catalog::default_usable_input_tokens;
-    use crate::session::wal_v1::SharedWalStore;
+    use crate::session::wal_sync::SharedWalStore;
     use crate::surface_driver::{InteractiveSurfaceDriver, SurfaceChannel};
     use crate::{ModelRouter, SessionConfig};
 
@@ -252,6 +269,8 @@ mod tests {
         else {
             panic!("expected hello");
         };
+        assert_eq!(ch.v1_connected_client_count(), 2);
+        assert!(ch.v1_client_allows_soft_interrupt(Some(&c2)));
 
         {
             let mut st = ch.v1_state().inner.lock().expect("lock");
@@ -298,6 +317,12 @@ mod tests {
             panic!("expected events");
         };
         assert!(matches!(ev2[0].payload, EventPayload::SoftInterrupt { .. }));
+        assert!(ch.v1_disconnect(&c2));
+        assert!(!ch.v1_disconnect(&c2));
+        assert!(!ch.v1_client_allows_soft_interrupt(Some(&c2)));
+        assert_eq!(ch.v1_connected_client_count(), 1);
+        assert!(ch.v1_disconnect(&c1));
+        assert_eq!(ch.v1_connected_client_count(), 0);
     }
 
     #[test]
@@ -403,7 +428,7 @@ mod tests {
             let mut st = ch.v1_state().inner.lock().expect("lock");
             let mut cfg = test_cfg(&dir, 42);
             cfg.clock_offset_ms = Some(Arc::new(AtomicU64::new(500)));
-            let now_ms = crate::session::wal_v1::v1_now_ms(&cfg);
+            let now_ms = crate::session::wal_sync::v1_now_ms(&cfg);
             assert!(now_ms > 100);
             st.clock_cfg = Some(cfg);
             let s = st.sessions.get_mut(&42).expect("sess");

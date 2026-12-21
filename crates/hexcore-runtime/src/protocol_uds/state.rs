@@ -13,7 +13,7 @@ use hexcore_protocol::{
 };
 
 use crate::SessionConfig;
-use crate::session::wal_v1::SharedWalStore;
+use crate::session::wal_sync::SharedWalStore;
 
 pub const MAX_EVENT_RING: usize = 1024;
 pub const DEDUP_WINDOW_CAP: usize = 2048;
@@ -45,6 +45,7 @@ pub struct V1SessionState {
     pub in_flight: Option<InFlightTurn>,
     pub delta_log: Vec<(u64, bool, String)>,
     pub parked: Option<V1ParkedState>,
+    pub parked_workflow: Option<hexcore_ports::surface::WorkflowKind>,
     pub wal: Option<SharedWalStore>,
     pub sub_order: VecDeque<u128>,
     pub sub_dedup: BTreeMap<u128, (u64, Lane)>,
@@ -75,6 +76,7 @@ impl V1SessionState {
             in_flight: None,
             delta_log: Vec::new(),
             parked: None,
+            parked_workflow: None,
             wal: None,
             sub_order: VecDeque::new(),
             sub_dedup: BTreeMap::new(),
@@ -179,6 +181,7 @@ impl V1SessionState {
                 self.in_flight = None;
                 self.delta_log.clear();
                 self.parked = None;
+                self.parked_workflow = None;
                 self.attempt_base_seq = 0;
                 self.attempt_has_provisional = false;
                 self.turn_status = match status {
@@ -220,6 +223,7 @@ pub struct V1State {
     pub worker_attached: bool,
     pub wal_dir: Option<PathBuf>,
     pub clock_cfg: Option<SessionConfig>,
+    pub configured_models: Vec<String>,
     pub sync_waiters: BTreeMap<u128, Arc<(Mutex<bool>, Condvar)>>,
 }
 
@@ -258,6 +262,7 @@ impl V1ChannelState {
                 worker_attached: false,
                 wal_dir: None,
                 clock_cfg: None,
+                configured_models: Vec::new(),
                 sync_waiters: BTreeMap::new(),
             }),
             cvar: Condvar::new(),
@@ -268,7 +273,7 @@ impl V1ChannelState {
     pub fn now_ms_from_state(st: &V1State) -> u64 {
         st.clock_cfg
             .as_ref()
-            .map_or_else(wall_now_ms, crate::session::wal_v1::v1_now_ms)
+            .map_or_else(wall_now_ms, crate::session::wal_sync::v1_now_ms)
     }
 }
 
