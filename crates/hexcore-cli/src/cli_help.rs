@@ -7,12 +7,12 @@ use hexcore_runtime::{OperatingPosture, ToolbeltProfile};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToolbeltCliPreset {
     /// Mode- & context-window-aware default: full 27-tool profile in `Engineer`/`Research` on `>= 32,768`-token models;
-    /// lean 14-tool `<= 12 KiB` core in `Chat` or on `< 32,768`-token edge models.
+    /// lean 13-tool `<= 12 KiB` core in `Chat` or on `< 32,768`-token edge models.
     #[default]
     Auto,
     /// Force all 27 tools (`--full-tools`).
     Full,
-    /// Force the 14-tool `<= 12 KiB` core (`--minimal-tools`).
+    /// Force the 13-tool `<= 12 KiB` core (`--minimal-tools`).
     Minimal,
 }
 
@@ -156,7 +156,7 @@ pub const fn usage_text() -> &'static str {
         "  hexcore context <init [--dir <path>] [--initiative <slug>] | status [--dir <path>]>\n",
         "  hexcore home <init | status | bootstrap-spec> [--dir <path>]\n",
         "  hexcore daemon [--socket <path>] [session flags]\n",
-        "  hexcore capabilities [--format json|ndjson|text] [--output <path|->] | hexcore <ci | mcp | rpc>"
+        "  hexcore capabilities [--format json|ndjson|text] [--output <path|->]"
     )
 }
 
@@ -249,7 +249,7 @@ mod toolbelt_resolution_tests {
         );
         assert_eq!(eng_full, ToolbeltProfile::full());
 
-        // Chat outside repo -> lean 14-tool core by default.
+        // Chat outside repo -> lean 13-tool core by default.
         let chat_lean = resolve_effective_toolbelt_profile(
             None,
             false,
@@ -259,7 +259,7 @@ mod toolbelt_resolution_tests {
         );
         assert_eq!(chat_lean, ToolbeltProfile::default());
 
-        // <32K local edge model (`lfm2.5-8b-a1b`, 28,672 tokens) -> lean 14-tool core unless `--full-tools`.
+        // <32K local edge model (`lfm2.5-8b-a1b`, 28,672 tokens) -> lean 13-tool core unless `--full-tools`.
         let edge_lean = resolve_effective_toolbelt_profile(
             Some(OperatingPosture::Engineer),
             true,

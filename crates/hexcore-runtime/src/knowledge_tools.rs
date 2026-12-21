@@ -36,11 +36,10 @@ use hexcore_kernel::aletheia::{
     VerifiedClaimCandidate, VocNetGateDecision, VocNetGateInput, WarrantedFact,
     evaluate_voc_net_gate, resolve_claim_groups,
 };
-use hexcore_kernel::epistemic::{DigestAnchor, FactId, mint_oracle_warrant};
+use hexcore_kernel::epistemic::FactId;
 use hexcore_kernel::json::{Json, push_json_escaped};
 use hexcore_kernel::surf_fsm::{SurfAction, SurfBudget, SurfEvent, SurfFsm, SurfResolution};
 use hexcore_memory::EpistemicBlackboard;
-use hexcore_ports::blackboard::{FactBlackboardPort, RelationKind};
 use hexcore_ports::containment::{
     EvaluatorTier, GateDecision, InterventionVerdict, PolicyEvaluator, PolicyGate, ResolvedArgs,
 };
@@ -355,23 +354,13 @@ pub fn pin_warranted_fact_to_blackboard(
     blackboard: &mut EpistemicBlackboard,
     fact: &WarrantedFact,
 ) -> Option<FactId> {
-    let anchor = DigestAnchor {
-        repo_hash: 0,
-        path_hash: fact.span_proof.doc_sha256,
-        pre_image: fact.span_proof.doc_sha256,
-    };
-    let fact_id = blackboard
-        .ingest_observed(
-            fact.triple.subject.clone(),
-            RelationKind::Supports,
-            format!("{}={}", fact.triple.predicate, fact.triple.object),
-            anchor,
-        )
-        .ok()?;
-    if let Ok(warrant) = mint_oracle_warrant(0, 1, true) {
-        let _ = blackboard.promote_verified(fact_id, warrant);
-    }
-    Some(fact_id)
+    crate::knowledge_match::pin_triple_to_blackboard(
+        blackboard,
+        &fact.triple.subject,
+        &fact.triple.predicate,
+        &fact.triple.object,
+        fact.span_proof.doc_sha256,
+    )
 }
 
 fn find_realms_bin() -> Option<PathBuf> {
@@ -765,6 +754,22 @@ pub fn exec_web_verify_fact_with_port<P: WebKnowledgePort>(
     if voc_local.decision == VocNetGateDecision::LocalCacheHit {
         let _ = fsm.step(SurfEvent::LocalHit);
         states_visited.push(fsm.state().as_str());
+        let mut pinned_fact_ids = Vec::new();
+        for rec in &local_hits {
+            let sha = crate::knowledge_match::decode_sha256_or_hash(
+                &rec.doc_sha256_hex,
+                rec.verbatim_quote.as_bytes(),
+            );
+            if let Some(fid) = crate::knowledge_match::pin_triple_to_blackboard(
+                blackboard,
+                &rec.subject,
+                &rec.predicate,
+                &rec.object,
+                sha,
+            ) {
+                pinned_fact_ids.push(fid.0);
+            }
+        }
         let trace = SurfTrace {
             states: &states_visited,
             urls_probed: &urls_probed,
@@ -777,6 +782,7 @@ pub fn exec_web_verify_fact_with_port<P: WebKnowledgePort>(
                 query,
                 &local_hits,
                 voc_local.local_ttl_remaining_s,
+                &pinned_fact_ids,
                 &trace,
             ),
             true,
@@ -1069,6 +1075,7 @@ pub(crate) fn exec_web_verify_fact_runtime(
     repos: &BTreeMap<String, PathBuf>,
     allow_net: bool,
     interactive_confirm: bool,
+    blackboard: &mut EpistemicBlackboard,
 ) -> (String, bool, bool) {
     let default_root = repos
         .values()
@@ -1082,12 +1089,11 @@ pub(crate) fn exec_web_verify_fact_runtime(
         interactive_confirm,
         Arc::new(AtomicBool::new(allow_net || process_allow_net())),
     );
-    let mut blackboard = EpistemicBlackboard::new();
     exec_web_verify_fact_with_port(
         args_json,
         &port,
         &mut gate,
-        &mut blackboard,
+        blackboard,
         &backend,
         current_epoch_s(),
     )
@@ -1097,6 +1103,7 @@ fn render_local_cache_hit_json(
     query: &str,
     hits: &[RealmsCanonRecord],
     ttl_remaining_s: u64,
+    pinned_fact_ids: &[u64],
     trace: &SurfTrace<'_>,
 ) -> String {
     let mut out = String::from(
@@ -1112,7 +1119,14 @@ fn render_local_cache_hit_json(
         }
         out.push_str(&rec.to_json_line());
     }
-    out.push_str("],\"contested\":[]");
+    out.push_str("],\"contested\":[],\"blackboard_fact_ids\":[");
+    for (idx, fid) in pinned_fact_ids.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&fid.to_string());
+    }
+    out.push(']');
     push_surf_trace_json(&mut out, trace);
     out.push('}');
     out
@@ -1225,6 +1239,7 @@ pub fn confined_realms_backend(root: &Path) -> RealmsBackend {
 mod tests {
     use super::*;
     use hexcore_kernel::epistemic::EpistemicStatus;
+    use hexcore_ports::blackboard::FactBlackboardPort;
     use hexcore_web_knowledge::{FakeResponse, FakeWebKnowledgeAdapter};
 
     #[test]

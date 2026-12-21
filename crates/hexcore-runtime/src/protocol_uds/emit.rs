@@ -1,5 +1,5 @@
-use hexcore_kernel::ledger::{SessionLedger, WorkItemId};
-use hexcore_ports::surface::SurfaceEvent;
+use hexcore_kernel::ledger::{SessionLedger, TurnId, WorkItemId};
+use hexcore_ports::surface::{SurfaceEvent, WorkflowKind};
 use hexcore_protocol::{
     ApprovalPayload, EventPayload, InFlightTurn, SessionCardCount, StopReason, TurnLifecycleStatus,
     TurnStopReason, WorkflowStepState, WorkflowStepStatus, hex_encode_lower,
@@ -8,11 +8,11 @@ use hexcore_protocol::{
 use crate::SessionConfig;
 use crate::session::PersistentSession;
 use crate::session::approval_payload::build_approval_payload;
-use crate::session::wal_v1::v1_now_ms;
-use crate::surface_driver::SessionSupervisor;
+use crate::session::wal_sync::v1_now_ms;
+use crate::surface_driver::{SessionSupervisor, SurfaceChannel};
 
 use super::helpers::{from_port_control, lifecycle_from_turn_status};
-use super::queries::project_visible_records;
+use super::queries::{configured_model_ids, project_visible_records};
 use super::reconcile::{reconcile_session_in_flight, write_active_session_atomic};
 use super::state::{V1ChannelState, V1ParkedState, V1SessionState, V1State};
 
@@ -46,6 +46,14 @@ pub fn sync_supervisor_on_startup(
     st.worker_attached = true;
     st.wal_dir = base_cfg.wal_dir.clone();
     st.clock_cfg = Some(base_cfg.clone());
+    st.configured_models = if base_cfg.configured_models.is_empty() {
+        match crate::config::default_config_path().and_then(|p| crate::config::load_config(&p)) {
+            Ok(cfg) => configured_model_ids(&cfg),
+            Err(_) => Vec::new(),
+        }
+    } else {
+        base_cfg.configured_models.clone()
+    };
     let now_ms = V1ChannelState::now_ms_from_state(&st);
     for (name, sess) in supervisor.sessions_map() {
         let wi = sess.config().work_item_id;
@@ -289,6 +297,30 @@ pub fn emit_v1_turn_terminal(
         sess.touch_activity(now_ms);
     }
     v1.cvar.notify_all();
+}
+
+pub fn emit_v1_turn_error(channel: &SurfaceChannel, wi: u128, turn_id: TurnId, err: &str) {
+    let clean = crate::workspace_tools::redact_host_secrets(err);
+    let delta = format!("\n[error] {clean}");
+    channel.push_event(SurfaceEvent::TextDelta {
+        turn_id,
+        delta: delta.clone(),
+    });
+    emit_v1_event(
+        channel.v1_state(),
+        wi,
+        EventPayload::TextDelta {
+            turn_id: turn_id.0,
+            delta,
+        },
+    );
+}
+
+pub fn record_v1_parked_workflow(v1: &V1ChannelState, wi: u128, workflow: WorkflowKind) {
+    let mut st = v1.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(sess) = st.sessions.get_mut(&wi) {
+        sess.parked_workflow = Some(workflow);
+    }
 }
 
 pub fn check_and_clear_expired_park(

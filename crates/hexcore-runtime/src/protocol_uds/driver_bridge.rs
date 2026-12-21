@@ -1,24 +1,30 @@
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
-use hexcore_kernel::ledger::{ToolCallId, TurnId, TurnStatus};
+use hexcore_kernel::ledger::{ToolCallId, TurnStatus};
 use hexcore_ports::containment::OsSandboxPort;
 use hexcore_ports::model::ModelStreamDelta;
-use hexcore_ports::surface::{SurfaceEvent, WorkflowKind};
+use hexcore_ports::surface::{SubmissionKind, SurfaceEvent, WorkflowKind};
 use hexcore_ports::telemetry::TelemetryPort;
 use hexcore_protocol::{ApprovalScope, EventPayload, TurnStopReason};
 
-use crate::session::park_v1::V1ParkResolutionRequest;
-use crate::session::wal_v1::v1_now_ms;
-use crate::surface_driver::{SessionSupervisor, SurfaceChannel};
+use crate::session::park_resume::V1ParkResolutionRequest;
+use crate::session::wal_sync::v1_now_ms;
+use crate::surface_driver::{
+    SessionSupervisor, SurfaceChannel, build_workflow_progress, classify_tool_workflow_stage,
+    workflow_stage_labels,
+};
 use crate::{ModelRouter, SessionOutcome};
 
 use super::emit::{
-    check_and_clear_expired_park, emit_v1_event, emit_v1_parked, emit_v1_turn_terminal,
-    emit_v1_workflow_progress,
+    emit_v1_event, emit_v1_parked, emit_v1_turn_error, emit_v1_turn_terminal,
+    emit_v1_workflow_progress, record_v1_parked_workflow,
 };
 use super::helpers::{DeltaStageCtx, ParkAction};
 use super::reconcile::handle_attempt_event;
+pub use super::reconcile::{
+    clear_park_in_v1_on_abort, drain_pending_steer_into_v1, handle_idle_v1_ticks,
+};
 use super::telemetry::emit_v1_telemetry_and_evidence;
 
 pub fn notify_sync_waiter(channel: &SurfaceChannel, req_id: u128) {
@@ -34,46 +40,6 @@ pub fn notify_sync_waiter(channel: &SurfaceChannel, req_id: u128) {
         let mut done = w.0.lock().unwrap_or_else(|e| e.into_inner());
         *done = true;
         w.1.notify_all();
-    }
-}
-
-pub fn handle_idle_v1_ticks(channel: &SurfaceChannel, supervisor: &mut SessionSupervisor) {
-    let active_wi = supervisor.active().config().work_item_id;
-    let take_abort = {
-        let mut st = channel
-            .v1_state()
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        st.sessions
-            .get_mut(&active_wi)
-            .is_some_and(|s| std::mem::take(&mut s.pending_abort_for_expiry))
-    };
-    if take_abort {
-        supervisor.active_mut().abort_active_or_parked_turn();
-        channel.sync_turn_state(
-            TurnStatus::Interrupted,
-            None,
-            &supervisor.active().core_state().ledger,
-        );
-    }
-    if let Some((wi, tid)) =
-        check_and_clear_expired_park(channel.v1_state(), supervisor.active().config())
-    {
-        supervisor.active_mut().abort_active_or_parked_turn();
-        let ledger = &supervisor.active().core_state().ledger;
-        channel.sync_turn_state(TurnStatus::Interrupted, None, ledger);
-        emit_v1_turn_terminal(
-            channel.v1_state(),
-            wi,
-            tid,
-            TurnStopReason::ParkExpired,
-            ledger,
-        );
-        channel.push_event(SurfaceEvent::TurnFinished {
-            turn_id: TurnId(tid),
-            status: TurnStatus::Interrupted,
-        });
     }
 }
 
@@ -196,38 +162,43 @@ pub fn handle_resolve_park_worker<S: OsSandboxPort>(
     spent_nusd: &AtomicU64,
     telemetry: &dyn TelemetryPort,
     sandbox: &mut S,
-) {
+) -> Option<(String, WorkflowKind)> {
     let ParkAction {
         turn_id,
         approved,
         approved_digest,
+        active_workflow,
     } = action;
     let t0 = Instant::now();
     let usable_in = supervisor.usable_input_tokens();
     let session = supervisor.active_mut();
     let wi = session.config().work_item_id;
-    let scope = {
+    let (scope, workflow) = {
         let mut st = channel
             .v1_state()
             .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        st.sessions
-            .get_mut(&wi)
+        let mut sess = st.sessions.get_mut(&wi);
+        let sc = sess
+            .as_deref_mut()
             .and_then(|s| s.pending_park_scopes.remove(&turn_id.0))
-            .unwrap_or(ApprovalScope::Once)
+            .unwrap_or(ApprovalScope::Once);
+        let wf = sess
+            .and_then(|s| s.parked_workflow)
+            .unwrap_or(active_workflow);
+        (sc, wf)
     };
-    let mut aborted = false;
-    let mut tool_seq = 0u64;
-    let mut stage_idx = 0usize;
+    let (mut aborted, mut tool_seq, mut stage_idx) = (false, 0u64, 0usize);
     let now_ms = v1_now_ms(session.config());
+    let stage_count = workflow_stage_labels(workflow).len();
     let delta_ctx = DeltaStageCtx {
         wi,
         turn_id,
-        workflow: WorkflowKind::Generalist,
-        stage_count: 1,
-        build_wf: |tid, _, _, _| SurfaceEvent::TurnStarted { turn_id: tid },
-        classify_stage: |_, _, i| i,
+        workflow,
+        stage_count,
+        build_wf: build_workflow_progress,
+        classify_stage: classify_tool_workflow_stage,
     };
     let outcome = session.resume_parked_turn_and_continue(
         V1ParkResolutionRequest {
@@ -254,12 +225,19 @@ pub fn handle_resolve_park_worker<S: OsSandboxPort>(
             turn_id,
             delta: outcome.final_visible.clone(),
         });
+        emit_v1_event(
+            channel.v1_state(),
+            wi,
+            EventPayload::TextDelta {
+                turn_id: turn_id.0,
+                delta: outcome.final_visible.clone(),
+            },
+        );
     }
-    if let Some(ref err) = outcome.error {
-        channel.push_event(SurfaceEvent::TextDelta {
-            turn_id,
-            delta: format!("\n[error] {err}"),
-        });
+    if let Some(ref err) = outcome.error
+        && !aborted
+    {
+        emit_v1_turn_error(channel, wi, turn_id, err);
     }
     super::super::surface_driver::emit_turn_telemetry_and_evidence_bridge(
         channel,
@@ -280,6 +258,7 @@ pub fn handle_resolve_park_worker<S: OsSandboxPort>(
     if session.parked_checkpoint().is_some() {
         let ledger = &session.core_state().ledger;
         channel.sync_turn_state(TurnStatus::Parked, Some(turn_id), ledger);
+        record_v1_parked_workflow(channel.v1_state(), wi, workflow);
         emit_v1_parked(
             channel.v1_state(),
             session,
@@ -298,48 +277,36 @@ pub fn handle_resolve_park_worker<S: OsSandboxPort>(
             prompt_digest: session.parked_confirm_digest(),
             approval: session.build_parked_approval_payload(),
         });
+        return None;
+    }
+    if workflow != WorkflowKind::Generalist && !aborted && approved && outcome.error.is_none() {
+        let wf_ev = build_workflow_progress(turn_id, workflow, stage_count, true);
+        emit_v1_workflow_progress(channel.v1_state(), wi, &wf_ev);
+        channel.push_event(wf_ev);
+    }
+    let stop_reason = if !approved {
+        TurnStopReason::ParkRejected
     } else {
-        let stop_reason = if !approved {
-            TurnStopReason::ParkRejected
-        } else {
-            stop_reason_from_outcome(channel, aborted, &outcome)
-        };
-        let final_status = match stop_reason {
-            TurnStopReason::Completed | TurnStopReason::ParkRejected => TurnStatus::Sealed,
-            _ => TurnStatus::Interrupted,
-        };
-        let ledger = &session.core_state().ledger;
-        channel.sync_turn_state(final_status, None, ledger);
-        emit_v1_turn_terminal(channel.v1_state(), wi, turn_id.0, stop_reason, ledger);
-        channel.push_event(SurfaceEvent::TurnFinished {
-            turn_id,
-            status: final_status,
-        });
+        stop_reason_from_outcome(channel, aborted, &outcome)
+    };
+    let final_status = match stop_reason {
+        TurnStopReason::Completed | TurnStopReason::ParkRejected => TurnStatus::Sealed,
+        _ => TurnStatus::Interrupted,
+    };
+    let ledger = &session.core_state().ledger;
+    channel.sync_turn_state(final_status, None, ledger);
+    emit_v1_turn_terminal(channel.v1_state(), wi, turn_id.0, stop_reason, ledger);
+    channel.push_event(SurfaceEvent::TurnFinished {
+        turn_id,
+        status: final_status,
+    });
+    if !aborted
+        && !channel.is_shutdown()
+        && let Some(steer_sub) = channel.pop_steer()
+        && let SubmissionKind::Steer { text } = steer_sub.kind
+    {
+        drain_pending_steer_into_v1(channel, wi);
+        return Some((text, workflow));
     }
-}
-
-pub fn drain_pending_steer_into_v1(channel: &SurfaceChannel, wi: u128) {
-    let mut st = channel
-        .v1_state()
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(sess) = st.sessions.get_mut(&wi) {
-        sess.pending_soft_interrupts = sess.pending_soft_interrupts.saturating_sub(1);
-    }
-}
-
-pub fn clear_park_in_v1_on_abort(
-    channel: &SurfaceChannel,
-    wi: u128,
-    turn_id: TurnId,
-    ledger: &hexcore_kernel::ledger::SessionLedger,
-) {
-    emit_v1_turn_terminal(
-        channel.v1_state(),
-        wi,
-        turn_id.0,
-        TurnStopReason::Aborted,
-        ledger,
-    );
+    None
 }

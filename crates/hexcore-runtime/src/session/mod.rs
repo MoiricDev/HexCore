@@ -1,18 +1,18 @@
 //! Canonical single-brain multi-turn [`SessionDriver`] and [`PersistentSession`].
 
 pub(crate) mod approval_payload;
-pub(crate) mod attempt_v1;
+pub(crate) mod attempt;
 mod driver;
 mod effects;
 mod epistemic;
 mod park;
 mod park_queue;
-pub(crate) mod park_v1;
+pub(crate) mod park_resume;
 #[cfg(test)]
 mod tests;
-mod turn_v1;
+mod turn_exec;
 mod types;
-pub(crate) mod wal_v1;
+pub(crate) mod wal_sync;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -118,7 +118,7 @@ pub struct PersistentSession {
     world_model: Option<Box<dyn WorldModelPort<Err = WorldModelError> + Send>>,
     search_controller: Option<NeurosymbolicSearchController>,
     ledger_store: Option<Box<dyn LedgerStorePort>>,
-    shared_wal: Option<wal_v1::SharedWalStore>,
+    shared_wal: Option<wal_sync::SharedWalStore>,
     park_ttl_ms: Option<u64>,
     shell_state: PersistentShellState,
     execution_receipts: Vec<ExecutionReceipt>,
@@ -321,7 +321,7 @@ impl PersistentSession {
                 recover_from_persisted(wi, &bundle.events, bundle.parked_checkpoint.clone(), 2048)
                     .map_err(|e| format!("kernel recovery from WAL failed: {e:?}"))?;
             let max_tid =
-                wal_v1::max_turn_id_in_events(&bundle.events, bundle.parked_checkpoint.as_ref());
+                wal_sync::max_turn_id_in_events(&bundle.events, bundle.parked_checkpoint.as_ref());
             let max_req = (bundle.events.len() as u128).max(u128::from(recovered.current_turn_seq));
             if let Some(checked_out) = bundle.checked_out_head {
                 match checked_out {
@@ -703,7 +703,7 @@ impl PersistentSession {
             router,
             spent_nusd,
             telemetry,
-            attempt_v1::TurnRunHooks {
+            attempt::TurnRunHooks {
                 extra_tools,
                 on_delta,
                 on_attempt: None,
@@ -719,7 +719,7 @@ impl PersistentSession {
         router: &mut ModelRouter<'_>,
         spent_nusd: &AtomicU64,
         t_start: Instant,
-    ) -> Result<wal_v1::TurnRunExtras, Box<SessionOutcome>> {
+    ) -> Result<wal_sync::TurnRunExtras, Box<SessionOutcome>> {
         let (custody, fidelity, conv) = (
             self.dialect.custody.as_str(),
             self.dialect.fidelity.as_str(),
@@ -761,7 +761,7 @@ impl PersistentSession {
                 t_start.elapsed().as_millis(),
             )));
         }
-        Ok(wal_v1::TurnRunExtras {
+        Ok(wal_sync::TurnRunExtras {
             user_text: user_text.to_owned(),
             transducer_enabled,
             cur_request_id,
@@ -776,9 +776,9 @@ impl PersistentSession {
         router: &mut ModelRouter<'_>,
         spent_nusd: &AtomicU64,
         telemetry: &dyn TelemetryPort,
-        hooks: attempt_v1::TurnRunHooks<'_, '_, '_>,
+        hooks: attempt::TurnRunHooks<'_, '_, '_>,
         sandbox: &mut S,
-        extras: wal_v1::TurnRunExtras,
+        extras: wal_sync::TurnRunExtras,
     ) -> SessionOutcome {
         let (mut extra_tools, mut on_delta, mut on_attempt) =
             (hooks.extra_tools, hooks.on_delta, hooks.on_attempt);
@@ -798,7 +798,7 @@ impl PersistentSession {
             .cfg
             .neurosymbolic_arm
             .contains(NeurosymbolicArm::RELATIONAL_BLACKBOARD);
-        let wal_v1::TurnRunExtras {
+        let wal_sync::TurnRunExtras {
             user_text: handoff_user_text,
             transducer_enabled,
             cur_request_id,
@@ -1139,10 +1139,10 @@ impl PersistentSession {
                 });
 
             let mut model_fingerprint = router.deliberative().model_fingerprint().to_owned();
-            if let Err(cb_err) = attempt_v1::dispatch_attempt_event(
+            if let Err(cb_err) = attempt::dispatch_attempt_event(
                 &mut on_delta,
                 &mut on_attempt,
-                attempt_v1::AttemptStreamEvent::BeginAttempt,
+                attempt::AttemptStreamEvent::BeginAttempt,
             ) {
                 reconcile_budget_nusd(spent_nusd, cfg.limit_nusd, reserved_nusd, 0);
                 last_err = Some(cb_err);
@@ -1252,10 +1252,10 @@ impl PersistentSession {
                                 stop_reason_str = format_stop_reason(reason);
                             }
                         }
-                        if let Err(cb_err) = attempt_v1::dispatch_attempt_event(
+                        if let Err(cb_err) = attempt::dispatch_attempt_event(
                             &mut on_delta,
                             &mut on_attempt,
-                            attempt_v1::AttemptStreamEvent::Delta(&delta),
+                            attempt::AttemptStreamEvent::Delta(&delta),
                         ) {
                             last_err = Some(cb_err);
                             break;
@@ -1356,7 +1356,7 @@ impl PersistentSession {
                         || integrity_fault.is_some());
 
                 let steer_payload = needs_transducer_repair.then(|| {
-                    attempt_v1::build_transducer_repair_steer(
+                    attempt::build_transducer_repair_steer(
                         blackboard,
                         &sym_audit.ungrounded_symbols,
                         ic,
@@ -1446,10 +1446,10 @@ impl PersistentSession {
                 if completion_verified {
                     break;
                 }
-                if let Err(cb_err) = attempt_v1::dispatch_attempt_event(
+                if let Err(cb_err) = attempt::dispatch_attempt_event(
                     &mut on_delta,
                     &mut on_attempt,
-                    attempt_v1::AttemptStreamEvent::RetractAttempt,
+                    attempt::AttemptStreamEvent::RetractAttempt,
                 ) {
                     last_err = Some(cb_err);
                     break;
@@ -1584,7 +1584,7 @@ impl PersistentSession {
                         );
                         let effective_expiry = park_ttl_ms.or_else(|| {
                             cfg.park_ttl_ms
-                                .map(|ttl| wal_v1::v1_now_ms(cfg).saturating_add(ttl))
+                                .map(|ttl| wal_sync::v1_now_ms(cfg).saturating_add(ttl))
                         });
                         state.next_park_expires_at_ms = effective_expiry;
                         state.next_park_rule_id = Some(rule_id.clone());
@@ -1797,8 +1797,7 @@ impl PersistentSession {
                             } else {
                                 let default_roots = hierarchy
                                     .as_ref()
-                                    .map(|h| h.allowed_paths.as_slice())
-                                    .unwrap_or(&[]);
+                                    .map_or(&[][..], |h| h.allowed_paths.as_slice());
                                 let mut extra_idx = 0u32;
                                 let allow_write_or_session = cfg.allow_write
                                     || session_writes_approved.load(Ordering::Relaxed);
@@ -1844,6 +1843,7 @@ impl PersistentSession {
                                     allow_net_or_session,
                                     shell_state,
                                     execution_receipts,
+                                    blackboard,
                                 )
                             };
                             if let Err(err) = step_arena.reset() {

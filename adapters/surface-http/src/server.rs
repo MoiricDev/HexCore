@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use crate::peercred::verify_same_euid;
 use crate::uds_fs::prepare_private_uds_listener;
-use crate::uds_v1::{ProtocolV1Port, serve_uds_connection};
+use crate::uds_server::{ProtocolV1Port, serve_uds_connection};
 
 pub use crate::uds_fs::{default_daemon_socket_path, resolve_daemon_socket_path};
 
@@ -46,9 +46,9 @@ impl SurfaceDaemonHandle {
         let (listener, lock_file) = prepare_private_uds_listener(&cfg.unix_socket_path)?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let uds_shutdown = Arc::clone(&shutdown);
-        let uds_v1: Arc<dyn ProtocolV1Port> = v1_port;
+        let uds_port: Arc<dyn ProtocolV1Port> = v1_port;
         let thread = thread::spawn(move || {
-            run_unix_accept_loop(listener, uds_v1, uds_shutdown);
+            run_unix_accept_loop(listener, uds_port, uds_shutdown);
         });
 
         Ok(Self {

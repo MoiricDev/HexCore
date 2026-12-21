@@ -130,10 +130,14 @@ pub fn emit_v1_telemetry_and_evidence(
             .and_then(|tr| tr.tool_executions.last())
             .map_or_else(
                 || {
-                    format!(
-                        "{} verified workspace citations",
-                        outcome.verified_citations
-                    )
+                    if outcome.verified_citations > 0 {
+                        format!(
+                            "{} verified workspace citations",
+                            outcome.verified_citations
+                        )
+                    } else {
+                        format!("{} tool calls executed", outcome.tool_calls)
+                    }
                 },
                 |t| format!("{} · {}B verified", t.tool_name, t.result_json.len()),
             );

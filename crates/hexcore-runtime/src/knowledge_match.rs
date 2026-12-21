@@ -104,3 +104,52 @@ fn matches_loose_subject(
         .iter()
         .any(|tok| subj.contains(tok) || obj.contains(tok) || quote.contains(tok))
 }
+
+/// Pins a verified `(subject, predicate, object)` triple into [`hexcore_memory::EpistemicBlackboard`]
+/// with `EpistemicStatus::Verified` using `doc_sha256` as its content anchor (`O(log F)`).
+pub(crate) fn pin_triple_to_blackboard(
+    blackboard: &mut hexcore_memory::EpistemicBlackboard,
+    subject: &str,
+    predicate: &str,
+    object: &str,
+    doc_sha256: [u8; 32],
+) -> Option<hexcore_kernel::epistemic::FactId> {
+    use hexcore_ports::blackboard::{FactBlackboardPort, RelationKind};
+    let anchor = hexcore_kernel::epistemic::DigestAnchor {
+        repo_hash: 0,
+        path_hash: doc_sha256,
+        pre_image: doc_sha256,
+    };
+    let fact_id = blackboard
+        .ingest_observed(
+            subject.to_owned(),
+            RelationKind::Supports,
+            format!("{predicate}={object}"),
+            anchor,
+        )
+        .ok()?;
+    if let Ok(warrant) = hexcore_kernel::epistemic::mint_oracle_warrant(0, 1, true)
+        && let Err(err) = blackboard.promote_verified(fact_id, warrant)
+    {
+        eprintln!("blackboard promote_verified failed: {err:?}");
+    }
+    Some(fact_id)
+}
+
+pub(crate) fn decode_sha256_or_hash(hex_str: &str, fallback: &[u8]) -> [u8; 32] {
+    if hex_str.len() != 64 {
+        return hexcore_kernel::council::sha256_digest(fallback);
+    }
+    let bytes = hex_str.as_bytes();
+    let mut out = [0u8; 32];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let Some(hi) = (bytes[idx * 2] as char).to_digit(16) else {
+            return hexcore_kernel::council::sha256_digest(fallback);
+        };
+        let Some(lo) = (bytes[idx * 2 + 1] as char).to_digit(16) else {
+            return hexcore_kernel::council::sha256_digest(fallback);
+        };
+        *slot = ((hi << 4) | lo) as u8;
+    }
+    out
+}

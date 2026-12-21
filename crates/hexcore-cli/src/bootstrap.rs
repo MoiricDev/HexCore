@@ -258,6 +258,31 @@ fn handle_confined_request(req: &str, sandbox_root: &std::path::Path) -> String 
     }
 }
 
+pub(crate) struct DaemonUdsPort(hexcore_runtime::SurfaceChannel);
+
+impl hexcore_surface_http::ProtocolV1Port for DaemonUdsPort {
+    fn dispatch_v1(
+        &self,
+        client_id: Option<&str>,
+        op: &hexcore_protocol::RequestOp,
+    ) -> Option<Result<hexcore_protocol::ResponseResult, hexcore_protocol::WireError>> {
+        hexcore_surface_http::dispatch_when_ready(
+            || !matches!(self.0.v1_list_models(), hexcore_protocol::ResponseResult::ListModels { active_model_id, .. } if active_model_id == "unconfigured"),
+            || self.0.v1_dispatch(client_id, op),
+        )
+    }
+
+    fn disconnect_v1(&self, client_id: &str) {
+        self.0.v1_disconnect(client_id);
+    }
+}
+
+pub(crate) fn build_daemon_v1_port(
+    channel: &hexcore_runtime::SurfaceChannel,
+) -> std::sync::Arc<DaemonUdsPort> {
+    std::sync::Arc::new(DaemonUdsPort(channel.clone()))
+}
+
 #[cfg(test)]
 mod tests {
     use hexcore_ports::containment::{

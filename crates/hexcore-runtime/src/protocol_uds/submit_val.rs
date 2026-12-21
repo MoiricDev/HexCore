@@ -10,7 +10,7 @@ use super::helpers::{
     bad_request, parse_hex_32, to_port_workflow, validate_and_convert_control, wire_err,
 };
 use super::state::{V1ChannelState, V1State};
-use crate::session::wal_v1::validate_resolve_park_scope;
+use crate::session::wal_sync::validate_resolve_park_scope;
 
 pub struct ParkResAction {
     pub turn_id: u64,

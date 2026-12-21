@@ -22,11 +22,11 @@ use hexcore_ports::telemetry::TelemetryPort;
 use hexcore_protocol::TurnStopReason;
 use hexcore_sandbox::LinuxOsSandbox;
 
-use crate::protocol_v1::driver_bridge;
-use crate::protocol_v1::emit;
-use crate::protocol_v1::queries::resolve_initial_active_name;
-use crate::protocol_v1::state::V1ChannelState;
-use crate::session::wal_v1::SharedWalStore;
+use crate::protocol_uds::driver_bridge;
+use crate::protocol_uds::emit;
+use crate::protocol_uds::queries::resolve_initial_active_name;
+use crate::protocol_uds::state::V1ChannelState;
+use crate::session::wal_sync::SharedWalStore;
 use crate::session::{ModelRouter, PersistentSession, SessionConfig, SessionOutcome};
 
 #[derive(Clone, Debug)]
@@ -248,7 +248,7 @@ impl Drop for SurfaceShutdownGuard<'_> {
     }
 }
 
-fn workflow_stage_labels(kind: WorkflowKind) -> &'static [&'static str] {
+pub(crate) fn workflow_stage_labels(kind: WorkflowKind) -> &'static [&'static str] {
     match kind {
         WorkflowKind::Generalist => &["Respond"],
         WorkflowKind::Planning => &["Scope", "Decompose", "Verify Plan"],
@@ -258,7 +258,7 @@ fn workflow_stage_labels(kind: WorkflowKind) -> &'static [&'static str] {
     }
 }
 
-fn classify_tool_workflow_stage(
+pub(crate) fn classify_tool_workflow_stage(
     workflow: WorkflowKind,
     tool_name: &str,
     current_idx: usize,
@@ -288,7 +288,7 @@ fn classify_tool_workflow_stage(
     current_idx.max(stage)
 }
 
-fn build_workflow_progress(
+pub(crate) fn build_workflow_progress(
     turn_id: TurnId,
     workflow: WorkflowKind,
     active_idx: usize,
@@ -430,10 +430,14 @@ fn emit_turn_telemetry_and_evidence(
             .and_then(|tr| tr.tool_executions.last())
             .map(|t| format!("{} · {}B verified", t.tool_name, t.result_json.len()))
             .unwrap_or_else(|| {
-                format!(
-                    "{} verified workspace citations",
-                    outcome.verified_citations
-                )
+                if outcome.verified_citations > 0 {
+                    format!(
+                        "{} verified workspace citations",
+                        outcome.verified_citations
+                    )
+                } else {
+                    format!("{} tool calls executed", outcome.tool_calls)
+                }
             });
         channel.push_event(SurfaceEvent::EvidencePublished {
             turn_id,
@@ -962,7 +966,7 @@ impl InteractiveSurfaceDriver {
         let mut supervisor = match SessionSupervisor::open(base_cfg.clone(), router) {
             Ok(s) => s,
             Err(err) => {
-                append_tui_diagnostic_log(
+                crate::protocol_uds::reconcile::append_tui_diagnostic_log(
                     TurnId(0),
                     &format!("failed to open SessionSupervisor: {err}"),
                 );
@@ -1108,19 +1112,38 @@ impl InteractiveSurfaceDriver {
                     approved,
                     approved_digest,
                     note: _,
-                } => driver_bridge::handle_resolve_park_worker(
-                    channel,
-                    &mut supervisor,
-                    crate::protocol_v1::helpers::ParkAction {
-                        turn_id,
-                        approved,
-                        approved_digest,
-                    },
-                    router,
-                    spent_nusd,
-                    telemetry,
-                    sandbox,
-                ),
+                } => {
+                    if let Some((steer_text, wf)) = driver_bridge::handle_resolve_park_worker(
+                        channel,
+                        &mut supervisor,
+                        crate::protocol_uds::helpers::ParkAction {
+                            turn_id,
+                            approved,
+                            approved_digest,
+                            active_workflow,
+                        },
+                        router,
+                        spent_nusd,
+                        telemetry,
+                        sandbox,
+                    ) {
+                        active_workflow = wf;
+                        let usable_in = supervisor.usable_input_tokens();
+                        last_aborted_turn = Self::execute_prompt_loop(
+                            channel,
+                            supervisor.active_mut(),
+                            usable_in,
+                            router,
+                            spent_nusd,
+                            telemetry,
+                            sandbox,
+                            &mut turn_counter,
+                            steer_text,
+                            wf,
+                        )
+                        .or(last_aborted_turn);
+                    }
+                }
                 SubmissionKind::ForkSession { from_event } => {
                     let cmd = hexcore_ports::surface::ControlCommand::SessionFork {
                         name: format!("fork-{}", supervisor.session_names().len() + 1),
@@ -1199,7 +1222,7 @@ impl InteractiveSurfaceDriver {
             let mut tool_seq: u64 = 0;
             let mut active_stage_idx: usize = 0;
             let stage_count = workflow_stage_labels(workflow).len();
-            let delta_ctx = crate::protocol_v1::helpers::DeltaStageCtx {
+            let delta_ctx = crate::protocol_uds::helpers::DeltaStageCtx {
                 wi,
                 turn_id,
                 workflow,
@@ -1213,7 +1236,7 @@ impl InteractiveSurfaceDriver {
                 spent_nusd,
                 telemetry,
                 Some(&mut |ev| {
-                    let res = crate::protocol_v1::reconcile::handle_attempt_event(
+                    let res = crate::protocol_uds::reconcile::handle_attempt_event(
                         channel,
                         &delta_ctx,
                         ev,
@@ -1235,7 +1258,7 @@ impl InteractiveSurfaceDriver {
                 usable_input_tokens,
                 t0.elapsed(),
             );
-            crate::protocol_v1::telemetry::emit_v1_telemetry_and_evidence(
+            crate::protocol_uds::telemetry::emit_v1_telemetry_and_evidence(
                 channel.v1_state(),
                 wi,
                 turn_id.0,
@@ -1247,6 +1270,7 @@ impl InteractiveSurfaceDriver {
 
             if session.parked_checkpoint().is_some() || outcome.status == "parked" {
                 let prompt = "Approval required for tool execution";
+                emit::record_v1_parked_workflow(channel.v1_state(), wi, workflow);
                 emit_parked_turn(channel, session, turn_id, ("Apply", "action"), prompt);
                 emit::emit_v1_parked(channel.v1_state(), session, ("Apply", "action"), prompt);
                 break;
@@ -1255,11 +1279,8 @@ impl InteractiveSurfaceDriver {
             if let Some(ref err) = outcome.error
                 && !aborted
             {
-                append_tui_diagnostic_log(turn_id, err);
-                channel.push_event(SurfaceEvent::TextDelta {
-                    turn_id,
-                    delta: format!("\n[error] {err}"),
-                });
+                crate::protocol_uds::reconcile::append_tui_diagnostic_log(turn_id, err);
+                emit::emit_v1_turn_error(channel, wi, turn_id, err);
             }
 
             if workflow != WorkflowKind::Generalist && !aborted && outcome.error.is_none() {
@@ -1297,45 +1318,6 @@ impl InteractiveSurfaceDriver {
         }
         aborted_turn
     }
-}
-
-fn append_tui_diagnostic_log(turn_id: TurnId, detail: &str) {
-    use std::io::Write as _;
-    use std::time::{SystemTime, UNIX_EPOCH};
-    const MAX_LOG_BYTES: u64 = 1024 * 1024;
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| std::path::PathBuf::from(h).join(".local").join("state"))
-        });
-    let Some(state_root) = base else {
-        return;
-    };
-    let dir = state_root.join("hexcore");
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    let path = dir.join("tui.log");
-    let truncate = std::fs::metadata(&path)
-        .map(|m| m.len() >= MAX_LOG_BYTES)
-        .unwrap_or(false);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true)
-        .write(true)
-        .truncate(truncate)
-        .append(!truncate);
-    let Ok(mut file) = opts.open(&path) else {
-        return;
-    };
-    let epoch_s = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let clean = crate::workspace_tools::redact_host_secrets(detail).replace('\n', " ");
-    let _ = writeln!(file, "[ts={epoch_s}] turn={} error={clean}", turn_id.0);
 }
 #[cfg(test)]
 mod tests {

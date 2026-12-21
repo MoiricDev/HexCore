@@ -19,6 +19,7 @@ pub struct ParkAction {
     pub turn_id: TurnId,
     pub approved: bool,
     pub approved_digest: Option<[u8; 32]>,
+    pub active_workflow: PortWorkflowKind,
 }
 
 #[must_use]

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use hexcore_kernel::ledger::{SessionEvent, SessionLedger, WorkItemId};
+use hexcore_ports::provider::{ACUMEN_DEFAULT_MODEL, FIREWORKS_DEFAULT_MODEL, ProviderPreset};
 use hexcore_protocol::{
     ModelInfo, ResponseResult, SessionInfo, VisibleRecord, VisibleRecordKind, WireError,
     WireErrorKind,
@@ -10,6 +11,7 @@ use hexcore_protocol::{
 use super::helpers::wire_err;
 use super::state::{V1ChannelState, V1SessionState, read_active_session_file};
 use crate::catalog::default_usable_input_tokens;
+use crate::config::UserConfig;
 use crate::session::PersistentSession;
 
 #[must_use]
@@ -169,6 +171,42 @@ pub fn session_info(v1: &V1ChannelState, work_item_id: u128) -> Result<ResponseR
     })
 }
 
+pub fn disconnect(v1: &V1ChannelState, client_id: &str) -> bool {
+    let mut st = v1.inner.lock().unwrap_or_else(|e| e.into_inner());
+    st.clients.remove(client_id).is_some()
+}
+
+/// Extracts sorted, deduplicated model IDs from top-level defaults and named `[profiles.*]`
+/// entries, adding the sovereign Acumen default when an Acumen profile is present (`O(P log P)`).
+#[must_use]
+pub fn configured_model_ids(cfg: &UserConfig) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut has_acumen = cfg.provider == Some(ProviderPreset::Acumen);
+    if let Some(ref m) = cfg.model {
+        let t = m.trim();
+        if !t.is_empty() {
+            ids.push(t.to_owned());
+        }
+    }
+    for profile in cfg.profiles.values() {
+        if profile.provider == Some(ProviderPreset::Acumen) {
+            has_acumen = true;
+        }
+        if let Some(ref m) = profile.model {
+            let t = m.trim();
+            if !t.is_empty() {
+                ids.push(t.to_owned());
+            }
+        }
+    }
+    if has_acumen {
+        ids.push(String::from(ACUMEN_DEFAULT_MODEL));
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 pub fn list_models(v1: &V1ChannelState) -> ResponseResult {
     let st = v1.inner.lock().unwrap_or_else(|e| e.into_inner());
     let active_model_id = st
@@ -177,9 +215,21 @@ pub fn list_models(v1: &V1ChannelState) -> ResponseResult {
         .map_or_else(|| String::from("default"), |s| s.model_id.clone());
     let mut ids = vec![
         active_model_id.clone(),
-        String::from("accounts/fireworks/models/deepseek-v4p1-flash-1214"),
+        String::from(ACUMEN_DEFAULT_MODEL),
+        String::from(FIREWORKS_DEFAULT_MODEL),
         String::from("accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b"),
     ];
+    for sess in st.sessions.values() {
+        if !sess.model_id.trim().is_empty() && sess.model_id != "unconfigured" {
+            ids.push(sess.model_id.clone());
+        }
+    }
+    for model in &st.configured_models {
+        if !model.trim().is_empty() && model != "unconfigured" {
+            ids.push(model.clone());
+        }
+    }
+    ids.retain(|id| !id.trim().is_empty() && (id != "unconfigured" || *id == active_model_id));
     ids.sort();
     ids.dedup();
     let models = ids
