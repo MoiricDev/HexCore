@@ -8,6 +8,7 @@ mod cmd_home;
 mod config;
 mod credentials;
 mod model_health;
+mod profile_daemon;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -877,9 +878,21 @@ fn dispatch_models(opts: ModelsOptions) -> Result<(), String> {
         .list_models()
         .map_err(|err| format!("failed to list models: {err:?}"))?;
 
+    let all_ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+    let keep_set: std::collections::BTreeSet<String> = if opts.show_all {
+        all_ids.into_iter().collect()
+    } else {
+        hexcore_runtime::prune_superseded_increments(&all_ids)
+            .into_iter()
+            .collect()
+    };
+
     let filter_lower = opts.filter.as_deref().map(str::to_ascii_lowercase);
     let mut shown = 0usize;
     for m in &models {
+        if !keep_set.contains(&m.id) {
+            continue;
+        }
         if let Some(needle) = &filter_lower
             && !m.id.to_ascii_lowercase().contains(needle)
         {
@@ -1459,13 +1472,13 @@ fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(
         );
         apply_interactive_extras(&mut session_cfg, extras);
         session_cfg.provider_preset = opts.provider;
-        let mut fake = apply_interactive_fake_env(&mut session_cfg)?;
+        let fake = apply_interactive_fake_env(&mut session_cfg)?;
         let res = model_health::run_resident_daemon(
             &sock_path,
             &session_cfg,
             &spent_nusd,
             &*telemetry,
-            &mut fake,
+            fake,
             None,
         );
         let _ = telemetry.flush();
@@ -1477,7 +1490,7 @@ fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(
             .model
             .or(effective.model)
             .unwrap_or_else(|| String::from("acumen-local"));
-        let mut client = AcumenClient::new(AcumenConfig {
+        let client = AcumenClient::new(AcumenConfig {
             transport: AcumenTransportMode::UnixSocket {
                 path: std::path::PathBuf::from(&acumen_sock),
                 allow_ephemeral_dev: opts.allow_ephemeral_dev,
@@ -1511,7 +1524,7 @@ fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(
             &session_cfg,
             &spent_nusd,
             &*telemetry,
-            &mut client,
+            client,
             probe,
         );
         let _ = telemetry.flush();
@@ -1544,7 +1557,7 @@ fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(
         })?;
         let probe =
             model_health::acumen_http_health_probe(&endpoint, &bearer_token, &model_id, &saved);
-        let mut client = AcumenClient::new(AcumenConfig {
+        let client = AcumenClient::new(AcumenConfig {
             transport: AcumenTransportMode::AuthenticatedMeshHttp {
                 endpoint: endpoint.clone(),
                 bearer_token,
@@ -1573,7 +1586,7 @@ fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(
             &session_cfg,
             &spent_nusd,
             &*telemetry,
-            &mut client,
+            client,
             probe,
         );
         let _ = telemetry.flush();
@@ -1600,18 +1613,16 @@ fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(
                 .unwrap_or(SpotFallback::None),
             ..RetryPolicy::default()
         };
-        let requested_model = cfg.model.clone();
         let provider_url = cfg.base_url.clone();
         let probe = model_health::openai_health_probe(&cfg);
-
-        let mut adapter =
-            OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
+        let mut pool = profile_daemon::build_cloud_profile_pool(&cfg, preset, probe.as_ref())?;
+        let runner_backing = pool.resolved_models().runner.clone();
         let mut session_cfg = build_session_config(
             spindle_app,
             &system,
             "",
             &provider_url,
-            &requested_model,
+            &runner_backing,
             opts.max_turns,
             max_tokens,
             repos,
@@ -1622,12 +1633,12 @@ fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(
         apply_interactive_extras(&mut session_cfg, extras);
         session_cfg.provider_preset = Some(preset);
 
-        let res = model_health::run_resident_daemon(
+        let res = profile_daemon::run_pool_resident_daemon(
             &sock_path,
             &session_cfg,
             &spent_nusd,
             &*telemetry,
-            &mut adapter,
+            &mut pool,
             probe,
         );
         let _ = telemetry.flush();

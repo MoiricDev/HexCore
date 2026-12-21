@@ -6,14 +6,12 @@ use std::sync::atomic::AtomicU64;
 
 use hexcore_ports::containment::SecretLeaseMaterial;
 use hexcore_ports::provider::{ACUMEN_DEFAULT_MODEL, ProviderPreset};
-use hexcore_ports::surface::WorkItemId;
 use hexcore_ports::telemetry::TelemetryPort;
 use hexcore_runtime::config::UserConfig;
 use hexcore_runtime::{
-    AcumenClient, AcumenConfig, AcumenTransportMode, InteractiveSurfaceDriver, ModelHealthProbe,
-    ModelRouter, SessionConfig, SurfaceChannel, configured_model_ids,
+    AcumenClient, AcumenConfig, AcumenTransportMode, ModelHealthProbe, ProfilePoolRouter,
+    SessionConfig, configured_model_ids,
 };
-use hexcore_surface_http::{SurfaceDaemonConfig, SurfaceDaemonHandle};
 #[cfg(feature = "cloud-openai")]
 use llm_openai_compat::{OpenAiCompatAdapter, OpenAiCompatConfig};
 
@@ -21,33 +19,23 @@ use llm_openai_compat::{OpenAiCompatAdapter, OpenAiCompatConfig};
 const HEALTH_PROBE_TIMEOUT_SECS: u64 = 4;
 const HEALTH_PROBE_TIMEOUT_MS: u64 = 4_000;
 
-pub(crate) fn run_resident_daemon<M: hexcore_ports::model::ModelBackendPort + Send>(
+pub(crate) fn run_resident_daemon<M: hexcore_ports::model::ModelBackendPort + Send + 'static>(
     sock_path: &Path,
     session_cfg: &SessionConfig,
     spent_nusd: &AtomicU64,
     telemetry: &dyn TelemetryPort,
-    model_port: &mut M,
+    model_port: M,
     health_probe: Option<ModelHealthProbe>,
 ) -> Result<(), String> {
-    let channel = SurfaceChannel::new(WorkItemId(1), 64, 4_096);
-    if let Some(probe) = health_probe {
-        channel.set_model_health_probe(probe);
-        if let Some(Err(err)) = channel.refresh_model_health() {
-            eprintln!("initial model health poll failed (failing safe to active model): {err}");
-        }
-    }
-    let v1_port = crate::bootstrap::build_daemon_v1_port(&channel);
-    let unix_socket_path = sock_path.to_path_buf();
-    let mut handle =
-        SurfaceDaemonHandle::start_v1(SurfaceDaemonConfig { unix_socket_path }, v1_port)?;
-    println!(
-        "HexCore daemon UDS (0600): {}",
-        handle.endpoints().unix_socket.display()
-    );
-    let mut router = ModelRouter::from_backend(model_port);
-    InteractiveSurfaceDriver::run_loop(&channel, &mut router, session_cfg, spent_nusd, telemetry);
-    handle.shutdown();
-    Ok(())
+    let mut pool = ProfilePoolRouter::single(Box::new(model_port), session_cfg.model_label.clone());
+    crate::profile_daemon::run_pool_resident_daemon(
+        sock_path,
+        session_cfg,
+        spent_nusd,
+        telemetry,
+        &mut pool,
+        health_probe,
+    )
 }
 
 fn clone_secret(s: &SecretLeaseMaterial) -> SecretLeaseMaterial {

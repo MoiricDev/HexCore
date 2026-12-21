@@ -443,11 +443,11 @@ fn emit_turn_telemetry_and_evidence(
 /// durable per-session [`hexcore_memory::WalLedgerStore`] files (when `base_cfg.wal_dir` is set),
 /// and unidirectional CQRS [`hexcore_ports::surface::ControlCommand`] execution (`HX-SPEC-02`).
 pub struct SessionSupervisor {
-    base_cfg: SessionConfig,
-    sessions: std::collections::BTreeMap<String, PersistentSession>,
-    active_name: String,
+    pub(crate) base_cfg: SessionConfig,
+    pub(crate) sessions: std::collections::BTreeMap<String, PersistentSession>,
+    pub(crate) active_name: String,
     default_work_item_id: u128,
-    model_health: Arc<ModelHealthRegistry>,
+    pub(crate) model_health: Arc<ModelHealthRegistry>,
 }
 
 impl SessionSupervisor {
@@ -474,11 +474,11 @@ impl SessionSupervisor {
     /// when `base_cfg.wal_dir` is set.
     pub fn open(mut base_cfg: SessionConfig, router: &ModelRouter<'_>) -> Result<Self, String> {
         base_cfg.interactive_confirm = true;
-        let default_id = base_cfg.work_item_id.max(1);
-        base_cfg.work_item_id = default_id;
-        let default_session = Self::open_named_session(&base_cfg, "default", default_id, router)?;
-        let mut sessions = std::collections::BTreeMap::new();
-        sessions.insert(String::from("default"), default_session);
+        crate::protocol_uds::model_health::normalize_profile_label(&mut base_cfg.model_label);
+        base_cfg.work_item_id = base_cfg.work_item_id.max(1);
+        let default_id = base_cfg.work_item_id;
+        let def = Self::open_named_session(&base_cfg, "default", default_id, router)?;
+        let mut sessions = std::collections::BTreeMap::from([(String::from("default"), def)]);
         if let Some(ref dir) = base_cfg.wal_dir
             && dir.is_dir()
             && let Ok(entries) = std::fs::read_dir(dir)

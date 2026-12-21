@@ -225,6 +225,7 @@ pub struct V1State {
     pub wal_dir: Option<PathBuf>,
     pub clock_cfg: Option<SessionConfig>,
     pub configured_models: Vec<String>,
+    pub pool_capabilities: Option<(bool, bool)>,
     pub sync_waiters: BTreeMap<u128, Arc<(Mutex<bool>, Condvar)>>,
 }
 
@@ -265,6 +266,7 @@ impl V1ChannelState {
                 wal_dir: None,
                 clock_cfg: None,
                 configured_models: Vec::new(),
+                pool_capabilities: None,
                 sync_waiters: BTreeMap::new(),
             }),
             cvar: Condvar::new(),

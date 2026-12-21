@@ -1,0 +1,120 @@
+//! Multi-lane System Profile (`runner`, `tandem`, `arbiter`) daemon builder for `hexcore daemon`.
+
+use std::path::Path;
+use std::sync::atomic::AtomicU64;
+
+use hexcore_ports::surface::WorkItemId;
+use hexcore_ports::telemetry::TelemetryPort;
+use hexcore_runtime::{
+    ModelHealthProbe, ProfilePoolRouter, SessionConfig, SurfaceChannel, run_profile_pool_loop,
+};
+use hexcore_surface_http::{SurfaceDaemonConfig, SurfaceDaemonHandle};
+
+#[cfg(feature = "cloud-openai")]
+use hexcore_ports::containment::SecretLeaseMaterial;
+#[cfg(feature = "cloud-openai")]
+use hexcore_ports::provider::{FIREWORKS_DEFAULT_MODEL, ProviderPreset, ReasoningEffort};
+#[cfg(feature = "cloud-openai")]
+use hexcore_runtime::{
+    FIREWORKS_GLM_ARBITER_MODEL, FIREWORKS_GLM_FLASH_MODEL, SpecialistRole, resolve_latest_for_role,
+};
+#[cfg(feature = "cloud-openai")]
+use llm_openai_compat::{OpenAiCompatAdapter, OpenAiCompatConfig};
+
+/// Runs the resident UDS daemon backed by a multi-lane [`ProfilePoolRouter`].
+pub(crate) fn run_pool_resident_daemon(
+    sock_path: &Path,
+    session_cfg: &SessionConfig,
+    spent_nusd: &AtomicU64,
+    telemetry: &dyn TelemetryPort,
+    pool: &mut ProfilePoolRouter,
+    health_probe: Option<ModelHealthProbe>,
+) -> Result<(), String> {
+    let channel = SurfaceChannel::new(WorkItemId(1), 64, 4_096);
+    if let Some(probe) = health_probe {
+        channel.set_model_health_probe(probe);
+        if let Some(Err(err)) = channel.refresh_model_health() {
+            eprintln!("initial model health poll failed (failing safe to active profile): {err}");
+        }
+    }
+    let v1_port = crate::bootstrap::build_daemon_v1_port(&channel);
+    let unix_socket_path = sock_path.to_path_buf();
+    let mut handle =
+        SurfaceDaemonHandle::start_v1(SurfaceDaemonConfig { unix_socket_path }, v1_port)?;
+    println!(
+        "HexCore daemon UDS (0600): {}",
+        handle.endpoints().unix_socket.display()
+    );
+    run_profile_pool_loop(&channel, pool, session_cfg, spent_nusd, telemetry);
+    handle.shutdown();
+    Ok(())
+}
+
+#[cfg(feature = "cloud-openai")]
+fn clone_secret(s: &SecretLeaseMaterial) -> SecretLeaseMaterial {
+    SecretLeaseMaterial {
+        header_name: s.header_name.clone(),
+        raw_value: s.raw_value.clone(),
+    }
+}
+
+#[cfg(feature = "cloud-openai")]
+fn build_lane_adapter(
+    base: &OpenAiCompatConfig,
+    model: &str,
+    effort: ReasoningEffort,
+) -> Result<OpenAiCompatAdapter, String> {
+    OpenAiCompatAdapter::new(OpenAiCompatConfig {
+        base_url: base.base_url.clone(),
+        model: String::from(model),
+        api_key: base.api_key.as_ref().map(clone_secret),
+        service_tier: base.service_tier,
+        reasoning_effort: effort,
+        retry_policy: base.retry_policy,
+        timeout_secs: base.timeout_secs,
+    })
+    .map_err(|err| format!("lane adapter init failed for `{model}`: {err:?}"))
+}
+
+/// Builds a Fireworks / OpenAI-compatible multi-lane [`ProfilePoolRouter`] defaulting to `runner`.
+#[cfg(feature = "cloud-openai")]
+pub(crate) fn build_cloud_profile_pool(
+    base_cfg: &OpenAiCompatConfig,
+    preset: ProviderPreset,
+    probe: Option<&ModelHealthProbe>,
+) -> Result<ProfilePoolRouter, String> {
+    let live_ids = probe.and_then(|p| p().ok()).unwrap_or_else(Vec::new);
+    let runner_model = if !live_ids.is_empty() {
+        resolve_latest_for_role(&live_ids, SpecialistRole::Runner, preset.as_str())
+            .unwrap_or_else(|| base_cfg.model.clone())
+    } else if preset == ProviderPreset::Fireworks {
+        String::from(FIREWORKS_DEFAULT_MODEL)
+    } else {
+        base_cfg.model.clone()
+    };
+
+    let runner_adapter = build_lane_adapter(base_cfg, &runner_model, base_cfg.reasoning_effort)?;
+    let mut pool = ProfilePoolRouter::single(Box::new(runner_adapter), runner_model);
+
+    if preset == ProviderPreset::Fireworks {
+        let synth_model =
+            resolve_latest_for_role(&live_ids, SpecialistRole::Synthesis, "fireworks")
+                .unwrap_or_else(|| String::from(FIREWORKS_GLM_FLASH_MODEL));
+        let synth = build_lane_adapter(base_cfg, &synth_model, base_cfg.reasoning_effort)?;
+        let decider = build_lane_adapter(base_cfg, &synth_model, ReasoningEffort::Low)?;
+        let compressor = build_lane_adapter(base_cfg, &synth_model, ReasoningEffort::Low)?;
+        pool = pool.with_synthesis_lanes(
+            Box::new(synth),
+            Box::new(decider),
+            Box::new(compressor),
+            synth_model,
+        );
+
+        let arb_model = resolve_latest_for_role(&live_ids, SpecialistRole::Arbiter, "fireworks")
+            .unwrap_or_else(|| String::from(FIREWORKS_GLM_ARBITER_MODEL));
+        let arbiter = build_lane_adapter(base_cfg, &arb_model, base_cfg.reasoning_effort)?;
+        pool = pool.with_arbiter_lane(Box::new(arbiter), arb_model);
+    }
+
+    Ok(pool)
+}

@@ -22,6 +22,10 @@ pub mod platonic;
 mod posture;
 pub mod pricing;
 pub mod probes;
+mod profile_arbiter;
+mod profile_control;
+pub mod profile_driver;
+pub mod profile_router;
 pub mod protocol_uds;
 pub mod session;
 pub mod shell_tools;
@@ -49,9 +53,11 @@ pub use dialect_registry::{
 };
 pub use github_tools::{exec_github_tool_gated, exec_github_tool_with_port, github_tool_specs};
 pub use hexcore_app::{
-    CAPABILITY_DESCRIPTORS, CapabilityDescriptor, assess_warrants, assess_warrants_owned,
-    evaluate_voc, grade_council_disagreement, parse_json_document, parse_tool_envelope,
-    plan_prefix_slots, step_kernel_session, step_reasoning_budget,
+    CAPABILITY_DESCRIPTORS, CapabilityDescriptor, ModelLineageKey, SpecialistRole, SystemProfileId,
+    assess_warrants, assess_warrants_owned, evaluate_voc, grade_council_disagreement,
+    parse_json_document, parse_model_increment, parse_tool_envelope, plan_prefix_slots,
+    prune_superseded_increments, resolve_latest_for_role, resolve_model_dialect,
+    step_kernel_session, step_reasoning_budget,
 };
 pub use hexcore_kernel::context::{ConvergencePolicy, ModelDialect};
 pub use hexcore_memory::WalLedgerStore;
@@ -69,7 +75,15 @@ pub use platonic::{
 };
 pub use pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nusd};
 pub use probes::{profile_probe_tool_spec, verify_probe_tool_spec};
-pub use protocol_uds::{FIREWORKS_GLM_FLASH_MODEL, ModelHealthProbe, configured_model_ids};
+pub use profile_driver::{run_profile_pool_loop, run_profile_pool_loop_with_sandbox};
+pub use profile_router::{
+    MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS, ProfilePoolRouter,
+    ResolvedLaneModels, RouteReceipt, turn_is_clean_synthesis_seam,
+};
+pub use protocol_uds::{
+    FIREWORKS_GLM_ARBITER_MODEL, FIREWORKS_GLM_FLASH_MODEL, FIREWORKS_MINIMAX_MODEL,
+    ModelHealthProbe, configured_model_ids,
+};
 pub use session::{
     ExtraToolHandler, ExtraToolOutput, ModelRouter, NeurosymbolicArm, PersistentSession,
     SessionConfig, SessionDriver, SessionOutcome, ToolExecTrace, TurnTrace,

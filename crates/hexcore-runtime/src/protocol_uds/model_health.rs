@@ -1,16 +1,18 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use hexcore_app::lineage::{SpecialistRole, SystemProfileId, resolve_latest_for_role};
 use hexcore_ports::provider::{
     ACUMEN_DEFAULT_MODEL, FIREWORKS_DEFAULT_MODEL, ProviderPreset, ServiceTier,
     is_fireworks_endpoint, resolve_provider_wire_target,
 };
 
+use crate::profile_router::ResolvedLaneModels;
 use crate::session::{ModelRouter, PersistentSession, SessionConfig};
 
 pub const FIREWORKS_GLM_FLASH_MODEL: &str = "accounts/fireworks/models/glm-5p3-flash";
-pub const FIREWORKS_NEMOTRON_MODEL: &str =
-    "accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b";
+pub const FIREWORKS_GLM_ARBITER_MODEL: &str = "accounts/fireworks/models/glm-5p3";
+pub const FIREWORKS_MINIMAX_MODEL: &str = "accounts/fireworks/models/minimax-m4-1209";
 pub const DEFAULT_MODEL_HEALTH_TTL: Duration = Duration::from_secs(60);
 const FAILED_POLL_RETRY_TTL: Duration = Duration::from_secs(5);
 
@@ -37,25 +39,6 @@ pub fn infer_provider_preset(provider_label: &str, llm_fake: bool) -> Option<Pro
 }
 
 #[must_use]
-pub const fn curated_models_for_provider(p: Option<ProviderPreset>) -> &'static [&'static str] {
-    match p {
-        Some(ProviderPreset::Fireworks) => &[
-            FIREWORKS_DEFAULT_MODEL,
-            FIREWORKS_GLM_FLASH_MODEL,
-            FIREWORKS_NEMOTRON_MODEL,
-        ],
-        Some(ProviderPreset::Acumen) => &[ACUMEN_DEFAULT_MODEL],
-        Some(ProviderPreset::Local) => &[],
-        None => &[
-            ACUMEN_DEFAULT_MODEL,
-            FIREWORKS_DEFAULT_MODEL,
-            FIREWORKS_GLM_FLASH_MODEL,
-            FIREWORKS_NEMOTRON_MODEL,
-        ],
-    }
-}
-
-#[must_use]
 pub fn is_model_live(model_id: &str, live: &[String], provider: &str, tier: ServiceTier) -> bool {
     let t = model_id.trim();
     if t.is_empty() {
@@ -70,6 +53,24 @@ pub fn is_model_live(model_id: &str, live: &[String], provider: &str, tier: Serv
         .any(|id| id.starts_with("accounts/fireworks/routers/"));
     live.iter()
         .any(|id| id == &wire || (!has_routers && id == t))
+}
+
+fn filter_live_for_tier(live: &[String], provider: &str, tier: ServiceTier) -> Vec<String> {
+    live.iter()
+        .filter(|id| {
+            !id.starts_with("accounts/fireworks/routers/")
+                && is_model_live(id, live, provider, tier)
+        })
+        .cloned()
+        .collect()
+}
+
+fn default_runner_for_cfg(cfg: &SessionConfig) -> String {
+    match cfg.provider_preset {
+        Some(ProviderPreset::Fireworks) => String::from(FIREWORKS_DEFAULT_MODEL),
+        Some(ProviderPreset::Acumen) => String::from(ACUMEN_DEFAULT_MODEL),
+        _ => String::from("local-runner"),
+    }
 }
 
 type HealthCacheSlot = (Option<Instant>, Option<Result<Vec<String>, String>>);
@@ -137,33 +138,129 @@ impl ModelHealthRegistry {
         Some(self.run_and_store(&probe))
     }
 
-    pub fn validate_for_cfg(&self, model_id: &str, cfg: &SessionConfig) -> Result<(), String> {
-        let t = model_id.trim();
+    /// Resolves latest healthy backing models for `Runner`, `Synthesis`, `Arbiter`, `TieBreaker`.
+    pub fn resolve_lanes(&self, cfg: &SessionConfig) -> Option<ResolvedLaneModels> {
+        let live_res = self.live_models_cached()?;
+        let live = live_res.ok()?;
+        let tier_live = filter_live_for_tier(&live, &cfg.provider_label, cfg.service_tier);
+        let effective = if tier_live.is_empty() {
+            &live
+        } else {
+            &tier_live
+        };
+        let runner =
+            resolve_latest_for_role(effective, SpecialistRole::Runner, &cfg.provider_label)
+                .unwrap_or_else(|| default_runner_for_cfg(cfg));
+        let synthesis =
+            resolve_latest_for_role(effective, SpecialistRole::Synthesis, &cfg.provider_label);
+        let arbiter =
+            resolve_latest_for_role(effective, SpecialistRole::Arbiter, &cfg.provider_label);
+        let tie_breaker =
+            resolve_latest_for_role(effective, SpecialistRole::TieBreaker, &cfg.provider_label);
+        Some(ResolvedLaneModels {
+            runner,
+            synthesis,
+            arbiter,
+            tie_breaker,
+        })
+    }
+
+    /// Lists available `(SystemProfileId, context_window)` pairs filtered by live provider health.
+    pub fn available_profiles(
+        &self,
+        cfg: Option<&SessionConfig>,
+        pool_caps: Option<(bool, bool)>,
+    ) -> Result<Vec<(SystemProfileId, u64)>, ()> {
+        let Some(cfg) = cfg else {
+            return Ok(vec![(SystemProfileId::Runner, 229_376)]);
+        };
+        match self.live_models_cached() {
+            Some(Err(_)) => Err(()),
+            Some(Ok(live)) => {
+                let tier_live = filter_live_for_tier(&live, &cfg.provider_label, cfg.service_tier);
+                let runner = resolve_latest_for_role(
+                    &tier_live,
+                    SpecialistRole::Runner,
+                    &cfg.provider_label,
+                );
+                let synth = resolve_latest_for_role(
+                    &tier_live,
+                    SpecialistRole::Synthesis,
+                    &cfg.provider_label,
+                );
+                let arb = resolve_latest_for_role(
+                    &tier_live,
+                    SpecialistRole::Arbiter,
+                    &cfg.provider_label,
+                );
+                let mut out = Vec::new();
+                if let Some(ref r) = runner {
+                    let r_ctx = crate::catalog::default_usable_input_tokens(r);
+                    out.push((SystemProfileId::Runner, r_ctx));
+                    let pool_allows_tandem = pool_caps.map_or(true, |(t, _)| t);
+                    let pool_allows_arb = pool_caps.map_or(true, |(_, a)| a);
+                    if let Some(ref s) = synth
+                        && pool_allows_tandem
+                    {
+                        let ctx = r_ctx.max(crate::catalog::default_usable_input_tokens(s));
+                        out.push((SystemProfileId::Tandem, ctx));
+                    }
+                    if let Some(ref a) = arb
+                        && pool_allows_arb
+                    {
+                        let ctx = r_ctx.max(crate::catalog::default_usable_input_tokens(a));
+                        out.push((SystemProfileId::Arbiter, ctx));
+                    }
+                }
+                Ok(out)
+            }
+            None => {
+                let base_ctx = cfg.usable_input_tokens.max(1);
+                let mut out = vec![(SystemProfileId::Runner, base_ctx)];
+                if let Some((has_t, has_a)) = pool_caps {
+                    if has_t {
+                        out.push((SystemProfileId::Tandem, base_ctx));
+                    }
+                    if has_a {
+                        out.push((SystemProfileId::Arbiter, base_ctx));
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    pub fn validate_profile_for_cfg(
+        &self,
+        requested: &str,
+        cfg: &SessionConfig,
+        pool_caps: Option<(bool, bool)>,
+    ) -> Result<(SystemProfileId, String), String> {
+        let t = requested.trim();
         let prov = cfg
             .provider_preset
             .map_or(cfg.provider_label.as_str(), |p| p.as_str());
-        let reject = || format!("Model `{t}` is unavailable on active provider `{prov}`");
-        if t.is_empty() {
+        let reject = || format!("Profile `{t}` is unavailable on active provider `{prov}`");
+        let Some(profile) = SystemProfileId::parse(t) else {
+            return Err(reject());
+        };
+        let avail = self.available_profiles(Some(cfg), pool_caps);
+        let is_live = match avail {
+            Ok(list) => list.iter().any(|(p, _)| *p == profile),
+            Err(()) => profile == SystemProfileId::Runner,
+        };
+        if !is_live {
             return Err(reject());
         }
-        if let Some(live_res) = self.live_models_cached() {
-            return match live_res {
-                Ok(live) if is_model_live(t, &live, &cfg.provider_label, cfg.service_tier) => {
-                    Ok(())
-                }
-                _ => Err(reject()),
-            };
-        }
-        let cross = match cfg.provider_preset {
-            Some(ProviderPreset::Fireworks) => t == ACUMEN_DEFAULT_MODEL,
-            Some(ProviderPreset::Acumen) => t.starts_with("accounts/fireworks/"),
-            Some(ProviderPreset::Local) => {
-                t == ACUMEN_DEFAULT_MODEL || t.starts_with("accounts/fireworks/")
-            }
-            None => false,
-        };
-        if cross { Err(reject()) } else { Ok(()) }
+        let backing = self
+            .resolve_lanes(cfg)
+            .map_or_else(|| default_runner_for_cfg(cfg), |l| l.runner);
+        Ok((profile, backing))
     }
+}
+
+pub(crate) fn normalize_profile_label(label: &mut String) {
+    *label = String::from(SystemProfileId::normalize_requested_profile_or_legacy(label).as_str());
 }
 
 pub(crate) fn apply_switch_model(
@@ -173,25 +270,28 @@ pub(crate) fn apply_switch_model(
     active: &mut PersistentSession,
     router: &mut ModelRouter<'_>,
 ) -> (bool, String) {
-    if let Err(reason) = health.validate_for_cfg(model_id, base_cfg) {
-        return (false, reason);
-    }
-    match router.switch_model(model_id) {
-        Ok(()) => {
-            base_cfg.model_label = model_id.to_owned();
-            base_cfg.usable_input_tokens = crate::catalog::default_usable_input_tokens(model_id);
-            base_cfg.pricing =
-                crate::catalog::default_pricing_for_model_and_tier(model_id, base_cfg.service_tier);
-            base_cfg.dialect =
-                crate::catalog::resolve_model_dialect(&base_cfg.provider_label, model_id);
-            active.apply_switched_model(model_id);
-            (true, format!("Switched active model to `{model_id}`"))
-        }
-        Err(e) => (
+    let (profile, backing) = match health.validate_profile_for_cfg(model_id, base_cfg, None) {
+        Ok(ok) => ok,
+        Err(reason) => return (false, reason),
+    };
+    if router.is_unified()
+        && let Err(e) = router.switch_model(&backing)
+    {
+        return (
             false,
-            format!("Model switch to `{model_id}` rejected: {e:?}"),
-        ),
+            format!("Profile switch to `{}` rejected: {e}", profile.as_str()),
+        );
     }
+    base_cfg.model_label = String::from(profile.as_str());
+    base_cfg.usable_input_tokens = crate::catalog::default_usable_input_tokens(&backing);
+    base_cfg.pricing =
+        crate::catalog::default_pricing_for_model_and_tier(&backing, base_cfg.service_tier);
+    base_cfg.dialect = crate::catalog::resolve_model_dialect(&base_cfg.provider_label, &backing);
+    active.apply_profile_selection(profile, &backing);
+    (
+        true,
+        format!("Switched active profile to `{}`", profile.as_str()),
+    )
 }
 
 pub(crate) fn sync_router_to_active_session(
@@ -200,17 +300,22 @@ pub(crate) fn sync_router_to_active_session(
     active: &mut PersistentSession,
     router: &mut ModelRouter<'_>,
 ) {
-    let target = active.config().model_label.clone();
-    let effective = if health.validate_for_cfg(&target, base_cfg).is_ok() {
-        target
-    } else {
-        let fallback = base_cfg.model_label.clone();
-        active.apply_switched_model(&fallback);
-        fallback
-    };
+    let raw = active.config().model_label.clone();
+    let migrated = SystemProfileId::normalize_requested_profile_or_legacy(&raw);
+    let (effective, backing) =
+        match health.validate_profile_for_cfg(migrated.as_str(), base_cfg, None) {
+            Ok(ok) => ok,
+            Err(_) => {
+                let fallback_backing = health
+                    .resolve_lanes(base_cfg)
+                    .map_or_else(|| default_runner_for_cfg(base_cfg), |l| l.runner);
+                (SystemProfileId::Runner, fallback_backing)
+            }
+        };
+    active.apply_profile_selection(effective, &backing);
     if router.is_unified()
-        && let Err(err) = router.switch_model(&effective)
+        && let Err(err) = router.switch_model(&backing)
     {
-        eprintln!("session switch router sync failed for `{effective}`: {err}");
+        eprintln!("session switch router sync failed for `{backing}`: {err}");
     }
 }

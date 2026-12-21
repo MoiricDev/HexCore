@@ -1,3 +1,4 @@
+use hexcore_app::lineage::SystemProfileId;
 use hexcore_kernel::ledger::{SessionLedger, TurnId, WorkItemId};
 use hexcore_ports::surface::{SurfaceEvent, WorkflowKind};
 use hexcore_protocol::{
@@ -25,11 +26,15 @@ fn upsert_session_entry<'a>(
     let cfg = sess.config();
     let wi = cfg.work_item_id;
     let core = sess.core_state();
-    let entry = st.sessions.entry(wi).or_insert_with(|| {
-        V1SessionState::new(wi, name.to_owned(), cfg.model_label.clone(), now_ms)
-    });
+    let profile_slug = String::from(
+        SystemProfileId::normalize_requested_profile_or_legacy(&cfg.model_label).as_str(),
+    );
+    let entry = st
+        .sessions
+        .entry(wi)
+        .or_insert_with(|| V1SessionState::new(wi, name.to_owned(), profile_slug.clone(), now_ms));
     entry.name = name.to_owned();
-    entry.model_id = cfg.model_label.clone();
+    entry.model_id = profile_slug;
     entry.turn_status = lifecycle_from_turn_status(core.turn_status);
     entry.visible_records = project_visible_records(&core.ledger);
     entry.active_head = core.ledger.active_head.map(|h| h.0);
