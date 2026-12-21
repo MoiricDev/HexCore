@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! Independent real-daemon behavioral verifier for `hexcore-protocol` v1.
 //!
