@@ -5,12 +5,11 @@
 //! Time complexity: `O(1)` for bootstrap/status; `O(N_files)` bounded (`<= cap`) via `index_confined_files`.
 //! Space complexity: `O(N_files)` bounded relative paths.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use hexcore_runtime::agent_home::{
-    CANONICAL_AGENT_HOME, collect_confined_files as runtime_collect_confined_files,
-    is_forbidden_operator_path, render_declarative_bootstrap_spec, resolve_or_bootstrap_agent_home,
+    CANONICAL_AGENT_HOME, is_forbidden_operator_path, render_declarative_bootstrap_spec,
+    resolve_or_bootstrap_agent_home,
 };
 
 use crate::cli::HomeCommand;
@@ -58,9 +57,4 @@ pub fn dispatch_home(cmd: HomeCommand) -> Result<(), String> {
             Ok(())
         }
     }
-}
-
-/// Collects up to `cap` confined relative paths across `repos` via `agent_home` (`O(min(N, cap))`).
-pub fn collect_confined_files(repos: &BTreeMap<String, PathBuf>, cap: usize) -> Vec<String> {
-    runtime_collect_confined_files(repos, cap)
 }

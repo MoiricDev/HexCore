@@ -43,7 +43,6 @@ use crate::probes::{
 };
 use crate::shell_tools::{ExecutionReceipt, PersistentShellState, exec_shell_exec};
 use crate::verify_tools::{exec_cargo_verify, exec_diff_status};
-use crate::visual_tools::exec_visual_tool;
 
 pub(crate) use crate::posture::ScopedSessionPostureGuard;
 pub use crate::posture::{
@@ -262,15 +261,6 @@ pub fn workspace_tool_specs(_allow_write: bool) -> Vec<ToolSpec> {
                 "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"subject\":{\"type\":\"string\"},\"predicate\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"urls\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"ttl_s\":{\"type\":\"integer\"},\"force_refresh\":{\"type\":\"boolean\"},\"repo\":{\"type\":\"string\"}},\"required\":[\"query\"]}",
             ),
         },
-        ToolSpec {
-            name: String::from("emit_visual_graph"),
-            description: String::from(
-                "Renders a bounded architecture or control-flow diagram (`unicode_lines` + confined `.svg`/`.png`).",
-            ),
-            parameters_json: String::from(
-                "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"nodes\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"edges\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}},\"required\":[\"title\",\"nodes\"]}",
-            ),
-        },
     ]
 }
 
@@ -370,7 +360,6 @@ const WORKSPACE_TOOL_NAMES: &[&str] = &[
     "cloud_budget_status",
     "cloud_lease_audit",
     "cloud_offload_plan",
-    "emit_visual_graph",
     "web_verify_fact",
     "web_fetch_external",
     "read_slice",
@@ -667,7 +656,6 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
             | "cloud_budget_status"
             | "cloud_lease_audit"
             | "cloud_offload_plan"
-            | "emit_visual_graph"
             | "gh_issue_list"
             | "gh_pr_status"
             | "gh_pr_checks"
@@ -1239,9 +1227,6 @@ where
         return res;
     }
     if let Some(res) = exec_cloud_tool(name, args_json) {
-        return res;
-    }
-    if let Some(res) = exec_visual_tool(name, args_json) {
         return res;
     }
     if let Some(res) = exec_github_tool(name, args_json) {

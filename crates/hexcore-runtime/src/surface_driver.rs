@@ -273,7 +273,7 @@ fn classify_tool_workflow_stage(
         | "arena_slice" | "diff_status" | "web_verify_fact" | "realms_query" | "fabric_signals"
         | "acumen_status" | "moirai_route" | "hephaestus_status" | "gh_issue_list"
         | "gh_pr_status" | "gh_pr_checks" => 1.min(last),
-        "edit_file" | "write_file" | "emit_visual_graph" | "cloud_offload_plan" => 2.min(last),
+        "edit_file" | "write_file" | "cloud_offload_plan" => 2.min(last),
         "cargo_verify"
         | "verify_probe"
         | "profile_probe"
@@ -394,20 +394,14 @@ fn emit_turn_telemetry_and_evidence(
                     .and_then(|j| j.field("unified_diff"))
                     .and_then(Json::as_str)
                     .map(ToOwned::to_owned);
-                let output_preview: String = if tc.tool_name == "emit_visual_graph" {
-                    // Preserve complete bounded FlowGraph JSON (`unicode_lines` + `svg_path`) so
-                    // TUI/Web surfaces can parse and render the diagram inline without truncation.
-                    tc.result_json.clone()
-                } else {
-                    parsed
-                        .as_ref()
-                        .and_then(|j| j.field("output").or_else(|| j.field("status")))
-                        .and_then(Json::as_str)
-                        .unwrap_or(&tc.result_json)
-                        .chars()
-                        .take(160)
-                        .collect()
-                };
+                let output_preview: String = parsed
+                    .as_ref()
+                    .and_then(|j| j.field("output").or_else(|| j.field("status")))
+                    .and_then(Json::as_str)
+                    .unwrap_or(&tc.result_json)
+                    .chars()
+                    .take(160)
+                    .collect();
                 let elapsed_ms = (tc.duration_ns / 1_000_000).max(1);
                 let args_preview: String = tc.arguments_json.chars().take(160).collect();
                 channel.push_event(SurfaceEvent::ToolCallCard {
@@ -1475,112 +1469,6 @@ mod tests {
                 "expected turn 2 text, got: {saw_text:?}"
             );
         });
-    }
-
-    #[test]
-    fn emit_visual_graph_tool_result_survives_surface_driver_without_truncation() {
-        use llm_fake::{FakeToolCall, FakeTurnScript};
-
-        let work_item = WorkItemId(88);
-        let channel = SurfaceChannel::new(work_item, 16, 128);
-        let worker = channel.clone();
-        let mut client = channel.clone();
-        let cfg = SessionConfig::new(
-            "vis-seam",
-            "Emit diagram.",
-            "initial",
-            "fake",
-            "fake-visual",
-            4,
-            128,
-            BTreeMap::new(),
-            false,
-            true,
-        );
-        let spent = AtomicU64::new(0);
-        let telemetry = NoopTelemetryPort;
-
-        let mut captured_preview: Option<String> = None;
-        thread::scope(|scope| {
-            let _shutdown = channel.shutdown_guard();
-            scope.spawn(move || {
-                let mut fake = FakeLlmAdapter::new(32);
-                let args = r#"{"title":"Six-Phase Surf FSM Verification Graph","direction":"left_to_right","nodes":[{"id":"n1","label":"LocalCheck","status":"built"},{"id":"n2","label":"SearchDiscover","status":"built"},{"id":"n3","label":"Triage","status":"built"},{"id":"n4","label":"Fetch","status":"built"},{"id":"n5","label":"Extract","status":"planned"},{"id":"n6","label":"Done","status":"built"}],"edges":[{"from":"n1","to":"n2","label":"miss"},{"from":"n2","to":"n3","label":"urls"},{"from":"n3","to":"n4","label":"top"},{"from":"n4","to":"n5","label":"chunks"},{"from":"n5","to":"n6","label":"verify"}]}"#;
-                fake.push_script(FakeTurnScript::reasoning_with_tools(
-                    "Rendering the 6-phase FSM.",
-                    None,
-                    vec![FakeToolCall {
-                        call_id: String::from("vis-1"),
-                        tool_name: String::from("emit_visual_graph"),
-                        args_json: String::from(args),
-                    }],
-                ));
-                fake.push_script(FakeTurnScript::text("Diagram emitted cleanly."));
-                let mut router = ModelRouter::new(&mut fake);
-                InteractiveSurfaceDriver::run_loop(&worker, &mut router, &cfg, &spent, &telemetry);
-            });
-
-            client
-                .submit(Submission {
-                    request_id: RequestId(1),
-                    work_item_id: work_item,
-                    kind: SubmissionKind::new_turn("visualize the FSM"),
-                })
-                .expect("submit");
-
-            let mut cursor = 0u64;
-            let mut finished = false;
-            for _ in 0..100 {
-                if let Ok(DeltaBatch::Events { events, head_seq }) =
-                    client.poll_deltas(work_item, cursor, 32)
-                {
-                    cursor = head_seq;
-                    for ev in events {
-                        match ev.payload {
-                            SurfaceEvent::ToolCallCard {
-                                tool_name,
-                                output_preview,
-                                ..
-                            } if tool_name == "emit_visual_graph" => {
-                                captured_preview = Some(output_preview);
-                            }
-                            SurfaceEvent::TurnFinished { .. } => finished = true,
-                            _ => {}
-                        }
-                    }
-                    if finished {
-                        break;
-                    }
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            assert!(finished, "turn must finish");
-        });
-
-        let preview = captured_preview.expect("must emit ToolCallCard for emit_visual_graph");
-        assert!(
-            preview.len() > 160,
-            "emit_visual_graph output_preview must not be truncated at 160 chars: {preview}"
-        );
-        let parsed = Json::parse(&preview).expect("output_preview must remain valid complete JSON");
-        assert_eq!(parsed.field("ok").and_then(Json::as_bool), Some(true));
-        let lines = parsed
-            .field("unicode_lines")
-            .and_then(Json::as_array)
-            .expect("unicode_lines array");
-        assert!(lines.len() >= 6, "expected multi-line Unicode graph");
-        let svg_path = parsed
-            .field("svg_path")
-            .and_then(Json::as_str)
-            .expect("svg_path");
-        assert!(
-            std::path::Path::new(svg_path).is_file(),
-            "SVG must exist on disk"
-        );
-        let _ = std::fs::remove_file(svg_path);
-        if let Some(png_path) = parsed.field("png_path").and_then(Json::as_str) {
-            let _ = std::fs::remove_file(png_path);
-        }
     }
 
     #[test]

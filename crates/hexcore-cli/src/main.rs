@@ -5,11 +5,8 @@ mod cli;
 mod cli_help;
 mod cmd_composable;
 mod cmd_home;
-mod cmd_walkthrough;
-mod cmd_walkthrough_frames;
 mod config;
 mod credentials;
-mod surfaces;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -20,7 +17,6 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-use std::thread;
 
 use hexcore_app::push_json_escaped;
 use hexcore_dialect_lfm::LfmDialectAdapter;
@@ -30,15 +26,17 @@ use hexcore_ports::model::{ModelBackendPort as _, ModelStreamDelta, StopReason};
 use hexcore_ports::provider::{ProviderPreset, ReasoningEffort, ServiceTier, SpotFallback};
 use hexcore_ports::surface::WorkItemId;
 use hexcore_ports::telemetry::{NoopTelemetryPort, TelemetryPort};
+use hexcore_protocol::ResponseResult;
 use hexcore_runtime::{
-    AcumenClient, AcumenConfig, AcumenEdgeStatusReport, AcumenTransportMode, ContextHierarchy,
-    DialectRegistry, InteractiveSurfaceDriver, ModelRouter, NeurosymbolicArm, OperatingPosture,
-    SessionConfig, SessionDriver, SurfaceChannel, ToolbeltProfile, WalLedgerStore,
-    canonicalize_repos_with_posture, mode_system_prompt_for_profile,
-    resolve_or_bootstrap_agent_home, scaffold_context_dir,
+    AcumenClient, AcumenConfig, AcumenTransportMode, ContextHierarchy, DialectRegistry,
+    InteractiveSurfaceDriver, ModelRouter, NeurosymbolicArm, OperatingPosture, SessionConfig,
+    SessionDriver, SurfaceChannel, ToolbeltProfile, WalLedgerStore,
+    canonicalize_repos_with_posture, mode_system_prompt_for_profile, scaffold_context_dir,
 };
-use hexcore_surface_tui::{TuiConfig, TuiLaunchSpec};
-use hexcore_ui::build_improve_prompt;
+use hexcore_surface_http::{
+    FnV1Port, SurfaceDaemonConfig, SurfaceDaemonHandle, dispatch_when_ready,
+    resolve_daemon_socket_path,
+};
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
 #[cfg(feature = "cloud-openai")]
 use llm_openai_compat::{OpenAiCompatAdapter, OpenAiCompatConfig, RetryPolicy, suggest_models};
@@ -47,10 +45,22 @@ use telemetry_fabrico11y::{FabricSpindlePipeline, resolve_spindle_socket};
 use crate::bootstrap::CliSandboxBootstrap;
 use crate::cli::{
     AuthCommand, CliAction, CliMode, ConfigCommand, ContextCommand, DaemonOptions, ModelsOptions,
-    ProfileCommand, RunOptions, TuiOptions,
+    ProfileCommand, RunOptions,
 };
 
 use crate::cli_help::{resolve_budget_model_id, resolve_effective_toolbelt_profile};
+
+fn build_improve_prompt(target: &str) -> String {
+    format!(
+        "Run bounded recursive self-improvement (`/improve {target}`) on target `{target}`: \
+         (1) inspect `{target}` files and plane telemetry via `list_dir`, `find_files`, `read_batch`, \
+         `grep_search`, `fabric_signals`, `acumen_status`, `realms_query`, and `hephaestus_status`; \
+         (2) separate invariant formal constraints and receipts from surface phrasing (`arXiv:2611.41696`) \
+         and check escalation/abstention via `moirai_route`; \
+         (3) apply minimal surgical improvements (`edit_file`/`write_file`) or forge a reusable tool in `tools/`; \
+         (4) verify via `cargo_verify` or `shell_exec` and cite exact cryptographic `ExecutionReceipt`s."
+    )
+}
 
 fn resolve_reasoning_effort(
     cli_effort: Option<ReasoningEffort>,
@@ -92,21 +102,6 @@ fn resolve_grounded_system_prompt(
         None => budget_note,
     };
     mode_system_prompt_for_profile(posture, profile, Some(&extra))
-}
-
-fn resolve_initial_tui_mode(
-    mode: Option<OperatingPosture>,
-    repos: &BTreeMap<String, std::path::PathBuf>,
-) -> hexcore_surface_tui::OperatingMode {
-    match mode.unwrap_or(if repos.is_empty() {
-        OperatingPosture::Chat
-    } else {
-        OperatingPosture::Engineer
-    }) {
-        OperatingPosture::Chat => hexcore_surface_tui::OperatingMode::Chat,
-        OperatingPosture::Research => hexcore_surface_tui::OperatingMode::Research,
-        OperatingPosture::Engineer => hexcore_surface_tui::OperatingMode::Engineer,
-    }
 }
 
 /// Builds the composition-root [`DialectRegistry`] registering outer model-dialect
@@ -316,19 +311,6 @@ fn build_session_config(
     session_cfg
 }
 
-fn collect_autocomplete_files_for_surface(
-    repos: &BTreeMap<String, std::path::PathBuf>,
-) -> Vec<String> {
-    if !repos.is_empty() {
-        return cmd_home::collect_confined_files(repos, 512);
-    }
-    if let Ok(home) = resolve_or_bootstrap_agent_home(None) {
-        let map = BTreeMap::from([(String::from("hexagent"), home.root)]);
-        return cmd_home::collect_confined_files(&map, 512);
-    }
-    Vec::new()
-}
-
 fn main() -> ExitCode {
     let mut bootstrap = CliSandboxBootstrap::new();
     if let Err(err) = bootstrap.harden_pre_main() {
@@ -391,25 +373,6 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        CliAction::Execute(CliMode::UiWalkthrough {
-            out_dir,
-            offline,
-            pass_label,
-            audit_json,
-        }) => {
-            match cmd_walkthrough::dispatch_ui_walkthrough(cmd_walkthrough::UiWalkthroughOptions {
-                out_dir,
-                offline,
-                pass_label,
-                audit_json,
-            }) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(err) => {
-                    eprintln!("hexcore ui walkthrough error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
         CliAction::Execute(CliMode::Run(opts)) => match dispatch_run(*opts, &dialects) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -417,37 +380,6 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        CliAction::Execute(CliMode::Tui(opts)) => match dispatch_tui(*opts, &dialects) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("hexcore tui error: {err}");
-                ExitCode::FAILURE
-            }
-        },
-        CliAction::Execute(CliMode::AttachTui {
-            socket,
-            profile,
-            verify,
-            base_url,
-            format,
-        }) => {
-            let res = if verify {
-                dispatch_attach_verify(profile, base_url, format)
-            } else {
-                load_user_config_fail_closed(profile.is_some()).and_then(|saved| {
-                    let effective = saved.resolve_effective(profile.as_deref())?;
-                    let model_lbl = effective.model.unwrap_or_else(|| String::from("resident"));
-                    surfaces::dispatch_attach_tui(socket.as_deref(), &model_lbl)
-                })
-            };
-            match res {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(err) => {
-                    eprintln!("hexcore attach error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
         CliAction::Execute(CliMode::Daemon(opts)) => match dispatch_daemon(*opts, &dialects) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -455,24 +387,6 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        CliAction::Execute(CliMode::Pair { socket, url_hint }) => {
-            match surfaces::dispatch_pair(socket.as_deref(), url_hint.as_deref()) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(err) => {
-                    eprintln!("hexcore pair error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        CliAction::Execute(CliMode::Desktop { install_xdg, url }) => {
-            match surfaces::dispatch_desktop(install_xdg, &url, None, false) {
-                Ok(_) => ExitCode::SUCCESS,
-                Err(err) => {
-                    eprintln!("hexcore desktop error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
         CliAction::Execute(CliMode::Composable { subcommand, args }) => {
             cmd_composable::run(&subcommand, &args)
         }
@@ -639,137 +553,6 @@ fn load_user_config_fail_closed(require_path: bool) -> Result<config::UserConfig
         Err(err) if require_path => Err(err),
         Err(_) => Ok(config::UserConfig::default()),
     }
-}
-
-fn format_micro_decimal(micro: u64) -> String {
-    format!("{}.{:06}", micro / 1_000_000, micro % 1_000_000)
-}
-
-fn format_uj_as_mj(uj: u64) -> String {
-    format!("{}.{:03}", uj / 1_000, uj % 1_000)
-}
-
-fn render_edge_status_json(profile: Option<&str>, report: &AcumenEdgeStatusReport) -> String {
-    let mut out = String::from("{\"ok\":true,\"verified\":");
-    let _ = write!(&mut out, "{}", report.verified);
-    if let Some(p) = profile {
-        out.push_str(",\"profile\":");
-        push_json_escaped(&mut out, p);
-    }
-    out.push_str(",\"endpoint\":");
-    push_json_escaped(&mut out, &report.endpoint);
-    let _ = write!(&mut out, ",\"health_ok\":{}", report.health_ok);
-    out.push_str(",\"appliance_state\":");
-    push_json_escaped(&mut out, &report.appliance_state);
-    if let Some(ref scope) = report.mesh_bind_scope {
-        out.push_str(",\"mesh_bind_scope\":");
-        push_json_escaped(&mut out, scope);
-    }
-    let _ = write!(
-        &mut out,
-        ",\"t0_vram_used_mib\":{},\"t0_vram_total_mib\":{},\"t0_vram_headroom_mib\":{},\"t1_ram_used_mib\":{}",
-        report.t0_vram_used_mib,
-        report.t0_vram_total_mib,
-        report.t0_vram_headroom_mib,
-        report.t1_ram_used_mib
-    );
-    if let Some(ram_tot) = report.t1_ram_total_mib {
-        let _ = write!(&mut out, ",\"t1_ram_total_mib\":{ram_tot}");
-    }
-    let _ = write!(
-        &mut out,
-        ",\"t2_nvme_cold_fetches\":{},\"t2_queue_slack_skipped\":{},\"active_capsule_epoch\":{},\"draft_accepted_tau_micro\":{},\"turn_gpu_nvml_uj\":{},\"turn_cpu_rapl_uj\":{},\"turn_total_uj\":{},\"turn_total_mj\":",
-        report.t2_nvme_cold_fetches,
-        report.t2_queue_slack_skipped,
-        report.active_capsule_epoch,
-        report.draft_accepted_tau_micro,
-        report.turn_gpu_nvml_uj,
-        report.turn_cpu_rapl_uj,
-        report.turn_total_uj
-    );
-    push_json_escaped(&mut out, &format_uj_as_mj(report.turn_total_uj));
-    out.push('}');
-    out
-}
-
-fn dispatch_attach_verify(
-    profile: Option<String>,
-    base_url: Option<String>,
-    format: Option<String>,
-) -> Result<(), String> {
-    let saved = load_user_config_fail_closed(profile.is_some())?;
-    let effective = saved.resolve_effective(profile.as_deref())?;
-    if let Some(preset) = effective.provider
-        && preset != ProviderPreset::Acumen
-        && base_url.is_none()
-    {
-        return Err(format!(
-            "`attach --verify` requires an `acumen` profile or explicit `--base-url` (resolved provider `{}`)",
-            preset.as_str()
-        ));
-    }
-    let endpoint = base_url
-        .or(effective.base_url)
-        .unwrap_or_else(|| ProviderPreset::Acumen.default_base_url().to_owned());
-    let model_id = effective
-        .model
-        .unwrap_or_else(|| ProviderPreset::Acumen.default_model().to_owned());
-    let bearer_token = credentials::resolve_api_key_noninteractive(ProviderPreset::Acumen)?
-        .ok_or_else(|| {
-            String::from(
-                "missing ACUMEN_API_KEY: set ACUMEN_API_KEY env or run `hexcore auth set acumen`",
-            )
-        })?;
-    let client = AcumenClient::new(AcumenConfig {
-        transport: AcumenTransportMode::AuthenticatedMeshHttp {
-            endpoint,
-            bearer_token,
-        },
-        model_id,
-        read_timeout_ms: 10_000,
-    })
-    .map_err(|err| format!("acumen mesh client init failed: {err:?}"))?;
-    let report = client
-        .verify_edge_status()
-        .map_err(|err| format!("edge verification failed: {err:?}"))?;
-
-    let use_json = match format.as_deref() {
-        Some("json") => true,
-        Some("text") => false,
-        _ => !io::stdout().is_terminal(),
-    };
-    if use_json {
-        println!(
-            "{}",
-            render_edge_status_json(effective.active_profile.as_deref(), &report)
-        );
-    } else {
-        println!(
-            "Edge verified: {} (state={}, health=ok)",
-            report.endpoint, report.appliance_state
-        );
-        println!(
-            "  T0 VRAM        = {} / {} MiB (headroom {} MiB)",
-            report.t0_vram_used_mib, report.t0_vram_total_mib, report.t0_vram_headroom_mib
-        );
-        println!("  T1 RAM         = {} MiB", report.t1_ram_used_mib);
-        println!(
-            "  T2 NVMe        = {} cold fetches ({} queue-slack skipped)",
-            report.t2_nvme_cold_fetches, report.t2_queue_slack_skipped
-        );
-        println!("  SkillCapsule   = epoch {}", report.active_capsule_epoch);
-        println!(
-            "  Draft tau      = {}",
-            format_micro_decimal(report.draft_accepted_tau_micro)
-        );
-        println!(
-            "  Dual-rail      = {} mJ/turn (GPU {} uJ + CPU {} uJ)",
-            format_uj_as_mj(report.turn_total_uj),
-            report.turn_gpu_nvml_uj,
-            report.turn_cpu_rapl_uj
-        );
-    }
-    Ok(())
 }
 
 fn dispatch_config_profile(cfg_path: &Path, cmd: ProfileCommand) -> Result<(), String> {
@@ -1567,26 +1350,44 @@ fn drive_and_render(
     Ok(())
 }
 
-fn dispatch_tui(opts: TuiOptions, dialects: &DialectRegistry) -> Result<(), String> {
-    dispatch_interactive_surface(opts, None, dialects)
+fn run_resident_daemon<M>(
+    sock_path: &Path,
+    session_cfg: &SessionConfig,
+    spent_nusd: &AtomicU64,
+    telemetry: &dyn TelemetryPort,
+    model_port: &mut M,
+) -> Result<(), String>
+where
+    M: hexcore_ports::model::ModelBackendPort + Send,
+{
+    let work_item_id = WorkItemId(1);
+    let channel = SurfaceChannel::new(work_item_id, 64, 4_096);
+    let v1_chan = channel.clone();
+    let v1_port = Arc::new(FnV1Port(move |cid: Option<&str>, op: &_| {
+        dispatch_when_ready(
+            || !matches!(v1_chan.v1_list_models(), ResponseResult::ListModels { active_model_id, .. } if active_model_id == "unconfigured"),
+            || v1_chan.v1_dispatch(cid, op),
+        )
+    }));
+    let mut handle = SurfaceDaemonHandle::start_v1(
+        SurfaceDaemonConfig {
+            unix_socket_path: sock_path.to_path_buf(),
+        },
+        v1_port,
+    )?;
+    println!(
+        "HexCore daemon UDS (0600): {}",
+        handle.endpoints().unix_socket.display()
+    );
+    let mut router = ModelRouter::from_backend(model_port);
+    InteractiveSurfaceDriver::run_loop(&channel, &mut router, session_cfg, spent_nusd, telemetry);
+    handle.shutdown();
+    Ok(())
 }
 
 fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(), String> {
-    let bind = dopts.bind_addr;
-    let sock = dopts.socket_path;
-    let req_auth = dopts.require_loopback_auth;
-    dispatch_interactive_surface(
-        dopts.tui,
-        Some((bind.as_str(), sock.as_deref(), req_auth)),
-        dialects,
-    )
-}
-
-fn dispatch_interactive_surface(
-    opts: TuiOptions,
-    daemon_bind: Option<(&str, Option<&str>, bool)>,
-    dialects: &DialectRegistry,
-) -> Result<(), String> {
+    let sock_path = resolve_daemon_socket_path(dopts.socket_path.as_deref())?;
+    let opts = dopts.session;
     let edit_posture = resolve_edit_posture(opts.edit_mode, opts.allow_write);
     let effective_allow_write = match edit_posture {
         EditPosture::ReadOnly => false,
@@ -1600,11 +1401,7 @@ fn dispatch_interactive_surface(
     let saved = load_user_config_fail_closed(opts.profile.is_some())?;
     let effective = saved.resolve_effective(opts.profile.as_deref())?;
 
-    let spindle_app = if daemon_bind.is_some() {
-        "hexcore-daemon"
-    } else {
-        "hexcore-tui"
-    };
+    let spindle_app = "hexcore-daemon";
     let telemetry: Arc<dyn TelemetryPort> = if opts.no_fabric {
         Arc::new(NoopTelemetryPort)
     } else if let Some(sock) = resolve_spindle_socket(opts.fabric_socket.as_deref()) {
@@ -1654,10 +1451,6 @@ fn dispatch_interactive_surface(
         ContextHierarchy::discover(opts.context_dir.as_deref().map(Path::new), &repos, &cwd)?
     };
     let max_tokens = opts.max_tokens.or(effective.max_tokens).unwrap_or(0);
-    let show_reasoning = opts
-        .show_reasoning
-        .or(effective.show_reasoning)
-        .unwrap_or(false);
     let system = resolve_grounded_system_prompt(
         opts.system.as_deref(),
         opts.mode,
@@ -1666,18 +1459,12 @@ fn dispatch_interactive_surface(
         opts.max_turns,
         toolbelt_profile,
     );
-    let initial_ui_mode = resolve_initial_tui_mode(opts.mode, &repos);
-    let workspace_files = collect_autocomplete_files_for_surface(&repos);
-    let initial_tui_prompt = opts.initial_prompt.clone();
     let limit_nusd = if opts.budget_usd.is_finite() && opts.budget_usd > 0.0 {
         (opts.budget_usd * 1_000_000_000.0) as u64
     } else {
         0
     };
-    let posture_label = edit_posture.tui_label().to_owned();
 
-    let work_item_id = WorkItemId(1);
-    let channel = SurfaceChannel::new(work_item_id, 64, 512);
     let spent_nusd = AtomicU64::new(0);
     let extras = InteractiveExtras {
         interactive_confirm: true,
@@ -1711,40 +1498,13 @@ fn dispatch_interactive_surface(
         );
         apply_interactive_extras(&mut session_cfg, extras);
         let mut fake = apply_interactive_fake_env(&mut session_cfg)?;
-
-        let res = if let Some((bind_addr, sock_path, req_auth)) = daemon_bind {
-            surfaces::run_resident_daemon(
-                bind_addr,
-                sock_path,
-                req_auth,
-                "llm-fake",
-                "fake",
-                &posture_label,
-                &session_cfg,
-                &spent_nusd,
-                &*telemetry,
-                &mut fake,
-            )
-        } else {
-            let tui_cfg = TuiConfig {
-                work_item_id: work_item_id.0,
-                provider_label: String::from("fake"),
-                model_label: String::from("llm-fake"),
-                posture_label,
-                show_reasoning,
-            };
-            run_tui_with_worker(
-                &channel,
-                tui_cfg,
-                initial_ui_mode,
-                initial_tui_prompt.as_deref(),
-                workspace_files,
-                &session_cfg,
-                &spent_nusd,
-                &*telemetry,
-                &mut fake,
-            )
-        };
+        let res = run_resident_daemon(
+            &sock_path,
+            &session_cfg,
+            &spent_nusd,
+            &*telemetry,
+            &mut fake,
+        );
         let _ = telemetry.flush();
         return res;
     }
@@ -1764,7 +1524,7 @@ fn dispatch_interactive_surface(
         })
         .map_err(|err| format!("acumen UDS client init failed: {err:?}"))?;
         let mut session_cfg = build_session_config(
-            "cli-tui",
+            spindle_app,
             &system,
             "",
             "acumen-uds",
@@ -1777,19 +1537,8 @@ fn dispatch_interactive_surface(
             dialects,
         );
         apply_interactive_extras(&mut session_cfg, extras);
-        let tui_cfg = TuiConfig {
-            work_item_id: work_item_id.0,
-            provider_label: String::from("acumen-uds"),
-            model_label: model_id,
-            posture_label,
-            show_reasoning,
-        };
-        let res = run_tui_with_worker(
-            &channel,
-            tui_cfg,
-            initial_ui_mode,
-            initial_tui_prompt.as_deref(),
-            workspace_files,
+        let res = run_resident_daemon(
+            &sock_path,
             &session_cfg,
             &spent_nusd,
             &*telemetry,
@@ -1846,39 +1595,13 @@ fn dispatch_interactive_surface(
             dialects,
         );
         apply_interactive_extras(&mut session_cfg, extras);
-        let res = if let Some((bind_addr, sock_path, req_auth)) = daemon_bind {
-            surfaces::run_resident_daemon(
-                bind_addr,
-                sock_path,
-                req_auth,
-                &model_id,
-                "acumen",
-                &posture_label,
-                &session_cfg,
-                &spent_nusd,
-                &*telemetry,
-                &mut client,
-            )
-        } else {
-            let tui_cfg = TuiConfig {
-                work_item_id: work_item_id.0,
-                provider_label: String::from("acumen"),
-                model_label: model_id,
-                posture_label,
-                show_reasoning,
-            };
-            run_tui_with_worker(
-                &channel,
-                tui_cfg,
-                initial_ui_mode,
-                initial_tui_prompt.as_deref(),
-                workspace_files,
-                &session_cfg,
-                &spent_nusd,
-                &*telemetry,
-                &mut client,
-            )
-        };
+        let res = run_resident_daemon(
+            &sock_path,
+            &session_cfg,
+            &spent_nusd,
+            &*telemetry,
+            &mut client,
+        );
         let _ = telemetry.flush();
         return res;
     }
@@ -1923,102 +1646,24 @@ fn dispatch_interactive_surface(
         );
         apply_interactive_extras(&mut session_cfg, extras);
 
-        let res = if let Some((bind_addr, sock_path, req_auth)) = daemon_bind {
-            surfaces::run_resident_daemon(
-                bind_addr,
-                sock_path,
-                req_auth,
-                &requested_model,
-                preset.as_str(),
-                &posture_label,
-                &session_cfg,
-                &spent_nusd,
-                &*telemetry,
-                &mut adapter,
-            )
-        } else {
-            let tui_cfg = TuiConfig {
-                work_item_id: work_item_id.0,
-                provider_label: preset.as_str().to_owned(),
-                model_label: requested_model,
-                posture_label,
-                show_reasoning,
-            };
-            run_tui_with_worker(
-                &channel,
-                tui_cfg,
-                initial_ui_mode,
-                initial_tui_prompt.as_deref(),
-                workspace_files,
-                &session_cfg,
-                &spent_nusd,
-                &*telemetry,
-                &mut adapter,
-            )
-        };
+        let res = run_resident_daemon(
+            &sock_path,
+            &session_cfg,
+            &spent_nusd,
+            &*telemetry,
+            &mut adapter,
+        );
         let _ = telemetry.flush();
         res
     }
     #[cfg(not(feature = "cloud-openai"))]
     {
-        let _unused = (daemon_bind, spindle_app, extras);
+        let _unused = (sock_path, extras);
         let _ = telemetry.flush();
         Err(String::from(CLOUD_OPENAI_DISABLED_MSG))
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_tui_with_worker<M>(
-    channel: &SurfaceChannel,
-    tui_cfg: TuiConfig,
-    initial_mode: hexcore_surface_tui::OperatingMode,
-    initial_prompt: Option<&str>,
-    workspace_files: Vec<String>,
-    session_cfg: &SessionConfig,
-    spent_nusd: &AtomicU64,
-    telemetry: &dyn TelemetryPort,
-    model_port: &mut M,
-) -> Result<(), String>
-where
-    M: hexcore_ports::model::ModelBackendPort + Send,
-{
-    let mut ui_result = Ok(());
-    let initial_phase = session_cfg
-        .engineering_phase
-        .unwrap_or_default()
-        .as_str()
-        .to_owned();
-    thread::scope(|scope| {
-        let _shutdown = channel.shutdown_guard();
-        let worker_chan = channel.clone();
-        scope.spawn(move || {
-            let mut router = ModelRouter::from_backend(model_port);
-            InteractiveSurfaceDriver::run_loop(
-                &worker_chan,
-                &mut router,
-                session_cfg,
-                spent_nusd,
-                telemetry,
-            );
-        });
-
-        let mut sub_handle = channel.clone();
-        let mut evt_handle = channel.clone();
-        ui_result = hexcore_surface_tui::run_tui_with_spec(
-            TuiLaunchSpec {
-                cfg: tui_cfg,
-                workspace_files,
-                initial_mode,
-                initial_phase: &initial_phase,
-                initial_prompt,
-            },
-            &mut sub_handle,
-            &mut evt_handle,
-        )
-        .map_err(|e| format!("terminal UI error: {e}"));
-    });
-    ui_result
-}
 fn dispatch_unimplemented_surface(mode: CliMode) -> ExitCode {
     let label = match mode {
         CliMode::Rpc => "rpc",
@@ -2027,7 +1672,7 @@ fn dispatch_unimplemented_surface(mode: CliMode) -> ExitCode {
         _ => "surface",
     };
     eprintln!(
-        "hexcore error: driving surface `{label}` is not yet wired (`not_run`); use `hexcore run` or `hexcore tui`"
+        "hexcore error: driving surface `{label}` is not yet wired (`not_run`); use `hexcore run` or `hexcore daemon`"
     );
     ExitCode::from(2)
 }
