@@ -1207,17 +1207,16 @@ impl InteractiveSurfaceDriver {
                 build_wf: build_workflow_progress,
                 classify_stage: classify_tool_workflow_stage,
             };
-            let outcome = session.run_user_turn(
+            let outcome = session.run_user_turn_v1(
                 &current_prompt,
                 router,
                 spent_nusd,
                 telemetry,
-                None,
-                Some(&mut |delta| {
-                    let res = driver_bridge::forward_model_delta(
+                Some(&mut |ev| {
+                    let res = crate::protocol_v1::reconcile::handle_attempt_event(
                         channel,
                         &delta_ctx,
-                        delta,
+                        ev,
                         &mut tool_seq,
                         &mut active_stage_idx,
                     );

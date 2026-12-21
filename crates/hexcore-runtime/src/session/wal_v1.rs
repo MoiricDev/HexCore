@@ -140,11 +140,6 @@ pub struct ParkedApprovalDetails {
     pub checkpoint_epoch: u64,
 }
 
-pub(crate) struct TurnRunHooks<'a, 'b> {
-    pub extra_tools: Option<&'a mut dyn super::types::ExtraToolHandler>,
-    pub on_delta: Option<super::types::DeltaCallback<'b>>,
-}
-
 pub(crate) struct TurnRunExtras {
     pub user_text: String,
     pub transducer_enabled: bool,

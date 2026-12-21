@@ -225,5 +225,20 @@ mod tests {
             kind: WireErrorKind::DigestMismatch,
         };
         assert_eq!(wire_err.code(), ErrorCode::DigestMismatch);
+
+        assert_eq!(
+            decode_response(r#"{"v":1,"id":1,"ok":true,"snapshot_seq":1,"stream_epoch":"0123456789abcdef0123456789abcdef","work_item_id":"1","turn_status":"parked","active_head":null,"visible_records":[]}"#)
+                .unwrap_err()
+                .code,
+            ErrorCode::BadRequest
+        );
+        assert_eq!(
+            decode_response(r#"{"v":1,"id":1,"ok":true,"snapshot_seq":1,"stream_epoch":"0123456789abcdef0123456789abcdef","work_item_id":"1","turn_status":"sealed","active_head":null,"visible_records":[],"in_flight":{"turn_id":1,"text":""}}"#)
+                .unwrap_err()
+                .code,
+            ErrorCode::BadRequest
+        );
+        assert!(decode_response(r#"{"v":1,"id":1,"ok":true,"snapshot_seq":1,"stream_epoch":"0123456789abcdef0123456789abcdef","work_item_id":"1","turn_status":"parked","active_head":null,"visible_records":[],"in_flight":{"turn_id":1,"text":""}}"#).is_ok());
+        assert!(decode_response(r#"{"v":1,"id":1,"ok":true,"snapshot_seq":1,"stream_epoch":"0123456789abcdef0123456789abcdef","work_item_id":"1","turn_status":"idle","active_head":null,"visible_records":[]}"#).is_ok());
     }
 }

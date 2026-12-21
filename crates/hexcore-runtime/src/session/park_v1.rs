@@ -17,12 +17,12 @@ use crate::workspace_tools::{
 };
 
 use super::PersistentSession;
+use super::attempt_v1::{AttemptCallback, TurnRunHooks};
 use super::effects::{kernel_step, persist_pre_exec_claim, settle_pre_exec_claim};
 use super::epistemic::update_blackboard_after_tool;
 use super::park::ApprovedConfirmOnce;
 use super::types::{
-    DeltaCallback, ExtraToolHandler, ModelRouter, NeurosymbolicArm, SessionOutcome, ToolExecTrace,
-    failed_outcome,
+    ExtraToolHandler, ModelRouter, NeurosymbolicArm, SessionOutcome, ToolExecTrace, failed_outcome,
 };
 use super::wal_v1::{TurnRunExtras, validate_resolve_park_scope};
 
@@ -35,13 +35,13 @@ pub struct V1ParkResolutionRequest<'a> {
 }
 
 impl PersistentSession {
-    pub fn resume_parked_turn_and_continue<S: OsSandboxPort>(
+    pub(crate) fn resume_parked_turn_and_continue<S: OsSandboxPort>(
         &mut self,
         req: V1ParkResolutionRequest<'_>,
         router: &mut ModelRouter<'_>,
         spent_nusd: &AtomicU64,
         telemetry: &dyn TelemetryPort,
-        on_delta: Option<DeltaCallback<'_>>,
+        on_attempt: Option<AttemptCallback<'_>>,
         sandbox: &mut S,
     ) -> SessionOutcome {
         let _posture_scope = ScopedSessionPostureGuard::enter(
@@ -142,9 +142,10 @@ impl PersistentSession {
             router,
             spent_nusd,
             telemetry,
-            super::wal_v1::TurnRunHooks {
+            TurnRunHooks {
                 extra_tools: None,
-                on_delta,
+                on_delta: None,
+                on_attempt,
             },
             sandbox,
             extras,

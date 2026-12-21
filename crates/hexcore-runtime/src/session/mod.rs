@@ -1,6 +1,7 @@
 //! Canonical single-brain multi-turn [`SessionDriver`] and [`PersistentSession`].
 
 pub(crate) mod approval_payload;
+pub(crate) mod attempt_v1;
 mod driver;
 mod effects;
 mod epistemic;
@@ -701,9 +702,10 @@ impl PersistentSession {
             router,
             spent_nusd,
             telemetry,
-            wal_v1::TurnRunHooks {
+            attempt_v1::TurnRunHooks {
                 extra_tools,
                 on_delta,
+                on_attempt: None,
             },
             sandbox,
             extras,
@@ -773,12 +775,13 @@ impl PersistentSession {
         router: &mut ModelRouter<'_>,
         spent_nusd: &AtomicU64,
         telemetry: &dyn TelemetryPort,
-        hooks: wal_v1::TurnRunHooks<'_, '_>,
+        hooks: attempt_v1::TurnRunHooks<'_, '_, '_>,
         sandbox: &mut S,
         extras: wal_v1::TurnRunExtras,
     ) -> SessionOutcome {
         let mut extra_tools = hooks.extra_tools;
         let mut on_delta = hooks.on_delta;
+        let mut on_attempt = hooks.on_attempt;
         let _posture_scope = ScopedSessionPostureGuard::enter(
             Arc::clone(&self.session_edit_posture),
             Arc::clone(&self.session_engineering_phase),
@@ -1137,6 +1140,15 @@ impl PersistentSession {
                 });
 
             let mut model_fingerprint = router.deliberative().model_fingerprint().to_owned();
+            if let Err(cb_err) = attempt_v1::dispatch_attempt_event(
+                &mut on_delta,
+                &mut on_attempt,
+                attempt_v1::AttemptStreamEvent::BeginAttempt,
+            ) {
+                reconcile_budget_nusd(spent_nusd, cfg.limit_nusd, reserved_nusd, 0);
+                last_err = Some(cb_err);
+                break;
+            }
             let stream =
                 match router
                     .deliberative_mut()
@@ -1241,9 +1253,11 @@ impl PersistentSession {
                                 stop_reason_str = format_stop_reason(reason);
                             }
                         }
-                        if let Some(cb) = on_delta.as_deref_mut()
-                            && let Err(cb_err) = cb(&delta)
-                        {
+                        if let Err(cb_err) = attempt_v1::dispatch_attempt_event(
+                            &mut on_delta,
+                            &mut on_attempt,
+                            attempt_v1::AttemptStreamEvent::Delta(&delta),
+                        ) {
                             last_err = Some(cb_err);
                             break;
                         }
@@ -1342,51 +1356,16 @@ impl PersistentSession {
                         || ic > 0
                         || integrity_fault.is_some());
 
-                let steer_payload = if needs_transducer_repair {
-                    let bad_syms: Vec<&str> = sym_audit
-                        .ungrounded_symbols
-                        .iter()
-                        .take(10)
-                        .map(String::as_str)
-                        .collect();
-                    let mut cex_msg =
-                        String::from("[COUNTEREXAMPLE] Your draft violated grounded evidence:");
-                    if !bad_syms.is_empty() {
-                        cex_msg.push_str(&format!(" ungrounded_symbols=[{}]", bad_syms.join(", ")));
-                    }
-                    if ic > 0 {
-                        cex_msg.push_str(&format!(" invalid_citations={ic}"));
-                    }
-                    if let Some(fault) = integrity_fault {
-                        cex_msg.push_str(&format!(" output_integrity_fault={fault}"));
-                    }
-                    cex_msg.push_str(
-                        ". Rewrite a concise, complete technical synthesis citing ONLY verified `<alias>:<rel_path>` files and ONLY real symbol names present in the grounded evidence above. Remove all fabricated symbols, stay within the output token budget, and do NOT emit `<tool_call>` tags or `read_batch` pseudocode.",
-                    );
-                    let witness = hexcore_ports::blackboard::CounterexampleWitness::bounded(
-                        OracleKind::SymbolicConstraint,
-                        String::from("GROUNDING_VIOLATION"),
-                        None,
-                        None,
-                        &cex_msg,
-                        None,
-                        true,
-                    );
-                    let _ = blackboard.record_counterexample(
-                        String::from("grounded_transducer_verifier"),
-                        witness,
-                    );
-                    Some((
-                        RequestId(
-                            self.next_request_id
-                                .saturating_mul(1_000)
-                                .saturating_add(turn_idx as u128 + 1),
-                        ),
-                        cex_msg,
-                    ))
-                } else {
-                    None
-                };
+                let steer_payload = needs_transducer_repair.then(|| {
+                    attempt_v1::build_transducer_repair_steer(
+                        blackboard,
+                        &sym_audit.ungrounded_symbols,
+                        ic,
+                        integrity_fault,
+                        self.next_request_id,
+                        turn_idx,
+                    )
+                });
 
                 let completion_verified = steer_payload.is_none();
                 if let Err(err) = kernel_step(
@@ -1466,6 +1445,14 @@ impl PersistentSession {
                     harness_inefficiencies: harness_ineff,
                 });
                 if completion_verified {
+                    break;
+                }
+                if let Err(cb_err) = attempt_v1::dispatch_attempt_event(
+                    &mut on_delta,
+                    &mut on_attempt,
+                    attempt_v1::AttemptStreamEvent::RetractAttempt,
+                ) {
+                    last_err = Some(cb_err);
                     break;
                 }
                 *prior_cached_read = turn_tokens.cached_read;

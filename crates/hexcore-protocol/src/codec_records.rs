@@ -62,6 +62,15 @@ pub(crate) fn decode_snapshot_result(doc: &Json) -> Result<ResponseResult, Codec
             Some(ev)
         }
     };
+    let expect_in_flight = matches!(
+        turn_status,
+        TurnLifecycleStatus::Active | TurnLifecycleStatus::Parked
+    );
+    if expect_in_flight != in_flight.is_some() {
+        return Err(CodecError::bad_request(
+            "snapshot.in_flight must be present iff turn_status is active or parked",
+        ));
+    }
     Ok(ResponseResult::Snapshot {
         snapshot_seq,
         stream_epoch,
