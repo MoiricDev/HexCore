@@ -5,7 +5,7 @@
 use hexcore_kernel::json::Json;
 use hexcore_ports::surface::ApprovalPayload;
 
-pub(super) fn build_approval_payload(tool_name: &str, args_json: &str) -> ApprovalPayload {
+pub(crate) fn build_approval_payload(tool_name: &str, args_json: &str) -> ApprovalPayload {
     let parsed = Json::parse(args_json).ok();
     let target_path = parsed
         .as_ref()

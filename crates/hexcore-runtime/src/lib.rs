@@ -21,6 +21,7 @@ pub mod platonic;
 mod posture;
 pub mod pricing;
 pub mod probes;
+pub mod protocol_v1;
 pub mod session;
 pub mod shell_tools;
 pub mod surface_driver;

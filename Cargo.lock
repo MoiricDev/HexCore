@@ -354,6 +354,7 @@ dependencies = [
  "hexcore-kernel",
  "hexcore-memory",
  "hexcore-ports",
+ "hexcore-protocol",
  "hexcore-sandbox",
  "hexcore-topology",
  "hexcore-vcs-github",

@@ -1,10 +1,4 @@
-//! Idempotency deduplication, single-writer lease fencing, parked-turn
-//! checkpoints, and the unforgeable `ActiveLeaseProof` ZST (`#8`).
-//!
-//! Time complexity:
-//! - `claim_lease` / `verify_active`: `O(1)`.
-//! - `DedupIndex::lookup` / `record`: `O(log W)` where `W` is bounded window capacity.
-//!   Space complexity: `O(W)` for `DedupIndex`, `0 B` for `ActiveLeaseProof`.
+//! Idempotency deduplication, single-writer lease fencing, and parked-turn checkpoints (`#8`).
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
@@ -411,6 +405,8 @@ pub struct ParkedTurnCheckpoint {
     pub step_seq: u32,
     pub resume_phase: StepPhase,
     pub reason: ParkReason,
+    pub rule_id: String,
+    pub confirm_prompt: String,
     pub pending_tool: Option<ParkedToolSpec>,
     pub queued_sibling_tools: Vec<ParkedToolSpec>,
     pub checkpoint_epoch: u64,

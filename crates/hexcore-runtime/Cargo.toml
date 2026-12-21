@@ -18,6 +18,7 @@ hexcore-cloud-compute.workspace = true
 hexcore-kernel.workspace = true
 hexcore-memory.workspace = true
 hexcore-ports.workspace = true
+hexcore-protocol = { workspace = true }
 hexcore-sandbox.workspace = true
 hexcore-topology.workspace = true
 hexcore-vcs-github.workspace = true

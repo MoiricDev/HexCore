@@ -60,10 +60,10 @@ pub fn compute_confirm_prompt_digest(
 
 /// Read-only Tier-0 policy bypass used exclusively when executing a single tool call whose
 /// concrete `(tool_name, args_json)` just passed digest-verified `CoreInput::ResumeParked`.
-struct ApprovedConfirmOnce {
-    expected_tool: String,
-    expected_json: String,
-    consumed: bool,
+pub(super) struct ApprovedConfirmOnce {
+    pub(super) expected_tool: String,
+    pub(super) expected_json: String,
+    pub(super) consumed: bool,
 }
 
 impl PolicyEvaluator for ApprovedConfirmOnce {
@@ -528,7 +528,6 @@ impl PersistentSession {
             harness_inefficiencies: Vec::new(),
             error: last_err.clone(),
         });
-
         SessionOutcome {
             status,
             custody: custody_str,

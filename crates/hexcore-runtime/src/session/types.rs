@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use hexcore_kernel::context::{ConvergencePolicy, ModelDialect};
 use hexcore_kernel::telemetry::{HarnessInefficiencyClass, ModelInefficiencyClass, TokenBreakdown};
@@ -12,10 +14,9 @@ use hexcore_ports::model::{
     ModelStreamDelta, SamplingPolicy, ToolCallRecord, ToolSpec,
 };
 
-use crate::workspace_tools::EngineeringPhase;
-
 use crate::hierarchy::ContextHierarchy;
 use crate::pricing::PricingSchedule;
+use crate::workspace_tools::EngineeringPhase;
 
 /// Default per-step bump arena capacity (`4 MiB`).
 pub const DEFAULT_STEP_ARENA_BYTES: usize = 4 * 1024 * 1024;
@@ -286,7 +287,7 @@ pub struct SessionConfig {
     /// When `true`, mutating/exec tools prompt interactively (`InterventionVerdict::Confirm`)
     /// rather than hard-denying in ReadOnly posture.
     pub interactive_confirm: bool,
-    /// Optional confined home root override when `repos` is empty (`--repo` omitted).
+    /// Confined home root override when `repos` is empty.
     pub agent_home_override: Option<PathBuf>,
     pub sampling: SamplingPolicy,
     pub step_arena_bytes: usize,
@@ -302,10 +303,13 @@ pub struct SessionConfig {
     pub reasoning_effort: hexcore_ports::provider::ReasoningEffort,
     pub toolbelt_profile: crate::workspace_tools::ToolbeltProfile,
     pub preapprove_forge_writes: bool,
+    pub park_ttl_ms: Option<u64>,
+    pub auto_park_expiry: bool,
+    pub clock_offset_ms: Option<Arc<AtomicU64>>,
+    pub clock_offset_file: Option<PathBuf>,
 }
 
 impl SessionConfig {
-    /// Constructs a [`SessionConfig`] resolving [`ModelDialect`] inside `hexcore-runtime`.
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn new(
@@ -381,11 +385,13 @@ impl SessionConfig {
             reasoning_effort: hexcore_ports::provider::ReasoningEffort::Auto,
             toolbelt_profile: crate::workspace_tools::ToolbeltProfile::default(),
             preapprove_forge_writes: false,
+            park_ttl_ms: None,
+            auto_park_expiry: true,
+            clock_offset_ms: None,
+            clock_offset_file: None,
         }
     }
 
-    /// Sets the active [`hexcore_ports::provider::ServiceTier`], updating `service_tier_label`
-    /// and recomputing tier-accurate `pricing` (`O(|model_label|)`).
     pub fn set_service_tier(&mut self, tier: hexcore_ports::provider::ServiceTier, llm_fake: bool) {
         self.service_tier = tier;
         self.service_tier_label = tier.as_str().to_owned();
@@ -395,8 +401,6 @@ impl SessionConfig {
         }
     }
 
-    /// Applies registered outer adapters from [`crate::DialectRegistry`] to resolve
-    /// [`ModelDialect`] and `usable_input_tokens` for `provider_label` + `model_label` (`O(A)`).
     pub fn apply_dialect_registry(&mut self, registry: &crate::DialectRegistry) -> &mut Self {
         self.dialect = registry.resolve_dialect(&self.provider_label, &self.model_label);
         self.usable_input_tokens = registry.usable_input_tokens(&self.model_label);
@@ -404,7 +408,6 @@ impl SessionConfig {
     }
 }
 
-/// Trace of a single executed tool invocation inside a turn.
 #[derive(Debug, Clone)]
 pub struct ToolExecTrace {
     pub tool_name: String,
@@ -414,8 +417,6 @@ pub struct ToolExecTrace {
     pub policy_denied: bool,
     pub duration_ns: u64,
 }
-
-/// Per-turn trajectory and telemetry summary.
 #[derive(Debug, Clone)]
 pub struct TurnTrace {
     pub turn_index: u32,
@@ -433,8 +434,6 @@ pub struct TurnTrace {
     pub model_inefficiencies: Vec<ModelInefficiencyClass>,
     pub harness_inefficiencies: Vec<HarnessInefficiencyClass>,
 }
-
-/// Complete session execution outcome returned by [`SessionDriver::run`](super::SessionDriver::run).
 #[derive(Debug, Clone)]
 pub struct SessionOutcome {
     pub status: &'static str,
@@ -459,7 +458,5 @@ pub struct SessionOutcome {
     pub error: Option<String>,
 }
 
-/// Streaming delta callback invoked as normalized model deltas arrive.
 pub type DeltaCallback<'a> = &'a mut dyn FnMut(&ModelStreamDelta) -> Result<(), String>;
-
 pub(crate) use super::driver::failed_outcome;

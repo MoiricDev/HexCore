@@ -1,21 +1,16 @@
 //! Canonical single-brain multi-turn [`SessionDriver`] and [`PersistentSession`].
-//!
-//! Routes every CLI (`hexcore run`), interactive TUI, multi-agent workflow composite,
-//! and batch evaluation (`xtask eval`) through one 9-phase `hexcore_kernel::step` loop,
-//! persistent [`EpistemicBlackboard`], optional [`WorldModelPort`], [`LedgerStorePort`] WAL,
-//! [`StepArena`], [`SessionSpillStore`], `PolicyGate`, and [`TelemetryPort`].
-//!
-//! Time complexity: `O(T * (B_sse + B_slice + B_compaction))` across `T` turns.
-//! Space complexity: `O(Q_arena + Q_spill + T * B_msg)` bounded by arena, spill, and memory caps.
 
-mod approval_payload;
+pub(crate) mod approval_payload;
 mod driver;
 mod effects;
 mod epistemic;
 mod park;
+pub(crate) mod park_v1;
 #[cfg(test)]
 mod tests;
+mod turn_v1;
 mod types;
+pub(crate) mod wal_v1;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -64,8 +59,8 @@ use crate::hierarchy::{
 use crate::pricing::{reconcile_budget_nusd, try_reserve_budget_nusd};
 use crate::shell_tools::{ExecutionReceipt, PersistentShellState};
 use crate::transducer::{
-    TransducerIntent, detect_output_integrity_fault, render_grounded_report_markdown,
-    synthesize_grounded_report, transduce_query_plan, verify_grounded_report,
+    detect_output_integrity_fault, render_grounded_report_markdown, synthesize_grounded_report,
+    verify_grounded_report,
 };
 use crate::workspace_tools::{
     EngineeringPhase, ScopedSessionPostureGuard, build_workspace_policy_gate_session,
@@ -80,7 +75,7 @@ use self::effects::{
     kernel_step, perform_sync_compaction_rollover, persist_pre_exec_claim, push_unique,
     settle_pre_exec_claim,
 };
-use self::epistemic::{run_grounded_transducer_pregrounding, update_blackboard_after_tool};
+use self::epistemic::update_blackboard_after_tool;
 pub use self::park::compute_confirm_prompt_digest;
 use self::types::failed_outcome;
 pub use self::types::{
@@ -121,6 +116,7 @@ pub struct PersistentSession {
     world_model: Option<Box<dyn WorldModelPort<Err = WorldModelError> + Send>>,
     search_controller: Option<NeurosymbolicSearchController>,
     ledger_store: Option<Box<dyn LedgerStorePort>>,
+    shared_wal: Option<wal_v1::SharedWalStore>,
     park_ttl_ms: Option<u64>,
     shell_state: PersistentShellState,
     execution_receipts: Vec<ExecutionReceipt>,
@@ -263,7 +259,7 @@ impl PersistentSession {
             .map_err(|e| format!("step arena init failed: {e}"))?;
         let spill_store = SessionSpillStore::new(cfg.spill_quota_bytes.max(64 * 1024))
             .map_err(|e| format!("spill store init failed: {e}"))?;
-        let state = CoreState::new(WorkItemId(cfg.work_item_id), 8);
+        let state = CoreState::new(WorkItemId(cfg.work_item_id), 2048);
         let search_controller = cfg
             .neurosymbolic_arm
             .contains(NeurosymbolicArm::BRANCH_SEARCH)
@@ -294,6 +290,7 @@ impl PersistentSession {
             world_model: None,
             search_controller,
             ledger_store: None,
+            shared_wal: None,
             park_ttl_ms: None,
             shell_state: PersistentShellState::default(),
             execution_receipts: Vec::new(),
@@ -319,8 +316,10 @@ impl PersistentSession {
             .map_err(|e| format!("failed to load WAL recovery bundle: {e:?}"))?;
         if !bundle.events.is_empty() || bundle.parked_checkpoint.is_some() {
             let mut recovered =
-                recover_from_persisted(wi, &bundle.events, bundle.parked_checkpoint, 8)
+                recover_from_persisted(wi, &bundle.events, bundle.parked_checkpoint.clone(), 2048)
                     .map_err(|e| format!("kernel recovery from WAL failed: {e:?}"))?;
+            let max_tid =
+                wal_v1::max_turn_id_in_events(&bundle.events, bundle.parked_checkpoint.as_ref());
             let max_req = (bundle.events.len() as u128).max(u128::from(recovered.current_turn_seq));
             if let Some(checked_out) = bundle.checked_out_head {
                 match checked_out {
@@ -337,8 +336,7 @@ impl PersistentSession {
                 }
             }
             session.active_epoch = recovered.lease.epoch;
-            session.human_turn_count =
-                (bundle.events.len() as u64).max(u64::from(recovered.current_turn_seq));
+            session.human_turn_count = max_tid.max(u64::from(recovered.current_turn_seq));
             session.next_request_id = max_req;
             session.state = recovered;
             session.recompute_projected_pressure();
@@ -619,7 +617,7 @@ impl PersistentSession {
         if let Some(seed_id) = target_seed {
             let forked_state = self
                 .state
-                .fork_child_state(WorkItemId(new_work_item_id), seed_id, 8)
+                .fork_child_state(WorkItemId(new_work_item_id), seed_id, 2048)
                 .map_err(|e| format!("kernel fork_from_parent failed: {e:?}"))?;
             child.active_epoch = forked_state.lease.epoch;
             child.human_turn_count = self
@@ -682,23 +680,7 @@ impl PersistentSession {
         self.recompute_projected_pressure();
         Ok(format!("Rewound turn #{} (WAL head updated)", last_tid.0))
     }
-
-    /// Aborts an active or `Parked` turn, clearing `parked_checkpoint` in both kernel state
-    /// and the attached [`LedgerStorePort`] WAL (`O(1)`).
-    pub fn abort_active_or_parked_turn(&mut self) {
-        if self.state.phase != StepPhase::Phase1DeduplicateFence
-            || self.state.turn_status == TurnStatus::Parked
-        {
-            let _ = kernel_step(&mut self.state, CoreInput::UserAbort);
-            if let Some(ref mut store) = self.ledger_store {
-                let _ = store.save_parked_checkpoint(self.state.work_item_id, None);
-                let _ = store.append_events(self.state.work_item_id, self.state.ledger.records());
-            }
-        }
-    }
-
-    /// Executes one human turn (up to `cfg.max_turns` inner tool steps) against the
-    /// persistent append-only [`CoreState`] and `SessionLedger`.
+    /// Executes one human turn (up to `cfg.max_turns` inner tool steps) against `CoreState` and WAL.
     #[allow(clippy::too_many_arguments)]
     pub fn run_user_turn<S: OsSandboxPort>(
         &mut self,
@@ -706,10 +688,97 @@ impl PersistentSession {
         router: &mut ModelRouter<'_>,
         spent_nusd: &AtomicU64,
         telemetry: &dyn TelemetryPort,
-        mut extra_tools: Option<&mut dyn ExtraToolHandler>,
-        mut on_delta: Option<DeltaCallback<'_>>,
+        extra_tools: Option<&mut dyn ExtraToolHandler>,
+        on_delta: Option<DeltaCallback<'_>>,
         sandbox: &mut S,
     ) -> SessionOutcome {
+        let extras =
+            match self.prepare_user_turn_extras(user_text, router, spent_nusd, Instant::now()) {
+                Ok(e) => e,
+                Err(early) => return *early,
+            };
+        self.run_turn_loop(
+            router,
+            spent_nusd,
+            telemetry,
+            wal_v1::TurnRunHooks {
+                extra_tools,
+                on_delta,
+            },
+            sandbox,
+            extras,
+        )
+    }
+
+    fn prepare_user_turn_extras(
+        &mut self,
+        user_text: &str,
+        router: &mut ModelRouter<'_>,
+        spent_nusd: &AtomicU64,
+        t_start: Instant,
+    ) -> Result<wal_v1::TurnRunExtras, Box<SessionOutcome>> {
+        let (custody, fidelity, conv) = (
+            self.dialect.custody.as_str(),
+            self.dialect.fidelity.as_str(),
+            self.convergence.as_str(),
+        );
+        if self.state.turn_status == TurnStatus::Parked {
+            return Err(Box::new(failed_outcome(
+                custody,
+                fidelity,
+                conv,
+                String::from(
+                    "turn_parked: resolve parked turn via resume_parked_turn before submitting a new turn",
+                ),
+                t_start.elapsed().as_millis(),
+            )));
+        }
+        if self.state.phase != StepPhase::Phase1DeduplicateFence {
+            let _ = kernel_step(&mut self.state, CoreInput::UserAbort);
+        }
+        self.human_turn_count = self.human_turn_count.saturating_add(1);
+        self.next_request_id = self.next_request_id.saturating_add(1);
+        let cur_request_id = self.next_request_id;
+        let (transducer_enabled, initial_user_text, transducer_tokens, transducer_cost) =
+            self.build_initial_user_text(user_text, router, spent_nusd, cur_request_id);
+        let grounded_prompt_snapshot = initial_user_text.clone();
+        if let Err(err) = kernel_step(
+            &mut self.state,
+            CoreInput::Submit {
+                request_id: RequestId(self.next_request_id),
+                turn_id: TurnId(self.human_turn_count),
+                text: initial_user_text,
+            },
+        ) {
+            return Err(Box::new(failed_outcome(
+                custody,
+                fidelity,
+                conv,
+                err,
+                t_start.elapsed().as_millis(),
+            )));
+        }
+        Ok(wal_v1::TurnRunExtras {
+            user_text: user_text.to_owned(),
+            transducer_enabled,
+            cur_request_id,
+            grounded_prompt_snapshot,
+            transducer_tokens,
+            transducer_cost,
+            pre_tool_execs: Vec::new(),
+        })
+    }
+    pub(super) fn run_turn_loop<S: OsSandboxPort>(
+        &mut self,
+        router: &mut ModelRouter<'_>,
+        spent_nusd: &AtomicU64,
+        telemetry: &dyn TelemetryPort,
+        hooks: wal_v1::TurnRunHooks<'_, '_>,
+        sandbox: &mut S,
+        extras: wal_v1::TurnRunExtras,
+    ) -> SessionOutcome {
+        let mut extra_tools = hooks.extra_tools;
+        let mut on_delta = hooks.on_delta;
         let _posture_scope = ScopedSessionPostureGuard::enter(
             Arc::clone(&self.session_edit_posture),
             Arc::clone(&self.session_engineering_phase),
@@ -721,118 +790,19 @@ impl PersistentSession {
         let custody_str = dialect.custody.as_str();
         let fidelity_str = dialect.fidelity.as_str();
         let conv_str = convergence.as_str();
-
-        if self.state.turn_status == TurnStatus::Parked {
-            return failed_outcome(
-                custody_str,
-                fidelity_str,
-                conv_str,
-                String::from(
-                    "turn_parked: resolve parked turn via resume_parked_turn before submitting a new turn",
-                ),
-                t_start.elapsed().as_millis(),
-            );
-        }
-        if self.state.phase != StepPhase::Phase1DeduplicateFence {
-            let _ = kernel_step(&mut self.state, CoreInput::UserAbort);
-        }
-
-        self.human_turn_count = self.human_turn_count.saturating_add(1);
-        self.next_request_id = self.next_request_id.saturating_add(1);
-        let cur_request_id = self.next_request_id;
         let bb_enabled = self
             .cfg
             .neurosymbolic_arm
             .contains(NeurosymbolicArm::RELATIONAL_BLACKBOARD);
-        let transducer_enabled = self
-            .cfg
-            .neurosymbolic_arm
-            .contains(NeurosymbolicArm::GROUNDED_TRANSDUCER);
-
-        let base_user_text = if self.human_turn_count == 1 {
-            match self
-                .hierarchy
-                .as_ref()
-                .and_then(|h| h.handoff_markdown.as_deref())
-                .filter(|s| !s.trim().is_empty())
-            {
-                Some(handoff) => {
-                    format!("[Prior Session Handoff]\n{}\n\n{user_text}", handoff.trim())
-                }
-                None => user_text.to_owned(),
-            }
-        } else {
-            user_text.to_owned()
-        };
-
-        let mut transducer_tokens = TokenBreakdown::default();
-        let mut transducer_cost = 0u64;
-        let mut plan_extra_files: Vec<String> = Vec::new();
-        let mut plan_extra_symbols: Vec<String> = Vec::new();
-        let mut skip_pregrounding = false;
-        if transducer_enabled
-            && let Some(decider) = router.decider_mut()
-            && let Ok((plan, usage)) = transduce_query_plan(
-                decider,
-                &base_user_text,
-                &self.cfg.seed_paths,
-                dialect,
-                cur_request_id as u64,
-            )
-        {
-            transducer_tokens.accum_assign(&usage);
-            let p1_cost = self.cfg.pricing.cost_nusd(
-                usage.billed_input,
-                usage.cached_read,
-                usage.billed_output,
-            );
-            transducer_cost = transducer_cost.saturating_add(p1_cost);
-            reconcile_budget_nusd(spent_nusd, self.cfg.limit_nusd, 0, p1_cost);
-            plan_extra_files = plan.target_files;
-            plan_extra_symbols = plan.target_symbols;
-            if plan.intent == TransducerIntent::Chat
-                && self.cfg.seed_paths.is_empty()
-                && plan_extra_files.is_empty()
-            {
-                skip_pregrounding = true;
-            }
-        }
-
-        let initial_user_text = if transducer_enabled
-            && !skip_pregrounding
-            && !self.cfg.repos.is_empty()
-            && (!self.cfg.seed_paths.is_empty() || !plan_extra_files.is_empty())
-        {
-            run_grounded_transducer_pregrounding(
-                &base_user_text,
-                &self.cfg,
-                &plan_extra_files,
-                &plan_extra_symbols,
-                &mut self.gate,
-                &mut self.verified_read_paths,
-                &mut self.blackboard,
-            )
-        } else {
-            base_user_text
-        };
-        let grounded_prompt_snapshot = initial_user_text.clone();
-
-        if let Err(err) = kernel_step(
-            &mut self.state,
-            CoreInput::Submit {
-                request_id: RequestId(self.next_request_id),
-                turn_id: TurnId(self.human_turn_count),
-                text: initial_user_text,
-            },
-        ) {
-            return failed_outcome(
-                custody_str,
-                fidelity_str,
-                conv_str,
-                err,
-                t_start.elapsed().as_millis(),
-            );
-        }
+        let wal_v1::TurnRunExtras {
+            user_text: handoff_user_text,
+            transducer_enabled,
+            cur_request_id,
+            grounded_prompt_snapshot,
+            transducer_tokens,
+            transducer_cost,
+            pre_tool_execs,
+        } = extras;
 
         let cfg = &self.cfg;
         let hierarchy = &mut self.hierarchy;
@@ -859,7 +829,7 @@ impl PersistentSession {
         let mut parked_for_confirm = false;
 
         let mut turns = 0u64;
-        let mut total_tool_calls = 0u64;
+        let mut total_tool_calls = pre_tool_execs.len() as u64;
         let mut session_tokens = transducer_tokens;
         let mut task_cost = transducer_cost;
         let mut final_visible = String::new();
@@ -868,6 +838,24 @@ impl PersistentSession {
         let mut seen_tool_sigs: BTreeSet<(String, String)> = BTreeSet::new();
         let mut seen_reads: BTreeSet<String> = BTreeSet::new();
         let mut trajectory = Vec::new();
+        if !pre_tool_execs.is_empty() {
+            trajectory.push(TurnTrace {
+                turn_index: 0,
+                tokens: TokenBreakdown::default(),
+                ttft_ns: 0,
+                stream_ns: 0,
+                sse_frames: 0,
+                capacity_retries: 0,
+                cache_hit_bytes: 0,
+                model_fingerprint: String::from("resume_parked"),
+                reasoning_content: String::new(),
+                visible_output: String::new(),
+                tool_calls: Vec::new(),
+                tool_executions: pre_tool_execs,
+                model_inefficiencies: Vec::new(),
+                harness_inefficiencies: Vec::new(),
+            });
+        }
         let mut sess_model_ineff = Vec::new();
         let mut sess_harness_ineff = Vec::new();
         let mut verified_citations = 0u32;
@@ -1608,7 +1596,13 @@ impl PersistentSession {
                             &call.arguments_json,
                             &confirm_prompt,
                         );
-                        state.next_park_expires_at_ms = park_ttl_ms;
+                        let effective_expiry = park_ttl_ms.or_else(|| {
+                            cfg.park_ttl_ms
+                                .map(|ttl| wal_v1::v1_now_ms(cfg).saturating_add(ttl))
+                        });
+                        state.next_park_expires_at_ms = effective_expiry;
+                        state.next_park_rule_id = Some(rule_id.clone());
+                        state.next_park_confirm_prompt = Some(confirm_prompt.clone());
                         if let Err(err) = kernel_step(
                             state,
                             CoreInput::InterventionResolved {
@@ -2161,8 +2155,12 @@ impl PersistentSession {
                 &mut outcome.cost_nusd,
                 spent_nusd,
             );
-            let handoff_md =
-                build_deterministic_handoff(Some(h), user_text, &outcome, comp_summary.as_deref());
+            let handoff_md = build_deterministic_handoff(
+                Some(h),
+                &handoff_user_text,
+                &outcome,
+                comp_summary.as_deref(),
+            );
             if let Err(err) =
                 write_handoff_atomic(&h.context_root, &h.handoff_rel_path, &handoff_md)
             {
