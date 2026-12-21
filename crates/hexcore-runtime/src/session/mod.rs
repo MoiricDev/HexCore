@@ -6,6 +6,7 @@ mod driver;
 mod effects;
 mod epistemic;
 mod park;
+mod park_queue;
 pub(crate) mod park_v1;
 #[cfg(test)]
 mod tests;
@@ -779,20 +780,20 @@ impl PersistentSession {
         sandbox: &mut S,
         extras: wal_v1::TurnRunExtras,
     ) -> SessionOutcome {
-        let mut extra_tools = hooks.extra_tools;
-        let mut on_delta = hooks.on_delta;
-        let mut on_attempt = hooks.on_attempt;
+        let (mut extra_tools, mut on_delta, mut on_attempt) =
+            (hooks.extra_tools, hooks.on_delta, hooks.on_attempt);
         let _posture_scope = ScopedSessionPostureGuard::enter(
             Arc::clone(&self.session_edit_posture),
             Arc::clone(&self.session_engineering_phase),
             Arc::clone(&self.session_net_approved),
         );
         let t_start = Instant::now();
-        let dialect = self.dialect;
-        let convergence = self.convergence;
-        let custody_str = dialect.custody.as_str();
-        let fidelity_str = dialect.fidelity.as_str();
-        let conv_str = convergence.as_str();
+        let (dialect, convergence) = (self.dialect, self.convergence);
+        let (custody_str, fidelity_str, conv_str) = (
+            dialect.custody.as_str(),
+            dialect.fidelity.as_str(),
+            convergence.as_str(),
+        );
         let bb_enabled = self
             .cfg
             .neurosymbolic_arm
@@ -831,10 +832,8 @@ impl PersistentSession {
         let park_ttl_ms = self.park_ttl_ms;
         let mut parked_for_confirm = false;
 
-        let mut turns = 0u64;
-        let mut total_tool_calls = pre_tool_execs.len() as u64;
-        let mut session_tokens = transducer_tokens;
-        let mut task_cost = transducer_cost;
+        let (mut turns, mut total_tool_calls) = (0u64, pre_tool_execs.len() as u64);
+        let (mut session_tokens, mut task_cost) = (transducer_tokens, transducer_cost);
         let mut final_visible = String::new();
         let mut last_stop_reason = StopReason::EndTurn;
         let mut last_err: Option<String> = None;

@@ -325,6 +325,12 @@ pub struct CoreState {
 }
 
 impl CoreState {
+    #[must_use]
+    pub fn active_tool_dispatch(&self) -> Option<(ToolCallId, &str, &str)> {
+        self.active_tool
+            .as_ref()
+            .map(|t| (t.tool_call_id, t.tool_name.as_str(), t.args_json.as_str()))
+    }
     /// Initializes a fresh `CoreState` at `Phase1DeduplicateFence`.
     #[must_use]
     pub fn new(work_item_id: WorkItemId, dedup_capacity: usize) -> Self {
@@ -926,7 +932,6 @@ fn handle_phase2_lease_and_budget(
                         state.guide_feedback.push(note_text);
                     }
                     let pending_id = pending.tool_call_id;
-                    let args_hash = canonical_args_digest(&pending.tool_name, &pending.args_json);
                     state.append_event(
                         Some(turn_id),
                         Some(cp.step_id),
@@ -934,7 +939,10 @@ fn handle_phase2_lease_and_budget(
                         SessionEvent::ToolCallClaimed {
                             tool_call_id: pending_id,
                             tool_name: pending.tool_name.clone(),
-                            args_hash,
+                            args_hash: canonical_args_digest(
+                                &pending.tool_name,
+                                &pending.args_json,
+                            ),
                             idempotent_hint: false,
                         },
                     )?;
@@ -1296,28 +1304,17 @@ fn handle_phase6_intervention(
     }
 
     match verdict {
-        InterventionVerdict::Proceed => {
-            state.active_tool = Some(dispatch);
-            state.phase = StepPhase::Phase7ParkOrDispatchSandboxed;
-            awaiting(
-                state.phase,
-                vec![EffectCommand::PersistPreExecClaim { tool_call_id }],
-            )
-        }
-        InterventionVerdict::Transform { patched_args_json } => {
-            dispatch.args_json = patched_args_json;
-            state.active_tool = Some(dispatch);
-            state.phase = StepPhase::Phase7ParkOrDispatchSandboxed;
-            awaiting(
-                state.phase,
-                vec![EffectCommand::PersistPreExecClaim { tool_call_id }],
-            )
-        }
-        InterventionVerdict::Confirm { prompt_digest } => {
-            dispatch.park_reason = Some(ParkReason::HumanConfirm {
-                tool_call_id,
-                prompt_digest,
-            });
+        InterventionVerdict::Proceed
+        | InterventionVerdict::Transform { .. }
+        | InterventionVerdict::Confirm { .. } => {
+            if let InterventionVerdict::Transform { patched_args_json } = verdict {
+                dispatch.args_json = patched_args_json;
+            } else if let InterventionVerdict::Confirm { prompt_digest } = verdict {
+                dispatch.park_reason = Some(ParkReason::HumanConfirm {
+                    tool_call_id,
+                    prompt_digest,
+                });
+            }
             state.active_tool = Some(dispatch);
             state.phase = StepPhase::Phase7ParkOrDispatchSandboxed;
             awaiting(
