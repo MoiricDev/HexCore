@@ -411,6 +411,8 @@ fn run_verify() -> Result<(), String> {
         "hexcore-kernel",
         "-p",
         "hexcore-protocol",
+        "-p",
+        "graph-ir",
         "--target",
         "wasm32-unknown-unknown",
     ];
@@ -421,7 +423,8 @@ fn run_verify() -> Result<(), String> {
     results.push(CheckResult {
         name: "wasm32_no_std",
         status: Status::Passed,
-        scope: "hexcore-kernel and hexcore-protocol compiled for wasm32-unknown-unknown".into(),
+        scope: "hexcore-kernel, hexcore-protocol, and graph-ir compiled for wasm32-unknown-unknown"
+            .into(),
     });
 
     let test_scope = run_tests(&root, &["--workspace"], locked)?;

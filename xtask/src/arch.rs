@@ -379,7 +379,7 @@ fn classify_ring(root: &Path, name: &str, manifest: &Path) -> Result<Ring, Strin
     }
     match name {
         "hexcore-kernel" => Ok(Ring::Kernel),
-        "hexcore-protocol" => Ok(Ring::Protocol),
+        "hexcore-protocol" | "graph-ir" => Ok(Ring::Protocol),
         "hexcore-ports" => Ok(Ring::Ports),
         "hexcore-app" => Ok(Ring::App),
         "hexcore-runtime" => Ok(Ring::Runtime),
@@ -407,6 +407,7 @@ fn validate_edge_rules(
     for required in [
         "hexcore-kernel",
         "hexcore-protocol",
+        "graph-ir",
         "hexcore-ports",
         "hexcore-app",
         "hexcore-runtime",
@@ -628,6 +629,20 @@ fn verify_crate_invariants(root: &Path) -> Result<(), String> {
         if !protocol_lib.contains(required) {
             return Err(format!(
                 "crates/hexcore-protocol/src/lib.rs must declare `{required}`"
+            ));
+        }
+    }
+
+    let graph_ir_lib = fs::read_to_string(root.join("crates/graph-ir/src/lib.rs"))
+        .map_err(|e| format!("failed to read crates/graph-ir/src/lib.rs: {e}"))?;
+    for required in [
+        "#![no_std]",
+        "#![forbid(unsafe_code)]",
+        "extern crate alloc;",
+    ] {
+        if !graph_ir_lib.contains(required) {
+            return Err(format!(
+                "crates/graph-ir/src/lib.rs must declare `{required}`"
             ));
         }
     }
@@ -1368,6 +1383,7 @@ mod tests {
         BTreeMap::from([
             kernel,
             node("hexcore-protocol", Ring::Protocol, &[]),
+            node("graph-ir", Ring::Protocol, &[]),
             node("hexcore-ports", Ring::Ports, &["hexcore-kernel"]),
             node(
                 "hexcore-app",
