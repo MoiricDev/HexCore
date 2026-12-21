@@ -340,6 +340,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hexcore-protocol"
+version = "0.1.0"
+
+[[package]]
 name = "hexcore-runtime"
 version = "0.1.0"
 dependencies = [
