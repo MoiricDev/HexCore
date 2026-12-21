@@ -2,11 +2,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use hexcore_kernel::lease::ParkedTurnCheckpoint;
 use hexcore_kernel::ledger::ToolCallId;
 use hexcore_kernel::step::{CoreInput, EffectCommand, TokenBudgetSnapshot};
 use hexcore_kernel::telemetry::TokenBreakdown;
-use hexcore_ports::containment::{GateDecision, OsSandboxPort, PolicyGate, ResolvedArgs};
+use hexcore_ports::containment::{GateDecision, OsSandboxPort, ResolvedArgs};
 use hexcore_ports::telemetry::{TelemetryPort, ToolObservation};
 use hexcore_protocol::ApprovalScope;
 use hexcore_sandbox::LinuxConfinedFs;
@@ -20,12 +19,11 @@ use super::PersistentSession;
 use super::attempt_v1::{AttemptCallback, TurnRunHooks};
 use super::effects::{kernel_step, persist_pre_exec_claim, settle_pre_exec_claim};
 use super::epistemic::update_blackboard_after_tool;
-use super::park::ApprovedConfirmOnce;
+use super::park_queue::{ResumeOutcomeMeta, clear_resumed_once_gate, lookup_proposed_slot};
 use super::types::{
     ExtraToolHandler, ModelRouter, NeurosymbolicArm, SessionOutcome, ToolExecTrace, failed_outcome,
 };
 use super::wal_v1::{TurnRunExtras, validate_resolve_park_scope};
-
 pub struct V1ParkResolutionRequest<'a> {
     pub approved: bool,
     pub approved_digest: Option<[u8; 32]>,
@@ -58,7 +56,6 @@ impl PersistentSession {
         let fail = |msg: String| {
             failed_outcome(custody, fidelity, conv, msg, t_start.elapsed().as_millis())
         };
-
         let Some(cp) = self.state.parked_checkpoint.clone() else {
             return fail(String::from("not_parked"));
         };
@@ -74,26 +71,30 @@ impl PersistentSession {
                 return fail(err);
             }
         }
-        let resume_inp = CoreInput::ResumeParked {
-            turn_id: cp.turn_id,
-            approved: req.approved,
-            note: None,
-            epoch: cp.checkpoint_epoch,
-            approved_digest: req.approved_digest,
-            now_ms: req.now_ms,
-        };
-        if let Err(err) = kernel_step(&mut self.state, resume_inp) {
+        if let Err(err) = kernel_step(
+            &mut self.state,
+            CoreInput::ResumeParked {
+                turn_id: cp.turn_id,
+                approved: req.approved,
+                note: None,
+                epoch: cp.checkpoint_epoch,
+                approved_digest: req.approved_digest,
+                now_ms: req.now_ms,
+            },
+        ) {
             return fail(err);
         }
-        let lease_inp = CoreInput::LeaseReady {
-            epoch: cp.checkpoint_epoch,
-            budget: TokenBudgetSnapshot {
-                usable_input_tokens: self.cfg.usable_input_tokens,
-                pressure_tokens: self.last_pressure.max(1),
-                shadow_delta_tokens: 0,
+        let lease_out = match kernel_step(
+            &mut self.state,
+            CoreInput::LeaseReady {
+                epoch: cp.checkpoint_epoch,
+                budget: TokenBudgetSnapshot {
+                    usable_input_tokens: self.cfg.usable_input_tokens,
+                    pressure_tokens: self.last_pressure.max(1),
+                    shadow_delta_tokens: 0,
+                },
             },
-        };
-        let lease_out = match kernel_step(&mut self.state, lease_inp) {
+        ) {
             Ok(out) => out,
             Err(err) => return fail(err),
         };
@@ -108,26 +109,40 @@ impl PersistentSession {
         }
         self.apply_v1_approval_scope(tool_name, req.scope);
 
-        let mut tool_executions = Vec::new();
-        let dispatch = lease_out.effects.iter().find_map(|e| match e {
+        let (mut tool_executions, mut extra_tools) = (Vec::new(), req.extra_tools);
+        if let Some((tc_id, args_json)) = lease_out.effects.iter().find_map(|e| match e {
             EffectCommand::DispatchSandboxedTool {
                 tool_call_id,
                 args_json,
             } => Some((*tool_call_id, args_json.clone())),
             _ => None,
-        });
-        if let Some((tc_id, args_json)) = dispatch {
+        }) {
             match self.exec_resumed_tool_v1(
-                &cp,
+                tool_name,
                 tc_id,
                 &args_json,
-                req.extra_tools,
+                &mut extra_tools,
                 telemetry,
                 sandbox,
             ) {
                 Ok(exec) => tool_executions.push(exec),
                 Err(err) => return fail(err),
             }
+        }
+        if let Some(parked_out) = self.maybe_park_queued_tools_after_resume(
+            &mut extra_tools,
+            telemetry,
+            sandbox,
+            spent_nusd,
+            &mut tool_executions,
+            ResumeOutcomeMeta {
+                custody,
+                fidelity,
+                conv,
+                elapsed_ms: t_start.elapsed().as_millis(),
+            },
+        ) {
+            return parked_out;
         }
         let extras = TurnRunExtras {
             user_text: String::new(),
@@ -152,41 +167,26 @@ impl PersistentSession {
         )
     }
 
-    fn exec_resumed_tool_v1<S: OsSandboxPort>(
+    pub(super) fn exec_resumed_tool_v1<S: OsSandboxPort>(
         &mut self,
-        cp: &ParkedTurnCheckpoint,
+        tool_name_in: &str,
         tc_id: ToolCallId,
         args_json: &str,
-        extra_tools: Option<&mut dyn ExtraToolHandler>,
+        extra_tools: &mut Option<&mut dyn ExtraToolHandler>,
         telemetry: &dyn TelemetryPort,
         sandbox: &mut S,
     ) -> Result<ToolExecTrace, String> {
-        let tool_name = cp
-            .pending_tool
-            .as_ref()
-            .map_or_else(String::new, |t| t.tool_name.clone());
+        let tool_name = tool_name_in.to_owned();
+        let slot_index = lookup_proposed_slot(&self.state, tc_id);
         persist_pre_exec_claim(
             self.ledger_store.as_mut(),
             &self.state,
-            0,
+            slot_index,
             tc_id,
             &tool_name,
             args_json,
         )?;
-        let mut once_gate = PolicyGate::new();
-        once_gate.register(Box::new(ApprovedConfirmOnce {
-            expected_tool: tool_name.clone(),
-            expected_json: args_json.to_owned(),
-            consumed: false,
-        }));
-        let proof = match once_gate.evaluate(ResolvedArgs {
-            tool_name: tool_name.clone(),
-            call_id: format!("resume_{}", tc_id.0),
-            canonical_json: args_json.to_owned(),
-        }) {
-            GateDecision::Cleared { proof, .. } => proof,
-            other => return Err(format!("unexpected resume gate rejection: {other:?}")),
-        };
+        let proof = clear_resumed_once_gate(&tool_name, tc_id, args_json)?;
         let lease_proof = self
             .state
             .lease
@@ -220,7 +220,7 @@ impl PersistentSession {
                 ),
                 Err(e) => (json_error(&format!("confined fs failed: {e:?}")), false),
             }
-        } else if let Some(extra) = extra_tools
+        } else if let Some(extra) = extra_tools.as_deref_mut()
             && let Some(out) = extra.execute(&tool_name, args_json)
         {
             (out.result_json, out.ok)
