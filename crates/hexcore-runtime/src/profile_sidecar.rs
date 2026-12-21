@@ -4,11 +4,15 @@ use std::sync::atomic::AtomicU64;
 
 use hexcore_app::lineage::SystemProfileId;
 use hexcore_kernel::telemetry::TokenBreakdown;
-use hexcore_ports::model::{BoxedModelDeltaStream, ModelBackendPort, ModelStreamDelta};
+use hexcore_ports::model::{
+    BoxedModelDeltaStream, ModelBackendPort, ModelStreamDelta, SamplingPolicy, ToolGrammarMode,
+};
 
 use crate::catalog::default_pricing_for_model_and_tier;
 use crate::pricing::reconcile_budget_nusd;
-use crate::session::SessionOutcome;
+use crate::profile_arbiter::run_bounded_arbiter_pass;
+use crate::session::attempt::{AttemptCallback, AttemptStreamEvent};
+use crate::session::{PersistentSession, SessionOutcome};
 use crate::transducer::{QueryPlan, TransducerIntent, transduce_query_plan};
 
 /// Latest healthy backing model identifiers resolved per specialist lane.
@@ -158,4 +162,147 @@ pub(crate) fn run_sidecar_query_plan(
         }
     }
     out
+}
+
+/// Runs one warm-KV repair steer on `runner_lane`, emits live UDS retract/replace deltas,
+/// and persists the repaired assistant message into `SessionLedger` + WAL.
+pub(crate) fn run_arbiter_repair_and_stream(
+    runner: &mut dyn ModelBackendPort,
+    session: &mut PersistentSession,
+    directive: &str,
+    spent_nusd: &AtomicU64,
+    on_attempt: &mut Option<AttemptCallback<'_>>,
+    outcome: &mut SessionOutcome,
+    receipt: &mut RouteReceipt,
+) {
+    let Some(prompt) = session.build_arbiter_repair_prompt(directive) else {
+        return;
+    };
+    let Ok(stream) = runner.as_deliberative_mut().stream_turn_dyn(
+        &prompt,
+        ToolGrammarMode::None,
+        SamplingPolicy::deterministic(),
+    ) else {
+        return;
+    };
+    let Some((repaired, rep_usage)) = drain_visible_and_usage(stream) else {
+        return;
+    };
+    if repaired.trim().is_empty() {
+        return;
+    }
+    let rep_cost = session.config().pricing.cost_nusd(
+        rep_usage.billed_input,
+        rep_usage.cached_read,
+        rep_usage.billed_output,
+    );
+    reconcile_budget_nusd(spent_nusd, session.config().limit_nusd, 0, rep_cost);
+
+    if let Some(cb) = on_attempt.as_deref_mut() {
+        let delta = ModelStreamDelta::VisibleTextDelta(repaired.clone());
+        for ev in [
+            AttemptStreamEvent::RetractAttempt,
+            AttemptStreamEvent::BeginAttempt,
+            AttemptStreamEvent::Delta(&delta),
+        ] {
+            if let Err(err) = cb(ev) {
+                outcome.error = Some(err);
+                break;
+            }
+        }
+    }
+    if outcome.error.is_none()
+        && let Err(err) = session.persist_arbiter_repaired_message(&repaired)
+    {
+        outcome.error = Some(err);
+    }
+    outcome.final_visible = repaired;
+    outcome.tokens.accum_assign(&rep_usage);
+    outcome.cost_nusd = outcome.cost_nusd.saturating_add(rep_cost);
+    receipt.kv_hit_pct = kv_hit_pct_from(outcome);
+    receipt.cached_tokens = outcome.tokens.cached_read;
+}
+
+/// Borrowed specialist lanes passed into [`run_arbiter_stage`].
+pub(crate) struct ArbiterStageLanes<'a> {
+    pub runner: &'a mut dyn ModelBackendPort,
+    pub arbiter: &'a mut dyn ModelBackendPort,
+    pub tie_breaker: Option<&'a mut dyn ModelBackendPort>,
+    pub resolved: &'a ResolvedLaneModels,
+}
+
+/// Runs bounded cross-family arbitration (with optional 3rd-family tie-breaker on disagreement)
+/// and executes warm-KV repair steer + live UDS retract/replace + WAL persistence on disagreement.
+pub(crate) fn run_arbiter_stage(
+    lanes: ArbiterStageLanes<'_>,
+    user_text: &str,
+    session: &mut PersistentSession,
+    spent_nusd: &AtomicU64,
+    on_attempt: &mut Option<AttemptCallback<'_>>,
+    outcome: &mut SessionOutcome,
+    receipt: &mut RouteReceipt,
+) {
+    let res = run_bounded_arbiter_pass(
+        lanes.arbiter,
+        lanes.tie_breaker,
+        lanes.resolved,
+        user_text,
+        outcome,
+        session,
+        spent_nusd,
+    );
+    outcome.tokens.accum_assign(&res.usage);
+    outcome.cost_nusd = outcome.cost_nusd.saturating_add(res.cost_nusd);
+    receipt.arbiter_summary = res.summary;
+    receipt.arbiter_packet_tokens = res.packet_tokens;
+    receipt.council_disagreement = res.council_disagreement;
+    if res.council_disagreement
+        && outcome.error.is_none()
+        && let Some(ref directive) = res.directive
+    {
+        run_arbiter_repair_and_stream(
+            lanes.runner,
+            session,
+            directive,
+            spent_nusd,
+            on_attempt,
+            outcome,
+            receipt,
+        );
+    }
+}
+
+pub(crate) fn refresh_synthesis_lanes(
+    lanes: [Option<&mut Box<dyn ModelBackendPort + Send>>; 3],
+    slot: &mut Option<String>,
+    next: Option<&str>,
+) {
+    if let Some(synth) = next
+        && slot.as_deref() != Some(synth)
+    {
+        for lane in lanes.into_iter().flatten() {
+            if let Err(err) = lane.switch_model(synth) {
+                eprintln!("synthesis lane refresh failed: {err:?}");
+            }
+        }
+        *slot = Some(synth.to_owned());
+    }
+}
+
+pub(crate) fn refresh_optional_lane(
+    lane: &mut Option<Box<dyn ModelBackendPort + Send>>,
+    slot: &mut Option<String>,
+    next: Option<&str>,
+) {
+    match next {
+        Some(target) if slot.as_deref() != Some(target) => {
+            if let Some(b) = lane.as_mut()
+                && b.switch_model(target).is_ok()
+            {
+                *slot = Some(target.to_owned());
+            }
+        }
+        None => *slot = None,
+        Some(_) => {}
+    }
 }

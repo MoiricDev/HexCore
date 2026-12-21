@@ -12,13 +12,14 @@ use hexcore_ports::model::ModelBackendPort;
 use hexcore_ports::provider::ReasoningEffort;
 use hexcore_ports::telemetry::TelemetryPort;
 
+use crate::profile_arbiter::should_run_arbiter;
 pub use crate::profile_arbiter::{MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS};
-use crate::profile_arbiter::{
-    run_arbiter_repair_on_runner, run_bounded_arbiter_pass, should_run_arbiter,
+use crate::profile_sidecar::{
+    ArbiterStageLanes, refresh_optional_lane, refresh_synthesis_lanes, run_arbiter_stage,
+    run_sidecar_query_plan,
 };
 pub use crate::profile_sidecar::{ResolvedLaneModels, RouteReceipt, turn_is_clean_synthesis_seam};
-use crate::profile_sidecar::{kv_hit_pct_from, run_sidecar_query_plan};
-use crate::session::attempt::AttemptCallback;
+use crate::session::attempt::{AttemptCallback, AttemptStreamEvent};
 use crate::session::{ModelRouter, PersistentSession, SessionOutcome};
 
 /// Persistent multi-lane router owning isolated backend instances per specialist lane.
@@ -28,6 +29,7 @@ pub struct ProfilePoolRouter {
     decider_lane: Option<Box<dyn ModelBackendPort + Send>>,
     compressor_lane: Option<Box<dyn ModelBackendPort + Send>>,
     arbiter_lane: Option<Box<dyn ModelBackendPort + Send>>,
+    tie_breaker_lane: Option<Box<dyn ModelBackendPort + Send>>,
     resolved: ResolvedLaneModels,
     active_profile: SystemProfileId,
 }
@@ -45,6 +47,7 @@ impl ProfilePoolRouter {
             decider_lane: None,
             compressor_lane: None,
             arbiter_lane: None,
+            tie_breaker_lane: None,
             resolved: ResolvedLaneModels {
                 runner: runner_model.into(),
                 synthesis: None,
@@ -83,6 +86,18 @@ impl ProfilePoolRouter {
         self
     }
 
+    /// Attaches an isolated 3rd-family `tie_breaker` lane invoked strictly on council disagreement.
+    #[must_use]
+    pub fn with_tie_breaker_lane(
+        mut self,
+        tie_breaker: Box<dyn ModelBackendPort + Send>,
+        tie_breaker_model: impl Into<String>,
+    ) -> Self {
+        self.tie_breaker_lane = Some(tie_breaker);
+        self.resolved.tie_breaker = Some(tie_breaker_model.into());
+        self
+    }
+
     #[must_use]
     pub const fn active_profile(&self) -> SystemProfileId {
         self.active_profile
@@ -96,6 +111,10 @@ impl ProfilePoolRouter {
         self.arbiter_lane.is_some()
     }
     #[must_use]
+    pub const fn has_tie_breaker(&self) -> bool {
+        self.tie_breaker_lane.is_some()
+    }
+    #[must_use]
     pub const fn resolved_models(&self) -> &ResolvedLaneModels {
         &self.resolved
     }
@@ -107,23 +126,19 @@ impl ProfilePoolRouter {
 
     /// Switches the active system profile, rejecting unavailable multi-lane profiles.
     pub fn set_active_profile(&mut self, profile: SystemProfileId) -> Result<(), String> {
-        match profile {
-            SystemProfileId::Runner => {
-                self.active_profile = profile;
-                Ok(())
-            }
-            SystemProfileId::Tandem if self.has_tandem() => {
-                self.active_profile = profile;
-                Ok(())
-            }
-            SystemProfileId::Arbiter if self.has_arbiter() => {
-                self.active_profile = profile;
-                Ok(())
-            }
-            _ => Err(format!(
+        let ok = match profile {
+            SystemProfileId::Runner => true,
+            SystemProfileId::Tandem => self.has_tandem(),
+            SystemProfileId::Arbiter => self.has_arbiter(),
+        };
+        if ok {
+            self.active_profile = profile;
+            Ok(())
+        } else {
+            Err(format!(
                 "Profile `{}` is unavailable on active provider",
                 profile.as_str()
-            )),
+            ))
         }
     }
 
@@ -134,31 +149,25 @@ impl ProfilePoolRouter {
         {
             self.resolved.runner = next.runner.clone();
         }
-        if let Some(ref synth) = next.synthesis
-            && self.resolved.synthesis.as_deref() != Some(synth.as_str())
-        {
-            for lane in [
+        refresh_synthesis_lanes(
+            [
                 self.synthesis_lane.as_mut(),
                 self.decider_lane.as_mut(),
                 self.compressor_lane.as_mut(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if let Err(err) = lane.switch_model(synth) {
-                    eprintln!("synthesis lane refresh failed: {err:?}");
-                }
-            }
-            self.resolved.synthesis = Some(synth.clone());
-        }
-        if let Some(ref arb) = next.arbiter
-            && self.resolved.arbiter.as_deref() != Some(arb.as_str())
-            && let Some(lane) = self.arbiter_lane.as_mut()
-            && lane.switch_model(arb).is_ok()
-        {
-            self.resolved.arbiter = Some(arb.clone());
-        }
-        self.resolved.tie_breaker = next.tie_breaker.clone();
+            ],
+            &mut self.resolved.synthesis,
+            next.synthesis.as_deref(),
+        );
+        refresh_optional_lane(
+            &mut self.arbiter_lane,
+            &mut self.resolved.arbiter,
+            next.arbiter.as_deref(),
+        );
+        refresh_optional_lane(
+            &mut self.tie_breaker_lane,
+            &mut self.resolved.tie_breaker,
+            next.tie_breaker.as_deref(),
+        );
     }
 
     /// Updates primary reasoning effort while keeping sidecar decider/compressor fast.
@@ -166,10 +175,12 @@ impl ProfilePoolRouter {
         self.runner_lane
             .set_reasoning_effort(effort)
             .map_err(|e| format!("{e:?}"))?;
-        for lane in [self.synthesis_lane.as_mut(), self.arbiter_lane.as_mut()]
-            .into_iter()
-            .flatten()
-        {
+        let lanes = [
+            self.synthesis_lane.as_mut(),
+            self.arbiter_lane.as_mut(),
+            self.tie_breaker_lane.as_mut(),
+        ];
+        for lane in lanes.into_iter().flatten() {
             if let Err(err) = lane.set_reasoning_effort(effort) {
                 eprintln!("lane reasoning effort sync skipped: {err:?}");
             }
@@ -184,14 +195,14 @@ impl ProfilePoolRouter {
         target_pct: u8,
         spent_nusd: &AtomicU64,
     ) -> Result<(u8, u8), String> {
-        if self.active_profile != SystemProfileId::Runner
+        let lane = if self.active_profile != SystemProfileId::Runner
             && let Some(comp) = self.compressor_lane.as_mut()
         {
-            let mut router = ModelRouter::from_backend(comp.as_mut());
-            return session.compact_zone2_now(target_pct, &mut router, spent_nusd);
-        }
-        let mut router = ModelRouter::from_backend(self.runner_lane.as_mut());
-        session.compact_zone2_now(target_pct, &mut router, spent_nusd)
+            comp.as_mut()
+        } else {
+            self.runner_lane.as_mut()
+        };
+        session.compact_zone2_now(target_pct, &mut ModelRouter::from_backend(lane), spent_nusd)
     }
 
     /// Public turn execution entry point without internal attempt callbacks.
@@ -213,7 +224,7 @@ impl ProfilePoolRouter {
         user_text: &str,
         spent_nusd: &AtomicU64,
         telemetry: &dyn TelemetryPort,
-        on_attempt: Option<AttemptCallback<'_>>,
+        mut on_attempt: Option<AttemptCallback<'_>>,
         sandbox: &mut S,
     ) -> (SessionOutcome, RouteReceipt) {
         let profile = self.active_profile;
@@ -254,7 +265,11 @@ impl ProfilePoolRouter {
             )
         });
 
-        let (primary_lane, primary_model, mut outcome) =
+        let (primary_lane, primary_model, mut outcome) = {
+            let has_cb = on_attempt.is_some();
+            let mut fwd =
+                |ev: AttemptStreamEvent<'_>| on_attempt.as_deref_mut().map_or(Ok(()), |cb| cb(ev));
+            let cb_opt = has_cb.then_some(&mut fwd as AttemptCallback<'_>);
             if clean_seam && let Some(synth) = self.synthesis_lane.as_mut() {
                 let model = self
                     .resolved
@@ -268,7 +283,7 @@ impl ProfilePoolRouter {
                     &mut router,
                     spent_nusd,
                     telemetry,
-                    on_attempt,
+                    cb_opt,
                     sandbox,
                 );
                 session.sync_lane_model_params(&self.resolved.runner);
@@ -290,11 +305,12 @@ impl ProfilePoolRouter {
                     &mut router,
                     spent_nusd,
                     telemetry,
-                    on_attempt,
+                    cb_opt,
                     sandbox,
                 );
                 ("runner", self.resolved.runner.clone(), out)
-            };
+            }
+        };
 
         outcome.tokens.accum_assign(&sidecar.usage);
         outcome.cost_nusd = outcome.cost_nusd.saturating_add(sidecar.cost_nusd);
@@ -306,38 +322,26 @@ impl ProfilePoolRouter {
             &outcome,
         );
         if profile == SystemProfileId::Arbiter
+            && session.parked_checkpoint().is_none()
             && should_run_arbiter(&outcome, plan_intent)
             && let Some(arb) = self.arbiter_lane.as_mut()
         {
-            let res = run_bounded_arbiter_pass(
-                arb.as_mut(),
-                &self.resolved,
+            let tb = self.tie_breaker_lane.as_deref_mut().map(|b| &mut *b as _);
+            let lanes = ArbiterStageLanes {
+                runner: self.runner_lane.as_mut(),
+                arbiter: arb.as_mut(),
+                tie_breaker: tb,
+                resolved: &self.resolved,
+            };
+            run_arbiter_stage(
+                lanes,
                 user_text,
-                &outcome,
                 session,
                 spent_nusd,
+                &mut on_attempt,
+                &mut outcome,
+                &mut receipt,
             );
-            outcome.tokens.accum_assign(&res.usage);
-            outcome.cost_nusd = outcome.cost_nusd.saturating_add(res.cost_nusd);
-            receipt.arbiter_summary = res.summary;
-            receipt.arbiter_packet_tokens = res.packet_tokens;
-            receipt.council_disagreement = res.council_disagreement;
-            if res.council_disagreement
-                && outcome.error.is_none()
-                && let Some(ref directive) = res.directive
-                && let Some((repaired, rep_usage, rep_cost)) = run_arbiter_repair_on_runner(
-                    self.runner_lane.as_mut(),
-                    session,
-                    directive,
-                    spent_nusd,
-                )
-            {
-                outcome.final_visible = repaired;
-                outcome.tokens.accum_assign(&rep_usage);
-                outcome.cost_nusd = outcome.cost_nusd.saturating_add(rep_cost);
-                receipt.kv_hit_pct = kv_hit_pct_from(&outcome);
-                receipt.cached_tokens = outcome.tokens.cached_read;
-            }
         }
         (outcome, receipt)
     }

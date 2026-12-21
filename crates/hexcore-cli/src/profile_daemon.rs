@@ -15,7 +15,9 @@ use hexcore_ports::containment::SecretLeaseMaterial;
 #[cfg(feature = "cloud-openai")]
 use hexcore_ports::provider::{FIREWORKS_DEFAULT_MODEL, ProviderPreset, ReasoningEffort};
 #[cfg(feature = "cloud-openai")]
-use hexcore_runtime::{FIREWORKS_GLM_ARBITER_MODEL, FIREWORKS_GLM_FLASH_MODEL};
+use hexcore_runtime::{
+    FIREWORKS_GLM_ARBITER_MODEL, FIREWORKS_GLM_FLASH_MODEL, FIREWORKS_MINIMAX_MODEL,
+};
 #[cfg(feature = "cloud-openai")]
 use llm_openai_compat::{OpenAiCompatAdapter, OpenAiCompatConfig};
 
@@ -120,6 +122,10 @@ pub(crate) fn build_cloud_profile_pool(
         let arb_model = String::from(FIREWORKS_GLM_ARBITER_MODEL);
         let arbiter = build_lane_adapter(base_cfg, &arb_model, base_cfg.reasoning_effort)?;
         pool = pool.with_arbiter_lane(Box::new(arbiter), arb_model);
+
+        let tb_model = String::from(FIREWORKS_MINIMAX_MODEL);
+        let tie_breaker = build_lane_adapter(base_cfg, &tb_model, base_cfg.reasoning_effort)?;
+        pool = pool.with_tie_breaker_lane(Box::new(tie_breaker), tb_model);
     }
 
     Ok(pool)
