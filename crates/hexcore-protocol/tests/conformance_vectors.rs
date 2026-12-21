@@ -454,4 +454,7 @@ fn constants_hex_escaping_and_request_response_entrypoints_conform() {
         decode_frame(resp_line).unwrap(),
         WireFrame::Response(_)
     ));
+    assert!(matches!(MiniJson::parse("null"), Ok(Val::Null)));
+    assert!(matches!(MiniJson::parse("true"), Ok(Val::Bool(true))));
+    assert!(matches!(MiniJson::parse("-42"), Ok(Val::Num(-42))));
 }
