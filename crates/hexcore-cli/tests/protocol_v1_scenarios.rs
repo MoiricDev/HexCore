@@ -366,3 +366,63 @@ fn retired_device_admin_ops_return_unknown_op_citing_milieu_gateway() {
         );
     }
 }
+
+#[test]
+fn snapshot_after_parked_daemon_restart_includes_in_flight_for_turn_status_parked() {
+    let mut env = DaemonEnv::new(ScenarioConfig {
+        initial_script_json: String::from(WRITE_FILE_PARK_AND_FINISH_SCRIPT),
+        restart_script_json: Some(String::from(RESTART_POST_SCRIPT)),
+        ..ScenarioConfig::default()
+    });
+    env.start();
+
+    {
+        let mut c1 = Conn::connect(&env.sock_path);
+        c1.send_raw(
+            r#"{"v":1,"id":1,"op":"hello","major":1,"minor":0,"client_kind":"verifier-harness","caps":["soft_interrupt"]}"#,
+        );
+        let h1 = parse_json(&c1.read_line_trimmed().expect("hello 1")).expect("hello 1 json");
+        assert_eq!(h1.field("ok"), Some(&Val::Bool(true)));
+        let epoch1 = h1
+            .field("stream_epoch")
+            .and_then(Val::as_str)
+            .expect("epoch 1")
+            .to_owned();
+        c1.send_raw(
+            r#"{"v":1,"id":2,"op":"submit","submission":{"request_id":"91001","work_item_id":"1","kind":{"type":"new_turn","text":"Park across restart"}}}"#,
+        );
+        let sub = parse_json(&c1.read_line_trimmed().expect("submit")).expect("submit json");
+        assert_eq!(sub.field("ok"), Some(&Val::Bool(true)));
+        let (_seq, _tid, _digest) = poll_until_parked(&mut c1, &epoch1, 0, 3);
+    }
+
+    env.restart();
+
+    let mut c2 = Conn::connect(&env.sock_path);
+    c2.send_raw(
+        r#"{"v":1,"id":1,"op":"hello","major":1,"minor":0,"client_kind":"verifier-harness","caps":["soft_interrupt"]}"#,
+    );
+    let h2 = parse_json(&c2.read_line_trimmed().expect("hello 2")).expect("hello 2 json");
+    assert_eq!(h2.field("ok"), Some(&Val::Bool(true)));
+
+    c2.send_raw(r#"{"v":1,"id":2,"op":"snapshot","work_item_id":"1"}"#);
+    let raw_snap = c2.read_line_trimmed().expect("snapshot after restart");
+    let snap = parse_json(&raw_snap).expect("snapshot json");
+    assert_eq!(snap.field("ok"), Some(&Val::Bool(true)), "{raw_snap}");
+    assert_eq!(
+        snap.field("turn_status").and_then(Val::as_str),
+        Some("parked"),
+        "{raw_snap}"
+    );
+    let in_flight_tid = snap
+        .field("in_flight")
+        .and_then(|inf| inf.field("turn_id"))
+        .and_then(Val::as_u64)
+        .expect("parked snapshot must contain in_flight.turn_id");
+    let parked_tid = snap
+        .field("parked")
+        .and_then(|pk| pk.field("turn_id"))
+        .and_then(Val::as_u64)
+        .expect("parked snapshot must contain parked.turn_id");
+    assert_eq!(in_flight_tid, parked_tid, "{raw_snap}");
+}
