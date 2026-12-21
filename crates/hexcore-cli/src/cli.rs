@@ -102,7 +102,7 @@ pub enum HomeCommand {
 pub use crate::cli_help::{ToolbeltCliOptions, ToolbeltCliPreset, usage_text};
 use crate::cli_help::{is_shorthand_session_flag, parse_repo_arg};
 
-/// Options for `hexcore run` (or shorthand `hexcore "<prompt>"`).
+/// Options for `hexcore run`, shorthand `hexcore "<prompt>"`, or `hexcore daemon`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunOptions {
     pub prompt: String,
@@ -144,52 +144,10 @@ pub struct RunOptions {
     pub toolbelt: ToolbeltCliOptions,
 }
 
-/// Options for interactive multi-turn `hexcore` / `hexcore tui`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TuiOptions {
-    pub initial_prompt: Option<String>,
-    pub llm_fake: bool,
-    pub profile: Option<String>,
-    pub provider: Option<ProviderPreset>,
-    pub base_url: Option<String>,
-    pub model: Option<String>,
-    pub service_tier: Option<ServiceTier>,
-    pub spot_fallback: Option<SpotFallback>,
-    pub max_retries: Option<u32>,
-    pub system: Option<String>,
-    pub max_tokens: Option<u32>,
-    pub ask_key: bool,
-    pub save_key: bool,
-    pub show_reasoning: Option<bool>,
-    pub repos: Vec<(String, String)>,
-    pub max_turns: usize,
-    pub allow_write: bool,
-    pub allow_net: bool,
-    pub edit_mode: Option<EditPosture>,
-    pub phase: Option<EngineeringPhase>,
-    pub budget_usd: f64,
-    pub fabric_socket: Option<String>,
-    pub acumen_socket: Option<String>,
-    pub allow_ephemeral_dev: bool,
-    pub no_fabric: bool,
-    pub context_dir: Option<String>,
-    pub no_hierarchy: bool,
-    pub mode: Option<OperatingPosture>,
-    pub improve: Option<String>,
-    pub reasoning_effort: Option<ReasoningEffort>,
-    pub confined_home: bool,
-    pub enable_forge: bool,
-    pub allow_forge_write: bool,
-    pub enable_cloud: bool,
-    pub enable_planes: bool,
-    pub enable_profiling: bool,
-    pub toolbelt: ToolbeltCliOptions,
-}
-
-impl Default for TuiOptions {
+impl Default for RunOptions {
     fn default() -> Self {
         Self {
-            initial_prompt: None,
+            prompt: String::new(),
             llm_fake: false,
             profile: None,
             provider: None,
@@ -204,7 +162,7 @@ impl Default for TuiOptions {
             save_key: false,
             show_reasoning: None,
             repos: Vec::new(),
-            max_turns: 51,
+            max_turns: 8,
             allow_write: false,
             allow_net: false,
             edit_mode: None,
@@ -230,46 +188,17 @@ impl Default for TuiOptions {
     }
 }
 
-/// Options for resident `hexcore daemon` (`UnixListener` `0600` + HTTP/1.1 SSE + Embedded PWA).
-#[derive(Debug, Clone, PartialEq)]
+/// Options for resident `hexcore daemon` (private `0600` Unix Domain Socket speaking `hexcore-protocol` v1).
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct DaemonOptions {
-    pub bind_addr: String,
     pub socket_path: Option<String>,
-    pub require_loopback_auth: bool,
-    pub tui: TuiOptions,
-}
-
-impl Default for DaemonOptions {
-    fn default() -> Self {
-        Self {
-            bind_addr: String::from("127.0.0.1:7420"),
-            socket_path: None,
-            require_loopback_auth: false,
-            tui: TuiOptions::default(),
-        }
-    }
+    pub session: RunOptions,
 }
 
 /// Driving surface, auth/config/models/context command, or internal sandbox re-exec mode.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliMode {
-    Tui(Box<TuiOptions>),
-    AttachTui {
-        socket: Option<String>,
-        profile: Option<String>,
-        verify: bool,
-        base_url: Option<String>,
-        format: Option<String>,
-    },
     Daemon(Box<DaemonOptions>),
-    Pair {
-        socket: Option<String>,
-        url_hint: Option<String>,
-    },
-    Desktop {
-        install_xdg: bool,
-        url: String,
-    },
     Run(Box<RunOptions>),
     Ci {
         work_item: String,
@@ -283,12 +212,6 @@ pub enum CliMode {
     Composable {
         subcommand: String,
         args: Vec<String>,
-    },
-    UiWalkthrough {
-        out_dir: String,
-        offline: bool,
-        pass_label: String,
-        audit_json: Option<String>,
     },
     Rpc,
     Mcp,
@@ -310,17 +233,13 @@ where
 {
     let mut iter = args.into_iter();
     let Some(first) = iter.next() else {
-        return Ok(CliAction::Execute(CliMode::Tui(Box::default())));
+        return Ok(CliAction::Help);
     };
 
     match first.as_str() {
         "-h" | "--help" | "help" => Ok(CliAction::Help),
         "-V" | "--version" => Ok(CliAction::Version),
-        "tui" => parse_tui(iter),
-        "attach" => parse_attach(iter),
         "daemon" | "serve" => parse_daemon(iter),
-        "pair" => parse_pair(iter),
-        "desktop" => parse_desktop(iter),
         "rpc" => {
             if let Some(extra) = iter.next() {
                 return Err(format!("unexpected argument for `rpc`: {extra}"));
@@ -343,12 +262,14 @@ where
             subcommand: first,
             args: iter.collect(),
         })),
+        "tui" | "attach" | "pair" | "desktop" | "ui" => Err(format!(
+            "subcommand `{first}` has been retired from `hexcore` to `milieu` (use `hexcore daemon` or `hexcore run`)"
+        )),
         "eval" | "wave8-eval" | "dialect" | "council" | "warrant" | "reasoning" | "voc"
         | "prefix" | "cows" => Err(format!(
             "subcommand `{first}` has been retired from `hexcore`; use `hexcore_app` library APIs or `hexcore --help`"
         )),
         "ci" => parse_ci(iter),
-        "ui" => parse_ui(iter),
         "--internal-sandbox-reexec" => parse_reexec(iter),
         flag if is_shorthand_session_flag(flag) => parse_session_invocation(
             std::iter::once(first).chain(iter),
@@ -368,60 +289,12 @@ where
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SessionSurfaceTarget {
-    /// Bare `hexcore [flags] [prompt]`: launches `Tui` when `<prompt>` is omitted or `-i`/`--interactive` is set;
-    /// executes one-shot `Run` when `<prompt>` is supplied without `-i`.
+    /// Bare `hexcore [flags] <prompt>`: executes one-shot `Run`.
     Auto,
     /// Explicit `hexcore run [flags] <prompt>`: requires `<prompt>`.
     ExplicitRun,
-    /// Explicit `hexcore tui [flags] [initial_prompt]`: always launches `Tui`.
-    ExplicitTui,
-}
-
-fn parse_ui<I>(mut iter: I) -> Result<CliAction, String>
-where
-    I: Iterator<Item = String>,
-{
-    let Some(sub) = iter.next() else {
-        return Err(String::from(
-            "missing `ui` subcommand; expected `walkthrough`",
-        ));
-    };
-    if sub != "walkthrough" {
-        return Err(format!(
-            "unknown `ui` subcommand `{sub}`; expected `walkthrough`"
-        ));
-    }
-    let mut out_dir = String::from(".");
-    let mut offline = false;
-    let mut pass_label = String::from("pass1");
-    let mut audit_json = None;
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--offline" => offline = true,
-            "--out-dir" => {
-                out_dir = next_flag_value(&mut iter, "--out-dir", "--out-dir requires a path")?;
-            }
-            "--pass" => {
-                pass_label = next_flag_value(&mut iter, "--pass", "--pass requires a label")?;
-            }
-            "--audit-json" => {
-                audit_json = Some(next_flag_value(
-                    &mut iter,
-                    "--audit-json",
-                    "--audit-json requires a path",
-                )?);
-            }
-            other => {
-                return Err(format!("unknown argument for `ui walkthrough`: `{other}`"));
-            }
-        }
-    }
-    Ok(CliAction::Execute(CliMode::UiWalkthrough {
-        out_dir,
-        offline,
-        pass_label,
-        audit_json,
-    }))
+    /// Headless `hexcore daemon [--socket <path>] [flags]`: forbids `<prompt>`.
+    Daemon,
 }
 
 fn parse_auth<I>(mut iter: I) -> Result<CliAction, String>
@@ -1074,61 +947,6 @@ where
     }
 }
 
-fn parse_attach<I>(mut iter: I) -> Result<CliAction, String>
-where
-    I: Iterator<Item = String>,
-{
-    let mut socket = None;
-    let mut profile = None;
-    let mut verify = false;
-    let mut base_url = None;
-    let mut format = None;
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--socket" => {
-                let raw = next_flag_value(&mut iter, "--socket", "--socket requires a path")?;
-                set_once_opt(&mut socket, raw, "--socket")?;
-            }
-            "--profile" => {
-                let raw =
-                    next_flag_value(&mut iter, "--profile", "--profile requires a profile name")?;
-                validate_profile_name(&raw)?;
-                set_once_opt(&mut profile, raw, "--profile")?;
-            }
-            "--verify" => {
-                set_bool_flag_once(&mut verify, "--verify")?;
-            }
-            "--base-url" => {
-                let raw = next_flag_value(&mut iter, "--base-url", "--base-url requires a URL")?;
-                set_once_opt(&mut base_url, raw, "--base-url")?;
-            }
-            "--format" => {
-                let raw =
-                    next_flag_value(&mut iter, "--format", "--format requires `json` or `text`")?;
-                set_once_opt(&mut format, parse_text_or_json_format(&raw)?, "--format")?;
-            }
-            other => return Err(format!("unknown flag for `attach`: `{other}`")),
-        }
-    }
-    if verify && socket.is_some() {
-        return Err(String::from(
-            "`attach --verify` cannot be combined with `--socket`",
-        ));
-    }
-    if !verify && (format.is_some() || base_url.is_some()) {
-        return Err(String::from(
-            "`--format` and `--base-url` on `attach` require `--verify`",
-        ));
-    }
-    Ok(CliAction::Execute(CliMode::AttachTui {
-        socket,
-        profile,
-        verify,
-        base_url,
-        format,
-    }))
-}
-
 fn parse_home<I>(mut iter: I) -> Result<CliAction, String>
 where
     I: Iterator<Item = String>,
@@ -1161,113 +979,32 @@ where
     Ok(CliAction::Execute(CliMode::Home(cmd)))
 }
 
-fn parse_pair<I>(mut iter: I) -> Result<CliAction, String>
-where
-    I: Iterator<Item = String>,
-{
-    let mut socket = None;
-    let mut url_hint = None;
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--socket" => {
-                let raw = next_flag_value(&mut iter, "--socket", "--socket requires a path")?;
-                set_once_opt(&mut socket, raw, "--socket")?;
-            }
-            "--url" => {
-                let raw = next_flag_value(&mut iter, "--url", "--url requires an http(s) URL")?;
-                set_once_opt(&mut url_hint, raw, "--url")?;
-            }
-            other => return Err(format!("unknown flag for `pair`: `{other}`")),
-        }
-    }
-    Ok(CliAction::Execute(CliMode::Pair { socket, url_hint }))
-}
-
-fn parse_desktop<I>(mut iter: I) -> Result<CliAction, String>
-where
-    I: Iterator<Item = String>,
-{
-    let mut install_xdg = false;
-    let mut url: Option<String> = None;
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--install" => set_bool_flag_once(&mut install_xdg, "--install")?,
-            "--url" => {
-                let raw = next_flag_value(&mut iter, "--url", "--url requires an http(s) URL")?;
-                set_once_opt(&mut url, raw, "--url")?;
-            }
-            other => return Err(format!("unknown flag for `desktop`: `{other}`")),
-        }
-    }
-    Ok(CliAction::Execute(CliMode::Desktop {
-        install_xdg,
-        url: url.unwrap_or_else(|| String::from("http://127.0.0.1:7420")),
-    }))
-}
-
 fn parse_daemon<I>(mut iter: I) -> Result<CliAction, String>
 where
     I: Iterator<Item = String>,
 {
-    let mut bind_addr: Option<String> = None;
     let mut socket_path = None;
-    let mut require_loopback_auth = false;
     let mut passthrough = Vec::new();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--bind" => {
-                let raw = next_flag_value(&mut iter, "--bind", "--bind requires `<ip>:<port>`")?;
-                set_once_opt(&mut bind_addr, raw, "--bind")?;
-            }
             "--socket" => {
                 let raw = next_flag_value(&mut iter, "--socket", "--socket requires a path")?;
                 set_once_opt(&mut socket_path, raw, "--socket")?;
             }
-            "--require-loopback-auth" => {
-                set_bool_flag_once(&mut require_loopback_auth, "--require-loopback-auth")?;
-            }
             _ => passthrough.push(arg),
         }
     }
-    if passthrough
-        .iter()
-        .any(|a| a == "-i" || a == "--interactive")
-    {
-        return Err(String::from(
-            "`--interactive` is not supported on `hexcore daemon`",
-        ));
-    }
-    let CliAction::Execute(CliMode::Tui(tui)) = parse_tui(passthrough.into_iter())? else {
+    let CliAction::Execute(CliMode::Run(session)) =
+        parse_session_invocation(passthrough.into_iter(), None, SessionSurfaceTarget::Daemon)?
+    else {
         return Err(String::from("internal error parsing `daemon` options"));
     };
-    if let Some(unexpected) = &tui.initial_prompt {
-        return Err(format!(
-            "unexpected positional argument for `daemon`: `{unexpected}`"
-        ));
-    }
     Ok(CliAction::Execute(CliMode::Daemon(Box::new(
         DaemonOptions {
-            bind_addr: bind_addr.unwrap_or_else(|| String::from("127.0.0.1:7420")),
             socket_path,
-            require_loopback_auth,
-            tui: *tui,
+            session: *session,
         },
     ))))
-}
-
-fn parse_tui<I>(iter: I) -> Result<CliAction, String>
-where
-    I: Iterator<Item = String>,
-{
-    let vec_args: Vec<String> = iter.collect();
-    if vec_args.first().map(String::as_str) == Some("--attach") {
-        return parse_attach(vec_args.into_iter().skip(1));
-    }
-    parse_session_invocation(
-        vec_args.into_iter(),
-        None,
-        SessionSurfaceTarget::ExplicitTui,
-    )
 }
 
 fn parse_session_invocation<I>(
@@ -1278,7 +1015,6 @@ fn parse_session_invocation<I>(
 where
     I: Iterator<Item = String>,
 {
-    let mut force_interactive = target == SessionSurfaceTarget::ExplicitTui;
     let mut llm_fake = false;
     let mut profile = None;
     let mut provider = None;
@@ -1319,14 +1055,6 @@ where
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "-i" | "--interactive" => {
-                if target == SessionSurfaceTarget::ExplicitRun {
-                    return Err(String::from(
-                        "cannot combine `--interactive` with `hexcore run`; use `hexcore -i` or `hexcore tui`",
-                    ));
-                }
-                force_interactive = true;
-            }
             "--llm-fake" => set_bool_flag_once(&mut llm_fake, "--llm-fake")?,
             "--ask-key" => set_bool_flag_once(&mut ask_key, "--ask-key")?,
             "--save-key" => set_bool_flag_once(&mut save_key, "--save-key")?,
@@ -1559,6 +1287,11 @@ where
                 return Err(format!("unknown flag `{flag}`"));
             }
             positional => {
+                if target == SessionSurfaceTarget::Daemon {
+                    return Err(format!(
+                        "unexpected positional argument for `daemon`: `{positional}`"
+                    ));
+                }
                 if target == SessionSurfaceTarget::Auto
                     && prompt.is_none()
                     && matches!(
@@ -1589,50 +1322,11 @@ where
         }
     }
 
-    if force_interactive || (target == SessionSurfaceTarget::Auto && prompt.is_none()) {
-        return Ok(CliAction::Execute(CliMode::Tui(Box::new(TuiOptions {
-            initial_prompt: prompt.filter(|s| !s.is_empty()),
-            llm_fake,
-            profile,
-            provider,
-            base_url,
-            model,
-            service_tier,
-            spot_fallback,
-            max_retries,
-            system,
-            max_tokens,
-            ask_key,
-            save_key,
-            show_reasoning,
-            repos,
-            max_turns: max_turns.unwrap_or(51),
-            allow_write,
-            allow_net,
-            edit_mode,
-            phase,
-            budget_usd: budget_usd.unwrap_or(1.00),
-            fabric_socket,
-            acumen_socket,
-            allow_ephemeral_dev,
-            no_fabric,
-            context_dir,
-            no_hierarchy,
-            mode,
-            improve,
-            reasoning_effort,
-            confined_home,
-            enable_forge,
-            allow_forge_write,
-            enable_cloud,
-            enable_planes,
-            enable_profiling,
-            toolbelt,
-        }))));
-    }
-
-    let Some(prompt) = prompt else {
-        return Err(String::from("missing required <prompt> argument"));
+    let prompt = match target {
+        SessionSurfaceTarget::Daemon => String::new(),
+        SessionSurfaceTarget::Auto | SessionSurfaceTarget::ExplicitRun => {
+            prompt.ok_or_else(|| String::from("missing required <prompt> argument"))?
+        }
     };
 
     Ok(CliAction::Execute(CliMode::Run(Box::new(RunOptions {
@@ -1651,11 +1345,13 @@ where
         save_key,
         show_reasoning,
         repos,
-        max_turns: max_turns.unwrap_or(if mode == Some(OperatingPosture::Engineer) {
-            51
-        } else {
-            8
-        }),
+        max_turns: max_turns.unwrap_or(
+            if target == SessionSurfaceTarget::Daemon || mode == Some(OperatingPosture::Engineer) {
+                51
+            } else {
+                8
+            },
+        ),
         allow_write,
         allow_net,
         edit_mode,
@@ -1765,27 +1461,36 @@ mod tests {
     use hexcore_ports::provider::{ProviderPreset, ServiceTier, SpotFallback};
 
     use super::{
-        AuthCommand, CliAction, CliMode, ConfigCommand, ContextCommand, ModelsOptions, RunOptions,
-        TuiOptions, parse_args, scrub_child_env_allowlist,
+        AuthCommand, CliAction, CliMode, ConfigCommand, ContextCommand, DaemonOptions,
+        ModelsOptions, RunOptions, parse_args, scrub_child_env_allowlist,
     };
 
     #[test]
     fn parses_default_and_surface_modes() {
-        assert_eq!(
-            parse_args(Vec::<String>::new()),
-            Ok(CliAction::Execute(CliMode::Tui(Box::default())))
-        );
+        assert_eq!(parse_args(Vec::<String>::new()), Ok(CliAction::Help));
         assert_eq!(
             parse_args(
-                ["tui", "--llm-fake", "--allow-write"]
-                    .into_iter()
-                    .map(str::to_owned)
+                [
+                    "daemon",
+                    "--socket",
+                    "/run/user/1000/hexcore/daemon.sock",
+                    "--llm-fake",
+                    "--allow-write"
+                ]
+                .into_iter()
+                .map(str::to_owned)
             ),
-            Ok(CliAction::Execute(CliMode::Tui(Box::new(TuiOptions {
-                llm_fake: true,
-                allow_write: true,
-                ..TuiOptions::default()
-            }))))
+            Ok(CliAction::Execute(CliMode::Daemon(Box::new(
+                DaemonOptions {
+                    socket_path: Some(String::from("/run/user/1000/hexcore/daemon.sock")),
+                    session: RunOptions {
+                        llm_fake: true,
+                        allow_write: true,
+                        max_turns: 51,
+                        ..RunOptions::default()
+                    },
+                }
+            ))))
         );
         assert_eq!(
             parse_args(["Explain HexCore"].into_iter().map(str::to_owned)),
@@ -1954,36 +1659,32 @@ mod tests {
         );
         assert_eq!(
             parse_args(
-                ["-r", "max", "-t", "flex", "-C", "/tmp/demo-repo"]
+                ["-r", "max", "-t", "flex", "-C", "/tmp/demo-repo", "Audit"]
                     .into_iter()
                     .map(str::to_owned)
             ),
-            Ok(CliAction::Execute(CliMode::Tui(Box::new(TuiOptions {
+            Ok(CliAction::Execute(CliMode::Run(Box::new(RunOptions {
+                prompt: String::from("Audit"),
                 service_tier: Some(ServiceTier::Flex),
                 reasoning_effort: Some(hexcore_ports::provider::ReasoningEffort::Max),
                 repos: vec![(String::from("demo-repo"), String::from("/tmp/demo-repo"))],
-                ..TuiOptions::default()
+                ..RunOptions::default()
             }))))
         );
         assert_eq!(
             parse_args(
-                [
-                    "-i",
-                    "--minimal-tools",
-                    "--no-cloud",
-                    "Start interactive audit"
-                ]
-                .into_iter()
-                .map(str::to_owned)
+                ["--minimal-tools", "--no-cloud", "Start audit"]
+                    .into_iter()
+                    .map(str::to_owned)
             ),
-            Ok(CliAction::Execute(CliMode::Tui(Box::new(TuiOptions {
-                initial_prompt: Some(String::from("Start interactive audit")),
+            Ok(CliAction::Execute(CliMode::Run(Box::new(RunOptions {
+                prompt: String::from("Start audit"),
                 toolbelt: ToolbeltCliOptions {
                     preset: ToolbeltCliPreset::Minimal,
                     no_cloud: true,
                     ..ToolbeltCliOptions::default()
                 },
-                ..TuiOptions::default()
+                ..RunOptions::default()
             }))))
         );
     }
@@ -2035,10 +1736,17 @@ mod tests {
             &["voc"][..],
             &["prefix"][..],
             &["ui"][..],
+            &["tui"][..],
+            &["attach"][..],
+            &["pair"][..],
+            &["desktop"][..],
+            &["-i"][..],
             &["--llm-fake", "cows"][..],
             &["--llm-fake", "ui"][..],
             &["daemon", "unexpected prompt"][..],
             &["daemon", "-i"][..],
+            &["daemon", "--bind", "127.0.0.1:7420"][..],
+            &["daemon", "--require-loopback-auth"][..],
             &["--full-tools", "--minimal-tools", "hi"][..],
         ] {
             assert!(
@@ -2113,27 +1821,29 @@ mod tests {
             ("no-bars", EditPosture::NoBars),
         ] {
             let parsed = parse_args(
-                ["tui", "--edit-mode", flag_val]
+                ["run", "--edit-mode", flag_val, "hi"]
                     .into_iter()
                     .map(str::to_owned),
             )
             .expect("parse --edit-mode");
             assert_eq!(
                 parsed,
-                CliAction::Execute(CliMode::Tui(Box::new(TuiOptions {
+                CliAction::Execute(CliMode::Run(Box::new(RunOptions {
+                    prompt: String::from("hi"),
                     edit_mode: Some(expected),
-                    ..TuiOptions::default()
+                    ..RunOptions::default()
                 })))
             );
         }
 
-        let nobars_tui = parse_args(["tui", "--no-bars"].into_iter().map(str::to_owned))
-            .expect("parse tui --no-bars");
+        let nobars_run = parse_args(["run", "--no-bars", "hi"].into_iter().map(str::to_owned))
+            .expect("parse run --no-bars");
         assert_eq!(
-            nobars_tui,
-            CliAction::Execute(CliMode::Tui(Box::new(TuiOptions {
+            nobars_run,
+            CliAction::Execute(CliMode::Run(Box::new(RunOptions {
+                prompt: String::from("hi"),
                 edit_mode: Some(EditPosture::NoBars),
-                ..TuiOptions::default()
+                ..RunOptions::default()
             })))
         );
 
@@ -2153,7 +1863,7 @@ mod tests {
 
         assert!(
             parse_args(
-                ["tui", "--edit-mode", "bogus"]
+                ["run", "--edit-mode", "bogus", "hi"]
                     .into_iter()
                     .map(str::to_owned)
             )
@@ -2161,7 +1871,7 @@ mod tests {
         );
         assert!(
             parse_args(
-                ["tui", "--edit-mode", "read-only", "--no-bars"]
+                ["run", "--edit-mode", "read-only", "--no-bars", "hi"]
                     .into_iter()
                     .map(str::to_owned)
             )
@@ -2178,19 +1888,26 @@ mod tests {
             ("synthesize", EngineeringPhase::Synthesize),
         ] {
             let parsed = parse_args(
-                ["tui", "--mode", "engineer", "--phase", raw]
+                ["run", "--mode", "engineer", "--phase", raw, "hi"]
                     .into_iter()
                     .map(str::to_owned),
             )
             .expect("parse --phase");
             match parsed {
-                CliAction::Execute(CliMode::Tui(opts)) => {
+                CliAction::Execute(CliMode::Run(opts)) => {
                     assert_eq!(opts.phase, Some(expected));
                     assert_eq!(opts.mode, Some(OperatingPosture::Engineer));
                 }
                 other => panic!("unexpected action: {other:?}"),
             }
         }
-        assert!(parse_args(["tui", "--phase", "bogus"].into_iter().map(str::to_owned)).is_err());
+        assert!(
+            parse_args(
+                ["run", "--phase", "bogus", "hi"]
+                    .into_iter()
+                    .map(str::to_owned)
+            )
+            .is_err()
+        );
     }
 }

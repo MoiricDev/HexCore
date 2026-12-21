@@ -29,9 +29,7 @@ pub struct ToolbeltCliOptions {
 pub(crate) fn is_shorthand_session_flag(flag: &str) -> bool {
     matches!(
         flag,
-        "-i" | "--interactive"
-            | "-p"
-            | "--profile"
+        "-p" | "--profile"
             | "--provider"
             | "-m"
             | "--model"
@@ -128,11 +126,9 @@ pub const fn usage_text() -> &'static str {
     concat!(
         "HexCore — Confined single-brain engineering & research runtime\n\n",
         "Quick Start:\n",
-        "  hexcore [flags]                       Launch interactive TUI (auto-detects .jj/.git workspace)\n",
-        "  hexcore -i [flags] \"<prompt>\"         Launch interactive TUI and start immediately with <prompt>\n",
         "  hexcore [flags] \"<prompt>\"            Run a one-shot prompt using saved profile defaults\n",
-        "  hexcore tui [flags] [\"<prompt>\"]      Explicit interactive 3-column TUI\n",
-        "  hexcore run [flags] \"<prompt>\"        Explicit non-interactive / CI one-shot run\n\n",
+        "  hexcore run [flags] \"<prompt>\"        Explicit non-interactive / CI one-shot run\n",
+        "  hexcore daemon [--socket <path>]      Start the UDS-only resident daemon (use `milieu` for TUI/gateway)\n\n",
         "Common Flags (mode- & context-aware toolbelt under AskEdits safety gates):\n",
         "  -p, --profile <name>                  Use a saved named profile (`hexcore config profile ...`)\n",
         "  -m, --model <id>                      Override model ID (default Fireworks: deepseek-v4p1-flash-1214)\n",
@@ -143,7 +139,7 @@ pub const fn usage_text() -> &'static str {
         "      --phase <open|spec-lock|synthesize> Engineer two-phase spec/impl capability lock\n",
         "      --budget-usd <usd>                Per-session spend ceiling (default: 1.00)\n",
         "      --show-reasoning | --no-reasoning Toggle visible thinking traces\n",
-        "      --full-tools | --minimal-tools    Force full 27-tool profile or lean 14-tool core (or --no-forge/--no-cloud/...)\n\n",
+        "      --full-tools | --minimal-tools    Force full 27-tool profile or lean 13-tool core (or --no-forge/--no-cloud/...)\n\n",
         "Safety & Approval Defaults (AskEdits active unless overridden):\n",
         "      --ask                             Prompt [y] allow / [a] session / [n] deny on writes, shell & HTTPS (default)\n",
         "      --read-only                       Hard-deny all file mutations, writable shell, Forge writes, and network fetches\n",
@@ -152,15 +148,14 @@ pub const fn usage_text() -> &'static str {
         "      --allow-net                       Pre-approve quarantined HTTPS fact verification on Realms cache misses\n",
         "      --confined-home                   Ignore enclosing VCS repo and run inside isolated ~/.local/share/hexcore/agent-home\n",
         "      --no-bars                         Unrestricted host filesystem, shell, and network access (prints red warning)\n\n",
-        "Setup, Profiles & Resident Surfaces:\n",
+        "Setup, Profiles & Resident Daemon:\n",
         "  hexcore auth <set [fireworks|local|acumen] | status | clear [provider]>\n",
         "  hexcore config <show | set [--provider ...] [--model ...] [--service-tier ...] [--reasoning ...] | clear>\n",
         "  hexcore config profile <list | show [name] | use <name> | set <name> [...] | remove <name>>\n",
         "  hexcore models [--provider fireworks|local|acumen] [--base-url <url>] [--filter <substr>]\n",
         "  hexcore context <init [--dir <path>] [--initiative <slug>] | status [--dir <path>]>\n",
         "  hexcore home <init | status | bootstrap-spec> [--dir <path>]\n",
-        "  hexcore daemon [--bind <ip:port>] [--socket <path>] [session flags]\n",
-        "  hexcore attach [--socket <path>] [--profile <name>] | hexcore pair | hexcore desktop [--install]\n",
+        "  hexcore daemon [--socket <path>] [session flags]\n",
         "  hexcore capabilities [--format json|ndjson|text] [--output <path|->] | hexcore <ci | mcp | rpc>"
     )
 }

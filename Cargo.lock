@@ -286,9 +286,6 @@ dependencies = [
  "hexcore-runtime",
  "hexcore-sandbox",
  "hexcore-surface-http",
- "hexcore-surface-tui",
- "hexcore-surface-web",
- "hexcore-ui",
  "llm-fake",
  "llm-openai-compat",
  "telemetry-fabrico11y",
@@ -381,37 +378,11 @@ dependencies = [
 name = "hexcore-surface-http"
 version = "0.1.0"
 dependencies = [
- "hexcore-kernel",
- "hexcore-ports",
  "hexcore-protocol",
 ]
 
 [[package]]
-name = "hexcore-surface-tui"
-version = "0.1.0"
-dependencies = [
- "hexcore-ports",
- "hexcore-ui",
-]
-
-[[package]]
-name = "hexcore-surface-web"
-version = "0.1.0"
-dependencies = [
- "hexcore-ports",
- "hexcore-ui",
-]
-
-[[package]]
 name = "hexcore-topology"
-version = "0.1.0"
-dependencies = [
- "hexcore-kernel",
- "hexcore-ports",
-]
-
-[[package]]
-name = "hexcore-ui"
 version = "0.1.0"
 dependencies = [
  "hexcore-kernel",

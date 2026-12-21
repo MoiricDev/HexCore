@@ -23,9 +23,6 @@ hexcore-protocol.workspace = true
 hexcore-runtime.workspace = true
 hexcore-sandbox.workspace = true
 hexcore-surface-http.workspace = true
-hexcore-surface-tui.workspace = true
-hexcore-surface-web.workspace = true
-hexcore-ui.workspace = true
 llm-fake.workspace = true
 llm-openai-compat = { workspace = true, optional = true }
 telemetry-fabrico11y.workspace = true

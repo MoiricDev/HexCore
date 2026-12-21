@@ -29,5 +29,4 @@ pub mod surface;
 pub mod telemetry;
 pub mod topology;
 pub mod verification;
-pub mod visual;
 pub mod world_model;

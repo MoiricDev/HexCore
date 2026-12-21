@@ -1,20 +1,17 @@
 #![forbid(unsafe_code)]
 
-//! Protocol v1 UDS framing, mode latching, bounded line reader, and server dispatch trait.
+//! Protocol v1 UDS framing, bounded line reader, and server dispatch trait.
 
 use std::io::{self, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use hexcore_kernel::json::Json as KernelJson;
-use hexcore_protocol::json::Json as ProtoJson;
 use hexcore_protocol::{
-    CodecError, DeviceInfo, ErrorCode, LINE_TOO_LONG_WIRE, MAX_REQUEST_LINE_BYTES,
-    MAX_RESPONSE_LINE_BYTES, PROTOCOL_MAJOR, RequestOp, ResponseBody, ResponseEnvelope,
-    ResponseResult, WireError, WireErrorKind, decode_request, encode_response,
+    CodecError, ErrorCode, LINE_TOO_LONG_WIRE, MAX_REQUEST_LINE_BYTES, MAX_RESPONSE_LINE_BYTES,
+    PROTOCOL_MAJOR, RequestOp, ResponseBody, ResponseEnvelope, ResponseResult, WireError,
+    WireErrorKind, decode_request, encode_response,
 };
 
-use crate::auth::PairingAuth;
 use crate::uds_fs::{LineRead, read_uds_line_bounded};
 
 /// Trait decoupling `hexcore-surface-http` from `hexcore-runtime::SurfaceChannel` v1 dispatch.
@@ -42,21 +39,9 @@ where
     }
 }
 
-pub(crate) enum ConnMode {
-    Unlocked,
-    V0,
-    V1 { client_id: Option<String> },
-}
-
 pub(crate) enum UdsOutcome {
     Reply(String),
     ReplyAndClose(String),
-}
-
-fn epoch_ms_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64)
 }
 
 fn codec_err_to_response(err: CodecError) -> (ResponseEnvelope, bool) {
@@ -100,129 +85,9 @@ fn cap_v1_response(id: Option<u64>, resp: ResponseEnvelope) -> String {
 }
 
 pub(crate) fn process_uds_line(
-    mode: &mut ConnMode,
-    raw: &str,
-    v1_port: Option<&dyn ProtocolV1Port>,
-    auth: &PairingAuth,
-    v0_dispatch: &mut dyn FnMut(&str) -> String,
-) -> UdsOutcome {
-    if matches!(mode, ConnMode::Unlocked) {
-        let doc = match ProtoJson::parse_strict(raw) {
-            Ok(d) => d,
-            Err(detail) => {
-                let resp = ResponseEnvelope {
-                    id: None,
-                    body: ResponseBody::Err(WireError {
-                        detail: Some(detail),
-                        kind: WireErrorKind::BadJson,
-                    }),
-                };
-                return UdsOutcome::Reply(encode_response(&resp));
-            }
-        };
-        if doc.as_object().is_none() {
-            let resp = ResponseEnvelope {
-                id: None,
-                body: ResponseBody::Err(WireError {
-                    detail: Some(String::from("request must be a JSON object")),
-                    kind: WireErrorKind::BadRequest,
-                }),
-            };
-            return UdsOutcome::Reply(encode_response(&resp));
-        }
-        if doc.field("v").is_some() {
-            *mode = ConnMode::V1 { client_id: None };
-        } else {
-            *mode = ConnMode::V0;
-            return UdsOutcome::Reply(v0_dispatch(raw));
-        }
-    }
-
-    match mode {
-        ConnMode::Unlocked => {
-            UdsOutcome::Reply(String::from("{\"ok\":false,\"error\":\"internal\"}"))
-        }
-        ConnMode::V0 => {
-            if let Ok(doc) = KernelJson::parse(raw)
-                && doc.field("v").is_some()
-            {
-                return UdsOutcome::Reply(String::from("{\"ok\":false,\"error\":\"unknown_op\"}"));
-            }
-            UdsOutcome::Reply(v0_dispatch(raw))
-        }
-        ConnMode::V1 { client_id } => dispatch_v1_line(raw, client_id, v1_port, auth),
-    }
-}
-
-pub(crate) fn serve_uds_connection(
-    stream: UnixStream,
-    v1_port: Option<&dyn ProtocolV1Port>,
-    auth: &PairingAuth,
-    v0_dispatch: &mut dyn FnMut(&str) -> String,
-) -> io::Result<()> {
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(300)))?;
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(stream);
-    let mut buf = Vec::with_capacity(4096);
-    let mut mode = ConnMode::Unlocked;
-    loop {
-        match read_uds_line_bounded(&mut reader, &mut buf, MAX_REQUEST_LINE_BYTES)? {
-            LineRead::Eof | LineRead::Timeout => break,
-            LineRead::TooLong => {
-                writer.write_all(LINE_TOO_LONG_WIRE.as_bytes())?;
-                writer.write_all(b"\n")?;
-                writer.flush()?;
-                break;
-            }
-            LineRead::Line => {
-                let raw = match std::str::from_utf8(&buf) {
-                    Ok(s) => s.trim(),
-                    Err(_) => {
-                        let resp = match mode {
-                            ConnMode::V0 => {
-                                String::from("{\"ok\":false,\"error\":\"invalid_json\"}")
-                            }
-                            ConnMode::Unlocked | ConnMode::V1 { .. } => {
-                                encode_response(&ResponseEnvelope {
-                                    id: None,
-                                    body: ResponseBody::Err(WireError {
-                                        detail: Some(String::from("invalid UTF-8 request line")),
-                                        kind: WireErrorKind::BadJson,
-                                    }),
-                                })
-                            }
-                        };
-                        writer.write_all(resp.as_bytes())?;
-                        writer.write_all(b"\n")?;
-                        writer.flush()?;
-                        continue;
-                    }
-                };
-                match process_uds_line(&mut mode, raw, v1_port, auth, v0_dispatch) {
-                    UdsOutcome::Reply(resp) => {
-                        writer.write_all(resp.as_bytes())?;
-                        writer.write_all(b"\n")?;
-                        writer.flush()?;
-                    }
-                    UdsOutcome::ReplyAndClose(resp) => {
-                        writer.write_all(resp.as_bytes())?;
-                        writer.write_all(b"\n")?;
-                        writer.flush()?;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn dispatch_v1_line(
-    raw: &str,
     client_id: &mut Option<String>,
-    v1_port: Option<&dyn ProtocolV1Port>,
-    auth: &PairingAuth,
+    raw: &str,
+    v1_port: &dyn ProtocolV1Port,
 ) -> UdsOutcome {
     let req = match decode_request(raw) {
         Ok(r) => r,
@@ -239,8 +104,7 @@ fn dispatch_v1_line(
     };
     let req_id = req.id;
     let body = match (&*client_id, &req.op) {
-        (None, RequestOp::Hello { .. }) => match v1_port.and_then(|p| p.dispatch_v1(None, &req.op))
-        {
+        (None, RequestOp::Hello { .. }) => match v1_port.dispatch_v1(None, &req.op) {
             Some(Ok(res)) => {
                 if let ResponseResult::Hello {
                     client_id: ref cid, ..
@@ -266,27 +130,14 @@ fn dispatch_v1_line(
             detail: Some(String::from("duplicate hello on v1 connection")),
             kind: WireErrorKind::BadRequest,
         }),
-        (Some(_), RequestOp::MintPair) => {
-            let code = auth.mint_pair_code(Duration::from_secs(300));
-            let expires_ms = epoch_ms_now().saturating_add(300_000);
-            ResponseBody::Ok(ResponseResult::MintPair { code, expires_ms })
-        }
-        (Some(_), RequestOp::ListDevices) => {
-            let devices = auth
-                .list_devices()
-                .into_iter()
-                .map(|d| DeviceInfo {
-                    subject: d.subject,
-                    label: d.label,
-                })
-                .collect();
-            ResponseBody::Ok(ResponseResult::ListDevices { devices })
-        }
-        (Some(_), RequestOp::RevokeDevice { subject }) => {
-            let revoked = auth.revoke_device(subject);
-            ResponseBody::Ok(ResponseResult::RevokeDevice { revoked })
-        }
-        (Some(cid), _) => match v1_port.and_then(|p| p.dispatch_v1(Some(cid), &req.op)) {
+        (
+            Some(_),
+            RequestOp::MintPair | RequestOp::ListDevices | RequestOp::RevokeDevice { .. },
+        ) => ResponseBody::Err(WireError {
+            detail: Some(String::from("op retired to milieu-gateway in M5 (§7.4)")),
+            kind: WireErrorKind::UnknownOp,
+        }),
+        (Some(cid), _) => match v1_port.dispatch_v1(Some(cid), &req.op) {
             Some(Ok(res)) => ResponseBody::Ok(res),
             Some(Err(e)) => ResponseBody::Err(e),
             None => ResponseBody::Err(WireError {
@@ -302,4 +153,137 @@ fn dispatch_v1_line(
             body,
         },
     ))
+}
+
+pub(crate) fn serve_uds_connection(
+    stream: UnixStream,
+    v1_port: &dyn ProtocolV1Port,
+) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(300)))?;
+    let mut writer = stream.try_clone()?;
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::with_capacity(4096);
+    let mut client_id: Option<String> = None;
+    loop {
+        match read_uds_line_bounded(&mut reader, &mut buf, MAX_REQUEST_LINE_BYTES)? {
+            LineRead::Eof | LineRead::Timeout => break,
+            LineRead::TooLong => {
+                writer.write_all(LINE_TOO_LONG_WIRE.as_bytes())?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+                break;
+            }
+            LineRead::Line => {
+                let raw = match std::str::from_utf8(&buf) {
+                    Ok(s) => s.trim(),
+                    Err(_) => {
+                        let resp = encode_response(&ResponseEnvelope {
+                            id: None,
+                            body: ResponseBody::Err(WireError {
+                                detail: Some(String::from("invalid UTF-8 request line")),
+                                kind: WireErrorKind::BadJson,
+                            }),
+                        });
+                        writer.write_all(resp.as_bytes())?;
+                        writer.write_all(b"\n")?;
+                        writer.flush()?;
+                        continue;
+                    }
+                };
+                match process_uds_line(&mut client_id, raw, v1_port) {
+                    UdsOutcome::Reply(resp) => {
+                        writer.write_all(resp.as_bytes())?;
+                        writer.write_all(b"\n")?;
+                        writer.flush()?;
+                    }
+                    UdsOutcome::ReplyAndClose(resp) => {
+                        writer.write_all(resp.as_bytes())?;
+                        writer.write_all(b"\n")?;
+                        writer.flush()?;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    struct StubV1Port;
+
+    impl ProtocolV1Port for StubV1Port {
+        fn dispatch_v1(
+            &self,
+            _client_id: Option<&str>,
+            op: &RequestOp,
+        ) -> Option<Result<ResponseResult, WireError>> {
+            match op {
+                RequestOp::Hello { .. } => Some(Ok(ResponseResult::Hello {
+                    client_id: String::from("c-1"),
+                    server_major: 1,
+                    server_minor: 0,
+                    stream_epoch: String::from("0123456789abcdef0123456789abcdef"),
+                    server_caps: vec![String::from("soft_interrupt")],
+                    active_work_item_id: 1,
+                    head_seq: BTreeMap::from([(1, 0)]),
+                })),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unversioned_line_one_and_retires_device_admin_ops() {
+        let port = StubV1Port;
+        let mut cid = None;
+
+        let UdsOutcome::Reply(line1) =
+            process_uds_line(&mut cid, r#"{"op":"list_devices"}"#, &port)
+        else {
+            panic!("expected open reply on unversioned line 1");
+        };
+        assert!(line1.contains(r#""v":1"#), "{line1}");
+        assert!(line1.contains(r#""id":null"#), "{line1}");
+        assert!(line1.contains(r#""code":"bad_request""#), "{line1}");
+        assert!(cid.is_none());
+
+        let UdsOutcome::Reply(hello) = process_uds_line(
+            &mut cid,
+            r#"{"v":1,"id":1,"op":"hello","major":1,"minor":0,"client_kind":"test","caps":[]}"#,
+            &port,
+        ) else {
+            panic!("expected hello reply");
+        };
+        assert!(hello.contains(r#""ok":true"#), "{hello}");
+        assert_eq!(cid.as_deref(), Some("c-1"));
+
+        for req in [
+            r#"{"v":1,"id":2,"op":"mint_pair"}"#,
+            r#"{"v":1,"id":3,"op":"list_devices"}"#,
+            r#"{"v":1,"id":4,"op":"revoke_device","subject":"dev-1"}"#,
+        ] {
+            let UdsOutcome::Reply(resp) = process_uds_line(&mut cid, req, &port) else {
+                panic!("expected reply for {req}");
+            };
+            assert!(resp.contains(r#""code":"unknown_op""#), "{resp}");
+            assert!(resp.contains("milieu-gateway"), "{resp}");
+        }
+
+        let UdsOutcome::ReplyAndClose(ver_err) =
+            process_uds_line(&mut cid, r#"{"v":2,"id":5,"op":"list_sessions"}"#, &port)
+        else {
+            panic!("expected close on v != 1");
+        };
+        assert!(
+            ver_err.contains(r#""code":"unsupported_version""#),
+            "{ver_err}"
+        );
+    }
 }
