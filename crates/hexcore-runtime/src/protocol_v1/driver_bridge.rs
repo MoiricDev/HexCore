@@ -18,6 +18,7 @@ use super::emit::{
     emit_v1_workflow_progress,
 };
 use super::helpers::{DeltaStageCtx, ParkAction};
+use super::reconcile::handle_attempt_event;
 use super::telemetry::emit_v1_telemetry_and_evidence;
 
 pub fn notify_sync_waiter(channel: &SurfaceChannel, req_id: u128) {
@@ -239,9 +240,8 @@ pub fn handle_resolve_park_worker<S: OsSandboxPort>(
         router,
         spent_nusd,
         telemetry,
-        Some(&mut |delta| {
-            let res =
-                forward_model_delta(channel, &delta_ctx, delta, &mut tool_seq, &mut stage_idx);
+        Some(&mut |ev| {
+            let res = handle_attempt_event(channel, &delta_ctx, ev, &mut tool_seq, &mut stage_idx);
             if res.is_err() {
                 aborted = true;
             }

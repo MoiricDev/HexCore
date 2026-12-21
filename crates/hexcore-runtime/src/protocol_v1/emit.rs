@@ -1,7 +1,7 @@
 use hexcore_kernel::ledger::{SessionLedger, WorkItemId};
 use hexcore_ports::surface::SurfaceEvent;
 use hexcore_protocol::{
-    ApprovalPayload, EventPayload, SessionCardCount, StopReason, TurnLifecycleStatus,
+    ApprovalPayload, EventPayload, InFlightTurn, SessionCardCount, StopReason, TurnLifecycleStatus,
     TurnStopReason, WorkflowStepState, WorkflowStepStatus, hex_encode_lower,
 };
 
@@ -13,7 +13,29 @@ use crate::surface_driver::SessionSupervisor;
 
 use super::helpers::{from_port_control, lifecycle_from_turn_status};
 use super::queries::project_visible_records;
-use super::state::{V1ChannelState, V1ParkedState, V1SessionState, write_active_session_atomic};
+use super::reconcile::{reconcile_session_in_flight, write_active_session_atomic};
+use super::state::{V1ChannelState, V1ParkedState, V1SessionState, V1State};
+
+fn upsert_session_entry<'a>(
+    st: &'a mut V1State,
+    name: &str,
+    sess: &PersistentSession,
+    now_ms: u64,
+) -> &'a mut V1SessionState {
+    let cfg = sess.config();
+    let wi = cfg.work_item_id;
+    let core = sess.core_state();
+    let entry = st.sessions.entry(wi).or_insert_with(|| {
+        V1SessionState::new(wi, name.to_owned(), cfg.model_label.clone(), now_ms)
+    });
+    entry.name = name.to_owned();
+    entry.model_id = cfg.model_label.clone();
+    entry.turn_status = lifecycle_from_turn_status(core.turn_status);
+    entry.visible_records = project_visible_records(&core.ledger);
+    entry.active_head = core.ledger.active_head.map(|h| h.0);
+    reconcile_session_in_flight(entry, sess);
+    entry
+}
 
 pub fn sync_supervisor_on_startup(
     v1: &V1ChannelState,
@@ -26,17 +48,8 @@ pub fn sync_supervisor_on_startup(
     st.clock_cfg = Some(base_cfg.clone());
     let now_ms = V1ChannelState::now_ms_from_state(&st);
     for (name, sess) in supervisor.sessions_map() {
-        let cfg = sess.config();
-        let wi = cfg.work_item_id;
-        let core = sess.core_state();
-        let entry = st.sessions.entry(wi).or_insert_with(|| {
-            V1SessionState::new(wi, name.clone(), cfg.model_label.clone(), now_ms)
-        });
-        entry.name = name.clone();
-        entry.model_id = cfg.model_label.clone();
-        entry.turn_status = lifecycle_from_turn_status(core.turn_status);
-        entry.visible_records = project_visible_records(&core.ledger);
-        entry.active_head = core.ledger.active_head.map(|h| h.0);
+        let wi = sess.config().work_item_id;
+        let entry = upsert_session_entry(&mut st, name, sess, now_ms);
         if let Some(wal) = sess.shared_wal() {
             entry.wal = Some(wal.clone());
             let w = wal.lock();
@@ -66,17 +79,7 @@ pub fn sync_active_session_view(v1: &V1ChannelState, supervisor: &SessionSupervi
     let active_slug = supervisor.active_session_name().to_owned();
     let switched = st.active_work_item_id != active_wi;
     for (name, sess) in supervisor.sessions_map() {
-        let cfg = sess.config();
-        let wi = cfg.work_item_id;
-        let core = sess.core_state();
-        let entry = st.sessions.entry(wi).or_insert_with(|| {
-            V1SessionState::new(wi, name.clone(), cfg.model_label.clone(), now_ms)
-        });
-        entry.name = name.clone();
-        entry.model_id = cfg.model_label.clone();
-        entry.turn_status = lifecycle_from_turn_status(core.turn_status);
-        entry.visible_records = project_visible_records(&core.ledger);
-        entry.active_head = core.ledger.active_head.map(|h| h.0);
+        let entry = upsert_session_entry(&mut st, name, sess, now_ms);
         if let Some(wal) = sess.shared_wal()
             && entry.wal.is_none()
         {
@@ -224,6 +227,13 @@ pub fn emit_v1_parked(
         sess.active_head = session.core_state().ledger.active_head.map(|h| h.0);
         let seq = sess.push_event(payload.clone());
         sess.turn_status = TurnLifecycleStatus::Parked;
+        if sess.in_flight.is_none() {
+            sess.in_flight = Some(InFlightTurn {
+                turn_id: det.turn_id.0,
+                text: String::new(),
+                reasoning: None,
+            });
+        }
         sess.parked = Some(V1ParkedState {
             turn_id: det.turn_id.0,
             seq,

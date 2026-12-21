@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -54,6 +53,8 @@ pub struct V1SessionState {
     pub pending_park_scopes: BTreeMap<u64, ApprovalScope>,
     pub pending_abort_for_expiry: bool,
     pub emitted_done_turns: BTreeSet<u64>,
+    pub attempt_base_seq: u64,
+    pub attempt_has_provisional: bool,
 }
 
 impl V1SessionState {
@@ -82,6 +83,8 @@ impl V1SessionState {
             pending_park_scopes: BTreeMap::new(),
             pending_abort_for_expiry: false,
             emitted_done_turns: BTreeSet::new(),
+            attempt_base_seq: 0,
+            attempt_has_provisional: false,
         }
     }
 
@@ -127,6 +130,8 @@ impl V1SessionState {
                 });
                 self.delta_log.clear();
                 self.emitted_done_turns.remove(&turn_id);
+                self.attempt_base_seq = seq;
+                self.attempt_has_provisional = false;
             }
             EventPayload::TextDelta { turn_id, ref delta } => {
                 self.delta_log.push((seq, false, delta.clone()));
@@ -134,6 +139,7 @@ impl V1SessionState {
                     && inf.turn_id == turn_id
                 {
                     inf.text.push_str(delta);
+                    self.attempt_has_provisional = true;
                 }
             }
             EventPayload::ReasoningDelta { turn_id, ref delta } => {
@@ -145,6 +151,7 @@ impl V1SessionState {
                         Some(ref mut r) => r.push_str(delta),
                         None => inf.reasoning = Some(delta.clone()),
                     }
+                    self.attempt_has_provisional = true;
                 }
             }
             EventPayload::Retract { turn_id, to_seq } => {
@@ -162,6 +169,7 @@ impl V1SessionState {
                         }
                     }
                     inf.reasoning = (!reasoning.is_empty()).then_some(reasoning);
+                    self.attempt_has_provisional = false;
                 }
             }
             EventPayload::TurnDone {
@@ -171,6 +179,8 @@ impl V1SessionState {
                 self.in_flight = None;
                 self.delta_log.clear();
                 self.parked = None;
+                self.attempt_base_seq = 0;
+                self.attempt_has_provisional = false;
                 self.turn_status = match status {
                     hexcore_protocol::TurnDoneStatus::Sealed => TurnLifecycleStatus::Sealed,
                     hexcore_protocol::TurnDoneStatus::Interrupted => {
@@ -279,21 +289,6 @@ pub fn generate_stream_epoch() -> String {
     let seed = format!("{nanos}:{cnt}:{pid}:{:p}", &EPOCH_COUNTER);
     let dig = sha256_digest(seed.as_bytes());
     hex_encode_lower(&dig[..16])
-}
-
-pub fn write_active_session_atomic(wal_dir: &Path, slug: &str) {
-    if fs::create_dir_all(wal_dir).is_err() {
-        return;
-    }
-    let tmp = wal_dir.join("active_session.state.tmp");
-    let dst = wal_dir.join("active_session.state");
-    if let Ok(mut f) = fs::File::create(&tmp)
-        && f.write_all(slug.as_bytes()).is_ok()
-        && f.sync_all().is_ok()
-        && let Err(err) = fs::rename(&tmp, &dst)
-    {
-        eprintln!("failed to persist active session state: {err}");
-    }
 }
 
 #[must_use]

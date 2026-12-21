@@ -5,6 +5,7 @@ pub(crate) mod driver_bridge;
 pub(crate) mod emit;
 pub(crate) mod helpers;
 pub(crate) mod queries;
+pub(crate) mod reconcile;
 pub(crate) mod state;
 pub(crate) mod submit_val;
 pub(crate) mod telemetry;
@@ -920,6 +921,214 @@ mod tests {
         );
         ch.request_shutdown();
         worker.join().expect("worker join");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restarted_parked_session_snapshot_includes_in_flight() {
+        let dir = temp_dir("restart-park-inflight");
+        let script1 = r#"{
+          "turns": [
+            { "tool_calls": [ { "call_id": "tc-1", "tool_name": "write_file", "args_json": "{\"path\":\"r.txt\",\"content\":\"hi\"}" } ] }
+          ]
+        }"#;
+        let mut fake1 = FakeLlmAdapter::from_script_json(script1).expect("script1");
+        let cfg1 = test_cfg(&dir, 91);
+        let ch1 = SurfaceChannel::new(WorkItemId(91), 16, 128);
+        let spent1 = Arc::new(AtomicU64::new(0));
+        let ch1_w = ch1.clone();
+        let cfg1_w = cfg1.clone();
+        let w1 = thread::spawn(move || {
+            let mut router = ModelRouter::from_backend(&mut fake1);
+            let tel = NoopTelemetryPort;
+            InteractiveSurfaceDriver::run_loop(&ch1_w, &mut router, &cfg1_w, &spent1, &tel);
+        });
+        let ResponseResult::Hello {
+            stream_epoch: ep1, ..
+        } = ch1.v1_hello(&[])
+        else {
+            panic!("hello1");
+        };
+        let mut dl = std::time::Instant::now() + Duration::from_secs(3);
+        while !ch1.v1_state().inner.lock().expect("l").worker_attached {
+            assert!(std::time::Instant::now() < dl);
+            thread::sleep(Duration::from_millis(5));
+        }
+        ch1.v1_submit(
+            None,
+            Submission {
+                request_id: 1,
+                work_item_id: 91,
+                kind: SubmissionKind::NewTurn {
+                    text: String::from("park before restart"),
+                    workflow: None,
+                },
+            },
+        )
+        .expect("new_turn");
+        let mut cursor = 0u64;
+        let mut parked = false;
+        dl = std::time::Instant::now() + Duration::from_secs(5);
+        while !parked && std::time::Instant::now() < dl {
+            if let Ok(ResponseResult::PollDeltasEvents { events, .. }) =
+                ch1.v1_poll_deltas(None, 91, cursor, &ep1, 64, Some(50))
+            {
+                for ev in events {
+                    cursor = ev.seq;
+                    if matches!(ev.payload, EventPayload::TurnParked { .. }) {
+                        parked = true;
+                    }
+                }
+            }
+        }
+        assert!(parked);
+        ch1.request_shutdown();
+        w1.join().expect("w1");
+
+        let mut fake2 =
+            FakeLlmAdapter::from_script_json(r#"{"turns":[{"visible":"ok"}]}"#).expect("s2");
+        let cfg2 = test_cfg(&dir, 91);
+        let ch2 = SurfaceChannel::new(WorkItemId(91), 16, 128);
+        let spent2 = Arc::new(AtomicU64::new(0));
+        let ch2_w = ch2.clone();
+        let w2 = thread::spawn(move || {
+            let mut router = ModelRouter::from_backend(&mut fake2);
+            let tel = NoopTelemetryPort;
+            InteractiveSurfaceDriver::run_loop(&ch2_w, &mut router, &cfg2, &spent2, &tel);
+        });
+        let ResponseResult::Hello {
+            stream_epoch: ep2, ..
+        } = ch2.v1_hello(&[])
+        else {
+            panic!("hello2");
+        };
+        let mut cursor2 = 0u64;
+        let mut saw_recovered_park = false;
+        dl = std::time::Instant::now() + Duration::from_secs(3);
+        while !saw_recovered_park && std::time::Instant::now() < dl {
+            if let Ok(ResponseResult::PollDeltasEvents { events, .. }) =
+                ch2.v1_poll_deltas(None, 91, cursor2, &ep2, 64, Some(50))
+            {
+                for ev in events {
+                    cursor2 = ev.seq;
+                    if matches!(ev.payload, EventPayload::TurnParked { .. }) {
+                        saw_recovered_park = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_recovered_park, "restart must re-emit turn_parked");
+        let ResponseResult::Snapshot {
+            turn_status,
+            in_flight,
+            parked: snap_parked,
+            ..
+        } = ch2.v1_snapshot(91).expect("snap")
+        else {
+            panic!("snapshot");
+        };
+        assert_eq!(turn_status, TurnLifecycleStatus::Parked);
+        let inf = in_flight.expect("restarted parked session must include in_flight");
+        assert_eq!(inf.turn_id, 1);
+        assert!(snap_parked.is_some());
+        ch2.request_shutdown();
+        w2.join().expect("w2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transducer_repair_retry_emits_retract_before_repair_attempt() {
+        let dir = temp_dir("retract-retry");
+        let script = r#"{
+          "turns": [
+            { "reasoning": "draft thought", "visible": "Claim repo:missing_file.rs:1 fails." },
+            { "visible": "Clean grounded synthesis." }
+          ]
+        }"#;
+        let mut fake = FakeLlmAdapter::from_script_json(script).expect("script");
+        let mut cfg = test_cfg(&dir, 92);
+        cfg.neurosymbolic_arm.0 |= crate::session::NeurosymbolicArm::GROUNDED_TRANSDUCER.0;
+        let ch = SurfaceChannel::new(WorkItemId(92), 16, 256);
+        let spent = Arc::new(AtomicU64::new(0));
+        let ch_w = ch.clone();
+        let w = thread::spawn(move || {
+            let mut router = ModelRouter::new(&mut fake);
+            let tel = NoopTelemetryPort;
+            InteractiveSurfaceDriver::run_loop(&ch_w, &mut router, &cfg, &spent, &tel);
+        });
+        let ResponseResult::Hello {
+            stream_epoch: ep, ..
+        } = ch.v1_hello(&[])
+        else {
+            panic!("hello");
+        };
+        let mut dl = std::time::Instant::now() + Duration::from_secs(3);
+        while !ch.v1_state().inner.lock().expect("l").worker_attached {
+            assert!(std::time::Instant::now() < dl);
+            thread::sleep(Duration::from_millis(5));
+        }
+        ch.v1_submit(
+            None,
+            Submission {
+                request_id: 1,
+                work_item_id: 92,
+                kind: SubmissionKind::NewTurn {
+                    text: String::from("synthesize grounded"),
+                    workflow: None,
+                },
+            },
+        )
+        .expect("new_turn");
+
+        let mut cursor = 0u64;
+        let mut saw_done = false;
+        let mut collected = Vec::new();
+        dl = std::time::Instant::now() + Duration::from_secs(5);
+        while !saw_done && std::time::Instant::now() < dl {
+            if let Ok(ResponseResult::PollDeltasEvents { events, .. }) =
+                ch.v1_poll_deltas(None, 92, cursor, &ep, 64, Some(50))
+            {
+                for ev in events {
+                    cursor = ev.seq;
+                    if matches!(ev.payload, EventPayload::TurnDone { .. }) {
+                        saw_done = true;
+                    }
+                    collected.push(ev);
+                }
+            }
+        }
+        assert!(saw_done);
+        let start_seq = collected
+            .iter()
+            .find_map(|e| {
+                matches!(e.payload, EventPayload::TurnStarted { turn_id: 1 }).then_some(e.seq)
+            })
+            .expect("turn_started");
+        let retract_idx = collected
+            .iter()
+            .position(|e| matches!(e.payload, EventPayload::Retract { turn_id: 1, to_seq } if to_seq == start_seq))
+            .expect("expected Retract { turn_id: 1, to_seq: start_seq }");
+        let repair_text: String = collected[retract_idx + 1..]
+            .iter()
+            .filter_map(|e| match &e.payload {
+                EventPayload::TextDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(repair_text, "Clean grounded synthesis.");
+        let ResponseResult::Snapshot {
+            turn_status,
+            in_flight,
+            ..
+        } = ch.v1_snapshot(92).expect("snap")
+        else {
+            panic!("snap");
+        };
+        assert_eq!(turn_status, TurnLifecycleStatus::Sealed);
+        assert!(in_flight.is_none());
+
+        ch.request_shutdown();
+        w.join().expect("w");
         let _ = fs::remove_dir_all(&dir);
     }
 }
