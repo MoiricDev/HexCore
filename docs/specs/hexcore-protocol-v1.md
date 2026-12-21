@@ -188,7 +188,7 @@ Request: `{"work_item_id"}`. Result:
 
 - `snapshot_seq` is the head event `seq` when the snapshot was taken. Resume with `poll_deltas(since_seq = snapshot_seq)`.
 - `active_head` is nullable (`u64 | null`) and is **always emitted explicitly as `null`** when absent (never omitted).
-- `in_flight?` is present **if and only if** `turn_status` ∈ `active | parked`, with shape `{"turn_id","text","reasoning?"}` holding the active turn's accumulated provisional text (and optional reasoning) up to `snapshot_seq`, **after applying any `retract`** (omitted when `turn_status` ∈ `idle | sealed | interrupted`).
+- `in_flight?` is present **if and only if** `turn_status` ∈ `active | parked`, with shape `{"turn_id","text","reasoning?"}` holding the active turn's accumulated provisional text (and optional reasoning) up to `snapshot_seq`, **after applying any `retract`** (on daemon restart while parked, if pre-park delta buffers were not persisted separately, `snapshot.in_flight` holds `{"turn_id":<parked_turn_id>,"text":""}` so the `iff` invariant remains strictly true; omitted when `turn_status` ∈ `idle | sealed | interrupted`).
 - `parked?` is the complete current `turn_parked` event (§8.2), so a client resuming after eviction or restart can display the park and resolve it.
 - `VisibleRecord` = `{id, seq, parent_id?, turn_id?, kind, ...}`.
   - `id` and `seq` are **ledger** identifiers, a separate namespace from event `seq`.
@@ -219,7 +219,7 @@ Result: `{"request_id","accepted_seq","lane"}`.
 
 **Idempotency.** Only **accepted** submissions are deduplicated.
 
-- The daemon writes `SubmissionAccepted{request_id, turn_id?, accepted_seq, lane}` to the session WAL for **every** accepted kind, and reloads it on startup.
+- The daemon writes `SubmissionRecorded{request_id, turn_id?, accepted_seq, lane}` (`"sub_accepted"` WAL frame) to the session WAL for **every** accepted kind, and reloads it on startup (keeping `SessionEvent::SubmissionAccepted` unchanged in `hexcore-kernel` for backward kernel WAL compatibility).
 - A repeated `request_id` that was accepted returns its original result. The window is at least the last 1,024 accepted ids per work item.
 - A rejected submission is not recorded, so the client may retry it with the same `request_id`.
 
@@ -403,7 +403,7 @@ SHA-256( "hexcore.confirm.v1" 0x00 rule_id 0x00 tool_name 0x00 canonical_args_js
 
 1. Park state records its `turn_parked` event `seq`. `resolve_park` validation (§7.3 steps 1–7) moves into `submit` under the session lock.
 2. Automatic park expiry emits `turn_stopped` + `turn_done`. The persisted park checkpoint additionally stores `rule_id` and `confirm_prompt` (today it stores only `tool_name`, `args_json`, `prompt_digest` and `expires_at_ms`), so a re-emitted `turn_parked` carries every `approval` field. The runtime fills all `approval` fields for every park. Persisted parks of non-`HumanConfirm` reasons are rejected at load (§7.3).
-3. `SubmissionAccepted` gains `accepted_seq` and `lane`, is written for every accepted kind, and is replayed into the dedup map at startup. A new ledger record `ParkResolved{turn_id, approved, scope}` is added.
+3. `SessionEvent::SubmissionAccepted{request_id, turn_id}` remains unchanged in `hexcore-kernel` for backward kernel WAL compatibility, while v1 deduplication and park resolutions persist via `SessionEvent::SubmissionRecorded{request_id, turn_id, accepted_seq, lane}` and `SessionEvent::ParkResolved{turn_id, approved, scope}` carried in dedicated `"sub_accepted"` and `"park_resolved"` WAL frames (`adapters/memory/src/ledger_wal.rs`) and replayed into the dedup map and session flags at startup.
 4. The session-approval path keyed on `note` is replaced by `resolve_park.scope`.
 5. The runtime emits `retract`, `turn_stopped`, `turn_done`, `soft_interrupt`, `snapshot.in_flight`, `snapshot.parked`, and `control_applied.active_work_item_id`.
 6. Deferred to v1.1: concurrent sessions, message visibility (needs a kernel visibility variant), and `subscribe`.
