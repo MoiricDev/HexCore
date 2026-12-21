@@ -4,16 +4,20 @@ pub(crate) mod dispatch;
 pub(crate) mod driver_bridge;
 pub(crate) mod emit;
 pub(crate) mod helpers;
+pub(crate) mod model_health;
 pub(crate) mod queries;
 pub(crate) mod reconcile;
 pub(crate) mod state;
 pub(crate) mod submit_val;
 pub(crate) mod telemetry;
 
+use std::time::Duration;
+
 use hexcore_protocol::{RequestOp, ResponseResult, Submission, WireError};
 
 use crate::surface_driver::SurfaceChannel;
 
+pub use model_health::{DEFAULT_MODEL_HEALTH_TTL, FIREWORKS_GLM_FLASH_MODEL, ModelHealthProbe};
 pub use queries::configured_model_ids;
 pub use state::V1ChannelState;
 
@@ -74,6 +78,35 @@ impl SurfaceChannel {
     /// Returns session metadata for `work_item_id` or `unknown_work_item`.
     pub fn v1_session_info(&self, work_item_id: u128) -> Result<ResponseResult, WireError> {
         queries::session_info(self.v1_state(), work_item_id)
+    }
+
+    /// Returns `true` once the runtime worker has attached (`O(1)`).
+    #[must_use]
+    pub fn v1_is_ready(&self) -> bool {
+        let st = self
+            .v1_state()
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.worker_attached
+            || st
+                .sessions
+                .get(&st.active_work_item_id)
+                .is_some_and(|s| s.model_id != "unconfigured")
+    }
+
+    pub fn set_model_health_probe(&self, probe: ModelHealthProbe) {
+        self.v1_state()
+            .model_health
+            .set_probe(probe, DEFAULT_MODEL_HEALTH_TTL);
+    }
+
+    pub fn set_model_health_probe_with_ttl(&self, probe: ModelHealthProbe, ttl: Duration) {
+        self.v1_state().model_health.set_probe(probe, ttl);
+    }
+
+    pub fn refresh_model_health(&self) -> Option<Result<Vec<String>, String>> {
+        self.v1_state().model_health.refresh_now()
     }
 
     /// Lists available models and the active session's model identifier.

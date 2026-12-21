@@ -24,6 +24,10 @@ use hexcore_sandbox::LinuxOsSandbox;
 
 use crate::protocol_uds::driver_bridge;
 use crate::protocol_uds::emit;
+use crate::protocol_uds::model_health::{
+    DEFAULT_MODEL_HEALTH_TTL, ModelHealthProbe, ModelHealthRegistry, apply_switch_model,
+    sync_router_to_active_session,
+};
 use crate::protocol_uds::queries::resolve_initial_active_name;
 use crate::protocol_uds::state::V1ChannelState;
 use crate::session::wal_sync::SharedWalStore;
@@ -443,6 +447,7 @@ pub struct SessionSupervisor {
     sessions: std::collections::BTreeMap<String, PersistentSession>,
     active_name: String,
     default_work_item_id: u128,
+    model_health: Arc<ModelHealthRegistry>,
 }
 
 impl SessionSupervisor {
@@ -498,7 +503,17 @@ impl SessionSupervisor {
             sessions,
             active_name,
             default_work_item_id: default_id,
+            model_health: Arc::new(ModelHealthRegistry::new()),
         })
+    }
+
+    /// Installs a live provider health probe on this supervisor (60s TTL).
+    pub fn set_model_health_probe(&mut self, probe: ModelHealthProbe) {
+        self.model_health.set_probe(probe, DEFAULT_MODEL_HEALTH_TTL);
+    }
+
+    pub(crate) fn attach_model_health(&mut self, registry: Arc<ModelHealthRegistry>) {
+        self.model_health = registry;
     }
 
     fn sanitize_session_slug(name: &str) -> String {
@@ -541,6 +556,9 @@ impl SessionSupervisor {
                 PersistentSession::open_with_store(cfg, router, None, Box::new(shared.clone()))?;
             sess.attach_shared_wal(shared);
             sess.replay_park_resolved_flags();
+            if sess.core_state().turn_status == TurnStatus::Active {
+                sess.abort_active_or_parked_turn();
+            }
             Ok(sess)
         } else {
             PersistentSession::open(cfg, router, None)
@@ -584,7 +602,7 @@ impl SessionSupervisor {
     /// Usable input token budget for telemetry ratio calculation (`O(1)`).
     #[must_use]
     pub fn usable_input_tokens(&self) -> u64 {
-        self.base_cfg.usable_input_tokens
+        self.active().config().usable_input_tokens
     }
 
     /// Shared reference to the active [`PersistentSession`] (`O(log S)`).
@@ -633,6 +651,7 @@ impl SessionSupervisor {
                 let clean = Self::sanitize_session_slug(name);
                 if self.sessions.contains_key(&clean) {
                     self.active_name = clean.clone();
+                    self.sync_active_model_to_router(router);
                     zone2_pct = Some(self.active().zone2_pressure_pct());
                     format!("Switched to existing session `{clean}`")
                 } else {
@@ -642,6 +661,7 @@ impl SessionSupervisor {
                         Ok(sess) => {
                             self.sessions.insert(clean.clone(), sess);
                             self.active_name = clean.clone();
+                            self.sync_active_model_to_router(router);
                             zone2_pct = Some(self.active().zone2_pressure_pct());
                             format!("Created & activated WAL session `{clean}`")
                         }
@@ -656,6 +676,7 @@ impl SessionSupervisor {
                 let clean = Self::sanitize_session_slug(name);
                 if self.sessions.contains_key(&clean) {
                     self.active_name = clean.clone();
+                    self.sync_active_model_to_router(router);
                     zone2_pct = Some(self.active().zone2_pressure_pct());
                     format!("Switched active session to `{clean}`")
                 } else if let Some(ref dir) = self.base_cfg.wal_dir
@@ -667,6 +688,7 @@ impl SessionSupervisor {
                         Ok(sess) => {
                             self.sessions.insert(clean.clone(), sess);
                             self.active_name = clean.clone();
+                            self.sync_active_model_to_router(router);
                             zone2_pct = Some(self.active().zone2_pressure_pct());
                             format!("Recovered WAL session `{clean}`")
                         }
@@ -724,6 +746,7 @@ impl SessionSupervisor {
                             } else {
                                 self.sessions.insert(clean.clone(), forked);
                                 self.active_name = clean.clone();
+                                self.sync_active_model_to_router(router);
                                 zone2_pct = Some(self.active().zone2_pressure_pct());
                                 format!("Forked active ledger into `{clean}` (WAL seeded)")
                             }
@@ -752,27 +775,21 @@ impl SessionSupervisor {
                     }
                 }
             }
-            ControlCommand::SwitchModel { model_id } => match router.switch_model(model_id) {
-                Ok(()) => {
-                    self.base_cfg.model_label = model_id.clone();
-                    self.base_cfg.usable_input_tokens =
-                        crate::catalog::default_usable_input_tokens(model_id);
-                    self.base_cfg.pricing = crate::catalog::default_pricing_for_model_and_tier(
-                        model_id,
-                        self.base_cfg.service_tier,
-                    );
-                    self.base_cfg.dialect = crate::catalog::resolve_model_dialect(
-                        &self.base_cfg.provider_label,
-                        model_id,
-                    );
-                    self.active_mut().apply_switched_model(model_id);
-                    format!("Switched active model to `{model_id}`")
-                }
-                Err(e) => {
-                    ok = false;
-                    format!("Model switch to `{model_id}` rejected: {e:?}")
-                }
-            },
+            ControlCommand::SwitchModel { model_id } => {
+                let active = self
+                    .sessions
+                    .get_mut(&self.active_name)
+                    .expect("active session always exists in SessionSupervisor");
+                let (applied, msg) = apply_switch_model(
+                    model_id,
+                    &self.model_health,
+                    &mut self.base_cfg,
+                    active,
+                    router,
+                );
+                ok = applied;
+                msg
+            }
             ControlCommand::SetReasoning { effort } => match ReasoningEffort::parse(effort) {
                 Ok(parsed) => match router.set_reasoning_effort(parsed) {
                     Ok(()) => {
@@ -858,36 +875,17 @@ impl SessionSupervisor {
             reasoning_effort,
         }
     }
-}
 
-fn emit_recovered_park_if_any(
-    channel: &SurfaceChannel,
-    session: &PersistentSession,
-    turn_counter: &mut u64,
-) {
-    let st = session.core_state();
-    if st.turn_status == TurnStatus::Parked || session.parked_checkpoint().is_some() {
-        let tid = st
-            .active_turn
-            .unwrap_or_else(|| TurnId((*turn_counter).max(1)));
-        *turn_counter = (*turn_counter).max(tid.0);
-        emit_parked_turn(
-            channel,
-            session,
-            tid,
-            ("Apply", "action"),
-            "Approval required for recovered parked turn",
-        );
-        emit::emit_v1_parked(
-            channel.v1_state(),
-            session,
-            ("Apply", "action"),
-            "Approval required for recovered parked turn",
-        );
+    fn sync_active_model_to_router(&mut self, router: &mut ModelRouter<'_>) {
+        let active = self
+            .sessions
+            .get_mut(&self.active_name)
+            .expect("active session always exists in SessionSupervisor");
+        sync_router_to_active_session(&self.model_health, &self.base_cfg, active, router);
     }
 }
 
-fn emit_parked_turn(
+pub(crate) fn emit_parked_turn(
     channel: &SurfaceChannel,
     session: &PersistentSession,
     turn_id: TurnId,
@@ -964,6 +962,7 @@ impl InteractiveSurfaceDriver {
                 return;
             }
         };
+        supervisor.attach_model_health(Arc::clone(&channel.v1_state().model_health));
         let mut emitted_startup_control = false;
         if base_cfg.reasoning_effort != hexcore_ports::provider::ReasoningEffort::Auto
             && router
@@ -1024,7 +1023,7 @@ impl InteractiveSurfaceDriver {
         } else if emitted_startup_control {
             emit::sync_active_session_view(channel.v1_state(), &supervisor);
         }
-        emit_recovered_park_if_any(channel, supervisor.active(), &mut turn_counter);
+        driver_bridge::emit_recovered_park_if_any(channel, supervisor.active(), &mut turn_counter);
         let mut last_aborted_turn: Option<TurnId> = None;
         let mut active_workflow = WorkflowKind::Generalist;
 
@@ -1162,7 +1161,11 @@ impl InteractiveSurfaceDriver {
                     emit::emit_v1_control_applied(channel.v1_state(), &supervisor, &event);
                     channel.push_event(event);
                     if is_switch && applied_ok {
-                        emit_recovered_park_if_any(channel, supervisor.active(), &mut turn_counter);
+                        driver_bridge::emit_recovered_park_if_any(
+                            channel,
+                            supervisor.active(),
+                            &mut turn_counter,
+                        );
                     }
                     driver_bridge::notify_sync_waiter(channel, req_id);
                 }
@@ -1288,6 +1291,11 @@ impl InteractiveSurfaceDriver {
             };
             if aborted {
                 aborted_turn = Some(turn_id);
+            }
+            if (outcome.error.is_some() || aborted || final_status == TurnStatus::Interrupted)
+                && session.core_state().turn_status == TurnStatus::Active
+            {
+                session.abort_active_or_parked_turn();
             }
             let ledger = &session.core_state().ledger;
             channel.sync_turn_state(final_status, None, ledger);

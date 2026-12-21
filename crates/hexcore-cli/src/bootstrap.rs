@@ -267,7 +267,7 @@ impl hexcore_surface_http::ProtocolV1Port for DaemonUdsPort {
         op: &hexcore_protocol::RequestOp,
     ) -> Option<Result<hexcore_protocol::ResponseResult, hexcore_protocol::WireError>> {
         hexcore_surface_http::dispatch_when_ready(
-            || !matches!(self.0.v1_list_models(), hexcore_protocol::ResponseResult::ListModels { active_model_id, .. } if active_model_id == "unconfigured"),
+            || self.0.v1_is_ready(),
             || self.0.v1_dispatch(client_id, op),
         )
     }

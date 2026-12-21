@@ -64,11 +64,7 @@ impl<'a> ModelRouter<'a> {
     /// Attaches an optional structured-decision port (`O(1)`).
     #[must_use]
     pub fn with_decider(mut self, decider: &'a mut dyn DynDecisionPort) -> Self {
-        if let ModelRouterRepr::Split {
-            decider: ref mut slot,
-            ..
-        } = self.repr
-        {
+        if let ModelRouterRepr::Split { decider: slot, .. } = &mut self.repr {
             *slot = Some(decider);
         }
         self
@@ -78,9 +74,8 @@ impl<'a> ModelRouter<'a> {
     #[must_use]
     pub fn with_compressor(mut self, compressor: &'a mut dyn DynCompressionPort) -> Self {
         if let ModelRouterRepr::Split {
-            compressor: ref mut slot,
-            ..
-        } = self.repr
+            compressor: slot, ..
+        } = &mut self.repr
         {
             *slot = Some(compressor);
         }
@@ -90,11 +85,7 @@ impl<'a> ModelRouter<'a> {
     /// Attaches an optional embedding port (`O(1)`).
     #[must_use]
     pub fn with_embedder(mut self, embedder: &'a mut dyn DynEmbeddingPort) -> Self {
-        if let ModelRouterRepr::Split {
-            embedder: ref mut slot,
-            ..
-        } = self.repr
-        {
+        if let ModelRouterRepr::Split { embedder: slot, .. } = &mut self.repr {
             *slot = Some(embedder);
         }
         self
@@ -166,12 +157,14 @@ impl<'a> ModelRouter<'a> {
         }
     }
 
-    /// Hot-swaps the active model ID on a unified [`ModelBackendPort`] (`O(1)`).
+    #[must_use]
+    pub const fn is_unified(&self) -> bool {
+        matches!(self.repr, ModelRouterRepr::Unified(_))
+    }
+
     pub fn switch_model(&mut self, model_id: &str) -> Result<(), String> {
         match &mut self.repr {
-            ModelRouterRepr::Unified(backend) => {
-                backend.switch_model(model_id).map_err(|e| format!("{e:?}"))
-            }
+            ModelRouterRepr::Unified(b) => b.switch_model(model_id).map_err(|e| format!("{e:?}")),
             ModelRouterRepr::Split { .. } => Err(String::from(
                 "model hot-swap requires unified `ModelRouter::from_backend`",
             )),
@@ -271,6 +264,7 @@ pub struct SessionConfig {
     pub user_prompt: String,
     pub posture_label: String,
     pub provider_label: String,
+    pub provider_preset: Option<hexcore_ports::provider::ProviderPreset>,
     pub model_label: String,
     pub service_tier_label: String,
     pub dialect: ModelDialect,
@@ -356,6 +350,10 @@ impl SessionConfig {
             system_prompt: system_prompt.into(),
             user_prompt: user_prompt.into(),
             posture_label,
+            provider_preset: crate::protocol_uds::model_health::infer_provider_preset(
+                &provider_str,
+                llm_fake,
+            ),
             provider_label: provider_str,
             model_label: model_str,
             service_tier_label: String::from("standard"),

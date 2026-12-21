@@ -48,7 +48,7 @@ pub fn sync_supervisor_on_startup(
     st.clock_cfg = Some(base_cfg.clone());
     st.configured_models = if base_cfg.configured_models.is_empty() {
         match crate::config::default_config_path().and_then(|p| crate::config::load_config(&p)) {
-            Ok(cfg) => configured_model_ids(&cfg),
+            Ok(cfg) => configured_model_ids(&cfg, base_cfg.provider_preset),
             Err(_) => Vec::new(),
         }
     } else {

@@ -170,7 +170,11 @@ impl PersistentSession {
     /// and the attached [`LedgerStorePort`] WAL (`O(1)`).
     pub fn abort_active_or_parked_turn(&mut self) {
         if self.state.phase != hexcore_kernel::step::StepPhase::Phase1DeduplicateFence
-            || self.state.turn_status == hexcore_kernel::ledger::TurnStatus::Parked
+            || matches!(
+                self.state.turn_status,
+                hexcore_kernel::ledger::TurnStatus::Parked
+                    | hexcore_kernel::ledger::TurnStatus::Active
+            )
         {
             if let Err(err) = hexcore_kernel::step::step(
                 &mut self.state,

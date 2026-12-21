@@ -27,6 +27,23 @@ pub use super::reconcile::{
 };
 use super::telemetry::emit_v1_telemetry_and_evidence;
 
+pub fn emit_recovered_park_if_any(
+    channel: &SurfaceChannel,
+    session: &crate::session::PersistentSession,
+    turn_counter: &mut u64,
+) {
+    let st = session.core_state();
+    if st.turn_status == TurnStatus::Parked || session.parked_checkpoint().is_some() {
+        let tid = st
+            .active_turn
+            .unwrap_or_else(|| hexcore_kernel::ledger::TurnId((*turn_counter).max(1)));
+        *turn_counter = (*turn_counter).max(tid.0);
+        let reason = "Approval required for recovered parked turn";
+        crate::surface_driver::emit_parked_turn(channel, session, tid, ("Apply", "action"), reason);
+        emit_v1_parked(channel.v1_state(), session, ("Apply", "action"), reason);
+    }
+}
+
 pub fn notify_sync_waiter(channel: &SurfaceChannel, req_id: u128) {
     let waiter = {
         let mut st = channel
@@ -293,6 +310,11 @@ pub fn handle_resolve_park_worker<S: OsSandboxPort>(
         TurnStopReason::Completed | TurnStopReason::ParkRejected => TurnStatus::Sealed,
         _ => TurnStatus::Interrupted,
     };
+    if (outcome.error.is_some() || aborted || final_status == TurnStatus::Interrupted)
+        && session.core_state().turn_status == TurnStatus::Active
+    {
+        session.abort_active_or_parked_turn();
+    }
     let ledger = &session.core_state().ledger;
     channel.sync_turn_state(final_status, None, ledger);
     emit_v1_turn_terminal(channel.v1_state(), wi, turn_id.0, stop_reason, ledger);

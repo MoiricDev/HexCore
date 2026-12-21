@@ -600,7 +600,7 @@ impl CoreState {
 pub fn step(state: &mut CoreState, input: CoreInput) -> Result<StepOutcome, StepError> {
     if matches!(input, CoreInput::UserAbort)
         && (state.phase != StepPhase::Phase1DeduplicateFence
-            || state.turn_status == TurnStatus::Parked)
+            || matches!(state.turn_status, TurnStatus::Parked | TurnStatus::Active))
     {
         return handle_user_abort(state);
     }
@@ -1761,18 +1761,13 @@ pub fn recover_from_persisted(
         .claim_lease(WorkerId(0), 0)
         .map_err(StepError::from)?;
     let mut ledger = SessionLedger::new(work_item_id);
-    let mut max_epoch = 0u64;
-    let mut max_step_id = 0u64;
-    let mut max_turn_seq = 0u32;
+    let (mut max_epoch, mut max_step_id, mut max_turn_seq, mut unsealed_turn) =
+        (0u64, 0u64, 0u32, false);
 
     for rec in records {
         ledger.append_with_proof(rec.clone(), guard.proof())?;
-        if let Some(sid) = rec.step_id {
-            max_step_id = max_step_id.max(sid.0);
-        }
-        if let Some(cid) = rec.composite_id {
-            max_turn_seq = max_turn_seq.max(cid.turn_seq);
-        }
+        max_step_id = max_step_id.max(rec.step_id.map_or(0, |s| s.0));
+        max_turn_seq = max_turn_seq.max(rec.composite_id.map_or(0, |c| c.turn_seq));
         match &rec.kind {
             SessionEvent::LeaseFenced { epoch, .. } | SessionEvent::TurnResumed { epoch, .. } => {
                 max_epoch = max_epoch.max(*epoch);
@@ -1781,44 +1776,38 @@ pub fn recover_from_persisted(
                 request_id,
                 turn_id,
             } => {
-                state.dedup.record(
-                    *request_id,
-                    DedupReceipt {
-                        accepted_seq: rec.seq,
-                        turn_id: Some(*turn_id),
-                    },
-                );
+                unsealed_turn = true;
+                let r = DedupReceipt {
+                    accepted_seq: rec.seq,
+                    turn_id: Some(*turn_id),
+                };
+                state.dedup.record(*request_id, r);
             }
+            SessionEvent::TurnSealed { .. } => unsealed_turn = false,
             SessionEvent::SubmissionRecorded {
                 request_id,
                 turn_id,
                 accepted_seq,
                 ..
             } => {
-                state.dedup.record(
-                    *request_id,
-                    DedupReceipt {
-                        accepted_seq: *accepted_seq,
-                        turn_id: *turn_id,
-                    },
-                );
+                let r = DedupReceipt {
+                    accepted_seq: *accepted_seq,
+                    turn_id: *turn_id,
+                };
+                state.dedup.record(*request_id, r);
             }
             _ => {}
         }
     }
     guard.commit(&mut temp_lease).map_err(StepError::from)?;
-
     if let Some(ambiguous) = ledger.unsettled_tool_claims().first().copied() {
         return Err(ReplayError::Step(StepError::AmbiguousToolClaim(ambiguous)));
     }
-
     state.ledger = ledger;
     state.next_step_id = max_step_id.saturating_add(1).max(1);
     state.current_turn_seq = max_turn_seq;
-
     if let Some(cp) = parked_checkpoint {
-        max_epoch = max_epoch.max(cp.checkpoint_epoch);
-        state.lease.epoch = max_epoch;
+        state.lease.epoch = max_epoch.max(cp.checkpoint_epoch);
         state.lease.mark_parked();
         state.turn_status = TurnStatus::Parked;
         state.active_turn = Some(cp.turn_id);
@@ -1828,13 +1817,12 @@ pub fn recover_from_persisted(
     } else {
         state.lease.epoch = max_epoch;
         state.lease.release();
-        state.turn_status = if state.ledger.is_empty() {
-            TurnStatus::Idle
-        } else {
-            TurnStatus::Sealed
+        state.turn_status = match (state.ledger.is_empty(), unsealed_turn) {
+            (true, _) => TurnStatus::Idle,
+            (false, true) => TurnStatus::Interrupted,
+            (false, false) => TurnStatus::Sealed,
         };
     }
-
     Ok(state)
 }
 
