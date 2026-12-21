@@ -9,6 +9,7 @@ paths = [
     "docs/architecture/01-sans-io-hexagonal-architecture.md",
     "docs/architecture/capabilities.toml",
     "docs/philosophy.md",
+    "docs/specs/hexcore-protocol-v1.md",
 ]
 
 [protected.verifier]
