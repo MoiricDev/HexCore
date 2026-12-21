@@ -77,6 +77,7 @@ pub struct ModelsOptions {
     pub provider: Option<ProviderPreset>,
     pub base_url: Option<String>,
     pub filter: Option<String>,
+    pub show_all: bool,
 }
 
 /// Context hierarchy management subcommands (`hexcore context ...`).
@@ -846,12 +847,10 @@ fn parse_models<I>(mut iter: I) -> Result<CliAction, String>
 where
     I: Iterator<Item = String>,
 {
-    let mut provider = None;
-    let mut base_url = None;
-    let mut filter = None;
-
+    let (mut provider, mut base_url, mut filter, mut show_all) = (None, None, None, false);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--all" => show_all = true,
             "--provider" => {
                 let raw = next_flag_value(
                     &mut iter,
@@ -881,11 +880,11 @@ where
             }
         }
     }
-
     Ok(CliAction::Execute(CliMode::Models(ModelsOptions {
         provider,
         base_url,
         filter,
+        show_all,
     })))
 }
 
@@ -1615,6 +1614,7 @@ mod tests {
                 provider: None,
                 base_url: None,
                 filter: Some(String::from("nemotron")),
+                show_all: false,
             })))
         );
         assert_eq!(

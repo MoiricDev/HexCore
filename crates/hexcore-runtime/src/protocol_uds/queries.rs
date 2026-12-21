@@ -1,17 +1,16 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use hexcore_app::lineage::SystemProfileId;
 use hexcore_kernel::ledger::{SessionEvent, SessionLedger, WorkItemId};
-use hexcore_ports::provider::{ACUMEN_DEFAULT_MODEL, ProviderPreset, ServiceTier};
+use hexcore_ports::provider::{ACUMEN_DEFAULT_MODEL, ProviderPreset};
 use hexcore_protocol::{
     ModelInfo, ResponseResult, SessionInfo, VisibleRecord, VisibleRecordKind, WireError,
     WireErrorKind,
 };
 
 use super::helpers::wire_err;
-use super::model_health::{curated_models_for_provider, is_model_live};
 use super::state::{V1ChannelState, V1SessionState, read_active_session_file};
-use crate::catalog::default_usable_input_tokens;
 use crate::config::UserConfig;
 use crate::session::PersistentSession;
 
@@ -213,47 +212,39 @@ pub fn configured_model_ids(
 }
 
 pub fn list_models(v1: &V1ChannelState) -> ResponseResult {
-    let (active_model_id, prov_label, tier, mut ids) = {
+    let (raw_active, clock_cfg, pool_caps) = {
         let st = v1.inner.lock().unwrap_or_else(|e| e.into_inner());
         let active = st
             .sessions
             .get(&st.active_work_item_id)
-            .map_or_else(|| String::from("default"), |s| s.model_id.clone());
-        let cfg = st.clock_cfg.as_ref();
-        let preset = cfg.and_then(|c| c.provider_preset);
-        let prov = cfg.map_or_else(String::new, |c| c.provider_label.clone());
-        let tier = cfg.map_or(ServiceTier::Standard, |c| c.service_tier);
-        let mut ids = vec![active.clone()];
-        ids.extend(
-            curated_models_for_provider(preset)
-                .iter()
-                .map(|&s| s.to_owned()),
-        );
-        ids.extend(st.configured_models.iter().cloned());
-        if preset.is_none() {
-            ids.extend(st.sessions.values().map(|s| s.model_id.clone()));
-        }
-        (active, prov, tier, ids)
+            .map_or_else(|| String::from("unconfigured"), |s| s.model_id.clone());
+        (active, st.clock_cfg.clone(), st.pool_capabilities)
     };
-    ids.retain(|id| !id.trim().is_empty() && (id != "unconfigured" || *id == active_model_id));
-    ids.sort();
-    ids.dedup();
-    match v1.model_health.live_models_cached() {
-        Some(Ok(live)) => ids.retain(|id| is_model_live(id, &live, &prov_label, tier)),
-        Some(Err(_)) => {
-            ids = (!active_model_id.trim().is_empty())
-                .then(|| active_model_id.clone())
-                .into_iter()
-                .collect()
-        }
-        None => {}
+    if raw_active == "unconfigured" && clock_cfg.is_none() {
+        return ResponseResult::ListModels {
+            models: Vec::new(),
+            active_model_id: raw_active,
+        };
     }
-    let models = ids
+    let active_profile = SystemProfileId::normalize_requested_profile_or_legacy(&raw_active);
+    let active_model_id = String::from(active_profile.as_str());
+    let fallback_ctx = clock_cfg
+        .as_ref()
+        .map_or(229_376, |c| c.usable_input_tokens.max(1));
+
+    let profiles = match v1
+        .model_health
+        .available_profiles(clock_cfg.as_ref(), pool_caps)
+    {
+        Ok(list) if !list.is_empty() => list,
+        _ => vec![(active_profile, fallback_ctx)],
+    };
+    let models = profiles
         .into_iter()
-        .map(|id| ModelInfo {
-            context_window: default_usable_input_tokens(&id),
-            display_name: id.clone(),
-            model_id: id,
+        .map(|(profile, ctx)| ModelInfo {
+            model_id: String::from(profile.as_str()),
+            display_name: String::from(profile.display_name()),
+            context_window: ctx,
         })
         .collect();
     ResponseResult::ListModels {

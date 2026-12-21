@@ -7,6 +7,7 @@ pub(crate) mod helpers;
 pub(crate) mod model_health;
 pub(crate) mod queries;
 pub(crate) mod reconcile;
+pub(crate) mod route_evidence;
 pub(crate) mod state;
 pub(crate) mod submit_val;
 pub(crate) mod telemetry;
@@ -17,7 +18,10 @@ use hexcore_protocol::{RequestOp, ResponseResult, Submission, WireError};
 
 use crate::surface_driver::SurfaceChannel;
 
-pub use model_health::{DEFAULT_MODEL_HEALTH_TTL, FIREWORKS_GLM_FLASH_MODEL, ModelHealthProbe};
+pub use model_health::{
+    DEFAULT_MODEL_HEALTH_TTL, FIREWORKS_GLM_ARBITER_MODEL, FIREWORKS_GLM_FLASH_MODEL,
+    FIREWORKS_MINIMAX_MODEL, ModelHealthProbe,
+};
 pub use queries::configured_model_ids;
 pub use state::V1ChannelState;
 

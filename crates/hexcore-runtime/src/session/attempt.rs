@@ -1,7 +1,9 @@
+use std::collections::BTreeSet;
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
-use hexcore_kernel::ledger::RequestId;
+use hexcore_app::SystemProfileId;
+use hexcore_kernel::ledger::{RequestId, SessionEvent};
 use hexcore_memory::EpistemicBlackboard;
 use hexcore_ports::blackboard::{CounterexampleWitness, FactBlackboardPort, OracleKind};
 use hexcore_ports::containment::OsSandboxPort;
@@ -69,6 +71,111 @@ impl PersistentSession {
             sandbox,
             extras,
         )
+    }
+
+    /// Returns conservative sealed Zone-2 byte length since the latest compaction epoch (`0` on fresh epoch).
+    #[must_use]
+    pub fn sealed_zone2_bytes_len(&self) -> usize {
+        let mut total = 0usize;
+        for rec in self.state.ledger.surface_branch().into_iter().rev() {
+            match &rec.kind {
+                SessionEvent::CompactionSummary { .. } => break,
+                SessionEvent::UserMessage { content }
+                | SessionEvent::SteerInjected { content, .. } => {
+                    total = total.saturating_add(content.len());
+                }
+                SessionEvent::AssistantMessage {
+                    visible_text,
+                    reasoning_content,
+                    ..
+                } => {
+                    total = total.saturating_add(visible_text.len());
+                    if let Some(r) = reasoning_content {
+                        total = total.saturating_add(r.len());
+                    }
+                }
+                SessionEvent::ToolCallProposed {
+                    tool_name,
+                    concrete_args_json,
+                    ..
+                } => {
+                    total = total
+                        .saturating_add(tool_name.len())
+                        .saturating_add(concrete_args_json.len());
+                }
+                SessionEvent::ToolCallSettled { inline_preview, .. } => {
+                    total = total.saturating_add(inline_preview.len());
+                }
+                _ => {}
+            }
+        }
+        total
+    }
+
+    /// Updates session profile slug while resolving pricing, context window, and dialect from `backing_model_id`.
+    pub fn apply_profile_selection(&mut self, profile: SystemProfileId, backing_model_id: &str) {
+        self.cfg.model_label = String::from(profile.as_str());
+        self.cfg.usable_input_tokens =
+            crate::catalog::default_usable_input_tokens(backing_model_id);
+        self.cfg.pricing = crate::catalog::default_pricing_for_model_and_tier(
+            backing_model_id,
+            self.cfg.service_tier,
+        );
+        let new_dialect =
+            crate::catalog::resolve_model_dialect(&self.cfg.provider_label, backing_model_id);
+        self.cfg.dialect = new_dialect;
+        self.dialect = new_dialect;
+        self.convergence = self
+            .cfg
+            .convergence_override
+            .unwrap_or(new_dialect.convergence_policy);
+        self.proj_cfg.target_domain = new_dialect.signature_domain;
+        self.proj_cfg.origin_domain = new_dialect.signature_domain;
+        self.proj_cfg.fold_sealed_reasoning = new_dialect.user_msg_folds_prior_reasoning;
+    }
+
+    /// Projects a strictly byte-bounded [`EpistemicBlackboard`] slice for cross-family arbitration.
+    #[must_use]
+    pub fn blackboard_snapshot_for_arbiter(&self, max_bytes: usize) -> String {
+        let mut out = self.blackboard.project_zone3_slice(max_bytes);
+        if !self.verified_read_paths.is_empty() && out.len() < max_bytes {
+            let paths: Vec<&str> = self
+                .verified_read_paths
+                .iter()
+                .take(16)
+                .map(String::as_str)
+                .collect();
+            let line = format!("\nverified_paths: {}", paths.join(", "));
+            if out.len().saturating_add(line.len()) <= max_bytes {
+                out.push_str(&line);
+            }
+        }
+        out
+    }
+
+    /// Returns a cloned set of verified workspace read paths for deterministic council grading.
+    #[must_use]
+    pub fn verified_paths_snapshot(&self) -> BTreeSet<String> {
+        self.verified_read_paths.clone()
+    }
+
+    /// Records a bounded arbiter counterexample witness into the session blackboard.
+    pub fn record_arbiter_counterexample(&mut self, code: &str, detail: &str) {
+        let witness = CounterexampleWitness::bounded(
+            OracleKind::SymbolicConstraint,
+            String::from(code),
+            None,
+            None,
+            detail,
+            None,
+            true,
+        );
+        if let Err(err) = self
+            .blackboard
+            .record_counterexample(String::from("arbiter_council"), witness)
+        {
+            eprintln!("arbiter counterexample record failed: {err:?}");
+        }
     }
 }
 

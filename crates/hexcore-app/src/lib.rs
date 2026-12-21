@@ -12,6 +12,7 @@ extern crate alloc;
 pub mod capabilities;
 pub mod catalog;
 pub mod dialect_registry;
+pub mod lineage;
 pub mod workflows;
 
 pub use capabilities::{
@@ -77,6 +78,10 @@ pub use hexcore_kernel::warrant::{
     ToolSlotSpec,
 };
 pub use hexcore_ports::dialect::ModelDialectAdapterPort;
+pub use lineage::{
+    ModelLineageKey, SpecialistRole, SystemProfileId, parse_model_increment,
+    prune_superseded_increments, resolve_latest_for_role,
+};
 pub use workflows::{
     OwnedToolArgBinding, OwnedToolSlotSpec, PrefixOpOutcome, PrefixPlanReport, PrefixSlotOperation,
     ReasoningBudgetReport, ToolEnvelopeReport, VocEvaluationReport, assess_warrants,

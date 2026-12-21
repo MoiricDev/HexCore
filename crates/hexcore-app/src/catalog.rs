@@ -327,6 +327,7 @@ pub fn default_usable_input_tokens(model_id: &str) -> u64 {
     if lower.contains("deepseek-v4")
         || lower.contains("glm-5")
         || lower.contains("kimi-k3")
+        || lower.contains("minimax-m4")
         || lower.contains("minimax-m3p1")
         || lower.contains("ember-1")
         || lower.contains("inkling")
