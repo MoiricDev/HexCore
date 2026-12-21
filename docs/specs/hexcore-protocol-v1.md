@@ -331,7 +331,7 @@ SHA-256( "hexcore.confirm.v1" 0x00 rule_id 0x00 tool_name 0x00 canonical_args_js
 - `canonical_args_json` is the model's argument string exactly as the daemon will execute it. It is **not** re-canonicalized JSON, and clients MUST NOT re-canonicalize it.
 - `target_path`, `unified_diff` and `command_preview` are display-only and outside the digest. A client recomputes the digest from the four inputs to confirm that what it shows matches what it approves.
 
-## 9. Security Summary
+## 9. Security Properties
 
 1. Same-UID peer check, private `0700` directory, `0600` socket, single-instance lock, no `/tmp` fallback (§3).
 2. No event carries credentials, environment values, or secrets.
@@ -374,7 +374,7 @@ SHA-256( "hexcore.confirm.v1" 0x00 rule_id 0x00 tool_name 0x00 canonical_args_js
 
 ## 12. Known v0 Deviations Fixed by v1
 
-| v0 behaviour (`develop@1404c41`) | Location | v1 rule |
+| v0 behavior (`develop@1404c41`) | Location | v1 rule |
 | --- | --- | --- |
 | Unbounded UDS `read_line`; 30 s read timeout | `adapters/surface-http/src/server.rs` `handle_unix_client` | §3 |
 | `{e:?}` interpolated into JSON unescaped | `server.rs` `dispatch_uds_json_line` | §4.3 |
@@ -416,7 +416,7 @@ SHA-256( "hexcore.confirm.v1" 0x00 rule_id 0x00 tool_name 0x00 canonical_args_js
 | --- | --- |
 | F1 digest authority | Kernel confirm digest over the exact arguments (§8.5) |
 | F2 passkey selection | Moot: no passkey gating (owner decision, §1) |
-| F3 `no_bars` | Plain control in v1; HTTP warrant unchanged (§12) |
+| F3 `no_bars` | Plain control in v1; interim HTTP surface retired to `milieu-gateway` in M5 (§12) |
 | F4 async validation | Synchronous (§7.3) |
 | F5 per-client buffering | Removed; `retract` mandatory (§8.3) |
 | F6 in-flight text | `snapshot.in_flight` (§6.4) |
@@ -444,7 +444,7 @@ SHA-256( "hexcore.confirm.v1" 0x00 rule_id 0x00 tool_name 0x00 canonical_args_js
 | G6 expiry order | After the reject branch; auto-expiry events; `expires_ms?` (§7.3) |
 | G7 idempotency | Accepted-only, every kind recorded (§7.1, §13.3) |
 | G8 shim placement | `deny` + one allowed module; no `umask` (§3) |
-| G9 HTTP surface | Interim, same `submit` path (§12) |
+| G9 HTTP surface | Interim in M1; retired to `MoiricDev/Milieu` (`milieu-gateway`) in M5 (§12) |
 | G10 multi-session | One active session; `inactive_work_item` (§6.1) |
 | G11 testability | Real-daemon scenario directives (§10.2) |
 | G12–G13 | Moot (no `warrant_challenge`) |
@@ -464,4 +464,4 @@ SHA-256( "hexcore.confirm.v1" 0x00 rule_id 0x00 tool_name 0x00 canonical_args_js
 | H6 dedup order | Dedup before validation (§7.3) |
 | H7 non-human park reasons | Rejected at load (§7.3) |
 | H8 false dedup claim | §12 row reworded |
-| H9 `mint_pair`, `Transport` | Marked new; mapped to `internal` |
+| H9 `mint_pair`, `Transport` | Device admin ops retired to `milieu-gateway` in M5 (§7.4); `Transport` mapped to `internal` |
