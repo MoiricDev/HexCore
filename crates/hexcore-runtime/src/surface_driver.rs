@@ -72,20 +72,7 @@ impl SurfaceChannel {
     /// Blocks up to `poll_interval` for a single queued submission (`O(1)`).
     #[must_use]
     pub fn poll_next_submission_tick(&self, poll_interval: Duration) -> Option<Submission> {
-        let (lock, cvar) = &*self.inner;
-        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sub) = q.pop_immediate_or_control().or_else(|| q.pop_followup()) {
-            return Some(sub);
-        }
-        if self.is_shutdown() {
-            return None;
-        }
-        let (mut guard, _) = cvar
-            .wait_timeout(q, poll_interval)
-            .unwrap_or_else(|e| e.into_inner());
-        guard
-            .pop_immediate_or_control()
-            .or_else(|| guard.pop_followup())
+        crate::protocol_uds::reconcile::poll_next_submission_gated(self, poll_interval, true)
     }
 
     /// Returns the `WorkItemId` bound to this channel (`O(1)`).
@@ -1043,7 +1030,12 @@ impl InteractiveSurfaceDriver {
 
         while !channel.is_shutdown() {
             driver_bridge::handle_idle_v1_ticks(channel, &mut supervisor);
-            let Some(sub) = channel.poll_next_submission_tick(Duration::from_millis(20)) else {
+            let allow_followup = supervisor.active().parked_checkpoint().is_none();
+            let Some(sub) = crate::protocol_uds::reconcile::poll_next_submission_gated(
+                channel,
+                Duration::from_millis(20),
+                allow_followup,
+            ) else {
                 continue;
             };
             driver_bridge::handle_idle_v1_ticks(channel, &mut supervisor);

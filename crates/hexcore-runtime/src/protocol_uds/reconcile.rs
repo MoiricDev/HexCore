@@ -1,7 +1,9 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::time::Duration;
 
+use hexcore_ports::surface::{BoundedSurfaceQueue, Submission};
 use hexcore_protocol::{EventPayload, InFlightTurn, TurnLifecycleStatus};
 
 use super::driver_bridge::forward_model_delta;
@@ -220,4 +222,27 @@ pub fn append_tui_diagnostic_log(turn_id: hexcore_kernel::ledger::TurnId, detail
     if let Err(err) = writeln!(file, "[ts={epoch_s}] turn={} error={clean}", turn_id.0) {
         eprintln!("hexcore diagnostic log write failed: {err}");
     }
+}
+
+pub(crate) fn poll_next_submission_gated(
+    channel: &SurfaceChannel,
+    poll_interval: Duration,
+    allow_followup: bool,
+) -> Option<Submission> {
+    let pop = |q: &mut BoundedSurfaceQueue| {
+        q.pop_immediate_or_control()
+            .or_else(|| allow_followup.then(|| q.pop_followup()).flatten())
+    };
+    let (lock, cvar) = &**channel.raw_queue();
+    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(sub) = pop(&mut q) {
+        return Some(sub);
+    }
+    if channel.is_shutdown() {
+        return None;
+    }
+    let (mut guard, _) = cvar
+        .wait_timeout(q, poll_interval)
+        .unwrap_or_else(|e| e.into_inner());
+    pop(&mut guard)
 }
