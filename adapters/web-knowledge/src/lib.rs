@@ -17,6 +17,7 @@ pub mod extract;
 pub mod fake;
 pub mod fetcher;
 pub mod handlers;
+mod json_extract;
 pub mod sanitize;
 pub mod search;
 pub mod ssrf;
