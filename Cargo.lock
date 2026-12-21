@@ -282,6 +282,7 @@ dependencies = [
  "hexcore-dialect-lfm",
  "hexcore-dialect-qwen4",
  "hexcore-ports",
+ "hexcore-protocol",
  "hexcore-runtime",
  "hexcore-sandbox",
  "hexcore-surface-http",
@@ -382,6 +383,7 @@ version = "0.1.0"
 dependencies = [
  "hexcore-kernel",
  "hexcore-ports",
+ "hexcore-protocol",
 ]
 
 [[package]]

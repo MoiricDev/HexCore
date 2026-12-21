@@ -10,25 +10,35 @@ use std::thread;
 use std::time::Duration;
 
 use hexcore_kernel::json::push_json_escaped;
-use hexcore_ports::surface::{DeltaBatch, EventStreamPort, SubmissionPort, SurfaceEvent, wire};
+use hexcore_ports::surface::{
+    DeltaBatch, EventStreamPort, SubmissionKind, SubmissionPort, SurfaceEvent, wire,
+};
+use hexcore_protocol::{RequestOp, ResponseResult, WireErrorKind};
 
 use crate::auth::PairingAuth;
 use crate::server::{
     HttpReq, ParsedHeaders, StaticWebAsset, query_param, query_work_item, write_http_response,
 };
+use crate::uds_v1::ProtocolV1Port;
+use crate::v1_map::{port_sub_to_v1, v1_submit_res_to_port, v1_wire_err_to_sub_err};
 use crate::warrant_routes::{
     encode_devices_json, handle_device_revoke, handle_passkey_register, handle_warrant_challenge,
     json_err_detail, required_warrant_scope, write_json,
 };
 
+pub(crate) struct HttpCtx<'a> {
+    pub(crate) v1_port: Option<&'a dyn ProtocolV1Port>,
+    pub(crate) auth: &'a PairingAuth,
+    pub(crate) assets: &'a BTreeMap<String, StaticWebAsset>,
+    pub(crate) render_index: &'a (dyn Fn() -> String + Send + Sync),
+    pub(crate) shutdown: &'a AtomicBool,
+}
+
 pub(crate) fn dispatch_http_route<P>(
     writer: &mut TcpStream,
     req: &HttpReq<'_>,
     surface: &mut P,
-    auth: &PairingAuth,
-    assets: &BTreeMap<String, StaticWebAsset>,
-    render_index: &(dyn Fn() -> String + Send + Sync),
-    shutdown: &AtomicBool,
+    ctx: &HttpCtx<'_>,
 ) -> std::io::Result<()>
 where
     P: SubmissionPort + EventStreamPort,
@@ -40,6 +50,13 @@ where
         hdrs,
         body,
     } = *req;
+    let HttpCtx {
+        v1_port,
+        auth,
+        assets,
+        render_index,
+        shutdown,
+    } = *ctx;
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => write_http_response(
             writer,
@@ -53,7 +70,9 @@ where
         ("POST", "/api/v1/devices/revoke") => handle_device_revoke(writer, hdrs, body, auth),
         ("POST", "/api/v1/passkey/register") => handle_passkey_register(writer, hdrs, body, auth),
         ("POST", "/api/v1/warrant/challenge") => handle_warrant_challenge(writer, hdrs, body, auth),
-        ("POST", "/api/v1/submit") => handle_http_submit(writer, hdrs, body, surface, auth),
+        ("POST", "/api/v1/submit") => {
+            handle_http_submit(writer, hdrs, body, surface, v1_port, auth)
+        }
         ("GET", "/api/v1/snapshot") => match surface.snapshot(query_work_item(query_str)) {
             Ok(snap) => write_json(writer, "200 OK", wire::encode_snapshot(&snap).as_bytes()),
             Err(e) => write_json(
@@ -106,6 +125,7 @@ fn handle_http_submit<P>(
     hdrs: &ParsedHeaders,
     body: &[u8],
     surface: &mut P,
+    v1_port: Option<&dyn ProtocolV1Port>,
     auth: &PairingAuth,
 ) -> std::io::Result<()>
 where
@@ -144,6 +164,73 @@ where
         if let Err(err) = auth.consume_and_verify_warrant(tok, &scope, warrant_hdr) {
             let out = json_err_detail("warrant_verification_failed", &format!("{err:?}"));
             return write_json(writer, "403 Forbidden", out.as_bytes());
+        }
+    }
+
+    if let Some(v1) = v1_port {
+        let mut expected_seq = 0u64;
+        if matches!(sub.kind, SubmissionKind::ResolvePark { .. })
+            && let Some(Ok(ResponseResult::Snapshot {
+                parked: Some(ev), ..
+            })) = v1.dispatch_v1(
+                None,
+                &RequestOp::Snapshot {
+                    work_item_id: sub.work_item_id.0,
+                },
+            )
+        {
+            expected_seq = ev.seq;
+        }
+        let v1_sub = match port_sub_to_v1(&sub, expected_seq, None, false) {
+            Ok(s) => s,
+            Err(e) => {
+                return write_json(
+                    writer,
+                    "400 Bad Request",
+                    json_err_detail("bad_request", &e).as_bytes(),
+                );
+            }
+        };
+        if let Some(res) = v1.dispatch_v1(None, &RequestOp::Submit { submission: v1_sub }) {
+            return match res {
+                Ok(ok_res) => match v1_submit_res_to_port(ok_res) {
+                    Ok(receipt) => {
+                        write_json(writer, "200 OK", wire::encode_receipt(&receipt).as_bytes())
+                    }
+                    Err(err) => write_json(
+                        writer,
+                        "409 Conflict",
+                        wire::encode_submission_error(&err).as_bytes(),
+                    ),
+                },
+                Err(wire_err) => {
+                    let is_v0_mapped = matches!(
+                        wire_err.kind,
+                        WireErrorKind::QueueFull { .. }
+                            | WireErrorKind::TurnInProgress
+                            | WireErrorKind::NoActiveTurn
+                            | WireErrorKind::EmptyPayload
+                            | WireErrorKind::NotParked
+                    );
+                    if is_v0_mapped {
+                        let sub_err = v1_wire_err_to_sub_err(wire_err);
+                        write_json(
+                            writer,
+                            "409 Conflict",
+                            wire::encode_submission_error(&sub_err).as_bytes(),
+                        )
+                    } else {
+                        let code = wire_err.code().as_str();
+                        let detail = wire_err.detail.as_deref().unwrap_or(code);
+                        let status = if matches!(wire_err.kind, WireErrorKind::BadRequest) {
+                            "400 Bad Request"
+                        } else {
+                            "409 Conflict"
+                        };
+                        write_json(writer, status, json_err_detail(code, detail).as_bytes())
+                    }
+                }
+            };
         }
     }
 

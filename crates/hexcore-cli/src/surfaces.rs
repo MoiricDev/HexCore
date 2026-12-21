@@ -15,10 +15,11 @@ use std::sync::atomic::AtomicU64;
 
 use hexcore_ports::surface::WorkItemId;
 use hexcore_ports::telemetry::TelemetryPort;
+use hexcore_protocol::ResponseResult;
 use hexcore_runtime::{InteractiveSurfaceDriver, ModelRouter, SessionConfig, SurfaceChannel};
-use hexcore_surface_http::server::default_daemon_socket_path;
 use hexcore_surface_http::{
-    PairingAuth, StaticWebAsset, SurfaceDaemonConfig, SurfaceDaemonHandle, UnixSurfaceClient,
+    FnV1Port, PairingAuth, StaticWebAsset, SurfaceDaemonConfig, SurfaceDaemonHandle,
+    UnixSurfaceClient, dispatch_when_ready, resolve_daemon_socket_path,
 };
 use hexcore_surface_tui::{TuiConfig, run_tui};
 use hexcore_surface_web::{HEXCORE_ICON_SVG, PocketDeckEngine, build_static_bundle};
@@ -135,9 +136,6 @@ where
     let work_item_id = WorkItemId(1);
     let channel = SurfaceChannel::new(work_item_id, 64, 4_096);
     let ws_files = collect_repo_files_bounded(&session_cfg.repos, 384);
-    let sock_path = socket_override
-        .map(PathBuf::from)
-        .unwrap_or_else(default_daemon_socket_path);
     let state_dir = daemon_state_dir()?;
     let secret = load_or_create_auth_secret()?;
     let auth = Arc::new(PairingAuth::with_persistence(
@@ -167,15 +165,23 @@ where
         engine.render_html()
     });
 
-    let mut handle = SurfaceDaemonHandle::start(
+    let v1_chan = channel.clone();
+    let v1_port = Arc::new(FnV1Port(move |cid: Option<&str>, op: &_| {
+        dispatch_when_ready(
+            || !matches!(v1_chan.v1_list_models(), ResponseResult::ListModels { active_model_id, .. } if active_model_id == "unconfigured"),
+            || v1_chan.v1_dispatch(cid, op),
+        )
+    }));
+    let mut handle = SurfaceDaemonHandle::start_v1(
         SurfaceDaemonConfig {
-            unix_socket_path: Some(sock_path),
+            unix_socket_path: Some(resolve_daemon_socket_path(socket_override)?),
             tcp_bind_addr: Some(bind_addr.to_owned()),
             auth: Arc::clone(&auth),
             static_assets: build_http_asset_map(),
             render_index_html,
         },
         channel.clone(),
+        v1_port,
     )?;
 
     if let Some(ref sock) = handle.endpoints().unix_socket {
@@ -194,11 +200,8 @@ where
 
 /// Connects to the local `0600` daemon socket and prints a one-time pairing code & URL (`hexcore pair`).
 pub fn dispatch_pair(socket_override: Option<&str>, url_hint: Option<&str>) -> Result<(), String> {
-    let sock = socket_override
-        .map(PathBuf::from)
-        .unwrap_or_else(default_daemon_socket_path);
-    let client = UnixSurfaceClient::new(&sock);
-    let code = client.request_pair_code()?;
+    let code =
+        UnixSurfaceClient::new(resolve_daemon_socket_path(socket_override)?).request_pair_code()?;
     let base = url_hint.unwrap_or("http://<host-lan-ip>:7420");
     let pair_url = format!("{}/pair?code={code}", base.trim_end_matches('/'));
     println!("HexCore Mobile / Remote Pairing (valid for 5 minutes, single-use):");
@@ -214,9 +217,7 @@ pub fn dispatch_pair(socket_override: Option<&str>, url_hint: Option<&str>) -> R
 
 /// Attaches the 3-column `v0.2` Ratatui TUI directly to a running resident daemon (`hexcore attach`).
 pub fn dispatch_attach_tui(socket_override: Option<&str>, model_label: &str) -> Result<(), String> {
-    let sock = socket_override
-        .map(PathBuf::from)
-        .unwrap_or_else(default_daemon_socket_path);
+    let sock = resolve_daemon_socket_path(socket_override)?;
     let mut sub = UnixSurfaceClient::new(&sock);
     if !sub.is_reachable() {
         return Err(format!(

@@ -6,12 +6,11 @@
 //! auth hardening, bounded concurrency, and WebAuthn `P-256` Passkey warrants.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
@@ -21,8 +20,13 @@ use hexcore_kernel::json::{Json, push_json_escaped};
 use hexcore_ports::surface::{EventStreamPort, SubmissionPort, WorkItemId, wire};
 
 use crate::auth::PairingAuth;
-use crate::http_routes::dispatch_http_route;
+use crate::http_routes::{HttpCtx, dispatch_http_route};
+use crate::peercred::verify_same_euid;
+use crate::uds_fs::prepare_private_uds_listener;
+use crate::uds_v1::{ProtocolV1Port, serve_uds_connection};
 use crate::warrant_routes::{encode_devices_json, json_err_detail};
+
+pub use crate::uds_fs::{default_daemon_socket_path, resolve_daemon_socket_path};
 
 const MAX_ACTIVE_HTTP_CONNS: usize = 32;
 const MAX_LINE_BYTES: u64 = 8 * 1024;
@@ -57,6 +61,7 @@ pub struct SurfaceDaemonHandle {
     endpoints: DaemonEndpoints,
     shutdown: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
+    _lock_file: Option<File>,
 }
 
 struct ConnSlotGuard(Arc<AtomicUsize>);
@@ -73,39 +78,46 @@ impl SurfaceDaemonHandle {
     where
         P: SubmissionPort + EventStreamPort + Clone + Send + Sync + 'static,
     {
+        Self::start_inner(cfg, surface, None)
+    }
+
+    /// Binds the daemon with an attached `hexcore-protocol` v1 dispatch port for UDS and HTTP `/api/v1/submit`.
+    pub fn start_v1<P, V>(
+        cfg: SurfaceDaemonConfig,
+        surface: P,
+        v1_port: Arc<V>,
+    ) -> Result<Self, String>
+    where
+        P: SubmissionPort + EventStreamPort + Clone + Send + Sync + 'static,
+        V: ProtocolV1Port + 'static,
+    {
+        Self::start_inner(cfg, surface, Some(v1_port))
+    }
+
+    fn start_inner<P>(
+        cfg: SurfaceDaemonConfig,
+        surface: P,
+        v1_port: Option<Arc<dyn ProtocolV1Port>>,
+    ) -> Result<Self, String>
+    where
+        P: SubmissionPort + EventStreamPort + Clone + Send + Sync + 'static,
+    {
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::new();
         let mut bound_unix = None;
         let mut bound_tcp = None;
+        let mut lock_file = None;
 
         if let Some(sock_path) = cfg.unix_socket_path {
-            if let Some(parent) = sock_path.parent()
-                && !parent.exists()
-            {
-                fs::create_dir_all(parent).map_err(|e| {
-                    format!("failed to create socket dir {}: {e}", parent.display())
-                })?;
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-                    .map_err(|e| format!("failed to chmod 0700 {}: {e}", parent.display()))?;
-            }
-            if sock_path.exists() {
-                fs::remove_file(&sock_path).map_err(|e| {
-                    format!("failed to unlink stale socket {}: {e}", sock_path.display())
-                })?;
-            }
-            let listener = UnixListener::bind(&sock_path)
-                .map_err(|e| format!("failed to bind Unix socket {}: {e}", sock_path.display()))?;
-            fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("failed to chmod 0600 {}: {e}", sock_path.display()))?;
-            listener
-                .set_nonblocking(true)
-                .map_err(|e| format!("failed to set UDS nonblocking: {e}"))?;
+            let (listener, file) = prepare_private_uds_listener(&sock_path)?;
+            lock_file = Some(file);
 
             let uds_shutdown = Arc::clone(&shutdown);
             let uds_surface = surface.clone();
             let uds_auth = Arc::clone(&cfg.auth);
+            let uds_v1 = v1_port.clone();
             threads.push(thread::spawn(move || {
-                run_unix_accept_loop(listener, uds_surface, uds_auth, uds_shutdown);
+                run_unix_accept_loop(listener, uds_surface, uds_v1, uds_auth, uds_shutdown);
             }));
             bound_unix = Some(sock_path);
         }
@@ -124,10 +136,12 @@ impl SurfaceDaemonHandle {
             let tcp_auth = Arc::clone(&cfg.auth);
             let assets = Arc::new(cfg.static_assets);
             let render_index = Arc::clone(&cfg.render_index_html);
+            let tcp_v1 = v1_port;
             threads.push(thread::spawn(move || {
                 run_tcp_accept_loop(
                     listener,
                     surface,
+                    tcp_v1,
                     tcp_auth,
                     assets,
                     render_index,
@@ -144,6 +158,7 @@ impl SurfaceDaemonHandle {
             },
             shutdown,
             threads,
+            _lock_file: lock_file,
         })
     }
 
@@ -167,6 +182,7 @@ impl SurfaceDaemonHandle {
         {
             eprintln!("hexcore daemon unlink {}: {err}", sock.display());
         }
+        self._lock_file = None;
     }
 }
 
@@ -179,6 +195,7 @@ impl Drop for SurfaceDaemonHandle {
 fn run_unix_accept_loop<P>(
     listener: UnixListener,
     surface: P,
+    v1_port: Option<Arc<dyn ProtocolV1Port>>,
     auth: Arc<PairingAuth>,
     shutdown: Arc<AtomicBool>,
 ) where
@@ -187,13 +204,20 @@ fn run_unix_accept_loop<P>(
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
+                if verify_same_euid(&stream).is_err() {
+                    continue;
+                }
                 let mut client_surface = surface.clone();
+                let client_v1 = v1_port.clone();
                 let client_auth = Arc::clone(&auth);
                 thread::spawn(move || {
-                    log_io_err(
-                        "UDS",
-                        handle_unix_client(stream, &mut client_surface, &client_auth),
+                    let res = handle_unix_client(
+                        stream,
+                        &mut client_surface,
+                        client_v1.as_deref(),
+                        &client_auth,
                     );
+                    log_io_err("UDS", res);
                 });
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -207,27 +231,15 @@ fn run_unix_accept_loop<P>(
 fn handle_unix_client<P>(
     stream: UnixStream,
     surface: &mut P,
+    v1_port: Option<&dyn ProtocolV1Port>,
     auth: &PairingAuth,
 ) -> std::io::Result<()>
 where
     P: SubmissionPort + EventStreamPort,
 {
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        let resp = dispatch_uds_json_line(line.trim(), surface, auth);
-        writer.write_all(resp.as_bytes())?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
-    }
-    Ok(())
+    serve_uds_connection(stream, v1_port, auth, &mut |line| {
+        dispatch_uds_json_line(line, surface, auth)
+    })
 }
 
 fn dispatch_uds_json_line<P>(raw: &str, surface: &mut P, auth: &PairingAuth) -> String
@@ -252,7 +264,7 @@ where
         }
         "snapshot" => match surface.snapshot(parse_work_item_field(&doc)) {
             Ok(snap) => wire::encode_snapshot(&snap),
-            Err(e) => format!("{{\"ok\":false,\"error\":\"{e:?}\"}}"),
+            Err(e) => json_err_detail("stream_error", &format!("{e:?}")),
         },
         "poll_deltas" => {
             let wid = parse_work_item_field(&doc);
@@ -266,7 +278,7 @@ where
                 .unwrap_or(32) as usize;
             match surface.poll_deltas(wid, since_seq, max_batch.max(1)) {
                 Ok(batch) => wire::encode_delta_batch(&batch),
-                Err(e) => format!("{{\"ok\":false,\"error\":\"{e:?}\"}}"),
+                Err(e) => json_err_detail("stream_error", &format!("{e:?}")),
             }
         }
         "mint_pair" => {
@@ -300,6 +312,7 @@ fn parse_work_item_field(doc: &Json) -> WorkItemId {
 fn run_tcp_accept_loop<P>(
     listener: TcpListener,
     surface: P,
+    v1_port: Option<Arc<dyn ProtocolV1Port>>,
     auth: Arc<PairingAuth>,
     assets: Arc<BTreeMap<String, StaticWebAsset>>,
     render_index: Arc<dyn Fn() -> String + Send + Sync>,
@@ -327,24 +340,22 @@ fn run_tcp_accept_loop<P>(
                 }
                 let guard = ConnSlotGuard(Arc::clone(&active_conns));
                 let mut client_surface = surface.clone();
+                let client_v1 = v1_port.clone();
                 let client_auth = Arc::clone(&auth);
                 let client_assets = Arc::clone(&assets);
                 let client_index = Arc::clone(&render_index);
                 let client_shutdown = Arc::clone(&shutdown);
                 thread::spawn(move || {
                     let _slot = guard;
-                    log_io_err(
-                        "HTTP",
-                        handle_http_client(
-                            stream,
-                            peer,
-                            &mut client_surface,
-                            &client_auth,
-                            &client_assets,
-                            &*client_index,
-                            &client_shutdown,
-                        ),
-                    );
+                    let ctx = HttpCtx {
+                        v1_port: client_v1.as_deref(),
+                        auth: &client_auth,
+                        assets: &client_assets,
+                        render_index: &*client_index,
+                        shutdown: &client_shutdown,
+                    };
+                    let res = handle_http_client(stream, peer, &mut client_surface, &ctx);
+                    log_io_err("HTTP", res);
                 });
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -429,14 +440,12 @@ fn handle_http_client<P>(
     stream: TcpStream,
     peer: SocketAddr,
     surface: &mut P,
-    auth: &PairingAuth,
-    assets: &BTreeMap<String, StaticWebAsset>,
-    render_index: &(dyn Fn() -> String + Send + Sync),
-    shutdown: &AtomicBool,
+    ctx: &HttpCtx<'_>,
 ) -> std::io::Result<()>
 where
     P: SubmissionPort + EventStreamPort,
 {
+    let auth = ctx.auth;
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut writer = stream.try_clone()?;
@@ -529,15 +538,7 @@ where
         hdrs: &hdrs,
         body: &body,
     };
-    dispatch_http_route(
-        &mut writer,
-        &req,
-        surface,
-        auth,
-        assets,
-        render_index,
-        shutdown,
-    )
+    dispatch_http_route(&mut writer, &req, surface, ctx)
 }
 
 pub(crate) struct HttpReq<'a> {
@@ -629,19 +630,4 @@ fn log_io_err(tag: &str, res: std::io::Result<()>) {
     {
         eprintln!("hexcore daemon {tag} error: {err}");
     }
-}
-
-/// Resolves the default `0600` Unix Domain Socket path (`$XDG_RUNTIME_DIR/hexcore/daemon.sock`
-/// or `/tmp/hexcore-<user>/daemon.sock`).
-#[must_use]
-pub fn default_daemon_socket_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
-        && !xdg.trim().is_empty()
-    {
-        return Path::new(&xdg).join("hexcore").join("daemon.sock");
-    }
-    let user = std::env::var("USER").unwrap_or_else(|_| String::from("local"));
-    std::env::temp_dir()
-        .join(format!("hexcore-{user}"))
-        .join("daemon.sock")
 }
