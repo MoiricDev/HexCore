@@ -8,9 +8,9 @@ Chat transcripts conflate durable truth, working memory, and ambient credentials
 
 ## 2. Sans-I/O Kernel and Strict Hexagonal Boundaries
 
-Probabilistic model output must never hold ambient authority over clocks, filesystems, sockets, environment variables, randomness, or async executors. `hexcore-kernel` compiles with `#![no_std]` plus `alloc`, `#![forbid(unsafe_code)]`, and zero workspace or external dependencies. All state transitions are synchronous value transformations (`(&mut CoreState, CoreInput) -> Result<StepOutcome, StepError>`) emitting declarative `EffectCommand` values.
+Probabilistic model output must never hold ambient authority over clocks, filesystems, sockets, environment variables, randomness, or async executors. `hexcore-kernel` compiles with `#![no_std]` plus `alloc`, `#![forbid(unsafe_code)]`, zero workspace dependencies, and external dependencies restricted to allowlisted zero-dependency `#![no_std]` foundation crates (`signet-kernel` in `crates/hexcore-kernel/PURITY.toml`). All state transitions are synchronous value transformations (`(&mut CoreState, CoreInput) -> Result<StepOutcome, StepError>`) emitting declarative `EffectCommand` values.
 
-Dependencies point strictly inward (`hexcore-cli` -> `hexcore-runtime` -> `adapters/*` -> `{hexcore-ports, hexcore-kernel}`, with `hexcore-cli` never importing `hexcore-kernel` directly). Workspace lints set `unsafe_code = "deny"` while keeping `#![forbid(unsafe_code)]` on `hexcore-kernel` and `hexcore-ports`, restricting audited `#[allow(unsafe_code)]` blocks to `adapters/arena`, `adapters/sandbox`, and `crates/hexcore-cli` pre-main/TTY syscalls.
+Dependencies point strictly inward (`hexcore-cli` -> `hexcore-runtime` -> `adapters/*` -> `{hexcore-app, hexcore-ports, hexcore-protocol, hexcore-kernel}` -> `signet-kernel`, with `hexcore-cli` never importing `hexcore-kernel` directly). Workspace lints set `unsafe_code = "deny"` while keeping `#![forbid(unsafe_code)]` on `hexcore-kernel`, `hexcore-protocol`, `hexcore-ports`, and `hexcore-app`, restricting audited `#[allow(unsafe_code)]` blocks to `adapters/arena`, `adapters/sandbox`, `adapters/surface-http/src/peercred.rs`, and `crates/hexcore-cli` pre-main/TTY syscalls.
 
 ## 3. Scaffolding Depreciates; Reversible Seams Endure
 
@@ -24,15 +24,15 @@ This repository applies the same physics to its own agent instructions: root [AG
 
 ## 5. Realistic Fakes Over Burned LLM Quota
 
-Routine development, deterministic replay, and continuous integration must never depend on live paid model APIs or flaky network calls. HexCore treats stateful, protocol-faithful fakes (`adapters/llm-fake`) as first-class production engineering: simulating chunked Server-Sent Events (SSE) streams, interleaved `reasoning_content` and multi-tool loops, byte-exact Zone 1/Zone 2 prefix-cache assertions, compaction watermarks, and rate-limit or disconnect faults in milliseconds for zero token spend. External and local model adapters (`adapters/llm-external`, `adapters/llm-local`) are verified offline against golden wire fixtures before opt-in live smoke runs.
+Routine development, deterministic replay, and continuous integration must never depend on live paid model APIs or flaky network calls. HexCore treats stateful, protocol-faithful fakes (`adapters/llm-fake`) as first-class production engineering: simulating chunked Server-Sent Events (SSE) streams, interleaved `reasoning_content` and multi-tool loops, byte-exact Zone 1/Zone 2 prefix-cache assertions, compaction watermarks, and rate-limit or disconnect faults in milliseconds for zero token spend. Sovereign local/mesh adapters (`adapters/llm-acumen`) and opt-in cloud adapters (`adapters/llm-openai-compat` behind `--features cloud-openai`) are verified offline against golden wire fixtures before opt-in live smoke runs.
 
 ## 6. Physical Containment Over Prompt Politeness
 
 System-prompt instructions, static abstract-syntax-tree (AST) checks, and interactive confirmation dialogs are not security boundaries; prompt injection, dynamic string concatenation inside loops, and headless runners bypass them. HexCore enforces physical and compile-time containment:
 
-- **Concrete runtime-value gating.** Every direct tool call and inner WebAssembly (WASM) script bridge call evaluates resolved JSON arguments through `Deny > Confirm > Guide > Transform > Proceed` before minting an unforgeable `RuntimeGatedProof` token.
-- **Kernel deny-by-default sandboxing.** Subprocesses and external MCP servers run inside OS kernel confinement (Linux Bubblewrap, Landlock, and `seccomp-bpf`; macOS Seatbelt; Windows restricted tokens). Execution fails closed if sandboxing cannot initialize.
-- **Split-trust credential custody.** Raw API keys, OAuth tokens, and signing secrets never enter `hexcore-kernel`, the WASM script sandbox, or the OS tool sandbox; the external Supervisor injects real credentials only at the Layer 7 (L7) egress boundary on policy-approved routes.
+- **Concrete runtime-value gating.** Every direct tool call (and planned inner WebAssembly (WASM) script bridge calls) evaluates resolved JSON arguments through `Deny > Confirm > Guide > Transform > Proceed` before minting an unforgeable `RuntimeGatedProof` token.
+- **Kernel deny-by-default sandboxing.** Linux subprocesses run inside OS kernel confinement (`openat2` beneath-root resolution, Bubblewrap, Landlock, and `seccomp-bpf`) today, failing closed if confinement cannot initialize. macOS Seatbelt, Windows restricted tokens, and external MCP server confinement remain planned targets.
+- **Credential isolation.** Raw API keys, OAuth tokens, and signing secrets never enter `hexcore-kernel` or the OS tool sandbox environment today. An external Layer 7 (L7) egress credential-substitution proxy and zero-syscall WASM script sandbox remain planned isolation tiers.
 
 ## 7. Pure-Rust Tooling and Five-State Epistemic Honesty
 

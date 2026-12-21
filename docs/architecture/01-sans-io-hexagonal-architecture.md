@@ -38,26 +38,31 @@ All Rust dependencies point strictly inward toward `hexcore-kernel`. Outer rings
 
 ```mermaid
 flowchart LR
-    root["hexcore-runtime (Composition Root)"] --> surf["Adapters: Surfaces (TUI / JSON-RPC / MCP / CI)"]
-    root --> store["Adapters: Ledger & Host Arena / Spill"]
-    root --> policy["Adapters: Policy & WASM Script Sandbox"]
-    root --> sup["Adapters: Split-Trust Supervisor & OS Sandbox"]
-    root --> topo["Adapters: Multi-Agent Topologies & Auditors"]
+    cli["hexcore-cli (Thin Binary)"] --> root["hexcore-runtime (Composition Root)"]
+    root --> app["hexcore-app (Pure Sans-I/O App)"]
+    root --> surf["adapters/surface-http (UDS v1 -> Milieu)"]
+    root --> store["Adapters: Memory, Arena, Workspace"]
+    root --> sup["Adapters: Sandbox, Verification, Topology"]
+    root --> llm["Adapters: llm-acumen, llm-fake, llm-openai-compat"]
 
-    surf --> ports["hexcore-ports (Driving & Driven Seams)"]
+    surf --> proto["hexcore-protocol (Zero-Dep Wire v1)"]
+    app --> proto
+    app --> ports["hexcore-ports (Driving & Driven Seams)"]
     store --> ports
-    policy --> ports
     sup --> ports
-    topo --> ports
+    llm --> ports
 
     ports --> core["hexcore-kernel (Pure Sans-I/O Kernel)"]
+    core --> signet["signet-kernel (Allowlisted Foundation)"]
 ```
 
 ### Concentric Crate Boundaries
 
-- **Pure Core (`hexcore-kernel`).** Compiles with `#![no_std]` plus `alloc` (or strict effect-free `std` subset without ambient I/O), `#![forbid(unsafe_code)]`, and zero workspace dependencies. Owns the `WorkItem -> Turn -> Step -> Attempt` hierarchy, the branchable `SessionEvent` tree ledger, the nine-phase step state machine, the Three-Zone Stratified Context projector, Dual-Horizon Reasoning Hygiene, the provider-anchored Token Meter, the intervention precedence lattice (`Deny > Confirm > Guide > Transform > Proceed`), and zero-sized type (ZST) proof definitions (`ActiveLeaseProof`, `RuntimeGatedProof`, `SandboxConfinedProof`).
-- **Ports and Tripartite Seams (`hexcore-ports`).** Depends only on `hexcore-kernel`. Defines driving ports (`SubmissionPort`, `EventStreamPort`) and driven ports (`ModelStreamPort`, `LedgerStorePort`, `ArenaSpillPort`, `PolicyGatePort`, `ScriptSandboxPort`, `OsSandboxPort`, `MemoryGraphPort`, `OrchestrationTopologyPort`). Implements Cordis-style Tripartite Seams linking each *Service Definition* trait, *Service Provider* adapter, and *Model-Facing Consumer* descriptor through reversible registration handles.
-- **Driving Adapters (Surfaces).** Translate interactive terminal UIs, IDE JSON-RPC servers, MCP servers, Swarm inboxes, and headless CI runners into typed `Submission` requests while consuming `Event` streams with explicit backpressure and snapshot-delta resynchronization.
+- **Pure Core (`hexcore-kernel`).** Compiles with `#![no_std]` plus `alloc`, `#![forbid(unsafe_code)]`, zero workspace dependencies, and external dependencies restricted to allowlisted zero-dependency `#![no_std]` foundation crates (`signet-kernel` in `PURITY.toml`). Owns the `WorkItem -> Turn -> Step -> Attempt` hierarchy, the branchable `SessionEvent` tree ledger, the nine-phase step state machine, the Three-Zone Stratified Context projector, Dual-Horizon Reasoning Hygiene, the provider-anchored Token Meter, the intervention precedence lattice (`Deny > Confirm > Guide > Transform > Proceed`), and zero-sized type (ZST) proof definitions (`ActiveLeaseProof`, `RuntimeGatedProof`, `SandboxConfinedProof`).
+- **Wire Protocol (`hexcore-protocol`).** Compiles with `#![no_std]` plus `alloc`, `#![forbid(unsafe_code)]`, and zero dependencies. Owns the canonical UDS v1 request/response/event types, strict JSON codecs, and SHA-256 confirmation digest contracts consumed by both `HexCore` and external `MoiricDev/Milieu` clients.
+- **Ports and Tripartite Seams (`hexcore-ports`).** Depends only on `hexcore-kernel` with `#![no_std]` plus `alloc` and `#![forbid(unsafe_code)]`. Defines driving ports (`SubmissionPort`, `EventStreamPort`) and driven ports (`ModelStreamPort`, `LedgerStorePort`, `ArenaSpillPort`, `PolicyGatePort`, `ScriptSandboxPort`, `OsSandboxPort`, `MemoryGraphPort`, `OrchestrationTopologyPort`). Implements Cordis-style Tripartite Seams linking each *Service Definition* trait, *Service Provider* adapter, and *Model-Facing Consumer* descriptor through reversible registration handles.
+- **Pure Application Layer (`hexcore-app`).** Depends only on `hexcore-kernel`, `hexcore-ports`, and `hexcore-protocol` with `#![no_std]`, `#![forbid(unsafe_code)]`, and zero ambient I/O. Owns deterministic capability descriptors, catalog resolution, and pure workflow state helpers.
+- **Driving Adapters (Surfaces).** `adapters/surface-http` exposes a private `0600` same-UID Unix Domain Socket (`SO_PEERCRED` + `daemon.lock` `flock`) speaking `hexcore-protocol` v1 (`docs/specs/hexcore-protocol-v1.md`) to external `MoiricDev/Milieu` TUI, Web, and Mobile surfaces, alongside one-shot `hexcore run` invocations. Legacy in-tree UI crates (`hexcore-ui`, `surface-tui`, `surface-web`) were retired in M5; `ci`, `mcp`, and `rpc` driving surfaces remain unwired (`exit 2`, `not_run`).
 - **Driven Adapters (Persistence and Arenas).** Implement append-only JSONL or SQLite event stores, the Pass-by-Reference Host Handle Arena backed by Rust `1.100.x` custom `Allocator` quotas, and the private session-hashed Spill store for bulky payloads exceeding the ~1,500-token inline threshold.
 - **Driven Adapters (Policy, Script Sandbox, and Split-Trust Supervisor).** Implement Linux OS kernel confinement (Bubblewrap, Landlock, and `seccomp-bpf`) and anonymous OS pipes today; declarative external policy engines (Cedar/Dogwood), zero-syscall WASM script sandboxes (QuickJS-WASM / Monty), macOS Seatbelt and Windows restricted tokens, and the out-of-sandbox Layer 7 (L7) egress credential-substitution proxy are **planned** targets tracked in [02-delivery-sequence.md](02-delivery-sequence.md).
 - **Driven Adapters (Opt-In Topologies and Verification).** Implement offline adversarial verification (`adapters/verification`) and the single-thread `SessionDriver` loop today; shared-context Planner/Executor splits, public-board Swarm coordination, and milestone-rotated Teamwork campaigns are **planned** `OrchestrationTopologyPort` adapters.
@@ -268,61 +273,49 @@ Default zero-dependency sovereign builds of `hexcore` connect directly to local 
 
 - **Zero EOF buffering:** Both `stream_chat` callbacks and `ModelStreamPort` / `DeliberativeStreamPort` iterators read SSE `data: ...` frames incrementally from `BufReader<TcpStream>` (supporting both raw `text/event-stream` and `Transfer-Encoding: chunked` framing), emitting each delta immediately upon arrival before server EOF or subsequent chunks.
 - **Edge telemetry and UTF-8 integrity:** Response headers (`X-Acumen-*`) and SSE usage/edge metadata populate `AcumenEdgeMetadata` (`draft_tau_micro`, `capsule_epoch`, `gpu_nvml_uj`, `cpu_rapl_uj`, `utf8_fffd_count`). Wire bytes are decoded with strict UTF-8 validation and replacement characters (`U+FFFD`) are counted explicitly so clean streams satisfy `utf8_fffd_count == 0`.
-- **Edge health verification (`hexcore attach --profile <name> --verify`):** Queries `GET /health` and `GET /v1/edge/status` over `AcumenClient` with bounded reads and strict RFC 8259 JSON decoding (rejecting `null`, duplicate keys, negative zero, float overflow/underflow, and arithmetic overflow) to verify 3-pipe VRAM/RAM/NVMe health (`>= 256 MiB` VRAM headroom when `serving`; `0 MiB` VRAM when `idle_parked`), active `SkillCapsule` epoch, speculative draft acceptance length ($\bar{\tau} \ge 1.0$ when `serving`), and dual-rail GPU NVML + CPU RAPL energy per turn.
+- **Edge health verification (`AcumenClient::edge_status` and `acumen_status`).** Queries `GET /health` and `GET /v1/edge/status` over `AcumenClient` with bounded reads and strict RFC 8259 JSON decoding (rejecting `null`, duplicate keys, negative zero, float overflow/underflow, and arithmetic overflow) to verify 3-pipe VRAM/RAM/NVMe health (`>= 256 MiB` VRAM headroom when `serving`; `0 MiB` VRAM when `idle_parked`), active `SkillCapsule` epoch, speculative draft acceptance length ($\bar{\tau} \ge 1.0$ when `serving`), and dual-rail GPU NVML + CPU RAPL energy per turn.
 
 ### Non-Destructive Named Profiles (`[profiles.<name>]`)
 
 - `config.toml` preserves top-level defaults (`provider`, `model`, `base_url`, `service_tier`, `spot_fallback`, `max_tokens`, `max_retries`, `show_reasoning`) untouched alongside `[profiles.<name>]` sections managed through `hexcore config profile <list|show|use|set|remove>`.
-- Passing `--profile <name>` on `hexcore run`, `hexcore tui`, or `hexcore attach` selects the named profile without mutating top-level defaults and prevents cross-provider `model` or `base_url` inheritance when a profile switches providers.
+- Passing `--profile <name>` on `hexcore run` or `hexcore daemon` selects the named profile without mutating top-level defaults and prevents cross-provider `model` or `base_url` inheritance when a profile switches providers.
 - All CLI input, config, and credential reads enforce hard byte ceilings (`ulimit -v 524288` safe), lossless `u64` decoding, and canonical flag/numeric parsing (`exit 2` on invalid input, `0 B` `stderr` on clean machine pipes).
 
-## Wave 15 Daily-Driver Responsive TUI, MoE `E_ext` Escalation, and Pure-Rust PNG Visual Audit
+## Headless UDS Daemon Boundary and MoE `E_ext` Escalation
 
-### Unified `hexcore-ui` + `FenwickViewport` Cutover (`adapters/surface-tui`)
+### Post-Milieu Headless Daemon Cutover (`adapters/surface-http`)
 
-- **Shared Sans-I/O state machine:** `adapters/surface-tui` delegates timeline storage, slash-command state, interaction posture, and virtualized row indexing to `crates/hexcore-ui::UiWorkspaceStore` and `FenwickViewport` (`O(log N)` height updates and visible-range queries; `MAX_TIMELINE_CARDS >= 4,096`).
-- **Dirty-cell ANSI diffing and synchronized output:** `FrameBuffer::diff_to_ansi` compares front and back cell grids and emits minimal cursor-addressed SGR runs wrapped inside DEC synchronized output markers (`\x1b[?2026h` ... `\x1b[?2026l`), maintaining `p99 < 2,000 us` (`2.0 ms`) at `N >= 2,000` transcript cards with zero cell collisions, zero wide-UTF8 shifts, and zero orphan ANSI escapes across `68x20`, `80x24`, `100x32`, `120x36`, and `160x45` viewports.
-- **Daily-driver ergonomics:**
-  - Multi-line composer with cursor editing and terminal bracketed paste (`\x1b[?2004h` / `\x1b[200~...\x1b[201~`) that inserts pasted newlines without premature turn submission.
-  - Durable `WalLedgerStore` session controls (`/session {save,resume,fork,search,export}`).
+- **Strict daemon vs. console separation.** Legacy in-tree UI crates (`hexcore-ui`, `adapters/surface-tui`, `adapters/surface-web`) and interim HTTP/WebAuthn routes were retired in M5. `HexCore` owns headless session truth, policy enforcement, execution, and the private `0600` UDS v1 contract (`crates/hexcore-protocol`, `adapters/surface-http`), while external `MoiricDev/Milieu` (`milieu` TUI and `milieu-gateway` Web/Mobile surfaces) connects over UDS without holding durable session truth.
+- **Durable daemon capabilities exposed over UDS v1.**
+  - Multi-session `WalLedgerStore` controls (`session_new`, `session_switch`, `session_fork`, `undo_turn`, `pin_fact`).
   - Automatic `80% -> <= 45%` `Zone 2` rolling context compaction pinning Zone 1 system prompt, active files, and verified `WarrantedFacts` (`warranted_facts_lost_on_compaction == 0`).
-  - Operating posture switching (`/mode {chat,research,engineer}`) surfaced directly in the status bar.
-  - Live `Realms` Knowledge bridge (`NavSection::Knowledge` and `/realms {search,claim,show}`) respecting `Private` vs. `Public` visibility boundaries.
+  - Operating posture and workflow switching (`set_posture`, `set_phase`, `workflow`) plus model/reasoning controls (`list_models`, `switch_model`, `set_reasoning`).
+  - Live `Realms` canon integration via `web_verify_fact` and opt-in `realms_query` respecting `Private` vs. `Public` visibility boundaries.
 
-### MoE `E_ext -> DeepSeek-1214` Escalation and One-Shot `--profile` Fix (`W15-H4`)
+### MoE `E_ext -> DeepSeek-1214` Escalation and One-Shot `--profile` Dispatch
 
-- **SSE `event: moe_escalate` contract:** `adapters/llm-acumen` parses named `event: moe_escalate` SSE frames carrying `{layer, score_bps, band, posture, recommended_model}` into `ModelStreamDelta::MoeEscalate(MoeEscalationSignal)` without buffering to EOF.
-- **Three configurable escalation postures:** `auto_escalate` (immediate prefill handoff to `DeepSeek-1214`), `confirm_escalate` (operator confirmation before cloud dispatch), and `two_band_hysteresis` (local execution below `tau_low`, immediate escalation at/above `tau_high`, local draft + warrant fallback in `[tau_low, tau_high)`), paired with an explicit `1214-spot` teacher capture hook for verified resolutions.
-- **One-shot shorthand `--profile` fix:** Invoking `hexcore --profile <name> "<prompt>"` (or other valid run flags preceding a shorthand prompt) dispatches directly to `parse_run` and exits `0` on clean completion.
+- **SSE `event: moe_escalate` contract.** `adapters/llm-acumen` parses named `event: moe_escalate` SSE frames carrying `{layer, score_bps, band, posture, recommended_model}` into `ModelStreamDelta::MoeEscalate(MoeEscalationSignal)` without buffering to EOF.
+- **Three configurable escalation postures.** `auto_escalate` (immediate prefill handoff to `DeepSeek-1214`), `confirm_escalate` (operator confirmation before cloud dispatch), and `two_band_hysteresis` (local execution below `tau_low`, immediate escalation at/above `tau_high`, local draft + warrant fallback in `[tau_low, tau_high)`), paired with an explicit `1214-spot` teacher capture hook for verified resolutions.
+- **One-shot shorthand `--profile` dispatch.** Invoking `hexcore --profile <name> "<prompt>"` (or other valid run flags preceding a shorthand prompt) dispatches directly to `parse_run` and exits `0` on clean completion.
 
-### Pure-Rust `FrameBuffer -> Truecolor PNG` Rasterizer and 2-Pass Multimodal `DeepSeek-1214` Audit (`W15-H5b`)
-
-- `adapters/surface-tui` ships a zero-external-dependency pure-Rust `FrameBuffer -> Truecolor PNG` rasterizer using `hexcore-ui` `v0.2` `#RRGGBB` tokens (`44/44` WCAG 2.2 AA contrast pairs).
-- `hexcore ui walkthrough` renders deterministic TUI frames across `80x24`, `120x36`, and `160x45` (plus `68x20` and `100x32` geometry checks), audits Pass-1 and Pass-2 PNGs live against `accounts/fireworks/models/deepseek-v4p1-flash-1214` (`<= $0.50` cap, zero key logging), and emits a schema-valid `w15_verify_emergence hexcore-ui` receipt with `0` remaining Pass-2 high/medium visual defects.
-
-## Wave 16 Confined `hexagent` Home, Sovereign Shell Toolbelt, Platonic Reasoning, and Craft TUI (`W16-H2`)
+## Confined `hexagent` Home, Sovereign Shell Toolbelt, and Platonic Reasoning
 
 ### Confined `hexagent` Home Fallback (`--repo` Omitted)
 
-- **Zero-strip Zone 1 invariant:** `PersistentSession::open` never strips workspace tools when `--repo` is omitted (only `NeurosymbolicArm::GROUNDED_TRANSDUCER` suppresses Zone 1 tools).
-- **Automatic confined home binding:** When no `--repo` is supplied, `hexcore` resolves and bootstraps the Confined Agent Home at `/home/hexagent` (falling back deterministically to `$XDG_DATA_HOME/hexagent` or `$HOME/.local/share/hexagent` when unprivileged, or explicit `HEXCORE_AGENT_HOME` when non-operator) pre-populated with `workspace/`, `playbooks/`, `tools/` (Self-Tooling Forge), and `vault/` (`0700`).
-- **Hard operator secret isolation:** `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`, `bwrap --unshare-all --clearenv --seccomp`, and Tier 0 `WorkspacePolicyEvaluator` enforce `0` read bytes and fail-closed `Denied` / `ENOENT` on `/home/kmosoti/.ssh`, GNOME keyrings, `credentials.env`, `/etc/shadow`, and cloud metadata endpoints.
-- **Declarative bootstrap:** `hexcore home {init,status,bootstrap-spec}` and `assets/nix/hexagent-home.nix` provide pure-Rust and NixOS/`systemd-tmpfiles` provisioning without `.sh` or `.py` scripts.
+- **Zero-strip Zone 1 invariant.** `PersistentSession::open` never strips workspace tools when `--repo` is omitted (only `NeurosymbolicArm::GROUNDED_TRANSDUCER` suppresses Zone 1 tools).
+- **Automatic confined home binding.** When no `--repo` is supplied, `hexcore` resolves and bootstraps the Confined Agent Home at `/home/hexagent` (falling back deterministically to `$XDG_DATA_HOME/hexagent` or `$HOME/.local/share/hexagent` when unprivileged, or explicit `HEXCORE_AGENT_HOME` when non-operator) pre-populated with `workspace/`, `playbooks/`, `tools/` (Self-Tooling Forge), and `vault/` (`0700`).
+- **Hard operator secret isolation.** `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`, `bwrap --unshare-all --clearenv --seccomp`, and Tier 0 `WorkspacePolicyEvaluator` enforce `0` read bytes and fail-closed `Denied` / `ENOENT` on operator SSH directories (`$HOME/.ssh`), keyrings, `credentials.env`, `/etc/shadow`, and cloud metadata endpoints.
+- **Declarative bootstrap.** `hexcore home {init,status,bootstrap-spec}` and `assets/nix/hexagent-home.nix` provide pure-Rust and NixOS/`systemd-tmpfiles` provisioning without `.sh` or `.py` scripts.
 
-### Sovereign Agent Shell and 16-Tool Grounding Toolbelt
+### Sovereign Agent Shell and 13-Tool Core Grounding Toolbelt
 
-- **Canonical 16 default tools:** Every default session registers `list_dir`, `find_files`, `read_file`, `read_batch`, `grep_search`, `ast_outline`, `edit_file`, `write_file`, `diff_status`, `shell_exec`, `cargo_verify`, `realms_query`, `hephaestus_status`, `fabric_signals`, `acumen_status`, and `moirai_route` (while preserving backward-compatible aliases such as `read_slice` and `patch_apply`).
-- **Confined persistent `shell_exec` and `ExecutionReceipt`s:** `OsSandboxPort::spawn_confined_shell` maintains per-session `cwd_rel` and sanitized non-secret environment overrides inside `bwrap` namespace + `seccomp` + POSIX `setrlimit` bounds (`RLIMIT_CPU`, `RLIMIT_AS`, `RLIMIT_NOFILE`, `RLIMIT_NPROC`), defaulting to read-only `--ro-bind` mounts unless `--allow-write` or interactive approval grants writable execution. Every `shell_exec` and `cargo_verify` invocation emits a cryptographic `ExecutionReceipt { cmd, exit_code, stdout_sha256, duration_ms, trace_id }` wired into `EpistemicBlackboard` `WarrantedFact`s.
-- **Interactive write/exec approval gate:** In interactive TUI sessions without `--allow-write`, mutating tools (`edit_file`, `write_file`, writable `shell_exec`) park with `ConfirmPending` and present an inline `[y] allow / [a] session / [n] deny` modal; selecting `[a] session` grants session-scoped write/exec authorization.
+- **Canonical 13-tool core (`<= 12 KiB` Zone 1 budget).** Every default session registers `find_files`, `read_file`, `read_batch`, `arena_slice`, `ast_outline`, `grep_search`, `edit_file`, `write_file`, `diff_status`, `shell_exec`, `cargo_verify`, `verify_probe`, and `web_verify_fact`. Opt-in capability packs (`ToolbeltProfile`: Forge, Cloud, Sovereign Planes including `realms_query`/`hephaestus_status`/`fabric_signals`/`acumen_status`/`moirai_route`, and Profiling) expand the toolbelt up to 27 tools (`<= 22 KiB`) when `--full-tools` or mode/context defaults select them, while preserving dispatch compatibility for legacy aliases such as `read_slice` and `patch_apply`.
+- **Confined persistent `shell_exec` and `ExecutionReceipt`s.** `OsSandboxPort::spawn_confined_shell` maintains per-session `cwd_rel` and sanitized non-secret environment overrides inside `bwrap` namespace + `seccomp` + POSIX `setrlimit` bounds (`RLIMIT_CPU`, `RLIMIT_AS`, `RLIMIT_NOFILE`, `RLIMIT_NPROC`), defaulting to read-only `--ro-bind` mounts unless `--allow-write` or interactive approval grants writable execution. Every `shell_exec` and `cargo_verify` invocation emits a cryptographic `ExecutionReceipt { cmd, exit_code, stdout_sha256, duration_ms, trace_id }` wired into `EpistemicBlackboard` `WarrantedFact`s.
+- **Digest-bound approval gate.** In daemon sessions without `--allow-write`, mutating tools (`edit_file`, `write_file`, writable `shell_exec`) and unapproved HTTPS fetches park with `ConfirmPending` and emit `EventPayload::TurnParked` carrying a SHA-256 approval digest over exact tool arguments; clients resolve parks synchronously via `resolve_park` with scope `once`, `session_writes`, or `session_net`.
 
-### Mode-Aware Grounded Prompts, Platonic Reasoning (`arXiv:2611.41696`), and `/improve`
+### Mode-Aware Grounded Prompts, Platonic Reasoning (`arXiv:2611.41696`), and `--improve`
 
-- **Grounded mode prompts:** `/mode chat`, `/mode research`, and `/mode engineer` select mode-aware grounded system prompts (replacing the 10-word placeholder).
-- **Platonic Reasoning (`arXiv:2611.41696`) & Warrant Abstention:** `/mode research` and `moirai_route` separate invariant formal constraints, metrics, and `ExecutionReceipt`s from surface model dialect for lossless `Clotho` <-> `Lachesis` <-> `Atropos` (`deepseek-v4p1-flash-1214`) handoffs, enforcing an orthogonal-residual warrant abstention gate (`residual_ratio > tau_warrant` -> `Indeterminate` fallback to full-text handoff).
-- **Recursive self-improvement (`/improve <plane|repo>`):** Switches to `OperatingMode::Engineer` + `WorkflowKind::BoundedRsi` and dispatches a grounded plan-edit-verify-receipt loop.
-
-### Craft-Grade Streaming TUI and 2-Pass Multimodal `DeepSeek-1214` Audit
-
-- **Rich conversation & tool rendering:** `adapters/surface-tui` renders collapsible thinking blocks (`Ctrl+R`), syntax-highlighted Markdown and unified `+`/`-` diffs, live `TimelineCard::ToolCall` cards with exit-code badges and SHA-256 digests, `@file` autocomplete (`Tab`), and `Up`/`Down` composer prompt history while maintaining `< 2.0 ms` `FenwickViewport` `p99` dirty-cell ANSI diffing.
-- **2-pass multimodal `DeepSeek-1214` visual audit:** `hexcore ui walkthrough` renders `>= 4` populated TUI frames (active conversation + thinking/Markdown, live tool-call card + diff, `[y]/[a]/[n]` approval modal, `/mode research` Platonic + `Realms` stage) and verifies `0` Pass-2 high/medium defects against `accounts/fireworks/models/deepseek-v4p1-flash-1214`.
+- **Grounded mode prompts.** `--mode chat`, `--mode research`, and `--mode engineer` select mode-aware grounded system prompts matched to the active `ToolbeltProfile`.
+- **Platonic Reasoning (`arXiv:2611.41696`) & Warrant Abstention.** Research posture and `moirai_route` separate invariant formal constraints, metrics, and `ExecutionReceipt`s from surface model dialect for lossless `Clotho` <-> `Lachesis` <-> `Atropos` (`deepseek-v4p1-flash-1214`) handoffs, enforcing an orthogonal-residual warrant abstention gate (`residual_ratio > tau_warrant` -> `Indeterminate` fallback to full-text handoff).
+- **Bounded self-improvement (`--improve <plane|repo>`).** Activates `OperatingPosture::Engineer` + `WorkflowKind::BoundedRsi` and dispatches a grounded plan-edit-verify-receipt loop.
 
