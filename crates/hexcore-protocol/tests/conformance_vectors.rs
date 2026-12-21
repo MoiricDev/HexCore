@@ -458,3 +458,46 @@ fn constants_hex_escaping_and_request_response_entrypoints_conform() {
     assert!(matches!(MiniJson::parse("true"), Ok(Val::Bool(true))));
     assert!(matches!(MiniJson::parse("-42"), Ok(Val::Num(-42))));
 }
+
+#[test]
+fn snapshot_in_flight_iff_turn_status_active_or_parked() {
+    let parked_fields = r#","parked":{"seq":140,"work_item_id":"1","type":"turn_parked","turn_id":12,"reason_summary":"confirm","approval":{"tool_name":"write_file","rule_id":"r","canonical_args_json":"{}","confirm_prompt":"Allow?","digest":"170d421b597a90fc88731ae33b7f072e537c66c9a36cef1aee125be5b42f9128"}}"#;
+    let in_flight = r#","in_flight":{"turn_id":12,"text":"working"}"#;
+    let mk = |status: &str, with_in_flight: bool| {
+        let extra_in = if with_in_flight { in_flight } else { "" };
+        let extra_pk = if status == "parked" {
+            parked_fields
+        } else {
+            ""
+        };
+        format!(
+            r#"{{"v":1,"id":1,"ok":true,"snapshot_seq":140,"stream_epoch":"9a41b2c3d4e5f60718293a4b5c6d7e8f","work_item_id":"1","turn_status":"{status}","active_head":null,"visible_records":[]{extra_in}{extra_pk}}}"#
+        )
+    };
+
+    for status in ["active", "parked"] {
+        assert!(
+            decode_response(&mk(status, true)).is_ok(),
+            "expected valid snapshot for `{status}` with in_flight"
+        );
+        let err = decode_response(&mk(status, false)).unwrap_err();
+        assert_eq!(
+            err.code,
+            ErrorCode::BadRequest,
+            "expected BadRequest for `{status}` without in_flight"
+        );
+    }
+
+    for status in ["idle", "sealed", "interrupted"] {
+        assert!(
+            decode_response(&mk(status, false)).is_ok(),
+            "expected valid snapshot for `{status}` without in_flight"
+        );
+        let err = decode_response(&mk(status, true)).unwrap_err();
+        assert_eq!(
+            err.code,
+            ErrorCode::BadRequest,
+            "expected BadRequest for `{status}` with in_flight"
+        );
+    }
+}
