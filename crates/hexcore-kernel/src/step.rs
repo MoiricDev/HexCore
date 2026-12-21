@@ -222,6 +222,9 @@ pub enum StepError {
         expires_at_ms: u64,
         now_ms: u64,
     },
+    UnsupportedParkReason {
+        work_item_id: WorkItemId,
+    },
     Lease(LeaseError),
     Ledger(LedgerError),
 }
@@ -302,6 +305,9 @@ pub struct CoreState {
     pub lease: LeaseState,
     pub parked_checkpoint: Option<ParkedTurnCheckpoint>,
     pub next_park_expires_at_ms: Option<u64>,
+    pub next_park_rule_id: Option<String>,
+    pub next_park_confirm_prompt: Option<String>,
+    pub next_park_resolved_scope: Option<String>,
     pub zone1_prefix_hash: Option<u64>,
     pub last_zone2_tail_seq: Option<u64>,
     lease_guard: Option<LeaseGuard<fn(LeaseClaim)>>,
@@ -336,6 +342,9 @@ impl CoreState {
             lease: LeaseState::new(work_item_id),
             parked_checkpoint: None,
             next_park_expires_at_ms: None,
+            next_park_rule_id: None,
+            next_park_confirm_prompt: None,
+            next_park_resolved_scope: None,
             zone1_prefix_hash: None,
             last_zone2_tail_seq: None,
             lease_guard: None,
@@ -359,11 +368,7 @@ impl CoreState {
         self.lease_guard.is_some()
     }
 
-    /// Appends a lease-fenced `CompactionSummary` and `CompactionCommitted` pair onto the active branch
-    /// when `EffectCommand::RunSyncCompactionOrRollover` or async compaction fires (`O(1)`).
-    /// Appends a lease-fenced `CompactionSummary` and `CompactionCommitted` pair even when
-    /// the session is idle between turns (`lease_guard.is_none()`), acquiring and committing
-    /// a temporary writer lease proof (`O(1)`).
+    /// Appends a lease-fenced `CompactionSummary` + `CompactionCommitted` pair even when idle (`O(1)`).
     pub fn append_idle_compaction_rollover(
         &mut self,
         covered_through_event: EventId,
@@ -388,8 +393,7 @@ impl CoreState {
         res
     }
 
-    /// Rewinds `active_head` to `target_head` on an idle or sealed session via
-    /// [`SessionLedger::checkout_branch`] under an unforgeable [`ActiveLeaseProof`] (`O(D)`).
+    /// Rewinds `active_head` to `target_head` on an idle/sealed session under `ActiveLeaseProof` (`O(D)`).
     pub fn checkout_branch_head(&mut self, target_head: EventId) -> Result<(), StepError> {
         if matches!(self.turn_status, TurnStatus::Active | TurnStatus::Parked) {
             return Err(StepError::TurnNotAcceptingSubmission(self.turn_status));
@@ -426,8 +430,7 @@ impl CoreState {
         Ok(())
     }
 
-    /// Rewinds `active_head` to `None` without discarding historical `records` so append-only WAL
-    /// prefixes remain intact when undoing Turn 1.
+    /// Rewinds `active_head` to `None` while preserving historical `records` for WAL invariants.
     pub fn checkout_root_head(&mut self) -> Result<(), StepError> {
         if matches!(self.turn_status, TurnStatus::Active | TurnStatus::Parked) {
             return Err(StepError::TurnNotAcceptingSubmission(self.turn_status));
@@ -448,8 +451,7 @@ impl CoreState {
         Ok(())
     }
 
-    /// Forks a new [`CoreState`] inheriting `[root ..= end_seed_event_id]` via
-    /// [`SessionLedger::fork_from_parent`] (including `ForkSeedBoundary` audit record) (`O(D)`).
+    /// Forks a new [`CoreState`] inheriting `[root ..= end_seed_event_id]` (`O(D)`).
     pub fn fork_child_state(
         &self,
         child_work_item_id: WorkItemId,
@@ -577,6 +579,8 @@ impl CoreState {
         self.active_tool = None;
         self.guide_feedback.clear();
         self.hard_clamp_pending = false;
+        self.next_park_rule_id = None;
+        self.next_park_confirm_prompt = None;
     }
 
     fn alloc_step_id(&mut self) -> StepId {
@@ -717,6 +721,15 @@ pub fn step(state: &mut CoreState, input: CoreInput) -> Result<StepOutcome, Step
     }
 }
 
+fn awaiting(next_phase: StepPhase, effects: Vec<EffectCommand>) -> Result<StepOutcome, StepError> {
+    Ok(StepOutcome {
+        next_phase,
+        status: StepStatus::AwaitingEffect,
+        effects,
+        duplicate_receipt: None,
+    })
+}
+
 fn handle_phase1_submit(
     state: &mut CoreState,
     request_id: RequestId,
@@ -752,13 +765,10 @@ fn handle_phase1_submit(
         text,
     });
     state.phase = StepPhase::Phase2AuditTokenPressure;
-
-    Ok(StepOutcome {
-        next_phase: state.phase,
-        status: StepStatus::AwaitingEffect,
-        effects: vec![EffectCommand::VerifyLeaseAndDedup { request_id }],
-        duplicate_receipt: None,
-    })
+    awaiting(
+        state.phase,
+        vec![EffectCommand::VerifyLeaseAndDedup { request_id }],
+    )
 }
 
 fn handle_phase1_resume(
@@ -807,13 +817,10 @@ fn handle_phase1_resume(
     });
     state.phase = StepPhase::Phase2AuditTokenPressure;
     let request_id = RequestId(u128::from(turn_id.0));
-
-    Ok(StepOutcome {
-        next_phase: state.phase,
-        status: StepStatus::AwaitingEffect,
-        effects: vec![EffectCommand::VerifyLeaseAndDedup { request_id }],
-        duplicate_receipt: None,
-    })
+    awaiting(
+        state.phase,
+        vec![EffectCommand::VerifyLeaseAndDedup { request_id }],
+    )
 }
 
 fn handle_phase2_lease_and_budget(
@@ -884,6 +891,18 @@ fn handle_phase2_lease_and_budget(
                     epoch: active_epoch,
                 },
             )?;
+            if let Some(scope) = state.next_park_resolved_scope.take() {
+                state.append_event(
+                    Some(turn_id),
+                    active_step,
+                    None,
+                    SessionEvent::ParkResolved {
+                        turn_id,
+                        approved,
+                        scope,
+                    },
+                )?;
+            }
             let cp = state
                 .parked_checkpoint
                 .take()
@@ -1019,12 +1038,7 @@ fn handle_phase2_lease_and_budget(
     }
 
     state.phase = StepPhase::Phase3DeriveStratifiedContext;
-    Ok(StepOutcome {
-        next_phase: state.phase,
-        status: StepStatus::AwaitingEffect,
-        effects,
-        duplicate_receipt: None,
-    })
+    awaiting(state.phase, effects)
 }
 
 fn handle_phase3_compaction_settled(
@@ -1036,12 +1050,10 @@ fn handle_phase3_compaction_settled(
     }
     state.hard_clamp_pending = false;
     state.last_zone2_tail_seq = None;
-    Ok(StepOutcome {
-        next_phase: StepPhase::Phase3DeriveStratifiedContext,
-        status: StepStatus::AwaitingEffect,
-        effects: vec![EffectCommand::ProjectStratifiedContext],
-        duplicate_receipt: None,
-    })
+    awaiting(
+        StepPhase::Phase3DeriveStratifiedContext,
+        vec![EffectCommand::ProjectStratifiedContext],
+    )
 }
 
 fn handle_phase3_context_projected(
@@ -1073,12 +1085,7 @@ fn handle_phase3_context_projected(
     state.last_zone2_tail_seq = Some(zone2_tail_seq);
 
     state.phase = StepPhase::Phase4ForwardPreModelHooks;
-    Ok(StepOutcome {
-        next_phase: state.phase,
-        status: StepStatus::AwaitingEffect,
-        effects: vec![EffectCommand::RunBeforeModelHooks],
-        duplicate_receipt: None,
-    })
+    awaiting(state.phase, vec![EffectCommand::RunBeforeModelHooks])
 }
 
 fn handle_phase4_cleared(state: &mut CoreState) -> Result<StepOutcome, StepError> {
@@ -1093,12 +1100,7 @@ fn handle_phase4_cleared(state: &mut CoreState) -> Result<StepOutcome, StepError
     } else {
         vec![EffectCommand::StreamModel]
     };
-    Ok(StepOutcome {
-        next_phase: state.phase,
-        status: StepStatus::AwaitingEffect,
-        effects,
-        duplicate_receipt: None,
-    })
+    awaiting(state.phase, effects)
 }
 
 fn handle_phase4_denied(
@@ -1143,15 +1145,13 @@ fn handle_phase5_delta(
     if let Some(ref v) = visible_delta {
         state.attempt_visible.push_str(v);
     }
-    Ok(StepOutcome {
-        next_phase: StepPhase::Phase5StreamDualChannelInference,
-        status: StepStatus::AwaitingEffect,
-        effects: vec![EffectCommand::EmitSurfaceDelta {
+    awaiting(
+        StepPhase::Phase5StreamDualChannelInference,
+        vec![EffectCommand::EmitSurfaceDelta {
             visible: visible_delta.unwrap_or_default(),
             reasoning: reasoning_delta,
         }],
-        duplicate_receipt: None,
-    })
+    )
 }
 
 fn handle_phase5_fault(
@@ -1264,23 +1264,16 @@ fn advance_after_tool_or_queue(state: &mut CoreState) -> Result<StepOutcome, Ste
             park_reason: None,
         });
         state.phase = StepPhase::Phase6GateConcreteArgs;
-        Ok(StepOutcome {
-            next_phase: state.phase,
-            status: StepStatus::AwaitingEffect,
-            effects: vec![EffectCommand::EvaluateIntervention {
+        awaiting(
+            state.phase,
+            vec![EffectCommand::EvaluateIntervention {
                 tool_call_id,
                 concrete_args_json,
             }],
-            duplicate_receipt: None,
-        })
+        )
     } else {
         state.phase = StepPhase::Phase9VerifySealReclaim;
-        Ok(StepOutcome {
-            next_phase: state.phase,
-            status: StepStatus::AwaitingEffect,
-            effects: Vec::new(),
-            duplicate_receipt: None,
-        })
+        awaiting(state.phase, Vec::new())
     }
 }
 
@@ -1306,23 +1299,19 @@ fn handle_phase6_intervention(
         InterventionVerdict::Proceed => {
             state.active_tool = Some(dispatch);
             state.phase = StepPhase::Phase7ParkOrDispatchSandboxed;
-            Ok(StepOutcome {
-                next_phase: state.phase,
-                status: StepStatus::AwaitingEffect,
-                effects: vec![EffectCommand::PersistPreExecClaim { tool_call_id }],
-                duplicate_receipt: None,
-            })
+            awaiting(
+                state.phase,
+                vec![EffectCommand::PersistPreExecClaim { tool_call_id }],
+            )
         }
         InterventionVerdict::Transform { patched_args_json } => {
             dispatch.args_json = patched_args_json;
             state.active_tool = Some(dispatch);
             state.phase = StepPhase::Phase7ParkOrDispatchSandboxed;
-            Ok(StepOutcome {
-                next_phase: state.phase,
-                status: StepStatus::AwaitingEffect,
-                effects: vec![EffectCommand::PersistPreExecClaim { tool_call_id }],
-                duplicate_receipt: None,
-            })
+            awaiting(
+                state.phase,
+                vec![EffectCommand::PersistPreExecClaim { tool_call_id }],
+            )
         }
         InterventionVerdict::Confirm { prompt_digest } => {
             dispatch.park_reason = Some(ParkReason::HumanConfirm {
@@ -1331,12 +1320,10 @@ fn handle_phase6_intervention(
             });
             state.active_tool = Some(dispatch);
             state.phase = StepPhase::Phase7ParkOrDispatchSandboxed;
-            Ok(StepOutcome {
-                next_phase: state.phase,
-                status: StepStatus::AwaitingEffect,
-                effects: vec![EffectCommand::PersistPreExecClaim { tool_call_id }],
-                duplicate_receipt: None,
-            })
+            awaiting(
+                state.phase,
+                vec![EffectCommand::PersistPreExecClaim { tool_call_id }],
+            )
         }
         InterventionVerdict::Guide { feedback } => {
             let active_turn = state.active_turn;
@@ -1388,10 +1375,8 @@ fn handle_phase7_claim_persisted(
             actual: tool_call_id,
         });
     }
-
     let active_turn = state.active_turn;
     let active_step = state.active_step;
-
     if let Some(reason) = dispatch.park_reason {
         let turn_id =
             active_turn.ok_or(StepError::TurnNotAcceptingSubmission(state.turn_status))?;
@@ -1406,7 +1391,6 @@ fn handle_phase7_claim_persisted(
                 pending_call_id: Some(tool_call_id),
             },
         )?;
-
         let queued_sibling_tools: Vec<ParkedToolSpec> = state
             .queued_tools
             .drain(..)
@@ -1416,13 +1400,20 @@ fn handle_phase7_claim_persisted(
                 args_json: t.args_json,
             })
             .collect();
-
         let guard = state
             .lease_guard
             .take()
             .ok_or(StepError::MissingActiveLease)?;
         let checkpoint_epoch = guard.epoch();
         guard.park(&mut state.lease)?;
+        let rule_id = state
+            .next_park_rule_id
+            .take()
+            .unwrap_or_else(|| String::from("Confirm"));
+        let confirm_prompt = state
+            .next_park_confirm_prompt
+            .take()
+            .unwrap_or_else(|| String::from("Confirm pending action?"));
         state.turn_status = TurnStatus::Parked;
         state.parked_checkpoint = Some(ParkedTurnCheckpoint {
             work_item_id: state.work_item_id,
@@ -1431,6 +1422,8 @@ fn handle_phase7_claim_persisted(
             step_seq: state.current_step_seq,
             resume_phase: StepPhase::Phase7ParkOrDispatchSandboxed,
             reason,
+            rule_id,
+            confirm_prompt,
             pending_tool: Some(ParkedToolSpec {
                 tool_call_id,
                 tool_name: dispatch.tool_name,
@@ -1467,23 +1460,16 @@ fn handle_phase7_claim_persisted(
 
     state.phase = StepPhase::Phase8SplitOutputAndAfterHooks;
     if state.replay_active && state.replay_settled_tools.contains(&tool_call_id) {
-        return Ok(StepOutcome {
-            next_phase: state.phase,
-            status: StepStatus::AwaitingEffect,
-            effects: Vec::new(),
-            duplicate_receipt: None,
-        });
+        return awaiting(state.phase, Vec::new());
     }
 
-    Ok(StepOutcome {
-        next_phase: state.phase,
-        status: StepStatus::AwaitingEffect,
-        effects: vec![EffectCommand::DispatchSandboxedTool {
+    awaiting(
+        state.phase,
+        vec![EffectCommand::DispatchSandboxedTool {
             tool_call_id,
             args_json: dispatch.args_json,
         }],
-        duplicate_receipt: None,
-    })
+    )
 }
 
 fn handle_phase8_tool_result(
@@ -1516,12 +1502,7 @@ fn handle_phase8_tool_result(
     effects.push(EffectCommand::RecordToolSettled { tool_call_id });
 
     state.phase = StepPhase::Phase9VerifySealReclaim;
-    Ok(StepOutcome {
-        next_phase: state.phase,
-        status: StepStatus::AwaitingEffect,
-        effects,
-        duplicate_receipt: None,
-    })
+    awaiting(state.phase, effects)
 }
 
 fn handle_phase9_inbox_checked(
@@ -1759,17 +1740,20 @@ pub fn replay_from_log(
     Ok(bootstrap)
 }
 
-/// Rehydrates a live [`CoreState`] directly from persisted [`SessionEventRecord`] frames and an
-/// optional [`ParkedTurnCheckpoint`] without requiring the transient `CoreInput` stream (`O(N_wal)`).
-///
-/// Validates all ledger invariants and refuses recovery with [`StepError::AmbiguousToolClaim`]
-/// if any mutating `ToolCallClaimed` lacks a matching settlement or steer cancellation.
+/// Rehydrates [`CoreState`] from persisted records and an optional [`ParkedTurnCheckpoint`] (`O(N_wal)`).
 pub fn recover_from_persisted(
     work_item_id: WorkItemId,
     records: &[SessionEventRecord],
     parked_checkpoint: Option<ParkedTurnCheckpoint>,
     dedup_capacity: usize,
 ) -> Result<CoreState, ReplayError> {
+    if let Some(ref cp) = parked_checkpoint
+        && !matches!(cp.reason, ParkReason::HumanConfirm { .. })
+    {
+        return Err(ReplayError::Step(StepError::UnsupportedParkReason {
+            work_item_id,
+        }));
+    }
     let mut state = CoreState::new(work_item_id, dedup_capacity);
     if records.is_empty() && parked_checkpoint.is_none() {
         return Ok(state);
@@ -1808,6 +1792,20 @@ pub fn recover_from_persisted(
                     },
                 );
             }
+            SessionEvent::SubmissionRecorded {
+                request_id,
+                turn_id,
+                accepted_seq,
+                ..
+            } => {
+                state.dedup.record(
+                    *request_id,
+                    DedupReceipt {
+                        accepted_seq: *accepted_seq,
+                        turn_id: *turn_id,
+                    },
+                );
+            }
             _ => {}
         }
     }
@@ -1826,6 +1824,8 @@ pub fn recover_from_persisted(
         state.lease.epoch = max_epoch;
         state.lease.mark_parked();
         state.turn_status = TurnStatus::Parked;
+        state.active_turn = Some(cp.turn_id);
+        state.active_step = Some(cp.step_id);
         state.current_step_seq = cp.step_seq;
         state.parked_checkpoint = Some(cp);
     } else {
@@ -1888,20 +1888,20 @@ fn append_synthetic_tool_settled(
     tool_call_id: ToolCallId,
     inline_preview: String,
 ) -> Result<(), StepError> {
-    state.append_event(
-        turn_id,
-        step_id,
-        None,
-        SessionEvent::ToolCallSettled {
-            tool_call_id,
-            inline_preview,
-            handle_ref: None,
-            is_error: true,
-        },
-    )?;
-    Ok(())
+    state
+        .append_event(
+            turn_id,
+            step_id,
+            None,
+            SessionEvent::ToolCallSettled {
+                tool_call_id,
+                inline_preview,
+                handle_ref: None,
+                is_error: true,
+            },
+        )
+        .map(|_| ())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

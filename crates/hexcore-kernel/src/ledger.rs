@@ -16,35 +16,28 @@ use alloc::vec::Vec;
 use crate::epistemic::{PredictionEnvelope, SealedPredictionProof};
 use crate::lease::ActiveLeaseProof;
 
-/// Durable work item and session tree identifier.
+/// Durable work item ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WorkItemId(pub u128);
-
-/// Turn milestone identifier within a work item.
+/// Turn milestone ID within a work item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TurnId(pub u64);
-
-/// Discrete nine-phase step identifier within a turn.
+/// Discrete nine-phase step ID within a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StepId(pub u64);
-
-/// Single lease-guarded execution attempt identifier within a step.
+/// Single lease-guarded execution attempt ID within a step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AttemptId(pub u32);
-
-/// Monotonic per-ledger event identifier.
+/// Monotonic per-ledger event ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EventId(pub u64);
-
-/// Tool invocation identifier within a turn/step.
+/// Tool invocation ID within a turn/step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ToolCallId(pub u64);
-
 /// Client-supplied idempotency key for a submission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RequestId(pub u128);
-
-/// Worker lease holder identifier.
+/// Worker lease holder ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WorkerId(pub u64);
 
@@ -102,6 +95,17 @@ pub enum SessionEvent {
     SubmissionAccepted {
         request_id: RequestId,
         turn_id: TurnId,
+    },
+    SubmissionRecorded {
+        request_id: RequestId,
+        turn_id: Option<TurnId>,
+        accepted_seq: u64,
+        lane: String,
+    },
+    ParkResolved {
+        turn_id: TurnId,
+        approved: bool,
+        scope: String,
     },
     AttemptFailed {
         attempt_id: AttemptId,
@@ -215,6 +219,8 @@ impl SessionEvent {
             | Self::ForkSeedBoundary { .. }
             | Self::LeaseFenced { .. }
             | Self::SubmissionAccepted { .. }
+            | Self::SubmissionRecorded { .. }
+            | Self::ParkResolved { .. }
             | Self::AttemptFailed { .. }
             | Self::HookAudit { .. }
             | Self::ToolCallClaimed { .. }
@@ -310,9 +316,7 @@ impl SessionLedger {
         }
     }
 
-    /// Forks a new child `SessionLedger` inheriting `[root ..= end_seed_event_id]`.
-    ///
-    /// Appends an `AuditOnly` `ForkSeedBoundary` record pointing to `end_seed_event_id`.
+    /// Forks a new child `SessionLedger` inheriting `[root ..= end_seed_event_id]` with `ForkSeedBoundary`.
     pub fn fork_from_parent(
         child_work_item_id: WorkItemId,
         parent: &Self,
@@ -371,8 +375,7 @@ impl SessionLedger {
         Ok(child)
     }
 
-    /// Appends an `AuditOnly` `PredictionSealed` record under an active writer lease and mints
-    /// an unforgeable [`SealedPredictionProof`] certifying commit-before-peek ordering (`O(log N)`).
+    /// Appends an `AuditOnly` `PredictionSealed` record and mints `SealedPredictionProof` (`O(log N)`).
     pub fn seal_prediction(
         &mut self,
         turn_id: Option<TurnId>,
@@ -521,8 +524,7 @@ impl SessionLedger {
         Ok(())
     }
 
-    /// Rewinds `active_head` to `None` while preserving all historical `records` and monotonic
-    /// `EventId` allocation so WAL append invariants hold after undoing Turn 1.
+    /// Rewinds `active_head` to `None` while preserving historical `records` (`O(1)`).
     pub fn checkout_root(&mut self, _lease: &ActiveLeaseProof) -> Result<(), LedgerError> {
         if let Some(boundary_id) = self.end_seed_event_id {
             return Err(LedgerError::ForkBoundaryViolation {
@@ -560,8 +562,7 @@ impl SessionLedger {
             .collect()
     }
 
-    /// Returns any `ToolCallClaimed` on the active branch lacking `ToolCallSettled` or
-    /// `ToolCancelledBySteer`.
+    /// Returns `ToolCallClaimed` on the active branch lacking settlement or steer cancellation.
     #[must_use]
     pub fn unsettled_tool_claims(&self) -> Vec<ToolCallId> {
         let mut claimed = BTreeSet::new();
@@ -585,25 +586,21 @@ impl SessionLedger {
     pub fn get(&self, id: EventId) -> Option<&SessionEventRecord> {
         self.index_by_id.get(&id).map(|&idx| &self.records[idx])
     }
-
     /// Returns all raw records in append order.
     #[must_use]
     pub fn records(&self) -> &[SessionEventRecord] {
         &self.records
     }
-
     /// Returns the total number of persisted records.
     #[must_use]
     pub fn len(&self) -> usize {
         self.records.len()
     }
-
     /// Returns `true` if the ledger contains no records.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
     }
-
     /// Allocates the next monotonic `EventId` (`max_event_id + 1`, or `1` if empty) in `O(1)`.
     #[must_use]
     pub const fn next_event_id(&self) -> EventId {

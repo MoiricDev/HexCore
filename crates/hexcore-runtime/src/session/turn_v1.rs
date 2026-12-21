@@ -1,0 +1,174 @@
+use std::sync::atomic::AtomicU64;
+use std::time::Instant;
+
+use hexcore_kernel::ledger::AttemptId;
+use hexcore_kernel::step::{CoreInput, StepPhase};
+use hexcore_kernel::telemetry::TokenBreakdown;
+use hexcore_ports::telemetry::{SessionObservation, TelemetryPort};
+
+use crate::pricing::reconcile_budget_nusd;
+use crate::transducer::{TransducerIntent, transduce_query_plan};
+
+use super::PersistentSession;
+use super::effects::{flush_ledger_events, kernel_step};
+use super::epistemic::run_grounded_transducer_pregrounding;
+use super::types::{ModelRouter, NeurosymbolicArm, SessionOutcome};
+
+impl PersistentSession {
+    pub(super) fn build_initial_user_text(
+        &mut self,
+        user_text: &str,
+        router: &mut ModelRouter<'_>,
+        spent_nusd: &AtomicU64,
+        cur_request_id: u128,
+    ) -> (bool, String, TokenBreakdown, u64) {
+        let transducer_enabled = self
+            .cfg
+            .neurosymbolic_arm
+            .contains(NeurosymbolicArm::GROUNDED_TRANSDUCER);
+        let base_user_text = if self.human_turn_count == 1 {
+            match self
+                .hierarchy
+                .as_ref()
+                .and_then(|h| h.handoff_markdown.as_deref())
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(handoff) => {
+                    format!("[Prior Session Handoff]\n{}\n\n{user_text}", handoff.trim())
+                }
+                None => user_text.to_owned(),
+            }
+        } else {
+            user_text.to_owned()
+        };
+        let mut transducer_tokens = TokenBreakdown::default();
+        let mut transducer_cost = 0u64;
+        let mut plan_extra_files: Vec<String> = Vec::new();
+        let mut plan_extra_symbols: Vec<String> = Vec::new();
+        let mut skip_pregrounding = false;
+        if transducer_enabled
+            && let Some(decider) = router.decider_mut()
+            && let Ok((plan, usage)) = transduce_query_plan(
+                decider,
+                &base_user_text,
+                &self.cfg.seed_paths,
+                self.dialect,
+                cur_request_id as u64,
+            )
+        {
+            transducer_tokens.accum_assign(&usage);
+            let p1_cost = self.cfg.pricing.cost_nusd(
+                usage.billed_input,
+                usage.cached_read,
+                usage.billed_output,
+            );
+            transducer_cost = transducer_cost.saturating_add(p1_cost);
+            reconcile_budget_nusd(spent_nusd, self.cfg.limit_nusd, 0, p1_cost);
+            plan_extra_files = plan.target_files;
+            plan_extra_symbols = plan.target_symbols;
+            if plan.intent == TransducerIntent::Chat
+                && self.cfg.seed_paths.is_empty()
+                && plan_extra_files.is_empty()
+            {
+                skip_pregrounding = true;
+            }
+        }
+        let initial_user_text = if transducer_enabled
+            && !skip_pregrounding
+            && !self.cfg.repos.is_empty()
+            && (!self.cfg.seed_paths.is_empty() || !plan_extra_files.is_empty())
+        {
+            run_grounded_transducer_pregrounding(
+                &base_user_text,
+                &self.cfg,
+                &plan_extra_files,
+                &plan_extra_symbols,
+                &mut self.gate,
+                &mut self.verified_read_paths,
+                &mut self.blackboard,
+            )
+        } else {
+            base_user_text
+        };
+        (
+            transducer_enabled,
+            initial_user_text,
+            transducer_tokens,
+            transducer_cost,
+        )
+    }
+
+    pub(super) fn settle_denied_park_v1(
+        &mut self,
+        telemetry: &dyn TelemetryPort,
+        t_start: Instant,
+    ) -> SessionOutcome {
+        if self.state.phase == StepPhase::Phase3DeriveStratifiedContext {
+            let tail_seq = (self.state.ledger.len() as u64).max(1);
+            let proj = CoreInput::ContextProjected {
+                zone1_prefix_hash: self.z1_prefix.prefix_hash,
+                zone2_tail_seq: tail_seq,
+            };
+            let fin = CoreInput::ModelStreamFinished {
+                attempt_id: AttemptId(1),
+                proposed_tools: Vec::new(),
+            };
+            let inbox = CoreInput::InboxChecked {
+                steer: None,
+                completion_verified: true,
+            };
+            if kernel_step(&mut self.state, proj).is_ok()
+                && kernel_step(&mut self.state, CoreInput::PreModelCleared).is_ok()
+                && kernel_step(&mut self.state, fin).is_ok()
+                && let Err(step_err) = kernel_step(&mut self.state, inbox)
+            {
+                eprintln!("kernel inbox step failed: {step_err:?}");
+            }
+        }
+        let err = flush_ledger_events(self.ledger_store.as_mut(), &self.state).err();
+        let status = if err.is_none() { "ok" } else { "error" };
+        let dur_ns = t_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        let _sess_receipt = telemetry.record_session(&SessionObservation {
+            correlation_id: self.cfg.correlation_id.clone(),
+            run_id: self.cfg.run_id.clone(),
+            work_item_id: self.cfg.work_item_label.clone(),
+            source_ref: self.cfg.source_ref.clone(),
+            domain: self.cfg.domain.clone(),
+            provider: self.cfg.provider_label.clone(),
+            model: self.cfg.model_label.clone(),
+            ok: err.is_none(),
+            turns: 1,
+            tool_calls: 0,
+            duration_ns: dur_ns,
+            tokens: TokenBreakdown::default(),
+            verified_citations: 0,
+            invalid_citations: 0,
+            cost_micro_usd: 0,
+            model_inefficiencies: Vec::new(),
+            harness_inefficiencies: Vec::new(),
+            error: err.clone(),
+        });
+        SessionOutcome {
+            status,
+            custody: self.dialect.custody.as_str(),
+            fidelity: self.dialect.fidelity.as_str(),
+            convergence_policy: self.convergence.as_str(),
+            turns: 1,
+            tool_calls: 0,
+            tokens: TokenBreakdown::default(),
+            verified_citations: 0,
+            ungrounded_citations: 0,
+            invalid_citations: 0,
+            verified_symbols: 0,
+            ungrounded_symbols: 0,
+            model_inefficiencies: Vec::new(),
+            harness_inefficiencies: Vec::new(),
+            trajectory: Vec::new(),
+            cost_nusd: 0,
+            wall_ms: t_start.elapsed().as_millis(),
+            final_visible: String::new(),
+            verified_read_paths: self.verified_read_paths.clone(),
+            error: err,
+        }
+    }
+}

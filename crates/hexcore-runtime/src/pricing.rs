@@ -11,17 +11,51 @@ pub struct PricingSchedule {
     pub input_nusd_per_token: u64,
     pub cached_input_nusd_per_token: u64,
     pub output_nusd_per_token: u64,
+    pub is_known: bool,
 }
 
 impl PricingSchedule {
-    /// Zero-cost schedule used for local engines, offline fakes, or unpriced models.
+    /// Zero-cost unknown schedule used for local engines, offline fakes, or unpriced models.
     #[must_use]
     pub const fn zero() -> Self {
         Self {
             input_nusd_per_token: 0,
             cached_input_nusd_per_token: 0,
             output_nusd_per_token: 0,
+            is_known: false,
         }
+    }
+
+    /// Known pricing schedule in nano-USD per token.
+    #[must_use]
+    pub const fn known(
+        input_nusd_per_token: u64,
+        cached_input_nusd_per_token: u64,
+        output_nusd_per_token: u64,
+    ) -> Self {
+        Self {
+            input_nusd_per_token,
+            cached_input_nusd_per_token,
+            output_nusd_per_token,
+            is_known: true,
+        }
+    }
+
+    /// Returns micro-USD cost when pricing is known (including `Some(0)`), or `None` if unknown.
+    #[must_use]
+    pub const fn cost_uusd(
+        self,
+        input_tokens: u64,
+        cached_input_tokens: u64,
+        output_tokens: u64,
+    ) -> Option<u64> {
+        if !self.is_known {
+            return None;
+        }
+        Some(
+            self.cost_nusd(input_tokens, cached_input_tokens, output_tokens)
+                .div_ceil(1_000),
+        )
     }
 
     /// Computes exact nano-USD cost for a token usage telemetry record (`O(1)`).

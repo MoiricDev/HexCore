@@ -39,56 +39,67 @@ pub fn default_pricing_for_model_and_tier(
                 input_nusd_per_token: 38,
                 cached_input_nusd_per_token: 0,
                 output_nusd_per_token: 300,
+                is_known: true,
             },
             ServiceTier::Spot if model_has_flex => PricingSchedule {
                 input_nusd_per_token: 38,
                 cached_input_nusd_per_token: 0,
                 output_nusd_per_token: 300,
+                is_known: true,
             },
             ServiceTier::Flex => PricingSchedule {
                 input_nusd_per_token: 75,
                 cached_input_nusd_per_token: 0,
                 output_nusd_per_token: 600,
+                is_known: true,
             },
             ServiceTier::Spot => PricingSchedule {
                 input_nusd_per_token: 75,
                 cached_input_nusd_per_token: 2,
                 output_nusd_per_token: 300,
+                is_known: true,
             },
             ServiceTier::Priority => PricingSchedule {
                 input_nusd_per_token: 188,
                 cached_input_nusd_per_token: 4,
                 output_nusd_per_token: 750,
+                is_known: true,
             },
             ServiceTier::Ultrafast => PricingSchedule {
                 input_nusd_per_token: 375,
                 cached_input_nusd_per_token: 8,
                 output_nusd_per_token: 1_500,
+                is_known: true,
             },
             ServiceTier::Standard if model_has_flex && model_has_spot => PricingSchedule {
                 input_nusd_per_token: 38,
                 cached_input_nusd_per_token: 0,
                 output_nusd_per_token: 300,
+                is_known: true,
             },
             ServiceTier::Standard if model_has_flex => PricingSchedule {
                 input_nusd_per_token: 75,
                 cached_input_nusd_per_token: 0,
                 output_nusd_per_token: 600,
+                is_known: true,
             },
             ServiceTier::Standard if model_has_spot => PricingSchedule {
                 input_nusd_per_token: 75,
                 cached_input_nusd_per_token: 2,
                 output_nusd_per_token: 300,
+                is_known: true,
             },
             ServiceTier::Standard if model_has_ultrafast => PricingSchedule {
                 input_nusd_per_token: 375,
                 cached_input_nusd_per_token: 8,
                 output_nusd_per_token: 1_500,
+                is_known: true,
             },
             ServiceTier::Standard => PricingSchedule {
                 input_nusd_per_token: 150,
                 cached_input_nusd_per_token: 3,
                 output_nusd_per_token: 600,
+                is_known: true,
             },
         };
     }
@@ -101,6 +112,7 @@ pub fn default_pricing_for_model_and_tier(
                 input_nusd_per_token: base.input_nusd_per_token / 2,
                 cached_input_nusd_per_token: base.cached_input_nusd_per_token / 2,
                 output_nusd_per_token: base.output_nusd_per_token / 2,
+                is_known: base.is_known,
             }
         }
         _ => base,
@@ -113,86 +125,46 @@ pub fn default_pricing_for_model_and_tier(
 pub fn default_pricing_for_model(model_id: &str) -> PricingSchedule {
     let lower = model_id.to_ascii_lowercase();
     if lower.contains("nemotron-lightning-3p5") {
-        PricingSchedule {
-            input_nusd_per_token: 50,
-            cached_input_nusd_per_token: 10,
-            output_nusd_per_token: 200,
-        }
+        PricingSchedule::known(50, 10, 200)
     } else if lower.contains("nemotron-3-ultra") {
-        PricingSchedule {
-            input_nusd_per_token: 600,
-            cached_input_nusd_per_token: 120,
-            output_nusd_per_token: 2_400,
-        }
+        PricingSchedule::known(600, 120, 2_400)
     } else if lower.contains("glm-5p3-flash") && lower.contains("flex") {
-        PricingSchedule {
-            input_nusd_per_token: 75,
-            cached_input_nusd_per_token: 15,
-            output_nusd_per_token: 250,
-        }
+        PricingSchedule::known(75, 15, 250)
     } else if lower.contains("glm-5p3-flash") {
-        PricingSchedule {
-            input_nusd_per_token: 150,
-            cached_input_nusd_per_token: 30,
-            output_nusd_per_token: 500,
-        }
+        PricingSchedule::known(150, 30, 500)
     } else if (lower.contains("deepseek-v4p1-flash-1214")
         || lower.contains("deepseek-v4.1-flash-1214")
         || lower.contains("deepseek-v4-1-flash-1214"))
         && lower.contains("spot")
         && lower.contains("flex")
     {
-        PricingSchedule {
-            input_nusd_per_token: 38,
-            cached_input_nusd_per_token: 0,
-            output_nusd_per_token: 300,
-        }
+        PricingSchedule::known(38, 0, 300)
     } else if (lower.contains("deepseek-v4p1-flash-1214")
         || lower.contains("deepseek-v4.1-flash-1214")
         || lower.contains("deepseek-v4-1-flash-1214"))
         && lower.contains("flex")
     {
-        PricingSchedule {
-            input_nusd_per_token: 75,
-            cached_input_nusd_per_token: 0,
-            output_nusd_per_token: 600,
-        }
+        PricingSchedule::known(75, 0, 600)
     } else if (lower.contains("deepseek-v4p1-flash-1214")
         || lower.contains("deepseek-v4.1-flash-1214")
         || lower.contains("deepseek-v4-1-flash-1214"))
         && lower.contains("spot")
     {
-        PricingSchedule {
-            input_nusd_per_token: 75,
-            cached_input_nusd_per_token: 2,
-            output_nusd_per_token: 300,
-        }
+        PricingSchedule::known(75, 2, 300)
     } else if (lower.contains("deepseek-v4p1-flash-1214")
         || lower.contains("deepseek-v4.1-flash-1214")
         || lower.contains("deepseek-v4-1-flash-1214"))
         && lower.contains("ultrafast")
     {
-        PricingSchedule {
-            input_nusd_per_token: 375,
-            cached_input_nusd_per_token: 8,
-            output_nusd_per_token: 1_500,
-        }
+        PricingSchedule::known(375, 8, 1_500)
     } else if lower.contains("deepseek-v4p1-flash-1214")
         || lower.contains("deepseek-v4.1-flash-1214")
         || lower.contains("deepseek-v4-1-flash-1214")
         || (lower.contains("deepseek-v4p1-flash") && lower.contains("flex"))
     {
-        PricingSchedule {
-            input_nusd_per_token: 150,
-            cached_input_nusd_per_token: 3,
-            output_nusd_per_token: 600,
-        }
+        PricingSchedule::known(150, 3, 600)
     } else if lower.contains("deepseek-v4p1-flash") {
-        PricingSchedule {
-            input_nusd_per_token: 300,
-            cached_input_nusd_per_token: 6,
-            output_nusd_per_token: 1_200,
-        }
+        PricingSchedule::known(300, 6, 1_200)
     } else {
         PricingSchedule::zero()
     }

@@ -1,17 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! Stateful, zero-quota protocol fake LLM adapter (`#29`).
-//!
-//! Runs completely offline with zero network sockets and zero live LLM spend,
-//! exercising:
-//! - Unified `!` (`DeterministicFakeSeam`) and fallible (`FakeLlmAdapter`) seams
-//!   across `DeliberativeStreamPort`, `StructuredDecisionPort`, `SpanCompressionPort`,
-//!   and `EmbeddingPort`
-//! - Byte-exact Zone 1 and Zone 2 prefix-cache mutation assertions
-//! - UTF-8-safe chunked SSE frame splitting across `reasoning_content`,
-//!   visible text, and multi-tool arguments
-//! - Configurable `pressure_tokens` compaction watermark trajectories
-//! - Programmable `429`, mid-stream disconnect, and malformed JSON tool faults
+
+mod script;
 
 use std::collections::VecDeque;
 
@@ -411,6 +402,11 @@ impl FakeLlmAdapter {
     /// Enqueues a scripted turn response.
     pub fn push_script(&mut self, script: FakeTurnScript) {
         self.scripts.push_back(script);
+    }
+
+    /// Parses a scripted `turns` JSON fixture into a preloaded [`FakeLlmAdapter`].
+    pub fn from_script_json(raw: &str) -> Result<Self, String> {
+        script::parse_script_adapter(raw)
     }
 
     /// Authorizes one explicit Zone 2 compaction splice / rollover on the next call.
