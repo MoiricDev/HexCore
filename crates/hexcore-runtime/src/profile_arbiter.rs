@@ -3,6 +3,7 @@
 use std::sync::atomic::AtomicU64;
 
 use hexcore_app::grade_council_disagreement;
+use hexcore_app::lineage::parse_model_increment;
 use hexcore_kernel::council::{DeterministicVerifierRules, TeacherTrace, sha256_digest};
 use hexcore_kernel::json::Json;
 use hexcore_kernel::telemetry::TokenBreakdown;
@@ -144,8 +145,38 @@ fn build_bounded_arbiter_packet(
     }
 }
 
+fn build_blackboard_prompt(backend: &dyn ModelBackendPort, packet: &str) -> StratifiedPrompt {
+    let mut prompt = StratifiedPrompt::flat(
+        ARBITER_ZONE1_PREFIX.to_vec(),
+        Vec::new(),
+        0,
+        packet.as_bytes().to_vec(),
+        512,
+        1,
+    );
+    prompt.dialect = backend.as_deliberative().descriptor().dialect;
+    prompt
+}
+
+fn grade_traces(
+    pkt_sha: [u8; 32],
+    draft_sha: [u8; 32],
+    rules: &DeterministicVerifierRules,
+    traces: &[TeacherTrace],
+) -> (bool, String) {
+    let parser = JsonObjectToolCallParser;
+    match grade_council_disagreement(pkt_sha, draft_sha, 1, rules, traces, &parser) {
+        Ok(report) => (
+            !report.contrasts.is_empty(),
+            format!(" · sgntcoun={}", short_hex8(&report.receipt.receipt_sha256)),
+        ),
+        Err(_) => (false, String::new()),
+    }
+}
+
 pub(crate) fn run_bounded_arbiter_pass(
     arbiter: &mut dyn ModelBackendPort,
+    tie_breaker: Option<&mut dyn ModelBackendPort>,
     lanes: &crate::profile_sidecar::ResolvedLaneModels,
     user_text: &str,
     outcome: &SessionOutcome,
@@ -165,15 +196,7 @@ pub(crate) fn run_bounded_arbiter_pass(
     let packet = build_bounded_arbiter_packet(user_text, outcome, session);
     let pkt_tokens = (packet.len() as u64).div_ceil(3);
     let pkt_sha = sha256_digest(packet.as_bytes());
-    let mut prompt = StratifiedPrompt::flat(
-        ARBITER_ZONE1_PREFIX.to_vec(),
-        Vec::new(),
-        0,
-        packet.into_bytes(),
-        512,
-        1,
-    );
-    prompt.dialect = arbiter.as_deliberative().descriptor().dialect;
+    let prompt = build_blackboard_prompt(arbiter, &packet);
     let Ok(stream) = arbiter.as_deliberative_mut().stream_turn_dyn(
         &prompt,
         ToolGrammarMode::None,
@@ -181,12 +204,13 @@ pub(crate) fn run_bounded_arbiter_pass(
     ) else {
         return empty_fail(pkt_tokens);
     };
-    let Some((directive, usage)) = drain_visible_and_usage(stream) else {
+    let Some((mut directive, mut usage)) = drain_visible_and_usage(stream) else {
         return empty_fail(pkt_tokens);
     };
     let arb_full = arbiter_model.unwrap_or("glm-5p3");
     let pricing = default_pricing_for_model_and_tier(arb_full, session.config().service_tier);
-    let cost_nusd = pricing.cost_nusd(usage.billed_input, usage.cached_read, usage.billed_output);
+    let mut cost_nusd =
+        pricing.cost_nusd(usage.billed_input, usage.cached_read, usage.billed_output);
     reconcile_budget_nusd(spent_nusd, session.config().limit_nusd, 0, cost_nusd);
 
     let arb_slug = short_slug(arb_full);
@@ -229,27 +253,76 @@ pub(crate) fn run_bounded_arbiter_pass(
         approval_threshold_bps: 5_000,
     };
     let draft_sha = sha256_digest(outcome.final_visible.as_bytes());
-    let parser = JsonObjectToolCallParser;
-    let (council_disagreement, digest_tag) = match grade_council_disagreement(
+    let (mut council_disagreement, mut digest_tag) = grade_traces(
         pkt_sha,
         draft_sha,
-        1,
         &rules,
-        &[runner_trace, arbiter_trace],
-        &parser,
-    ) {
-        Ok(report) => (
-            !report.contrasts.is_empty(),
-            format!(" · sgntcoun={}", short_hex8(&report.receipt.receipt_sha256)),
-        ),
-        Err(_) => (false, String::new()),
-    };
+        &[runner_trace.clone(), arbiter_trace.clone()],
+    );
+
+    let mut tb_tag = String::new();
+    if council_disagreement
+        && let Some(tb) = tie_breaker
+        && let Some(tb_full) = lanes.tie_breaker.as_deref()
+    {
+        let r_stem = parse_model_increment(runner_model).family_stem;
+        let a_stem = parse_model_increment(arb_full).family_stem;
+        let t_stem = parse_model_increment(tb_full).family_stem;
+        if t_stem != r_stem && t_stem != a_stem {
+            let tb_prompt = build_blackboard_prompt(tb, &packet);
+            if let Ok(tb_stream) = tb.as_deliberative_mut().stream_turn_dyn(
+                &tb_prompt,
+                ToolGrammarMode::None,
+                SamplingPolicy::deterministic(),
+            ) && let Some((tb_text, tb_usage)) = drain_visible_and_usage(tb_stream)
+            {
+                let tb_pricing =
+                    default_pricing_for_model_and_tier(tb_full, session.config().service_tier);
+                let tb_cost = tb_pricing.cost_nusd(
+                    tb_usage.billed_input,
+                    tb_usage.cached_read,
+                    tb_usage.billed_output,
+                );
+                reconcile_budget_nusd(spent_nusd, session.config().limit_nusd, 0, tb_cost);
+                usage.accum_assign(&tb_usage);
+                cost_nusd = cost_nusd.saturating_add(tb_cost);
+                let tb_slug = short_slug(tb_full);
+                let tb_trace = TeacherTrace {
+                    teacher_id: String::from("tie_breaker"),
+                    model_revision: String::from(tb_slug),
+                    reasoning_trace: String::new(),
+                    output_text: tb_text.clone(),
+                    tool_calls_raw: None,
+                    claimed_facts: Vec::new(),
+                    abstained: tb_text.trim().is_empty(),
+                };
+                let (dis_3v, dig_3v) = grade_traces(
+                    pkt_sha,
+                    draft_sha,
+                    &rules,
+                    &[runner_trace, arbiter_trace, tb_trace],
+                );
+                council_disagreement = dis_3v;
+                digest_tag = dig_3v;
+                tb_tag = format!(" · tie_breaker={tb_slug}");
+                if !tb_text.trim().is_empty() {
+                    if !directive.trim().is_empty() {
+                        directive.push_str("\n[TIE_BREAKER] ");
+                        directive.push_str(truncate_utf8(tb_text.trim(), 1_500));
+                    } else {
+                        directive = tb_text;
+                    }
+                }
+            }
+        }
+    }
+
     if !directive.is_empty() {
         session.record_arbiter_counterexample("ARBITER_DIRECTIVE", &directive);
     }
     ArbiterPassOutcome {
         summary: Some(format!(
-            "arbiter={arb_slug}(blackboard {:.1}k tok{digest_tag})",
+            "arbiter={arb_slug}(blackboard {:.1}k tok{tb_tag}{digest_tag})",
             pkt_tokens as f64 / 1000.0
         )),
         packet_tokens: Some(pkt_tokens),
@@ -258,32 +331,4 @@ pub(crate) fn run_bounded_arbiter_pass(
         usage,
         cost_nusd,
     }
-}
-
-pub(crate) fn run_arbiter_repair_on_runner(
-    runner: &mut dyn ModelBackendPort,
-    session: &PersistentSession,
-    directive: &str,
-    spent_nusd: &AtomicU64,
-) -> Option<(String, TokenBreakdown, u64)> {
-    let prompt = session.build_arbiter_repair_prompt(directive)?;
-    let stream = runner
-        .as_deliberative_mut()
-        .stream_turn_dyn(
-            &prompt,
-            ToolGrammarMode::None,
-            SamplingPolicy::deterministic(),
-        )
-        .ok()?;
-    let (visible, usage) = drain_visible_and_usage(stream)?;
-    if visible.trim().is_empty() {
-        return None;
-    }
-    let cost = session.config().pricing.cost_nusd(
-        usage.billed_input,
-        usage.cached_read,
-        usage.billed_output,
-    );
-    reconcile_budget_nusd(spent_nusd, session.config().limit_nusd, 0, cost);
-    Some((visible, usage, cost))
 }
