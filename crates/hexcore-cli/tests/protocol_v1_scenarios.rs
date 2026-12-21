@@ -1,25 +1,20 @@
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 //! Independent real-daemon behavioral verifier for `hexcore-protocol` v1.
 //!
-//! Executes all 14 scenario vectors under `crates/hexcore-protocol/vectors/scenarios/*.json`
-//! against `env!("CARGO_BIN_EXE_hexcore")` (`daemon --llm-fake`), plus `hexcore attach`
-//! v1 wire verification and adversarial `resolve_park` invariants.
+//! Executes all 13 non-v0 scenario vectors under `crates/hexcore-protocol/vectors/scenarios/*.json`
+//! against `env!("CARGO_BIN_EXE_hexcore")` (`daemon --llm-fake`), verifies M5 v1-only rejection of
+//! unversioned lines and §7.4 retirement of HTTP pairing ops to `milieu-gateway`, and checks
+//! adversarial `resolve_park` invariants.
 
 mod protocol_v1_support;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use protocol_v1_support::json::{Val, parse_json};
-use protocol_v1_support::{Conn, DaemonEnv, ScenarioConfig, hexcore_bin, run_scenario};
+use protocol_v1_support::{Conn, DaemonEnv, ScenarioConfig, run_scenario};
 
 const WRITE_FILE_PARK_AND_FINISH_SCRIPT: &str = r#"{"turns":[{"visible":"Preparing workspace write.","tool_calls":[{"call_id":"call-write-1","tool_name":"write_file","args_json":"{\"rel_path\":\"src/lib.rs\",\"content\":\"pub fn ok() -> bool { true }\\n\"}"}]},{"visible":"Write completed."}]}"#;
 
@@ -53,10 +48,40 @@ fn scenario_02_op_before_hello() {
 }
 
 #[test]
-fn scenario_03_mixed_v0_v1_lines() {
-    run_scenario(
-        include_str!("../../hexcore-protocol/vectors/scenarios/mixed_v0_v1_lines.json"),
-        ScenarioConfig::default(),
+fn scenario_03_m5_v1_only_rejects_unversioned_lines() {
+    let mut env = DaemonEnv::new(ScenarioConfig::default());
+    env.start();
+
+    // Unversioned line 1 (no "v") must be rejected with v1 bad_request (no v0 mode latch).
+    let mut c0 = Conn::connect(&env.sock_path);
+    c0.send_raw(r#"{"op":"list_devices"}"#);
+    let r0 = parse_json(&c0.read_line_trimmed().expect("line 1 reply")).expect("json");
+    assert_eq!(r0.field("v"), Some(&Val::Uint(1)));
+    assert_eq!(r0.field("ok"), Some(&Val::Bool(false)));
+    assert_eq!(
+        r0.field("error")
+            .and_then(|e| e.field("code"))
+            .and_then(Val::as_str),
+        Some("bad_request")
+    );
+
+    // Unversioned line after v1 hello must also return v1 bad_request with id:null.
+    let mut c1 = Conn::connect(&env.sock_path);
+    c1.send_raw(
+        r#"{"v":1,"id":1,"op":"hello","major":1,"minor":0,"client_kind":"verifier-harness","caps":["soft_interrupt"]}"#,
+    );
+    let h1 = parse_json(&c1.read_line_trimmed().expect("hello")).expect("json");
+    assert_eq!(h1.field("ok"), Some(&Val::Bool(true)));
+    c1.send_raw(r#"{"op":"list_devices"}"#);
+    let r1 = parse_json(&c1.read_line_trimmed().expect("unversioned reply")).expect("json");
+    assert_eq!(r1.field("v"), Some(&Val::Uint(1)));
+    assert_eq!(r1.field("id"), Some(&Val::Null));
+    assert_eq!(r1.field("ok"), Some(&Val::Bool(false)));
+    assert_eq!(
+        r1.field("error")
+            .and_then(|e| e.field("code"))
+            .and_then(Val::as_str),
+        Some("bad_request")
     );
 }
 
@@ -301,137 +326,43 @@ fn adversarial_resolve_park_rejects_missing_or_wrong_digest_and_keeps_note_inert
     assert_eq!(ok_resp_2.field("ok"), Some(&Val::Bool(true)));
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn hexcore_attach_speaks_protocol_v1_over_uds_against_real_daemon() {
+fn retired_device_admin_ops_return_unknown_op_citing_milieu_gateway() {
     let mut env = DaemonEnv::new(ScenarioConfig::default());
     env.start();
-
-    let proxy_sock = env.root.join("p.sock");
-    assert!(proxy_sock.as_os_str().len() < 108);
-    let listener = UnixListener::bind(&proxy_sock).expect("bind proxy uds");
-    listener.set_nonblocking(true).expect("nonblocking proxy");
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let recorded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let stop_bg = Arc::clone(&stop);
-    let rec_bg = Arc::clone(&recorded);
-    let daemon_sock = env.sock_path.clone();
-
-    let proxy_thread = thread::spawn(move || {
-        while !stop_bg.load(Ordering::Acquire) {
-            match listener.accept() {
-                Ok((client, _)) => {
-                    let stop_c = Arc::clone(&stop_bg);
-                    let rec_c = Arc::clone(&rec_bg);
-                    let dsock = daemon_sock.clone();
-                    thread::spawn(move || {
-                        let Ok(mut upstream) = UnixStream::connect(&dsock) else {
-                            return;
-                        };
-                        let _ = upstream.set_read_timeout(Some(Duration::from_secs(5)));
-                        let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
-                        let mut c_read = BufReader::new(client.try_clone().expect("clone c"));
-                        let mut c_write = client;
-                        let mut u_read = BufReader::new(upstream.try_clone().expect("clone u"));
-                        while !stop_c.load(Ordering::Acquire) {
-                            let mut req = String::new();
-                            match c_read.read_line(&mut req) {
-                                Ok(0) | Err(_) => break,
-                                Ok(_) => {
-                                    let trimmed = req.trim_end_matches(['\r', '\n']).to_owned();
-                                    rec_c.lock().expect("lock").push(trimmed);
-                                    if upstream.write_all(req.as_bytes()).is_err()
-                                        || upstream.flush().is_err()
-                                    {
-                                        break;
-                                    }
-                                    let mut resp = String::new();
-                                    match u_read.read_line(&mut resp) {
-                                        Ok(0) | Err(_) => break,
-                                        Ok(_) => {
-                                            if c_write.write_all(resp.as_bytes()).is_err()
-                                                || c_write.flush().is_err()
-                                            {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    let mut cmd = Command::new(hexcore_bin());
-    cmd.args(["attach", "--socket"])
-        .arg(&proxy_sock)
-        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
-        .env("HEXCORE_STATE_DIR", &env.state_dir)
-        .env("HEXCORE_CONFIG_PATH", &env.config_path)
-        .env("HEXCORE_CREDENTIALS_PATH", &env.creds_path)
-        .env("HEXCORE_AGENT_HOME", &env.home_dir);
-
-    let mut pty_child =
-        protocol_v1_support::pty::spawn_in_pty(cmd).expect("spawn hexcore attach in pty");
-
-    let deadline = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < deadline {
-        if rec_len(&recorded) >= 2 {
-            break;
-        }
-        if let Some(status) = pty_child.child.try_wait().expect("try_wait attach") {
-            panic!("hexcore attach exited prematurely with {status}");
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-
-    // Send Ctrl+C / Ctrl+D to exit TUI cleanly.
-    let _ = pty_child.master.write_all(&[0x03, 0x04]);
-    let _ = pty_child.master.flush();
-    stop.store(true, Ordering::Release);
-    drop(pty_child);
-    let _ = proxy_thread.join();
-
-    let lines = recorded.lock().expect("lock recorded").clone();
-    assert!(
-        lines.len() >= 2,
-        "expected hexcore attach to emit >= 2 v1 requests (hello + snapshot/poll_deltas), got {lines:?}"
+    let mut conn = Conn::connect(&env.sock_path);
+    conn.send_raw(
+        r#"{"v":1,"id":1,"op":"hello","major":1,"minor":0,"client_kind":"verifier-harness","caps":["soft_interrupt"]}"#,
     );
-    let first = parse_json(&lines[0]).expect("parse first attach line");
-    assert_eq!(
-        first.field("v"),
-        Some(&Val::Uint(1)),
-        "line 0: {}",
-        lines[0]
-    );
-    assert_eq!(
-        first.field("op").and_then(Val::as_str),
-        Some("hello"),
-        "attach must send v1 hello first: {}",
-        lines[0]
-    );
-    for (idx, line) in lines.iter().enumerate() {
-        let v = parse_json(line).unwrap_or_else(|e| panic!("invalid JSON at {idx}: {e}: {line}"));
+    let hello = parse_json(&conn.read_line_trimmed().expect("hello")).expect("json");
+    assert_eq!(hello.field("ok"), Some(&Val::Bool(true)));
+
+    for (req_id, frame) in [
+        (2, r#"{"v":1,"id":2,"op":"mint_pair"}"#),
+        (3, r#"{"v":1,"id":3,"op":"list_devices"}"#),
+        (
+            4,
+            r#"{"v":1,"id":4,"op":"revoke_device","subject":"dev-1"}"#,
+        ),
+    ] {
+        conn.send_raw(frame);
+        let resp = parse_json(&conn.read_line_trimmed().expect("admin reply")).expect("json");
+        assert_eq!(resp.field("id"), Some(&Val::Uint(req_id)));
+        assert_eq!(resp.field("ok"), Some(&Val::Bool(false)));
+        let err = resp.field("error").expect("error object");
         assert_eq!(
-            v.field("v"),
-            Some(&Val::Uint(1)),
-            "attach line {idx} must be v1: {line}"
+            err.field("code").and_then(Val::as_str),
+            Some("unknown_op"),
+            "expected unknown_op for {frame}: {resp:?}"
         );
+        let detail = err
+            .field("detail")
+            .and_then(Val::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
         assert!(
-            !line.contains("\"submission_json\""),
-            "attach must not emit v0 submission_json: {line}"
+            detail.contains("milieu-gateway") || detail.contains("milieu"),
+            "expected detail citing retirement to milieu-gateway for {frame}, got `{detail}`"
         );
     }
-}
-
-fn rec_len(rec: &Arc<Mutex<Vec<String>>>) -> usize {
-    rec.lock().expect("lock").len()
 }

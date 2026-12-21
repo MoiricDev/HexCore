@@ -2,7 +2,7 @@
 
 //! Room-1 black-box CLI oracle suite for Wave 14 sovereign remote mesh streaming,
 //! non-destructive named profiles (`hexcore config profile list|show|use|set`),
-//! `hexcore run --profile <name>`, `hexcore attach --profile <name> --verify`,
+//! `hexcore run --profile <name>`,
 //! and Carbon High hardening probes (`ulimit`-safe bounded reads, `1e39`/`1e309`,
 //! `null`, `-0`/`-0.0`/`-1e-60`, leading-zero/`+`, `--input` smuggling, secrets).
 
@@ -107,9 +107,7 @@ fn named_profiles_cli_preserves_fireworks_default_and_routes_acumen_sovereign_ru
     let cfg_path = dir.join("config.toml");
     let cred_path = dir.join("credentials.env");
 
-    // Start a mock Acumen mesh HTTP server serving:
-    // 1. POST /v1/chat/completions (streaming SSE)
-    // 2. GET /health + GET /v1/edge/status (for `hexcore attach --profile g15 --verify`)
+    // Start a mock Acumen mesh HTTP server serving POST /v1/chat/completions (streaming SSE).
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock acumen");
     let addr = listener.local_addr().unwrap();
     let endpoint = format!("http://{addr}/v1");
@@ -132,32 +130,6 @@ fn named_profiles_cli_preserves_fireworks_default_and_routes_acumen_sovereign_ru
         );
         s_chat.write_all(resp_chat.as_bytes()).unwrap();
         s_chat.flush().unwrap();
-
-        // 2. GET /health
-        let (mut s_health, _) = listener.accept().expect("accept health");
-        let req_h = read_http_request(&mut s_health);
-        assert!(req_h.starts_with("GET /health HTTP/1.1\r\n"));
-        assert!(req_h.contains("Authorization: Bearer cred_store_acumen_token\r\n"));
-        let h_body = r#"{"ok":true,"status":"ok"}"#;
-        let h_resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            h_body.len(),
-            h_body
-        );
-        s_health.write_all(h_resp.as_bytes()).unwrap();
-
-        // 3. GET /v1/edge/status
-        let (mut s_status, _) = listener.accept().expect("accept status");
-        let req_s = read_http_request(&mut s_status);
-        assert!(req_s.starts_with("GET /v1/edge/status HTTP/1.1\r\n"));
-        assert!(req_s.contains("Authorization: Bearer cred_store_acumen_token\r\n"));
-        let s_body = r#"{"appliance_state":"serving","mesh_bind_scope":"authenticated_mesh","t0_vram_used_mib":3200,"t0_vram_total_mib":4096,"t1_ram_used_mib":3800,"t2_nvme_cold_fetches":7,"t2_queue_slack_skipped":2,"active_capsule_epoch":11,"draft_accepted_tau_micro":2500000,"turn_gpu_nvml_uj":310000,"turn_cpu_rapl_uj":120000}"#;
-        let s_resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            s_body.len(),
-            s_body
-        );
-        s_status.write_all(s_resp.as_bytes()).unwrap();
     });
 
     // Step 1: Set top-level Fireworks defaults
@@ -307,54 +279,6 @@ fn named_profiles_cli_preserves_fireworks_default_and_routes_acumen_sovereign_ru
     let seen_req = seen_auth_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(seen_req.contains("Authorization: Bearer cred_store_acumen_token\r\n"));
 
-    // Step 7: `hexcore attach --profile g15 --verify --format json` verifies /health & /v1/edge/status with 0 B stderr!
-    let out_verify = run_hexcore(
-        &["attach", "--profile", "g15", "--verify", "--format", "json"],
-        &cfg_path,
-        &cred_path,
-        &[],
-        None,
-    );
-    assert!(
-        out_verify.status.success(),
-        "attach --verify failed: {}",
-        String::from_utf8_lossy(&out_verify.stderr)
-    );
-    assert!(
-        out_verify.stderr.is_empty(),
-        "attach --verify --format json must emit 0 B stderr, got: {}",
-        String::from_utf8_lossy(&out_verify.stderr)
-    );
-    let verify_json =
-        parse_json_document_strict(std::str::from_utf8(&out_verify.stdout).unwrap().trim())
-            .expect("valid verify json");
-    assert_eq!(
-        verify_json.field("ok").and_then(|v| v.as_bool()),
-        Some(true)
-    );
-    assert_eq!(
-        verify_json
-            .field("active_capsule_epoch")
-            .and_then(|v| v.as_u64()),
-        Some(11)
-    );
-    assert_eq!(
-        verify_json
-            .field("draft_accepted_tau_micro")
-            .and_then(|v| v.as_u64()),
-        Some(2_500_000)
-    );
-    assert_eq!(
-        verify_json.field("turn_total_uj").and_then(|v| v.as_u64()),
-        Some(430_000)
-    );
-    assert_eq!(
-        verify_json
-            .field("t0_vram_headroom_mib")
-            .and_then(|v| v.as_u64()),
-        Some(896)
-    );
-
     server.join().unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
@@ -365,16 +289,13 @@ fn carbon_high_hardening_enforces_bounded_reads_float_overflow_secret_refusal_an
     let cfg_path = dir.join("config.toml");
     let cred_path = dir.join("credentials.env");
 
-    // 1. Secret key in config.toml rejected fail-closed by `run`, `attach --verify`, and `config show`
+    // 1. Secret key in config.toml rejected fail-closed by `run` and `config show`
     fs::write(
         &cfg_path,
         "provider = \"acumen\"\napi_key = \"forbidden_secret\"\n",
     )
     .unwrap();
-    for cmd_args in [
-        vec!["config", "show"],
-        vec!["attach", "--verify", "--format", "json"],
-    ] {
+    for cmd_args in [vec!["config", "show"], vec!["run", "--llm-fake", "hi"]] {
         let out = run_hexcore(&cmd_args, &cfg_path, &cred_path, &[], None);
         assert!(
             !out.status.success(),

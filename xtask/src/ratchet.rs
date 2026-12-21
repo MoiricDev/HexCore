@@ -22,14 +22,8 @@ const ERROR_MASK_PATTERNS: &[&str] = &[
     "Err(_) => 0",
 ];
 
-const SOCKET_CAPABILITY_PATTERNS: &[&str] = &[
-    "TcpStream",
-    "TcpListener",
-    "UdpSocket",
-    "UnixStream",
-    "UnixListener",
-    "ureq::",
-];
+const NET_SOCKET_PATTERNS: &[&str] = &["TcpStream", "TcpListener", "UdpSocket", "ureq::"];
+const UDS_SOCKET_PATTERNS: &[&str] = &["UnixStream", "UnixListener"];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileWatermark {
@@ -44,6 +38,7 @@ pub struct RatchetManifest {
     pub frozen_cli_modes: BTreeSet<String>,
     pub quarantined_runtime_modules: BTreeSet<String>,
     pub network_capable_adapters: BTreeSet<String>,
+    pub uds_only_adapters: BTreeSet<String>,
     pub files: BTreeMap<String, FileWatermark>,
 }
 
@@ -186,15 +181,16 @@ fn build_tightened_manifest(
     let network_capable_adapters = BTreeSet::from([
         String::from("llm-acumen"),
         String::from("llm-openai-compat"),
-        String::from("surface-http"),
         String::from("telemetry-fabrico11y"),
         String::from("web-knowledge"),
     ]);
+    let uds_only_adapters = BTreeSet::from([String::from("surface-http")]);
     Ok(RatchetManifest {
         ports_total_non_test_max: observed.ports_total_non_test_lines,
         frozen_cli_modes,
         quarantined_runtime_modules,
         network_capable_adapters,
+        uds_only_adapters,
         files: observed.files.clone(),
     })
 }
@@ -276,6 +272,7 @@ fn build_tightened_manifest_from(
         frozen_cli_modes,
         quarantined_runtime_modules,
         network_capable_adapters: existing.network_capable_adapters.clone(),
+        uds_only_adapters: existing.uds_only_adapters.clone(),
         files,
     })
 }
@@ -440,7 +437,7 @@ pub fn verify_live_reachability_and_capabilities(
         }
     }
 
-    // 4. Adapter ambient socket / HTTP capability allowlist.
+    // 4. Adapter ambient socket / HTTP capability allowlist (split NET vs UDS-only).
     let adapters_dir = root.join("adapters");
     if adapters_dir.is_dir() {
         let entries = fs::read_dir(&adapters_dir)
@@ -457,6 +454,7 @@ pub fn verify_live_reachability_and_capabilities(
             if manifest.network_capable_adapters.contains(adapter_name) {
                 continue;
             }
+            let uds_only = manifest.uds_only_adapters.contains(adapter_name);
             let src_dir = adapter_path.join("src");
             if !src_dir.is_dir() {
                 continue;
@@ -467,17 +465,91 @@ pub fn verify_live_reachability_and_capabilities(
                 let rel = normalize_rel(root, &f);
                 let body = fs::read_to_string(&f).map_err(|e| format!("read `{rel}`: {e}"))?;
                 let scrubbed = strip_cfg_test_blocks(&scrub_comments_and_strings(&body));
-                for pat in SOCKET_CAPABILITY_PATTERNS {
+                for pat in NET_SOCKET_PATTERNS {
                     if scrubbed.contains(pat) {
                         return Err(format!(
                             "capability authority violation: adapter `{adapter_name}` (`{rel}`) references `{pat}` outside `network_capable_adapters` allowlist"
                         ));
                     }
                 }
+                if !uds_only {
+                    for pat in UDS_SOCKET_PATTERNS {
+                        if scrubbed.contains(pat) {
+                            return Err(format!(
+                                "capability authority violation: adapter `{adapter_name}` (`{rel}`) references `{pat}` outside `uds_only_adapters`/`network_capable_adapters` allowlists"
+                            ));
+                        }
+                    }
+                }
             }
         }
     }
 
+    // 5. M5 UDS-only, zero-WebAuthn, zero-v0-marker enforcement.
+    verify_m5_uds_only_and_v0_removal(root)?;
+
+    Ok(())
+}
+
+fn verify_m5_uds_only_and_v0_removal(root: &Path) -> Result<(), String> {
+    for banned in [
+        "crates/hexcore-ui",
+        "adapters/surface-web",
+        "adapters/surface-tui",
+        "crates/hexcore-ports/src/visual.rs",
+    ] {
+        if root.join(banned).exists() {
+            return Err(format!("M5 deletion violation: `{banned}` still exists"));
+        }
+    }
+    for top in ["crates", "adapters"] {
+        let top_dir = root.join(top);
+        if !top_dir.is_dir() {
+            continue;
+        }
+        let entries =
+            fs::read_dir(&top_dir).map_err(|e| format!("read_dir {}: {e}", top_dir.display()))?;
+        for entry in entries.flatten() {
+            let crate_dir = entry.path();
+            if !crate_dir.join("src").is_dir() {
+                continue;
+            }
+            let mut files = Vec::new();
+            collect_src_rs_files(&crate_dir, &mut files)?;
+            for f in files {
+                let rel = normalize_rel(root, &f);
+                let raw = fs::read_to_string(&f).map_err(|e| format!("read `{rel}`: {e}"))?;
+                let non_test = strip_cfg_test_blocks(&raw);
+                let mut prod_code = String::new();
+                for line in non_test.lines() {
+                    if !line.trim_start().starts_with("//") {
+                        prod_code.push_str(line);
+                        prod_code.push('\n');
+                    }
+                }
+                let lower = prod_code.to_ascii_lowercase();
+                if lower.contains("webauthn") || prod_code.contains("PairingAuth") {
+                    return Err(format!("M5 WebAuthn/pairing removal violation in `{rel}`"));
+                }
+                for marker in ["\"submission_json\"", "\"error\":\""] {
+                    if prod_code.contains(marker) {
+                        return Err(format!(
+                            "M5 v0 UDS marker violation (`{marker}`) in `{rel}`"
+                        ));
+                    }
+                }
+                if (rel.starts_with("crates/hexcore-ports/src/")
+                    || rel.starts_with("crates/hexcore-protocol/src/")
+                    || rel.starts_with("adapters/surface-http/src/"))
+                    && prod_code.contains("\"mode\":")
+                {
+                    return Err(format!(
+                        "M5 v0 UDS marker violation (`\"mode\":`) in `{rel}`"
+                    ));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1359,6 +1431,7 @@ fn encode_ratchet_toml(m: &RatchetManifest) -> String {
         "network_capable_adapters",
         &m.network_capable_adapters,
     );
+    write_toml_set(&mut out, "uds_only_adapters", &m.uds_only_adapters);
     out.push_str("\n[files]\n");
     for (rel, w) in &m.files {
         let _ = writeln!(
@@ -1407,6 +1480,9 @@ pub fn parse_ratchet_toml(raw: &str) -> Result<RatchetManifest, String> {
                     }
                     "network_capable_adapters" => {
                         m.network_capable_adapters = parse_quoted_set(val);
+                    }
+                    "uds_only_adapters" => {
+                        m.uds_only_adapters = parse_quoted_set(val);
                     }
                     _ => {}
                 }
@@ -1823,6 +1899,41 @@ fn verification_helper() {
             err.contains("capability authority violation"),
             "expected socket capability rejection on `#[cfg(any(unix, test))]`, got: {err}"
         );
+
+        // Verify uds_only_adapters allows UnixListener/UnixStream while rejecting TcpListener.
+        let http_dir = guard.path.join("adapters/surface-http/src");
+        fs::create_dir_all(&http_dir).unwrap();
+        fs::write(
+            http_dir.join("lib.rs"),
+            "pub fn uds() { let _ = std::os::unix::net::UnixListener::bind(\"x\"); }\n",
+        )
+        .unwrap();
+        let uds_manifest = RatchetManifest {
+            frozen_cli_modes: BTreeSet::from([String::from("Run")]),
+            uds_only_adapters: BTreeSet::from([String::from("surface-http")]),
+            ..RatchetManifest::default()
+        };
+        let sneaky_dir = guard.path.join("adapters/sneaky-adapter/src");
+        fs::write(sneaky_dir.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+        assert!(verify_live_reachability_and_capabilities(&guard.path, &uds_manifest).is_ok());
+
+        fs::write(
+            http_dir.join("lib.rs"),
+            "pub fn tcp() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); }\n",
+        )
+        .unwrap();
+        let tcp_err =
+            verify_live_reachability_and_capabilities(&guard.path, &uds_manifest).unwrap_err();
+        assert!(tcp_err.contains("TcpListener"), "{tcp_err}");
+
+        fs::write(
+            http_dir.join("lib.rs"),
+            "pub fn v0() -> &'static str { \"{\\\"submission_json\\\":\\\"x\\\"}\" }\n",
+        )
+        .unwrap();
+        let v0_err =
+            verify_live_reachability_and_capabilities(&guard.path, &uds_manifest).unwrap_err();
+        assert!(v0_err.contains("v0 UDS marker"), "{v0_err}");
     }
 
     #[test]
