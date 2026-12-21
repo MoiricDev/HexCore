@@ -107,7 +107,9 @@ fn strip_routing_suffixes(mut slug: &str) -> &str {
     slug
 }
 
-fn parse_dotted_or_p_version(raw: &str) -> Option<(u32, u32, u32)> {
+type VersionTuple = (u32, u32, u32);
+
+fn parse_dotted_or_p_version(raw: &str) -> Option<VersionTuple> {
     if raw.is_empty() || !raw.as_bytes()[0].is_ascii_digit() {
         return None;
     }
@@ -123,7 +125,7 @@ fn parse_dotted_or_p_version(raw: &str) -> Option<(u32, u32, u32)> {
     (idx > 0).then_some((parts[0], parts[1], parts[2]))
 }
 
-fn parse_token_version(tok: &str) -> Option<(Option<&str>, (u32, u32, u32))> {
+fn parse_token_version(tok: &str) -> Option<(Option<&str>, VersionTuple)> {
     if let Some(ver) = parse_dotted_or_p_version(tok) {
         return Some((None, ver));
     }

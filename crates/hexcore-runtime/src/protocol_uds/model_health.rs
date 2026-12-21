@@ -197,8 +197,8 @@ impl ModelHealthRegistry {
                 if let Some(ref r) = runner {
                     let r_ctx = crate::catalog::default_usable_input_tokens(r);
                     out.push((SystemProfileId::Runner, r_ctx));
-                    let pool_allows_tandem = pool_caps.map_or(true, |(t, _)| t);
-                    let pool_allows_arb = pool_caps.map_or(true, |(_, a)| a);
+                    let pool_allows_tandem = pool_caps.is_none_or(|(t, _)| t);
+                    let pool_allows_arb = pool_caps.is_none_or(|(_, a)| a);
                     if let Some(ref s) = synth
                         && pool_allows_tandem
                     {
