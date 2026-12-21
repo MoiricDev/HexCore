@@ -410,32 +410,7 @@ fn emit_turn_telemetry_and_evidence(
                 call_seq += 1;
             }
         }
-        let title = if outcome.verified_citations > 0 {
-            format!("Grounded citations ({})", outcome.verified_citations)
-        } else {
-            format!("Tool trace ({} calls)", outcome.tool_calls)
-        };
-        let summary = outcome
-            .trajectory
-            .last()
-            .and_then(|tr| tr.tool_executions.last())
-            .map(|t| format!("{} · {}B verified", t.tool_name, t.result_json.len()))
-            .unwrap_or_else(|| {
-                if outcome.verified_citations > 0 {
-                    format!(
-                        "{} verified workspace citations",
-                        outcome.verified_citations
-                    )
-                } else {
-                    format!("{} tool calls executed", outcome.tool_calls)
-                }
-            });
-        channel.push_event(SurfaceEvent::EvidencePublished {
-            turn_id,
-            title,
-            summary,
-            artifact_ref: None,
-        });
+        crate::visual_tool::push_surface_turn_evidence(channel, turn_id, outcome);
     }
 }
 

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/hexcore-kernel",
     "crates/hexcore-protocol",
+    "crates/graph-ir",
     "crates/hexcore-ports",
     "crates/hexcore-app",
     "adapters/verification",
@@ -28,6 +29,7 @@ members = [
 default-members = [
     "crates/hexcore-kernel",
     "crates/hexcore-protocol",
+    "crates/graph-ir",
     "crates/hexcore-ports",
     "crates/hexcore-app",
     "adapters/verification",
@@ -63,6 +65,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 signet-kernel = { git = "ssh://git@github.com/MoiricDev/Signet.git", rev = "2a04988e5fe513779fccb91175384c44ecd76eac" }
 hexcore-kernel = { path = "crates/hexcore-kernel" }
 hexcore-protocol = { path = "crates/hexcore-protocol" }
+graph-ir = { path = "crates/graph-ir" }
 hexcore-ports = { path = "crates/hexcore-ports" }
 hexcore-app = { path = "crates/hexcore-app" }
 hexcore-runtime = { path = "crates/hexcore-runtime" }

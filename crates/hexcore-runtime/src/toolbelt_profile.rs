@@ -1,0 +1,67 @@
+//! Session-lifetime optional Zone-1 capability mounts (`ToolbeltProfile`).
+
+use std::collections::BTreeSet;
+
+use hexcore_ports::model::ToolSpec;
+
+use crate::cloud_tools::cloud_tool_specs;
+use crate::github_tools::github_tool_specs;
+use crate::probes::profile_probe_tool_spec;
+use crate::visual_tool::emit_visual_tool_spec;
+use crate::workspace_tools::{plane_tool_specs, workspace_tool_specs};
+
+/// Session-lifetime optional capability mounts for Zone-1 tool declarations (`HX-SPEC-09`).
+///
+/// Mounted once at [`crate::PersistentSession::open`] so Zone-1 tool schemas remain
+/// byte-immutable across mid-session `/mode` transitions (preserving KV prefix caches).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ToolbeltProfile {
+    pub enable_forge: bool,
+    pub enable_cloud: bool,
+    pub enable_planes: bool,
+    pub enable_profiling: bool,
+    pub enable_visual: bool,
+}
+
+impl ToolbeltProfile {
+    /// Full 28-tool single-brain capability profile (workspace, verification, knowledge, visual,
+    /// GitHub Forge, Nomos Cloud, Sovereign Planes, and profiling), governed at Tier 0 by `EditPosture`.
+    #[must_use]
+    pub const fn full() -> Self {
+        Self {
+            enable_forge: true,
+            enable_cloud: true,
+            enable_planes: true,
+            enable_profiling: true,
+            enable_visual: true,
+        }
+    }
+}
+
+/// Builds the session-lifetime Zone-1 tool specification vector from the 13 canonical defaults
+/// plus any explicitly opted-in capability packs in [`ToolbeltProfile`] (`O(T_tools)`).
+#[must_use]
+pub fn workspace_tool_specs_with_profile(
+    allow_write: bool,
+    profile: ToolbeltProfile,
+) -> Vec<ToolSpec> {
+    let mut specs = workspace_tool_specs(allow_write);
+    if profile.enable_forge {
+        specs.extend(github_tool_specs());
+    }
+    if profile.enable_cloud {
+        specs.extend(cloud_tool_specs());
+    }
+    if profile.enable_planes {
+        specs.extend(plane_tool_specs());
+    }
+    if profile.enable_profiling {
+        specs.push(profile_probe_tool_spec());
+    }
+    if profile.enable_visual {
+        specs.push(emit_visual_tool_spec());
+    }
+    let mut seen = BTreeSet::new();
+    specs.retain(|t| seen.insert(t.name.clone()));
+    specs
+}
