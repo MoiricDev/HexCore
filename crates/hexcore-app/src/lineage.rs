@@ -82,24 +82,24 @@ const ROUTING_SUFFIXES: &[&str] = &[
     "-ultrafast",
     "-priority",
     "-standard",
+    "-us",
+    "-eu",
 ];
 
 fn strip_provider_prefix(raw: &str) -> &str {
     let t = raw.trim();
-    if let Some(rest) = t.strip_prefix("accounts/")
-        && let Some((_, after)) = rest.split_once('/')
-    {
-        if let Some(m) = after
-            .strip_prefix("models/")
-            .or_else(|| after.strip_prefix("routers/"))
-        {
-            return m;
-        }
-    }
-    t.strip_prefix("models/")
-        .or_else(|| t.strip_prefix("routers/"))
-        .or_else(|| t.strip_prefix("fireworks/"))
-        .unwrap_or(t)
+    let after_acct = t
+        .strip_prefix("accounts/")
+        .and_then(|r| r.split_once('/').map(|(_, rest)| rest))
+        .unwrap_or(t);
+    let body = after_acct
+        .strip_prefix("models/")
+        .or_else(|| after_acct.strip_prefix("routers/"))
+        .or_else(|| after_acct.strip_prefix("fireworks/"))
+        .unwrap_or(after_acct);
+    body.strip_prefix("spot-")
+        .or_else(|| body.strip_prefix("flex-"))
+        .unwrap_or(body)
 }
 
 fn is_router_alias(raw: &str) -> bool {
