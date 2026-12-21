@@ -946,8 +946,7 @@ pub fn exec_web_verify_fact_with_port<P: WebKnowledgePort>(
             }
             SurfAction::ExtractAndVerify => {
                 debug_assert!(fsm.capabilities().allows_extract_claims());
-                let mut exact_batch: Vec<VerifiedClaimCandidate> = Vec::new();
-                let mut loose_batch: Vec<VerifiedClaimCandidate> = Vec::new();
+                let mut chunk_verified: Vec<VerifiedClaimCandidate> = Vec::new();
                 for chunk in &fetched_chunks {
                     let computed_sha = sha256_bytes(&chunk.sanitized_bytes);
                     let candidates = match port.extract_claims(chunk) {
@@ -961,36 +960,17 @@ pub fn exec_web_verify_fact_with_port<P: WebKnowledgePort>(
                         if let Ok(verified) =
                             cand.verify_into_kernel(&chunk.sanitized_bytes, computed_sha)
                         {
-                            let subj_exact = subject_opt.is_none_or(|s| {
-                                let sl = s.to_ascii_lowercase();
-                                verified.triple.subject.to_ascii_lowercase().contains(&sl)
-                            });
-                            let pred_exact = pred_opt
-                                .is_none_or(|p| verified.triple.predicate.eq_ignore_ascii_case(p));
-                            if subj_exact && pred_exact {
-                                exact_batch.push(verified);
-                            } else {
-                                let subj_loose = subject_opt.is_none_or(|s| {
-                                    let sl = s.to_ascii_lowercase();
-                                    verified.triple.subject.to_ascii_lowercase().contains(&sl)
-                                        || verified.triple.object.to_ascii_lowercase().contains(&sl)
-                                        || verified
-                                            .verbatim_quote
-                                            .to_ascii_lowercase()
-                                            .contains(&sl)
-                                });
-                                if subj_loose && loose_batch.len() < 16 {
-                                    loose_batch.push(verified);
-                                }
-                            }
+                            chunk_verified.push(verified);
                         }
                     }
                 }
-                if !exact_batch.is_empty() {
-                    verified_candidates.extend(exact_batch);
-                } else {
-                    verified_candidates.extend(loose_batch);
-                }
+                let selected = crate::knowledge_match::select_verified_claims(
+                    chunk_verified,
+                    subject_opt,
+                    pred_opt,
+                    !explicit_urls.is_empty(),
+                );
+                verified_candidates.extend(selected);
                 let verified_count = verified_candidates.len().min(usize::from(u16::MAX)) as u16;
                 action = fsm.step(SurfEvent::ClaimsExtracted { verified_count });
                 states_visited.push(fsm.state().as_str());
