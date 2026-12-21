@@ -49,10 +49,10 @@ Which actions park at all is decided by `PolicyGate` and the session posture, no
 | Path length | Daemon and clients reject socket paths whose byte length is ≥ 108 before `bind`/`connect`. The error names the path and its length. |
 | Peer check | For each accepted connection the daemon reads `SO_PEERCRED` and closes without response if the peer UID is not the daemon's effective UID. `adapters/surface-http` changes from `#![forbid(unsafe_code)]` to `#![deny(unsafe_code)]`, with one `#[allow(unsafe_code)]` module that hand-declares `getsockopt` (no new dependency; precedent: `adapters/sandbox`). |
 | Framing | UTF-8, one compact JSON object per line, `\n`-terminated. |
-| Line limits | Request lines ≤ 1 MiB; response lines ≤ 8 MiB. On a request line > 1 MiB the daemon stops reading at 1 MiB + 1 byte, writes `{"ok":false,"error":{"code":"line_too_long"}}`, and closes. |
+| Line limits | Request lines ≤ 1 MiB; response lines ≤ 8 MiB. On a request line > 1 MiB the daemon stops reading at 1 MiB + 1 byte, writes `{"ok":false,"error":{"code":"line_too_long"}}` verbatim (pre-parse transport abort, without `"v"` or `"id"`), and closes. (The v1 codec `ErrorEnvelope` type for `line_too_long` still encodes `"v":1,"id":null` per §4.1.) |
 | Ordering | Persistent connection. Requests on one connection are processed strictly in order, with exactly one response line per request, written in request order. |
 | Timeouts | The daemon MAY close a connection idle for ≥ 300 s. Time inside a `poll_deltas` wait is not idle. |
-| Mixing | The first line fixes the connection mode. A line with a `"v"` field makes it v1, and any later line without `"v"` gets `bad_request`. Otherwise the connection is v0, and any later line with `"v"` gets the v0 `unknown_op` reply. |
+| Mixing | The first valid JSON object fixes the connection mode. If line 1 is unparseable JSON, the daemon replies `bad_json` with `"id":null`, keeps the connection open, and leaves the mode unlocked. A valid JSON object with a `"v"` field (even `!= 1`) locks the connection to v1 (and replies `unsupported_version` with `server_major:1` and closes if `v != 1`). On a locked v1 connection, any later line without `"v"` gets `bad_request` (carrying the request's valid `id` or `null`). Otherwise the first valid JSON object without `"v"` locks the connection to v0, and any later line with `"v"` gets the v0 `unknown_op` reply. |
 | Detach | Closing a connection MUST NOT cancel, pause, or alter any turn. Only `abort_turn` cancels. |
 
 ## 4. Envelope and Scalars
@@ -69,7 +69,7 @@ Which actions park at all is decided by `PolicyGate` and the session posture, no
 - `id` is a client-chosen integer in `0..=2^53−1`. A request with a missing, non-integral, or out-of-range `id` gets `bad_request` with `"id":null`.
 - Unparseable JSON gets `bad_json` with `"id":null`, and the connection stays open.
 - Decoders ignore unknown fields.
-- Missing required fields produce `bad_request`. v1 has **no implicit defaults**: a field is optional only where this spec marks it `?`.
+- Missing required fields, invalid syntactic/enum values, or violated conditional presence invariants produce `bad_request` at **decode time** before work-item routing or deduplication (for example: `new_turn.workflow?` outside the canonical 5 values, `compact_zone2.target_pct` outside `1..=100`, empty `switch_model.model_id`, non-canonical §7.2 `set_posture.posture`, `resolve_park.approved = true` without non-null `approved_digest` and `scope`, or `evidence_published` with `exit.signal` and `admission = checked`). v1 has **no implicit defaults**: a field is optional only where this spec marks it `?`.
 
 ### 4.2 Scalars
 
@@ -77,7 +77,7 @@ Which actions park at all is decided by `PolicyGate` and the session posture, no
 | --- | --- |
 | `u128` ids (`work_item_id`, `request_id`) | Decimal string. Encoders emit strings. Decoders reject JSON numbers (`bad_request`). |
 | `u64` ids and counters (`seq`, `accepted_seq`, `turn_id`, `event_id`, `tool_call_id`, `id`) | JSON integer ≤ 2^53 − 1 |
-| 32-byte digests | 64 lowercase hex characters |
+| 32-byte digests & `stream_epoch` | Strict lowercase hex (`[0-9a-f]{64}` for 32-byte digests; `[0-9a-f]{32}` for `stream_epoch`). Encoders emit lowercase hex; decoders MUST NOT trim whitespace and MUST reject uppercase `A..=F` or non-hex characters (`bad_request`). |
 | Timestamps | `*_ms` = Unix epoch milliseconds |
 | Optional fields (`?`) | Omitted or `null`, treated identically |
 
@@ -173,7 +173,7 @@ Request: `{"work_item_id","since_seq","stream_epoch","max_batch","wait_ms"?}`. T
 3. Clamp `max_batch` to `1..=256` and `wait_ms` to `0..=25000`. If `wait_ms` is absent, the call does not wait.
 4. If `since_seq > head_seq`, return `invalid_cursor`.
 5. If event `since_seq + 1` has been evicted, return `{"kind":"snapshot_required","earliest_retained_seq","head_seq"}`.
-6. Otherwise return `{"kind":"events","events":[SequencedEvent],"head_seq"}` with events `seq > since_seq` in ascending order. If none are available, wait up to `wait_ms` for one.
+6. Otherwise return `{"kind":"events","head_seq","events":[SequencedEvent]}` with events `seq > since_seq` in ascending order. If none are available, wait up to `wait_ms` for one.
 
 ### 6.4 `snapshot`
 
@@ -187,7 +187,8 @@ Request: `{"work_item_id"}`. Result:
 ```
 
 - `snapshot_seq` is the head event `seq` when the snapshot was taken. Resume with `poll_deltas(since_seq = snapshot_seq)`.
-- `in_flight?` holds the active turn's accumulated provisional text up to `snapshot_seq`, **after applying any `retract`**.
+- `active_head` is nullable (`u64 | null`) and is **always emitted explicitly as `null`** when absent (never omitted).
+- `in_flight?` is present **if and only if** `turn_status` ∈ `active | parked`, with shape `{"turn_id","text","reasoning?"}` holding the active turn's accumulated provisional text (and optional reasoning) up to `snapshot_seq`, **after applying any `retract`** (omitted when `turn_status` ∈ `idle | sealed | interrupted`).
 - `parked?` is the complete current `turn_parked` event (§8.2), so a client resuming after eviction or restart can display the park and resolve it.
 - `VisibleRecord` = `{id, seq, parent_id?, turn_id?, kind, ...}`.
   - `id` and `seq` are **ledger** identifiers, a separate namespace from event `seq`.
@@ -208,7 +209,7 @@ Result: `{"request_id","accepted_seq","lane"}`.
 
 | `kind.type` | Fields |
 | --- | --- |
-| `new_turn` | `text`, `workflow?` |
+| `new_turn` | `text`, `workflow?` ∈ `generalist \| planning \| research \| engineering \| bounded_rsi` |
 | `steer` | `text` |
 | `followup` | `text` |
 | `abort_turn` | `turn_id` |
@@ -244,17 +245,17 @@ The command object is tagged by `"op"`, and field names are identical to v0 (`su
 {"type":"resolve_park","turn_id":12,"expected_seq":140,"approved":true,"approved_digest":"<hex64>","scope":"once","note":null}
 ```
 
-Fields: `turn_id`, `expected_seq` and `approved` are always required. `approved_digest?` and `scope?` are required when `approved = true` (checked at step 5), and ignored otherwise. `note?` is display text only.
+Fields: `turn_id`, `expected_seq` and `approved` are always required. When `approved = true`, non-null `approved_digest` (64 lowercase hex characters) and `scope` (`once | session_writes | session_net`) are required and validated at decode time (`bad_request`, §4.1); otherwise they are ignored. `note?` is display text only.
 
-**Dedup first.** Before any check below, the daemon looks up `request_id` in the accepted-submission set (§7.1). A retried accepted `resolve_park` returns its original result.
+**Routing and dedup order.** Runtime evaluation checks `unknown_work_item` -> `inactive_work_item` -> accepted-submission dedup (§7.1, returning the cached original receipt if matched) -> steps 1–7 below under the session lock.
 
-The daemon evaluates `resolve_park` **synchronously inside `submit`, under the session lock, before replying**. It returns the first failing check, and if all pass, changes park state atomically.
+The daemon evaluates steps 1–7 **synchronously inside `submit`, under the session lock, before replying**. It returns the first failing check, and if all pass, changes park state atomically.
 
 1. A turn is parked and its id equals `turn_id`. Otherwise `not_parked`.
 2. `expected_seq` equals the `seq` of the current `turn_parked`. Otherwise `stale_park`.
-3. If `approved = false`, reject the park and reply `ok`. No digest or expiry check applies.
+3. If `approved = false`, reject the park and reply `ok`. No digest or expiry check applies (precedes step 4).
 4. If `expires_ms` is set and has passed, return `park_expired`.
-5. `approved_digest` and `scope` are present (otherwise `bad_request`), and `approved_digest` equals the park's `approval.digest` (otherwise `digest_mismatch`). The v0 fallback that substituted the server's own digest is removed.
+5. `approved_digest` equals the park's `approval.digest` (otherwise `digest_mismatch`). The v0 fallback that substituted the server's own digest is removed.
 6. Apply `scope`:
    - `once` approves this call only;
    - `session_writes` is valid only when the parked tool is a workspace-write tool, and `session_net` only when it is a network tool. The class is derived from the tool name exactly as v0 does (`crates/hexcore-runtime/src/session/park.rs`). A mismatch gets `bad_request`.
@@ -266,7 +267,7 @@ The daemon evaluates `resolve_park` **synchronously inside `submit`, under the s
 
 Because the checks and the state change happen atomically under one lock, two clients resolving the same park get exactly one `ok`. Every other client gets `stale_park` or `not_parked`.
 
-**Automatic expiry.** When a park with `expires_ms` expires, the daemon emits `turn_stopped{reason:"park_expired"}` and then `turn_done{stop_reason:"park_expired"}`.
+**Automatic expiry.** When a park with `expires_ms` expires, the daemon emits `turn_stopped{reason:"park_expired"}` and then `turn_done{stop_reason:"park_expired"}`. If background expiry reaps the park before a pending `resolve_park(approved:true)` acquires the session lock, `resolve_park` returns `not_parked`; otherwise step 4 returns `park_expired` and triggers the expiry events.
 
 **Restart.** Parks persist across restarts. At startup the daemon re-emits a fresh `turn_parked` event (new `stream_epoch` and `seq`) for the persisted park of the **active** work item only. Parks on other work items are re-emitted when a client switches to them (§6.1). Clients use the new `seq` as `expected_seq`.
 
@@ -275,7 +276,7 @@ Because the checks and the state change happen atomically under one lock, two cl
 ### 7.4 Device administration ops (kept from v0)
 
 - `mint_pair` takes `{}` and returns `{"code","expires_ms"}` (`expires_ms` is new in v1).
-- `list_devices` takes `{}` and returns `{"devices":[{"subject","label"}]}`.
+- `list_devices` takes `{}` and returns `{"devices":[{"subject","label"}]}` (strictly `"subject"` and `"label"`; omits v0 HTTP passkey fields such as `passkey_enrolled` and `rp_id`).
 - `revoke_device` takes `{"subject"}` and returns `{"revoked":bool}`.
 
 These manage pairing for the HTTP surface (§12) and run only over the same-UID socket.
@@ -300,14 +301,14 @@ These manage pairing for the HTTP surface (§12) and run only over the same-UID 
 
 | Type | Fields | Rule |
 | --- | --- | --- |
-| `control_applied` | v0 fields + `active_work_item_id` | |
+| `control_applied` | v0 fields + `active_work_item_id` (placed after `reasoning_effort?`) | |
 | `tool_call_card` | v0 fields + `truncated?: {"spilled_ref","omitted_bytes"}` | `spilled_ref` is an opaque daemon handle, never a host path |
 | `runtime_telemetry` | v0 fields; `turn_cost_uusd?` | Omitted when pricing is unknown; never `0` for unknown |
 | `turn_parked` | `turn_id`, `reason_summary`, `expires_ms?`, `approval` (required) | `approval` = `{"tool_name","rule_id","canonical_args_json","confirm_prompt","target_path?","unified_diff?","command_preview?","digest"}`. Replaces v0's top-level `prompt_digest` and optional `approval`. |
 | `evidence_published` | v0 fields + `admission` + `exit?` | `admission` ∈ `checked \| assumed \| trusted_from_cache \| external`. `exit` = `{"code":i32}` or `{"signal":i32}`. A signal death MUST NOT have `admission = checked`. |
 | `retract` | `turn_id`, `to_seq` | Withdraws `text_delta`/`reasoning_delta` of `turn_id` with `seq > to_seq` |
 | `turn_stopped` | `turn_id`, `reason` ∈ `aborted \| error \| budget \| shutdown \| park_expired` | Emitted immediately before `turn_done` **if and only if** `stop_reason` ∈ `aborted \| error \| budget \| shutdown \| park_expired`, with `reason` equal to `stop_reason`. It is not emitted for `completed` or `park_rejected`. |
-| `turn_done` | `turn_id`, `success`, `stop_reason` ∈ `completed \| aborted \| error \| budget \| shutdown \| park_rejected \| park_expired`, `pending_soft_interrupts` (u32), `status` | Exactly once per `turn_started`. `pending_soft_interrupts` counts steers that arrived after the turn's cutoff and will apply to the next turn. |
+| `turn_done` | `turn_id`, `success`, `stop_reason` ∈ `completed \| aborted \| error \| budget \| shutdown \| park_rejected \| park_expired`, `pending_soft_interrupts` (u32), `status` ∈ `sealed \| interrupted` | Exactly once per `turn_started`. `success == true` iff `stop_reason == completed`. `status` is `sealed` for `completed \| park_rejected` and `interrupted` for `aborted \| error \| budget \| shutdown \| park_expired`. `pending_soft_interrupts` counts steers that arrived after the turn's cutoff and will apply to the next turn. |
 | `soft_interrupt` | `source` ∈ `user_steer \| file_activity \| budget`, `client_id?`, `note` | Capability `soft_interrupt` |
 
 ### 8.3 Capability gating
