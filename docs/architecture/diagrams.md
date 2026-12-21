@@ -4,7 +4,9 @@ Every diagram in this suite follows the agent-agnostic [human-architecture-diagr
 
 ## 1. Hexagonal Layers and Boundaries
 
-Dependencies point strictly inward from the thin CLI shell (`hexcore-cli`) and `xtask eval` runner through `hexcore-runtime` (`SessionDriver`), capability ports (`hexcore-ports`), and outer adapters (`hexcore-arena`, `hexcore-sandbox`, `hexcore-workspace`, `llm-openai-compat`, `llm-fake`, `telemetry-fabrico11y`, `hexcore-verification`) into the pure `#![no_std]` kernel. Solid green dots mark built subsystems; the WebAssembly (WASM) script bridge remains planned for the next milestone.
+Dependencies point inward from `hexcore-cli` and `xtask` through `hexcore-runtime` (`PersistentSession` and `InteractiveSurfaceDriver`), `hexcore-app`, `hexcore-protocol`, and `hexcore-ports` into `#![no_std]` `hexcore-kernel` and its allowlisted `signet-kernel` foundation.
+Outer adapters implement `hexcore-ports` for transport and host I/O: `adapters/surface-http` (UDS v1 for `MoiricDev/Milieu` clients), `arena`, `sandbox`, `workspace`, `memory`, `topology`, `verification`, `llm-acumen`, `llm-openai-compat`, `llm-fake`, `dialect-lfm`, `dialect-qwen4`, `telemetry-fabrico11y`, `vcs-github`, `cloud-compute`, and `web-knowledge`.
+Solid green dots mark built subsystems; the WebAssembly (WASM) script bridge remains planned for the next milestone.
 
 ![HexCore Hexagonal Layers and Boundaries](../../assets/diagrams/01-hexagonal-layers.svg)
 

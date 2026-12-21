@@ -1,8 +1,9 @@
 /target
+**/target/
 **/*.rs.bk
 .DS_Store
 *.swp
 .env
 .env.*
 tmp/
-.hexcore/state/
+.hexcore/
