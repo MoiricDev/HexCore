@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use hexcore_kernel::context::{CapabilityMask, ModelDescriptor, ServingCustody, WeightFidelity};
 use hexcore_kernel::ledger::{
-    EventId, EventVisibility, SessionEvent, SessionEventRecord, TurnId, WorkItemId,
+    EventId, EventVisibility, SessionEvent, SessionEventRecord, TurnId, TurnStatus, WorkItemId,
 };
 use hexcore_memory::ledger_wal::WalLedgerStore;
 use hexcore_ports::compaction::{CompactionNode, CompactionRequest, SpanCompressionPort};
@@ -906,8 +906,8 @@ fn arbiter_escalates_on_bounded_blackboard_packet_never_50k_raw_history() {
             "arbiter_lane must be invoked once on 2-step failure deadlock"
         );
         assert!(
-            a_stats.max_prompt_bytes <= MAX_ARBITER_BLACKBOARD_BYTES + 1024,
-            "arbiter packet must stay bounded <= {MAX_ARBITER_BLACKBOARD_TOKENS} tokens (~{MAX_ARBITER_BLACKBOARD_BYTES}B), never 50k raw history; got {}B",
+            a_stats.max_prompt_bytes <= MAX_ARBITER_BLACKBOARD_BYTES,
+            "arbiter packet must stay strictly bounded <= {MAX_ARBITER_BLACKBOARD_TOKENS} tokens ({MAX_ARBITER_BLACKBOARD_BYTES}B), never 50k raw history; got {}B",
             a_stats.max_prompt_bytes
         );
         assert!(
@@ -2040,8 +2040,8 @@ fn tie_breaker_lane_stays_silent_on_clean_turns_and_votes_and_bills_on_disagreem
         "tie_breaker_lane (minimax-m4-1209) must execute once on council disagreement"
     );
     assert!(
-        stats_mm.max_prompt_bytes <= MAX_ARBITER_BLACKBOARD_BYTES + 1024,
-        "tie_breaker packet must stay bounded <= {MAX_ARBITER_BLACKBOARD_TOKENS} tokens; got {}B",
+        stats_mm.max_prompt_bytes <= MAX_ARBITER_BLACKBOARD_BYTES,
+        "tie_breaker total prompt must stay strictly bounded <= {MAX_ARBITER_BLACKBOARD_TOKENS} tokens ({MAX_ARBITER_BLACKBOARD_BYTES}B); got {}B",
         stats_mm.max_prompt_bytes
     );
     assert!(
@@ -2050,6 +2050,33 @@ fn tie_breaker_lane_stays_silent_on_clean_turns_and_votes_and_bills_on_disagreem
         "tie_breaker UsageTelemetry must accumulate into outcome.tokens (3v={:?}, 2v={:?})",
         out_mm.tokens,
         out_2v.tokens
+    );
+    let glm_arb_price = hexcore_runtime::catalog::default_pricing_for_model_and_tier(
+        FIREWORKS_GLM_ARBITER_MODEL,
+        ServiceTier::Flex,
+    );
+    assert!(
+        glm_arb_price.is_known
+            && glm_arb_price.input_nusd_per_token == 700
+            && glm_arb_price.cached_input_nusd_per_token == 130
+            && glm_arb_price.output_nusd_per_token == 2_200,
+        "glm-5p3 Flex pricing must match verified Fireworks schedule ($0.70/$0.13/$2.20); got {glm_arb_price:?}"
+    );
+    let mm_price = hexcore_runtime::catalog::default_pricing_for_model_and_tier(
+        FIREWORKS_MINIMAX_MODEL,
+        ServiceTier::Flex,
+    );
+    assert!(
+        mm_price.is_known
+            && mm_price.input_nusd_per_token == 800
+            && mm_price.cached_input_nusd_per_token == 50
+            && mm_price.output_nusd_per_token == 3_100,
+        "minimax-m4-1209 Flex pricing must match verified Fireworks schedule ($0.80/$0.05/$3.10); got {mm_price:?}"
+    );
+
+    assert!(
+        spent_mm > spent_2v.saturating_add(1_000_000),
+        "default minimax-m4-1209 tie_breaker must reconcile its own non-zero nUSD cost into spent_nusd (with_tb={spent_mm}, without={spent_2v})"
     );
     assert_eq!(spent_mm, out_mm.cost_nusd);
     let sum_mm = rec_mm.arbiter_summary.as_deref().unwrap_or("");
@@ -2093,4 +2120,293 @@ fn tie_breaker_lane_stays_silent_on_clean_turns_and_votes_and_bills_on_disagreem
         stats_dup.stream_calls, 0,
         "tie_breaker must be strictly distinct from both runner and arbiter families"
     );
+}
+
+#[test]
+fn arbiter_repairs_max_turns_exhausted_deadlock_without_tandem_and_survives_undo_and_reload() {
+    let tel = NoopTelemetryPort;
+    let mut sbx = hexcore_sandbox::LinuxOsSandbox::default();
+
+    // Part A: Arbiter-only pool (NO synthesis lanes) + max_turns=2 deadlock with empty final_visible.
+    let base_a = isolated_temp_dir("arbiter-max-turns");
+    let (repo_a, mut cfg_a) = make_cfg(
+        &base_a,
+        "arbiter-max-turns",
+        FIREWORKS_BASE_URL,
+        FIREWORKS_DEFAULT_MODEL,
+        false,
+    );
+    cfg_a.provider_preset = Some(ProviderPreset::Fireworks);
+    cfg_a.set_service_tier(ServiceTier::Flex, false);
+    cfg_a.max_turns = 2;
+    fs::write(repo_a.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let mut runner_a = FakeLlmAdapter::new(32);
+    runner_a.push_script(FakeTurnScript::reasoning_with_tools(
+        "Read missing_a",
+        None,
+        vec![FakeToolCall {
+            call_id: String::from("m1"),
+            tool_name: String::from("read_batch"),
+            args_json: String::from(
+                r#"{"requests":[{"repo":"demo","rel_path":"missing_a.rs","start_line":1,"end_line":5}]}"#,
+            ),
+        }],
+    ));
+    runner_a.push_script(FakeTurnScript::reasoning_with_tools(
+        "Read missing_b",
+        None,
+        vec![FakeToolCall {
+            call_id: String::from("m2"),
+            tool_name: String::from("read_batch"),
+            args_json: String::from(
+                r#"{"requests":[{"repo":"demo","rel_path":"missing_b.rs","start_line":1,"end_line":5}]}"#,
+            ),
+        }],
+    ));
+    // 3rd script: bounded warm-KV repair after max_turns exhaustion + council disagreement.
+    let repaired_a = "Repaired after max_turns deadlock: demo:main.rs is the entry point.";
+    runner_a.push_script(FakeTurnScript::text(repaired_a));
+
+    let arb_log_a = Arc::new(Mutex::new(LaneTelemetry::default()));
+    let mut arb_fake_a = FakeLlmAdapter::new(32);
+    arb_fake_a.push_script(FakeTurnScript::text(
+        "[ARBITER_DIRECTIVE] Stop probing missing files; synthesize from demo:main.rs.",
+    ));
+    let tb_log_a = Arc::new(Mutex::new(LaneTelemetry::default()));
+    let mut tb_fake_a = FakeLlmAdapter::new(32);
+    tb_fake_a.push_script(FakeTurnScript::text(
+        "Tie-breaker concurs: runner deadlocked on max_turns; cite demo:main.rs.",
+    ));
+
+    // Deliberately omit `.with_synthesis_lanes(...)` to verify Arbiter works without Tandem!
+    let mut pool_a = ProfilePoolRouter::single(Box::new(runner_a), FIREWORKS_DEFAULT_MODEL)
+        .with_arbiter_lane(
+            Box::new(InstrumentedFakeBackend::new(
+                arb_fake_a,
+                Arc::clone(&arb_log_a),
+            )),
+            FIREWORKS_GLM_ARBITER_MODEL,
+        )
+        .with_tie_breaker_lane(
+            Box::new(InstrumentedFakeBackend::new(
+                tb_fake_a,
+                Arc::clone(&tb_log_a),
+            )),
+            FIREWORKS_MINIMAX_MODEL,
+        );
+    assert!(!pool_a.has_tandem());
+    assert!(pool_a.has_arbiter());
+    assert!(pool_a.has_tie_breaker());
+    pool_a
+        .set_active_profile(SystemProfileId::Arbiter)
+        .expect("arbiter profile enabled without tandem");
+
+    let wal_path_a = base_a.join("max_turns.wal");
+    let store_a = WalLedgerStore::open(&wal_path_a).expect("open wal a");
+    let mut sess_a = PersistentSession::open_with_store(
+        cfg_a.clone(),
+        &pool_a.runner_router(),
+        None,
+        Box::new(store_a),
+    )
+    .expect("open sess a");
+    sess_a.apply_profile_selection(SystemProfileId::Arbiter, FIREWORKS_DEFAULT_MODEL);
+
+    let spent_a = AtomicU64::new(0);
+    let huge_prompt = format!(
+        "Fix main.rs entry point.\n{}",
+        "padding_blackboard_overflow_0123456789abcdef\n".repeat(700)
+    );
+    let (out_a, rec_a) =
+        pool_a.run_user_turn_direct(&mut sess_a, &huge_prompt, &spent_a, &tel, &mut sbx);
+    assert_eq!(out_a.error, None);
+    assert_eq!(
+        out_a.status, "ok",
+        "repaired max_turns deadlock must settle to status=`ok`, got `{}`",
+        out_a.status
+    );
+    assert!(
+        rec_a.council_disagreement,
+        "max_turns deadlock with empty visible text must still register council_disagreement=true"
+    );
+    assert_eq!(
+        arb_log_a
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stream_calls,
+        1,
+        "arbiter_lane must run even when has_tandem()==false"
+    );
+    let tb_stats_a = tb_log_a.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(
+        tb_stats_a.stream_calls, 1,
+        "tie_breaker_lane must vote on max_turns deadlock disagreement"
+    );
+    assert!(
+        tb_stats_a.max_prompt_bytes <= MAX_ARBITER_BLACKBOARD_BYTES,
+        "tie_breaker total prompt must stay strictly <= {MAX_ARBITER_BLACKBOARD_BYTES}B even on huge prompts; got {}B",
+        tb_stats_a.max_prompt_bytes
+    );
+    assert_eq!(
+        out_a.final_visible, repaired_a,
+        "repaired text must replace empty max_turns output"
+    );
+    assert_eq!(
+        sess_a.core_state().turn_status,
+        TurnStatus::Sealed,
+        "arbiter repair on max_turns-exhausted turn must seal the turn in CoreState"
+    );
+    drop(sess_a);
+
+    // Cold-reload WAL and assert repaired message persisted as Sealed!
+    let reload_store_a = WalLedgerStore::open(&wal_path_a).expect("reopen wal a");
+    let mut reload_fake_a = FakeLlmAdapter::new(8);
+    let reload_router_a = ModelRouter::from_backend(&mut reload_fake_a);
+    let reloaded_a =
+        PersistentSession::open_with_store(cfg_a, &reload_router_a, None, Box::new(reload_store_a))
+            .expect("cold reload a");
+    assert_eq!(
+        reloaded_a.core_state().turn_status,
+        TurnStatus::Sealed,
+        "cold-reloaded WAL after max_turns arbiter repair must be Sealed"
+    );
+    let reloaded_msgs_a: Vec<&str> = reloaded_a
+        .core_state()
+        .ledger
+        .surface_branch()
+        .into_iter()
+        .filter_map(|r| match &r.kind {
+            SessionEvent::AssistantMessage { visible_text, .. } if !visible_text.is_empty() => {
+                Some(visible_text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reloaded_msgs_a,
+        vec![repaired_a],
+        "cold-reloaded WAL must contain repaired assistant message"
+    );
+    fs::remove_dir_all(&base_a).expect("cleanup a");
+
+    // Part B: Multi-turn `/undo` immediately after an arbiter-repaired Turn 2 must rewind
+    // cleanly to Turn 1 without exposing the superseded broken draft branch (live + cold reload).
+    let base_b = isolated_temp_dir("arbiter-undo");
+    let (repo_b, mut cfg_b) = make_cfg(
+        &base_b,
+        "arbiter-undo",
+        FIREWORKS_BASE_URL,
+        FIREWORKS_DEFAULT_MODEL,
+        false,
+    );
+    cfg_b.provider_preset = Some(ProviderPreset::Fireworks);
+    cfg_b.set_service_tier(ServiceTier::Flex, false);
+    fs::write(repo_b.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let mut runner_b = FakeLlmAdapter::new(32);
+    // Turn 1: clean answer.
+    runner_b.push_script(FakeTurnScript::text("Turn 1 baseline ok."));
+    // Turn 2: 2 failed reads -> broken draft -> arbiter repair.
+    runner_b.push_script(FakeTurnScript::reasoning_with_tools(
+        "Fail 1",
+        None,
+        vec![FakeToolCall {
+            call_id: String::from("u1"),
+            tool_name: String::from("read_batch"),
+            args_json: String::from(
+                r#"{"requests":[{"repo":"demo","rel_path":"missing_a.rs","start_line":1,"end_line":5}]}"#,
+            ),
+        }],
+    ));
+    runner_b.push_script(FakeTurnScript::reasoning_with_tools(
+        "Fail 2",
+        None,
+        vec![FakeToolCall {
+            call_id: String::from("u2"),
+            tool_name: String::from("read_batch"),
+            args_json: String::from(
+                r#"{"requests":[{"repo":"demo","rel_path":"missing_b.rs","start_line":1,"end_line":5}]}"#,
+            ),
+        }],
+    ));
+    runner_b.push_script(FakeTurnScript::text("Broken Turn 2 draft."));
+    runner_b.push_script(FakeTurnScript::text("Turn 2 repaired ok."));
+
+    let mut arb_fake_b = FakeLlmAdapter::new(32);
+    arb_fake_b.push_script(FakeTurnScript::text(
+        "[ARBITER_DIRECTIVE] Use demo:main.rs for Turn 2.",
+    ));
+    let mut pool_b = ProfilePoolRouter::single(Box::new(runner_b), FIREWORKS_DEFAULT_MODEL)
+        .with_arbiter_lane(Box::new(arb_fake_b), FIREWORKS_GLM_ARBITER_MODEL);
+    pool_b
+        .set_active_profile(SystemProfileId::Arbiter)
+        .expect("arbiter");
+
+    let wal_path_b = base_b.join("undo.wal");
+    let store_b = WalLedgerStore::open(&wal_path_b).expect("open wal b");
+    let mut sess_b = PersistentSession::open_with_store(
+        cfg_b.clone(),
+        &pool_b.runner_router(),
+        None,
+        Box::new(store_b),
+    )
+    .expect("open sess b");
+    sess_b.apply_profile_selection(SystemProfileId::Arbiter, FIREWORKS_DEFAULT_MODEL);
+    let spent_b = AtomicU64::new(0);
+
+    let (out1, _) =
+        pool_b.run_user_turn_direct(&mut sess_b, "Turn 1 hello.", &spent_b, &tel, &mut sbx);
+    assert_eq!(out1.error, None);
+    let (out2, rec2) =
+        pool_b.run_user_turn_direct(&mut sess_b, "Turn 2 fix.", &spent_b, &tel, &mut sbx);
+    assert_eq!(out2.error, None);
+    assert!(rec2.council_disagreement);
+    assert_eq!(out2.final_visible, "Turn 2 repaired ok.");
+
+    let undo_msg = sess_b.undo_last_turn().expect("undo repaired turn 2");
+    assert!(undo_msg.contains("Rewound turn #2"), "got `{undo_msg}`");
+    let live_after_undo: Vec<&str> = sess_b
+        .core_state()
+        .ledger
+        .surface_branch()
+        .into_iter()
+        .filter_map(|r| match &r.kind {
+            SessionEvent::AssistantMessage { visible_text, .. } if !visible_text.is_empty() => {
+                Some(visible_text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        live_after_undo,
+        vec!["Turn 1 baseline ok."],
+        "live branch after /undo must retain only Turn 1, never broken or repaired Turn 2"
+    );
+    drop(sess_b);
+
+    let reload_store_b = WalLedgerStore::open(&wal_path_b).expect("reopen wal b");
+    let mut reload_fake_b = FakeLlmAdapter::new(8);
+    let reload_router_b = ModelRouter::from_backend(&mut reload_fake_b);
+    let reloaded_b =
+        PersistentSession::open_with_store(cfg_b, &reload_router_b, None, Box::new(reload_store_b))
+            .expect("cold reload b");
+    let reloaded_after_undo: Vec<&str> = reloaded_b
+        .core_state()
+        .ledger
+        .surface_branch()
+        .into_iter()
+        .filter_map(|r| match &r.kind {
+            SessionEvent::AssistantMessage { visible_text, .. } if !visible_text.is_empty() => {
+                Some(visible_text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reloaded_after_undo,
+        vec!["Turn 1 baseline ok."],
+        "cold WAL reload after /undo must retain only Turn 1"
+    );
+    fs::remove_dir_all(&base_b).expect("cleanup b");
 }
