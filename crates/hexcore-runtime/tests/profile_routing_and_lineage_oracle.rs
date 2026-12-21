@@ -31,14 +31,15 @@ use hexcore_ports::provider::{
 use hexcore_ports::telemetry::NoopTelemetryPort;
 use hexcore_protocol::{
     ControlCommand as V1ControlCommand, EventPayload, ResponseResult, SequencedEvent,
-    Submission as V1Submission, SubmissionKind, TurnDoneStatus,
+    Submission as V1Submission, SubmissionKind, TurnDoneStatus, VisibleRecordKind,
 };
 use hexcore_runtime::{
-    FIREWORKS_GLM_FLASH_MODEL, MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS,
-    ModelRouter, PersistentSession, ProfilePoolRouter, SessionConfig, SessionSupervisor,
-    SpecialistRole, SurfaceChannel, SystemProfileId, TransducerIntent, parse_model_increment,
-    prune_superseded_increments, resolve_latest_for_role, resolve_model_dialect,
-    run_profile_pool_loop, turn_is_clean_synthesis_seam,
+    FIREWORKS_GLM_ARBITER_MODEL, FIREWORKS_GLM_FLASH_MODEL, FIREWORKS_MINIMAX_MODEL,
+    MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS, ModelRouter, PersistentSession,
+    ProfilePoolRouter, SessionConfig, SessionSupervisor, SpecialistRole, SurfaceChannel,
+    SystemProfileId, TransducerIntent, parse_model_increment, prune_superseded_increments,
+    resolve_latest_for_role, resolve_model_dialect, run_profile_pool_loop,
+    turn_is_clean_synthesis_seam,
 };
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
 
@@ -1530,4 +1531,566 @@ fn arbiter_deadlock_steers_runner_with_directive_and_records_sgntcoun() {
     );
 
     fs::remove_dir_all(&base).expect("cleanup");
+}
+
+#[test]
+fn arbiter_repair_streams_uds_retract_replace_and_persists_across_cold_reload() {
+    let base = isolated_temp_dir("arbiter-uds-wal");
+    let (repo_dir, mut cfg) = make_cfg(
+        &base,
+        "arbiter-uds-wal",
+        FIREWORKS_BASE_URL,
+        FIREWORKS_DEFAULT_MODEL,
+        false,
+    );
+    cfg.provider_preset = Some(ProviderPreset::Fireworks);
+    cfg.set_service_tier(ServiceTier::Flex, false);
+    fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let channel = SurfaceChannel::new(WorkItemId(1), 32, 256);
+    channel.set_model_health_probe(Arc::new(|| Ok(fireworks_67_model_corpus())));
+    let _ = channel.refresh_model_health();
+
+    let telemetry = NoopTelemetryPort;
+    let spent = AtomicU64::new(0);
+    let broken_draft = "Broken draft after two failed reads.";
+    let repaired_text = "Repaired answer: demo:main.rs is the real entry point.";
+
+    // Phase 1: Live UDS turn with arbiter deadlock repair -> Retract + repaired TextDelta + live snapshot.
+    std::thread::scope(|s| {
+        let _shutdown = channel.shutdown_guard();
+        let worker_chan = channel.clone();
+        let cfg_ref = &cfg;
+        let spent_ref = &spent;
+        let tel_ref = &telemetry;
+        let handle = s.spawn(move || {
+            let mut runner_fake = FakeLlmAdapter::new(32);
+            runner_fake.push_script(FakeTurnScript::reasoning_with_tools(
+                "Try missing a.rs",
+                None,
+                vec![FakeToolCall {
+                    call_id: String::from("f1"),
+                    tool_name: String::from("read_batch"),
+                    args_json: String::from(
+                        r#"{"requests":[{"repo":"demo","rel_path":"missing_a.rs","start_line":1,"end_line":5}]}"#,
+                    ),
+                }],
+            ));
+            runner_fake.push_script(FakeTurnScript::reasoning_with_tools(
+                "Try missing b.rs",
+                None,
+                vec![FakeToolCall {
+                    call_id: String::from("f2"),
+                    tool_name: String::from("read_batch"),
+                    args_json: String::from(
+                        r#"{"requests":[{"repo":"demo","rel_path":"missing_b.rs","start_line":1,"end_line":5}]}"#,
+                    ),
+                }],
+            ));
+            runner_fake.push_script(FakeTurnScript::text(broken_draft));
+            runner_fake.push_script(FakeTurnScript::text(repaired_text));
+
+            let mut decider_fake = FakeLlmAdapter::new(32);
+            decider_fake.push_script(FakeTurnScript::text(
+                r#"{"intent":"code_edit","target_files":["main.rs"],"target_symbols":["main"],"questions":[],"needs_clarification":false}"#,
+            ));
+
+            let mut arbiter_fake = FakeLlmAdapter::new(32);
+            arbiter_fake.push_script(FakeTurnScript::text(
+                "[ARBITER_DIRECTIVE] Inspect demo:main.rs instead of missing_a.rs/missing_b.rs.",
+            ));
+
+            let mut pool = ProfilePoolRouter::single(Box::new(runner_fake), FIREWORKS_DEFAULT_MODEL)
+                .with_synthesis_lanes(
+                    Box::new(FakeLlmAdapter::new(16)),
+                    Box::new(decider_fake),
+                    Box::new(FakeLlmAdapter::new(16)),
+                    FIREWORKS_GLM_FLASH_MODEL,
+                )
+                .with_arbiter_lane(Box::new(arbiter_fake), FIREWORKS_GLM_ARBITER_MODEL);
+
+            run_profile_pool_loop(&worker_chan, &mut pool, cfg_ref, spent_ref, tel_ref);
+        });
+
+        wait_for_worker_ready(&channel, Duration::from_secs(5));
+        let ResponseResult::Hello {
+            stream_epoch: ep, ..
+        } = channel.v1_hello(&[])
+        else {
+            panic!("expected hello");
+        };
+
+        channel
+            .v1_submit(
+                None,
+                V1Submission {
+                    request_id: 1,
+                    work_item_id: 1,
+                    kind: SubmissionKind::Control {
+                        command: V1ControlCommand::SwitchModel {
+                            model_id: String::from("arbiter"),
+                        },
+                    },
+                },
+            )
+            .expect("switch to arbiter");
+
+        let mut cursor = 0u64;
+        poll_until(&channel, &ep, &mut cursor, Duration::from_secs(5), |evs| {
+            evs.iter()
+                .any(|e| matches!(e.payload, EventPayload::ControlApplied { ok: true, .. }))
+        });
+
+        channel
+            .v1_submit(
+                None,
+                V1Submission {
+                    request_id: 2,
+                    work_item_id: 1,
+                    kind: SubmissionKind::NewTurn {
+                        text: String::from("Fix main.rs entry point."),
+                        workflow: None,
+                    },
+                },
+            )
+            .expect("submit turn");
+
+        let evs = poll_until(&channel, &ep, &mut cursor, Duration::from_secs(5), |evs| {
+            evs.iter().any(|e| {
+                matches!(
+                    e.payload,
+                    EventPayload::TurnDone {
+                        status: TurnDoneStatus::Sealed,
+                        ..
+                    }
+                )
+            })
+        });
+
+        let broken_seq = evs.iter().find_map(|e| match &e.payload {
+            EventPayload::TextDelta { delta, .. } if delta.contains("Broken draft") => Some(e.seq),
+            _ => None,
+        });
+        let retract_ev = evs.iter().find_map(|e| match &e.payload {
+            EventPayload::Retract { turn_id, to_seq } => Some((e.seq, *turn_id, *to_seq)),
+            _ => None,
+        });
+        let repaired_seq = evs.iter().find_map(|e| match &e.payload {
+            EventPayload::TextDelta { delta, .. } if delta.contains("Repaired answer") => {
+                Some(e.seq)
+            }
+            _ => None,
+        });
+
+        let broken_seq = broken_seq.expect("live stream should emit initial broken draft delta");
+        let (retract_seq, retract_tid, retract_to_seq) =
+            retract_ev.expect("arbiter repair must emit live EventPayload::Retract to UDS clients");
+        let repaired_seq =
+            repaired_seq.expect("arbiter repair must emit live repaired TextDelta after Retract");
+
+        assert_eq!(retract_tid, 1);
+        assert!(
+            retract_to_seq < broken_seq,
+            "Retract to_seq ({retract_to_seq}) must rewind before broken draft seq ({broken_seq})"
+        );
+        assert!(
+            retract_seq > broken_seq && repaired_seq > retract_seq,
+            "event order must be broken_draft ({broken_seq}) -> Retract ({retract_seq}) -> repaired ({repaired_seq})"
+        );
+
+        let ResponseResult::Snapshot {
+            visible_records, ..
+        } = channel.v1_snapshot(1).expect("live snapshot")
+        else {
+            panic!("expected live Snapshot");
+        };
+        let live_assistant_texts: Vec<&str> = visible_records
+            .iter()
+            .filter_map(|r| match &r.payload {
+                VisibleRecordKind::AssistantMessage { visible_text, .. } => {
+                    Some(visible_text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            live_assistant_texts
+                .iter()
+                .any(|t| t.contains("Repaired answer: demo:main.rs is the real entry point.")),
+            "live snapshot must show repaired assistant message; got {live_assistant_texts:?}"
+        );
+        assert!(
+            !live_assistant_texts
+                .iter()
+                .any(|t| t.contains("Broken draft")),
+            "live snapshot must NOT retain superseded pre-repair draft; got {live_assistant_texts:?}"
+        );
+
+        drop(_shutdown);
+        handle.join().expect("phase 1 worker join");
+    });
+
+    // Phase 2: Cold-reload fresh daemon from persisted disk WAL and verify snapshot + follow-up turn.
+    let reload_chan = SurfaceChannel::new(WorkItemId(1), 32, 256);
+    reload_chan.set_model_health_probe(Arc::new(|| Ok(fireworks_67_model_corpus())));
+    let _ = reload_chan.refresh_model_health();
+
+    std::thread::scope(|s| {
+        let _shutdown = reload_chan.shutdown_guard();
+        let worker_chan = reload_chan.clone();
+        let cfg_ref = &cfg;
+        let spent_ref = &spent;
+        let tel_ref = &telemetry;
+        let handle = s.spawn(move || {
+            let mut runner_fake = FakeLlmAdapter::new(32);
+            runner_fake.push_script(FakeTurnScript::text("Follow-up turn after reload ok."));
+            let mut pool =
+                ProfilePoolRouter::single(Box::new(runner_fake), FIREWORKS_DEFAULT_MODEL)
+                    .with_synthesis_lanes(
+                        Box::new(FakeLlmAdapter::new(16)),
+                        Box::new(FakeLlmAdapter::new(16)),
+                        Box::new(FakeLlmAdapter::new(16)),
+                        FIREWORKS_GLM_FLASH_MODEL,
+                    )
+                    .with_arbiter_lane(
+                        Box::new(FakeLlmAdapter::new(16)),
+                        FIREWORKS_GLM_ARBITER_MODEL,
+                    );
+            run_profile_pool_loop(&worker_chan, &mut pool, cfg_ref, spent_ref, tel_ref);
+        });
+
+        wait_for_worker_ready(&reload_chan, Duration::from_secs(5));
+        let ResponseResult::Hello {
+            stream_epoch: ep, ..
+        } = reload_chan.v1_hello(&[])
+        else {
+            panic!("expected reload hello");
+        };
+        let ResponseResult::Snapshot {
+            visible_records, ..
+        } = reload_chan.v1_snapshot(1).expect("cold reload snapshot")
+        else {
+            panic!("expected cold reload Snapshot");
+        };
+        let reloaded_assistant_texts: Vec<&str> = visible_records
+            .iter()
+            .filter_map(|r| match &r.payload {
+                VisibleRecordKind::AssistantMessage { visible_text, .. } => {
+                    Some(visible_text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            reloaded_assistant_texts
+                .iter()
+                .any(|t| t.contains("Repaired answer: demo:main.rs is the real entry point.")),
+            "cold-reload WAL snapshot must persist repaired assistant message; got {reloaded_assistant_texts:?}"
+        );
+        assert!(
+            !reloaded_assistant_texts
+                .iter()
+                .any(|t| t.contains("Broken draft")),
+            "cold-reload WAL snapshot must NOT show superseded pre-repair draft; got {reloaded_assistant_texts:?}"
+        );
+
+        // Verify a follow-up turn seals cleanly on the repaired WAL branch.
+        let mut cursor = 0u64;
+        reload_chan
+            .v1_submit(
+                None,
+                V1Submission {
+                    request_id: 99,
+                    work_item_id: 1,
+                    kind: SubmissionKind::NewTurn {
+                        text: String::from("Confirm main.rs status."),
+                        workflow: None,
+                    },
+                },
+            )
+            .expect("submit follow-up turn");
+        let follow_evs = poll_until(
+            &reload_chan,
+            &ep,
+            &mut cursor,
+            Duration::from_secs(5),
+            |evs| {
+                evs.iter().any(|e| {
+                    matches!(
+                        e.payload,
+                        EventPayload::TurnDone {
+                            status: TurnDoneStatus::Sealed,
+                            ..
+                        }
+                    )
+                })
+            },
+        );
+        assert!(
+            follow_evs.iter().any(|e| matches!(
+                &e.payload,
+                EventPayload::TextDelta { delta, .. } if delta.contains("Follow-up turn after reload ok.")
+            )),
+            "follow-up turn on repaired WAL branch must complete cleanly; got {follow_evs:?}"
+        );
+
+        drop(_shutdown);
+        handle.join().expect("phase 2 worker join");
+    });
+
+    fs::remove_dir_all(&base).expect("cleanup");
+}
+
+#[test]
+fn tie_breaker_lane_stays_silent_on_clean_turns_and_votes_and_bills_on_disagreement() {
+    let tel = NoopTelemetryPort;
+    let mut sbx = hexcore_sandbox::LinuxOsSandbox::default();
+
+    // 1. Clean Verify turn -> arbiter agrees -> tie_breaker_lane MUST stay completely silent!
+    let base_clean = isolated_temp_dir("tb-clean");
+    let (repo_clean, mut cfg_clean) = make_cfg(
+        &base_clean,
+        "tb-clean",
+        FIREWORKS_BASE_URL,
+        FIREWORKS_DEFAULT_MODEL,
+        false,
+    );
+    cfg_clean.provider_preset = Some(ProviderPreset::Fireworks);
+    cfg_clean.set_service_tier(ServiceTier::Flex, false);
+    fs::write(repo_clean.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let tb_clean_log = Arc::new(Mutex::new(LaneTelemetry::default()));
+    let mut runner_clean = FakeLlmAdapter::new(32);
+    runner_clean.push_script(FakeTurnScript::reasoning_with_tools(
+        "Read main.rs",
+        None,
+        vec![FakeToolCall {
+            call_id: String::from("ok-1"),
+            tool_name: String::from("read_batch"),
+            args_json: String::from(
+                r#"{"requests":[{"repo":"demo","rel_path":"main.rs","start_line":1,"end_line":5}]}"#,
+            ),
+        }],
+    ));
+    runner_clean.push_script(FakeTurnScript::text("Verified demo:main.rs cleanly."));
+
+    let mut dec_clean = FakeLlmAdapter::new(32);
+    dec_clean.push_script(FakeTurnScript::text(
+        r#"{"intent":"verify","target_files":["main.rs"],"target_symbols":["main"],"questions":[],"needs_clarification":false}"#,
+    ));
+    let mut arb_clean = FakeLlmAdapter::new(32);
+    arb_clean.push_script(FakeTurnScript::text(
+        "[ARBITER_DIRECTIVE] Confirmed clean: demo:main.rs verified.",
+    ));
+    let mut tb_clean_fake = FakeLlmAdapter::new(32);
+    tb_clean_fake.push_script(FakeTurnScript::text("SHOULD NEVER BE CALLED ON CLEAN TURN"));
+
+    let mut pool_clean = ProfilePoolRouter::single(Box::new(runner_clean), FIREWORKS_DEFAULT_MODEL)
+        .with_synthesis_lanes(
+            Box::new(FakeLlmAdapter::new(16)),
+            Box::new(dec_clean),
+            Box::new(FakeLlmAdapter::new(16)),
+            FIREWORKS_GLM_FLASH_MODEL,
+        )
+        .with_arbiter_lane(Box::new(arb_clean), FIREWORKS_GLM_ARBITER_MODEL)
+        .with_tie_breaker_lane(
+            Box::new(InstrumentedFakeBackend::new(
+                tb_clean_fake,
+                Arc::clone(&tb_clean_log),
+            )),
+            FIREWORKS_MINIMAX_MODEL,
+        );
+    assert!(pool_clean.has_tie_breaker());
+    pool_clean
+        .set_active_profile(SystemProfileId::Arbiter)
+        .expect("arbiter");
+
+    let mut sess_clean =
+        PersistentSession::open(cfg_clean, &pool_clean.runner_router(), None).expect("open clean");
+    sess_clean.apply_profile_selection(SystemProfileId::Arbiter, FIREWORKS_DEFAULT_MODEL);
+    let spent_clean = AtomicU64::new(0);
+    let (out_clean, rec_clean) = pool_clean.run_user_turn_direct(
+        &mut sess_clean,
+        "Verify demo:main.rs compiles cleanly.",
+        &spent_clean,
+        &tel,
+        &mut sbx,
+    );
+    assert_eq!(out_clean.error, None);
+    assert!(!rec_clean.council_disagreement);
+    assert_eq!(
+        tb_clean_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stream_calls,
+        0,
+        "tie_breaker_lane must stay completely silent on clean turns with no disagreement"
+    );
+    assert!(
+        !rec_clean
+            .arbiter_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("tie_breaker="),
+        "clean arbiter receipt must not attribute tie_breaker: {:?}",
+        rec_clean.arbiter_summary
+    );
+    fs::remove_dir_all(&base_clean).expect("cleanup clean");
+
+    // Helper running identical council-disagreement deadlock with optional tie_breaker model.
+    let mut run_disagreement = |tag: &str, tb_model: Option<&str>, tb_reply: &str| {
+        let base = isolated_temp_dir(tag);
+        let (repo_dir, mut cfg) = make_cfg(
+            &base,
+            tag,
+            FIREWORKS_BASE_URL,
+            FIREWORKS_DEFAULT_MODEL,
+            false,
+        );
+        cfg.provider_preset = Some(ProviderPreset::Fireworks);
+        cfg.set_service_tier(ServiceTier::Flex, false);
+        fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+        let mut runner_fake = FakeLlmAdapter::new(32);
+        runner_fake.push_script(FakeTurnScript::reasoning_with_tools(
+            "Fail 1",
+            None,
+            vec![FakeToolCall {
+                call_id: String::from("f1"),
+                tool_name: String::from("read_batch"),
+                args_json: String::from(
+                    r#"{"requests":[{"repo":"demo","rel_path":"missing_a.rs","start_line":1,"end_line":5}]}"#,
+                ),
+            }],
+        ));
+        runner_fake.push_script(FakeTurnScript::reasoning_with_tools(
+            "Fail 2",
+            None,
+            vec![FakeToolCall {
+                call_id: String::from("f2"),
+                tool_name: String::from("read_batch"),
+                args_json: String::from(
+                    r#"{"requests":[{"repo":"demo","rel_path":"missing_b.rs","start_line":1,"end_line":5}]}"#,
+                ),
+            }],
+        ));
+        runner_fake.push_script(FakeTurnScript::text("Broken draft after two failed reads."));
+        runner_fake.push_script(FakeTurnScript::text("Repaired answer citing demo:main.rs."));
+
+        let mut decider_fake = FakeLlmAdapter::new(32);
+        decider_fake.push_script(FakeTurnScript::text(
+            r#"{"intent":"code_edit","target_files":["main.rs"],"target_symbols":["main"],"questions":[],"needs_clarification":false}"#,
+        ));
+        let mut arbiter_fake = FakeLlmAdapter::new(32);
+        arbiter_fake.push_script(FakeTurnScript::text(
+            "[ARBITER_DIRECTIVE] Read demo:main.rs instead of missing files.",
+        ));
+
+        let tb_log = Arc::new(Mutex::new(LaneTelemetry::default()));
+        let mut pool = ProfilePoolRouter::single(Box::new(runner_fake), FIREWORKS_DEFAULT_MODEL)
+            .with_synthesis_lanes(
+                Box::new(FakeLlmAdapter::new(16)),
+                Box::new(decider_fake),
+                Box::new(FakeLlmAdapter::new(16)),
+                FIREWORKS_GLM_FLASH_MODEL,
+            )
+            .with_arbiter_lane(Box::new(arbiter_fake), FIREWORKS_GLM_ARBITER_MODEL);
+        if let Some(model) = tb_model {
+            let mut tb_fake = FakeLlmAdapter::new(32);
+            tb_fake.push_script(FakeTurnScript::text(tb_reply));
+            pool = pool.with_tie_breaker_lane(
+                Box::new(InstrumentedFakeBackend::new(tb_fake, Arc::clone(&tb_log))),
+                model,
+            );
+        }
+        pool.set_active_profile(SystemProfileId::Arbiter)
+            .expect("arbiter");
+
+        let mut sess = PersistentSession::open(cfg, &pool.runner_router(), None).expect("open");
+        sess.apply_profile_selection(SystemProfileId::Arbiter, FIREWORKS_DEFAULT_MODEL);
+        let spent = AtomicU64::new(0);
+        let (out, rec) = pool.run_user_turn_direct(
+            &mut sess,
+            "Fix main.rs entry point.",
+            &spent,
+            &tel,
+            &mut sbx,
+        );
+        let stats = tb_log.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let spent_val = spent.load(Ordering::SeqCst);
+        fs::remove_dir_all(&base).expect("cleanup");
+        (out, rec, stats, spent_val)
+    };
+
+    let tb_prose =
+        "Independent tie-breaker audit confirms demo:main.rs is the valid entry point. ".repeat(20);
+
+    // 2. Baseline 2-vote disagreement (no tie_breaker).
+    let (out_2v, rec_2v, _, spent_2v) = run_disagreement("tb-2vote", None, &tb_prose);
+    assert_eq!(out_2v.error, None);
+    assert!(rec_2v.council_disagreement);
+
+    // 3. 3-vote disagreement with default FIREWORKS_MINIMAX_MODEL (`minimax-m4-1209`).
+    let (out_mm, rec_mm, stats_mm, spent_mm) =
+        run_disagreement("tb-minimax", Some(FIREWORKS_MINIMAX_MODEL), &tb_prose);
+    assert_eq!(out_mm.error, None);
+    assert!(rec_mm.council_disagreement);
+    assert_eq!(
+        stats_mm.stream_calls, 1,
+        "tie_breaker_lane (minimax-m4-1209) must execute once on council disagreement"
+    );
+    assert!(
+        stats_mm.max_prompt_bytes <= MAX_ARBITER_BLACKBOARD_BYTES + 1024,
+        "tie_breaker packet must stay bounded <= {MAX_ARBITER_BLACKBOARD_TOKENS} tokens; got {}B",
+        stats_mm.max_prompt_bytes
+    );
+    assert!(
+        out_mm.tokens.billed_output > out_2v.tokens.billed_output
+            && out_mm.tokens.billed_input > out_2v.tokens.billed_input,
+        "tie_breaker UsageTelemetry must accumulate into outcome.tokens (3v={:?}, 2v={:?})",
+        out_mm.tokens,
+        out_2v.tokens
+    );
+    assert_eq!(spent_mm, out_mm.cost_nusd);
+    let sum_mm = rec_mm.arbiter_summary.as_deref().unwrap_or("");
+    let sum_2v = rec_2v.arbiter_summary.as_deref().unwrap_or("");
+    assert!(
+        sum_mm.contains("tie_breaker=minimax-m4-1209") && sum_mm.contains("sgntcoun="),
+        "3-vote arbiter summary must attribute tie_breaker and SGNTCOUN digest: `{sum_mm}`"
+    );
+    assert_ne!(
+        sum_mm.rsplit("sgntcoun=").next(),
+        sum_2v.rsplit("sgntcoun=").next(),
+        "3-vote SGNTCOUN digest must differ from 2-vote digest when tie_breaker participates"
+    );
+
+    // 4. Non-zero nUSD billing reconciliation using a known-priced 3rd-family tie-breaker (Nemotron).
+    let (out_priced, rec_priced, stats_priced, spent_priced) = run_disagreement(
+        "tb-priced",
+        Some("accounts/fireworks/models/nemotron-3-ultra-253b"),
+        &tb_prose,
+    );
+    assert_eq!(out_priced.error, None);
+    assert!(rec_priced.council_disagreement);
+    assert_eq!(stats_priced.stream_calls, 1);
+    assert!(
+        spent_priced > spent_2v,
+        "priced 3rd-family tie_breaker must strictly increase spent_nusd (with_tb={spent_priced}, without={spent_2v})"
+    );
+    assert_eq!(
+        spent_priced, out_priced.cost_nusd,
+        "tie_breaker cost must reconcile identically into spent_nusd and outcome.cost_nusd"
+    );
+
+    // 5. Same-family guard: tie_breaker matching arbiter family (`glm-5p3`) must NOT duplicate-vote!
+    let (out_dup, _, stats_dup, _) = run_disagreement(
+        "tb-same-family",
+        Some(FIREWORKS_GLM_ARBITER_MODEL),
+        &tb_prose,
+    );
+    assert_eq!(out_dup.error, None);
+    assert_eq!(
+        stats_dup.stream_calls, 0,
+        "tie_breaker must be strictly distinct from both runner and arbiter families"
+    );
 }
