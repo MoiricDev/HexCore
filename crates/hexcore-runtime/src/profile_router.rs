@@ -1,8 +1,4 @@
 //! Multi-lane KV-cache-preserving [`ProfilePoolRouter`] and zero-switch-tax routing.
-//!
-//! Isolates each specialist lane (`runner`, `synthesis`, `decider`, `compressor`, `arbiter`)
-//! behind its own persistent [`ModelBackendPort`] so differing `ModelDialect` projections
-//! never cross-contaminate Zone-1/Zone-2 prefix bytes or trigger cold-prefill switch taxes.
 
 use std::sync::atomic::AtomicU64;
 
@@ -12,12 +8,9 @@ use hexcore_ports::model::ModelBackendPort;
 use hexcore_ports::provider::ReasoningEffort;
 use hexcore_ports::telemetry::TelemetryPort;
 
-pub use crate::composite_lanes::{CompositeOrchestrator, MIN_TURN2_CACHE_HIT_RATIO, lane_session_affinity_key};
-pub use crate::composite_pipeline::{CompositeRetrievalPipeline, FunnelServices, RetrievalTurnReceipt, query_has_concrete_code_anchors};
 pub use crate::profile_arbiter::{MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS};
-use crate::profile_sidecar::{ArbiterStageLanes, refresh_optional_lane, refresh_synthesis_lanes, run_arbiter_stage, run_sidecar_query_plan};
+use crate::profile_sidecar::{ArbiterStageLanes, run_arbiter_stage, run_sidecar_query_plan};
 pub use crate::profile_sidecar::{ResolvedLaneModels, RouteReceipt, turn_is_clean_synthesis_seam};
-pub use crate::rustc_diag::{RustcDiagnosticSpan, has_error_diagnostics, parse_rustc_json_diagnostics};
 use crate::session::attempt::{AttemptCallback, AttemptStreamEvent};
 use crate::session::{ModelRouter, PersistentSession, SessionOutcome};
 
@@ -36,16 +29,33 @@ pub struct ProfilePoolRouter {
 
 impl ProfilePoolRouter {
     #[must_use]
-    pub fn single(runner: Box<dyn ModelBackendPort + Send>, runner_model: impl Into<String>) -> Self {
+    pub fn single(
+        runner: Box<dyn ModelBackendPort + Send>,
+        runner_model: impl Into<String>,
+    ) -> Self {
         Self {
-            runner_lane: runner, synthesis_lane: None, decider_lane: None, compressor_lane: None, arbiter_lane: None, tie_breaker_lane: None,
-            resolved: ResolvedLaneModels { runner: runner_model.into(), synthesis: None, arbiter: None, tie_breaker: None },
-            active_profile: SystemProfileId::Runner, sovereign_only: false,
+            runner_lane: runner,
+            synthesis_lane: None,
+            decider_lane: None,
+            compressor_lane: None,
+            arbiter_lane: None,
+            tie_breaker_lane: None,
+            resolved: ResolvedLaneModels {
+                runner: runner_model.into(),
+                synthesis: None,
+                arbiter: None,
+                tie_breaker: None,
+            },
+            active_profile: SystemProfileId::Runner,
+            sovereign_only: false,
         }
     }
 
     #[must_use]
-    pub fn with_sovereign_only(mut self, sovereign_only: bool) -> Self { self.sovereign_only = sovereign_only; self }
+    pub fn with_sovereign_only(mut self, sovereign_only: bool) -> Self {
+        self.sovereign_only = sovereign_only;
+        self
+    }
 
     /// Attaches isolated `synthesis`, `decider`, and `compressor` lanes enabling `Tandem`.
     #[must_use]
@@ -88,19 +98,30 @@ impl ProfilePoolRouter {
     }
 
     #[must_use]
-    pub const fn active_profile(&self) -> SystemProfileId { self.active_profile }
+    pub const fn active_profile(&self) -> SystemProfileId {
+        self.active_profile
+    }
     #[must_use]
-    pub const fn has_tandem(&self) -> bool { self.synthesis_lane.is_some() || self.decider_lane.is_some() }
+    pub const fn has_tandem(&self) -> bool {
+        self.synthesis_lane.is_some() || self.decider_lane.is_some()
+    }
     #[must_use]
-    pub const fn has_arbiter(&self) -> bool { self.arbiter_lane.is_some() }
+    pub const fn has_arbiter(&self) -> bool {
+        self.arbiter_lane.is_some()
+    }
     #[must_use]
-    pub const fn has_tie_breaker(&self) -> bool { self.tie_breaker_lane.is_some() }
+    pub const fn has_tie_breaker(&self) -> bool {
+        self.tie_breaker_lane.is_some()
+    }
     #[must_use]
-    pub const fn resolved_models(&self) -> &ResolvedLaneModels { &self.resolved }
+    pub const fn resolved_models(&self) -> &ResolvedLaneModels {
+        &self.resolved
+    }
     #[must_use]
-    pub fn runner_router(&mut self) -> ModelRouter<'_> { ModelRouter::from_backend(self.runner_lane.as_mut()) }
+    pub fn runner_router(&mut self) -> ModelRouter<'_> {
+        ModelRouter::from_backend(self.runner_lane.as_mut())
+    }
 
-    /// Switches the active system profile, rejecting unavailable multi-lane profiles.
     pub fn set_active_profile(&mut self, profile: SystemProfileId) -> Result<(), String> {
         let ok = match profile {
             SystemProfileId::Sovereign => self.sovereign_only,
@@ -108,95 +129,82 @@ impl ProfilePoolRouter {
             SystemProfileId::Tandem => self.has_tandem(),
             SystemProfileId::Arbiter => self.has_arbiter(),
         };
-        if ok {
-            self.active_profile = profile;
-            Ok(())
-        } else {
-            Err(format!(
+        if !ok {
+            return Err(format!(
                 "Profile `{}` is unavailable on active provider",
                 profile.as_str()
-            ))
+            ));
         }
+        self.active_profile = profile;
+        Ok(())
     }
 
     /// Hot-refreshes idle lane models and effective per-lane tiers from live health polling.
-    pub fn refresh_resolved_targets_with_tiers(&mut self, next: &ResolvedLaneModels, tiers: &crate::protocol_uds::ResolvedLaneTiers) {
-        use crate::protocol_uds::tier_policy::apply_tier_to_lane;
+    pub fn refresh_resolved_targets_with_tiers(
+        &mut self,
+        next: &ResolvedLaneModels,
+        tiers: &crate::protocol_uds::ResolvedLaneTiers,
+    ) {
         self.refresh_resolved_targets(next);
-        apply_tier_to_lane("runner", self.runner_lane.as_mut(), tiers.runner);
-        if let Some(t) = tiers.synthesis {
-            if let Some(l) = self.synthesis_lane.as_mut() { apply_tier_to_lane("synthesis", l.as_mut(), t); }
-            if let Some(l) = self.decider_lane.as_mut() { apply_tier_to_lane("decider", l.as_mut(), t); }
-            if let Some(l) = self.compressor_lane.as_mut() { apply_tier_to_lane("compressor", l.as_mut(), t); }
-        }
-        if let (Some(l), Some(t)) = (self.arbiter_lane.as_mut(), tiers.arbiter) { apply_tier_to_lane("arbiter", l.as_mut(), t); }
-        if let (Some(l), Some(t)) = (self.tie_breaker_lane.as_mut(), tiers.tie_breaker) { apply_tier_to_lane("tie_breaker", l.as_mut(), t); }
-    }
-
-    /// Hot-refreshes idle lane target increments discovered by the live health poll.
-    pub fn refresh_resolved_targets(&mut self, next: &ResolvedLaneModels) {
-        if next.runner != self.resolved.runner
-            && self.runner_lane.switch_model(&next.runner).is_ok()
-        {
-            self.resolved.runner = next.runner.clone();
-        }
-        refresh_synthesis_lanes(
+        crate::protocol_uds::tier_policy::apply_pool_lane_tiers(
+            self.runner_lane.as_mut(),
             [
                 self.synthesis_lane.as_mut(),
                 self.decider_lane.as_mut(),
                 self.compressor_lane.as_mut(),
             ],
-            &mut self.resolved.synthesis,
-            next.synthesis.as_deref(),
+            self.arbiter_lane.as_mut(),
+            self.tie_breaker_lane.as_mut(),
+            tiers,
         );
-        refresh_optional_lane(
+    }
+
+    /// Hot-refreshes idle lane target increments discovered by the live health poll.
+    pub fn refresh_resolved_targets(&mut self, next: &ResolvedLaneModels) {
+        crate::protocol_uds::tier_policy::refresh_pool_models(
+            self.runner_lane.as_mut(),
+            [
+                self.synthesis_lane.as_mut(),
+                self.decider_lane.as_mut(),
+                self.compressor_lane.as_mut(),
+            ],
             &mut self.arbiter_lane,
-            &mut self.resolved.arbiter,
-            next.arbiter.as_deref(),
-        );
-        refresh_optional_lane(
             &mut self.tie_breaker_lane,
-            &mut self.resolved.tie_breaker,
-            next.tie_breaker.as_deref(),
+            &mut self.resolved,
+            next,
         );
     }
 
     /// Updates primary reasoning effort while keeping sidecar decider/compressor fast.
     pub fn set_reasoning_effort(&mut self, effort: ReasoningEffort) -> Result<(), String> {
-        self.runner_lane
-            .set_reasoning_effort(effort)
-            .map_err(|e| format!("{e:?}"))?;
-        let lanes = [
-            self.synthesis_lane.as_mut(),
-            self.arbiter_lane.as_mut(),
-            self.tie_breaker_lane.as_mut(),
-        ];
-        for lane in lanes.into_iter().flatten() {
-            if let Err(err) = lane.set_reasoning_effort(effort) {
-                eprintln!("lane reasoning effort sync skipped: {err:?}");
-            }
-        }
-        Ok(())
+        crate::protocol_uds::tier_policy::apply_pool_reasoning_effort(
+            self.runner_lane.as_mut(),
+            [
+                self.synthesis_lane.as_mut(),
+                self.arbiter_lane.as_mut(),
+                self.tie_breaker_lane.as_mut(),
+            ],
+            effort,
+        )
     }
 
-    /// Compacts Zone 2 using `compressor_lane` under `Tandem`/`Arbiter`, or `runner_lane` under `Runner`.
+    /// Compacts Zone 2 via `compressor_lane` (or `runner_lane` under `Runner`).
     pub fn compact_zone2_routed(
         &mut self,
         session: &mut PersistentSession,
         target_pct: u8,
         spent_nusd: &AtomicU64,
     ) -> Result<(u8, u8), String> {
-        let lane = if self.active_profile != SystemProfileId::Runner
-            && let Some(comp) = self.compressor_lane.as_mut()
-        {
-            comp.as_mut()
+        let lane = if self.active_profile != SystemProfileId::Runner {
+            self.compressor_lane
+                .as_deref_mut()
+                .unwrap_or(self.runner_lane.as_mut())
         } else {
             self.runner_lane.as_mut()
         };
         session.compact_zone2_now(target_pct, &mut ModelRouter::from_backend(lane), spent_nusd)
     }
 
-    /// Public turn execution entry point without internal attempt callbacks.
     pub fn run_user_turn_direct<S: OsSandboxPort>(
         &mut self,
         session: &mut PersistentSession,

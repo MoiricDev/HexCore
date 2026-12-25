@@ -3,6 +3,9 @@
 //! Separates forward-pass state/memory regimes (`StandardAttention`, `LoopedRecurrent`,
 //! `LinearHybrid`, `BlockDiffusion`) and wire reasoning codecs from specific model slugs.
 
+use alloc::format;
+use alloc::string::String;
+
 /// Forward-pass compute and state-memory regime governing KV/state caching and latency guards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ArchitectureRegime {
@@ -77,7 +80,13 @@ impl ReasoningEffortCodec {
             ),
             Self::StandardLevelsNoNone if kind == 1 => (Some("low"), None),
             Self::ContinuousScale100 if kind == 7 => {
-                let c = if scale < 1 { 1 } else if scale > 100 { 100 } else { scale };
+                let c = if scale < 1 {
+                    1
+                } else if scale > 100 {
+                    100
+                } else {
+                    scale
+                };
                 (None, Some(c as u32))
             }
             _ => match kind {
@@ -240,5 +249,73 @@ impl ExecutionProfile {
 impl Default for ExecutionProfile {
     fn default() -> Self {
         Self::standard()
+    }
+}
+
+/// Parses a reasoning strength specifier into `(kind, scale, budget)` without regexes.
+pub fn parse_effort_spec(raw: &str) -> Result<(u8, u8, u32), String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "auto" | "default" => return Ok((0, 0, 0)),
+        "none" | "off" | "disabled" | "false" => return Ok((1, 0, 0)),
+        "low" => return Ok((2, 0, 0)),
+        "medium" | "med" => return Ok((3, 0, 0)),
+        "high" => return Ok((4, 0, 0)),
+        "xhigh" | "x-high" | "extra-high" => return Ok((5, 0, 0)),
+        "max" | "maximum" => return Ok((6, 0, 0)),
+        _ => {}
+    }
+    if let Some(rest) = lower.strip_prefix("scale:") {
+        let val = rest
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| format!("invalid reasoning scale `{raw}`; expected integer in 1..=100"))?;
+        if !(1..=100).contains(&val) {
+            return Err(format!(
+                "reasoning scale `{val}` out of range; expected 1..=100"
+            ));
+        }
+        return Ok((7, val, 0));
+    }
+    if let Some(rest) = lower.strip_prefix("budget:") {
+        let val = rest.trim().parse::<u32>().map_err(|_| {
+            format!("invalid reasoning token budget `{raw}`; expected integer >= 1024")
+        })?;
+        if val < 1_024 {
+            return Err(format!(
+                "reasoning token budget `{val}` too small; minimum is 1024 tokens"
+            ));
+        }
+        return Ok((8, 0, val));
+    }
+    if let Ok(num) = lower.parse::<u32>() {
+        return match num {
+            1..=100 => Ok((7, num as u8, 0)),
+            1_024..=u32::MAX => Ok((8, 0, num)),
+            _ => Err(format!(
+                "ambiguous numeric reasoning effort `{num}`; use `1..=100` for DeepSeek V4.1 prompt scale or `>= 1024` for a thinking-token cap"
+            )),
+        };
+    }
+    Err(format!(
+        "unsupported reasoning effort `{raw}`; expected `auto`, `none`, `low`, `medium`, `high`, `xhigh`, `max`, `1..=100`, or `>=1024`"
+    ))
+}
+
+/// Fallback codec resolution when a caller supplies an unresolved generic dialect.
+#[must_use]
+pub fn fallback_codec_for_model(model: &str) -> ReasoningEffortCodec {
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("deepseek-v4p1")
+        || lower.contains("deepseek-v4.1")
+        || lower.contains("deepseek-v4-1")
+    {
+        ReasoningEffortCodec::ContinuousScale100
+    } else if lower.contains("glm-5p4") || lower.contains("glm-5.4") {
+        ReasoningEffortCodec::TriLevelLowHighMax
+    } else if lower.contains("glm-5p3") || lower.contains("glm-5.3") {
+        ReasoningEffortCodec::StandardLevelsNoNone
+    } else {
+        ReasoningEffortCodec::StandardLevels
     }
 }

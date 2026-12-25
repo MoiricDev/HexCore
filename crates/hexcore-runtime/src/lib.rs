@@ -50,6 +50,13 @@ pub use composite_lanes::{
     AstChunkMeta, CodeIndexPort, ComputeTopology, DrexGateConfig, PureCodeIndex, RoutePolicy,
     chunk_rust_source,
 };
+pub use composite_lanes::{
+    CompositeOrchestrator, MIN_TURN2_CACHE_HIT_RATIO, lane_session_affinity_key,
+};
+pub use composite_pipeline::{
+    CompositeRetrievalPipeline, FunnelServices, RetrievalTurnReceipt,
+    query_has_concrete_code_anchors,
+};
 pub use config::{
     ProfileConfig, ResolvedUserConfig, UserConfig, default_config_path, load_config, save_config,
     validate_profile_name,
@@ -90,17 +97,15 @@ pub use pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nus
 pub use probes::{profile_probe_tool_spec, verify_probe_tool_spec};
 pub use profile_driver::{run_profile_pool_loop, run_profile_pool_loop_with_sandbox};
 pub use profile_router::{
-    CompositeOrchestrator, CompositeRetrievalPipeline, FunnelServices,
-    MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS, MIN_TURN2_CACHE_HIT_RATIO,
-    ProfilePoolRouter, ResolvedLaneModels, RetrievalTurnReceipt, RouteReceipt, RustcDiagnosticSpan,
-    has_error_diagnostics, lane_session_affinity_key, parse_rustc_json_diagnostics,
-    query_has_concrete_code_anchors, turn_is_clean_synthesis_seam,
+    MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS, ProfilePoolRouter,
+    ResolvedLaneModels, RouteReceipt, turn_is_clean_synthesis_seam,
 };
 pub use protocol_uds::{
     FIREWORKS_GLM_ARBITER_MODEL, FIREWORKS_GLM_FLASH_MODEL, FIREWORKS_MINIMAX_MODEL,
     LaneTierFallback, ModelHealthProbe, ModelHealthRegistry, ResolvedLaneTiers,
     configured_model_ids, resolve_all_lane_tiers, resolve_lane_tier_with_fallback,
 };
+pub use rustc_diag::{RustcDiagnosticSpan, has_error_diagnostics, parse_rustc_json_diagnostics};
 pub use session::{
     ExtraToolHandler, ExtraToolOutput, ModelRouter, NeurosymbolicArm, PersistentSession,
     SessionConfig, SessionDriver, SessionOutcome, ToolExecTrace, TurnTrace,

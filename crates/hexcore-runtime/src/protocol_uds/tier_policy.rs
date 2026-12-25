@@ -118,6 +118,110 @@ impl Default for crate::protocol_uds::model_health::ModelHealthRegistry {
     }
 }
 
+/// Filters `live` down to non-router base models that support `tier` on `provider`.
+pub(crate) fn filter_live_for_tier(
+    live: &[String],
+    provider: &str,
+    tier: ServiceTier,
+) -> Vec<String> {
+    live.iter()
+        .filter(|id| {
+            !id.starts_with("accounts/fireworks/routers/")
+                && is_model_live(id, live, provider, tier)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Filters out router aliases, returning canonical base live model IDs.
+pub(crate) fn base_live_models(live: &[String]) -> Vec<String> {
+    live.iter()
+        .filter(|id| !id.starts_with("accounts/fireworks/routers/"))
+        .cloned()
+        .collect()
+}
+
+/// Returns `true` when `live` advertises a dedicated `-spot` or `-us-spot` router for `model_id`.
+pub(crate) fn has_spot_router(model_id: &str, live: &[String]) -> bool {
+    let slug = model_id.rsplit('/').next().unwrap_or(model_id);
+    let spot = format!("accounts/fireworks/routers/{slug}-spot");
+    let us_spot = format!("accounts/fireworks/routers/{slug}-us-spot");
+    live.iter().any(|id| id == &spot || id == &us_spot)
+}
+
+/// Hot-refreshes idle lane backing models when live health polling discovers newer increments.
+pub(crate) fn refresh_pool_models(
+    runner: &mut (dyn ModelBackendPort + Send),
+    synth: [Option<&mut Box<dyn ModelBackendPort + Send>>; 3],
+    arbiter: &mut Option<Box<dyn ModelBackendPort + Send>>,
+    tie_breaker: &mut Option<Box<dyn ModelBackendPort + Send>>,
+    resolved: &mut ResolvedLaneModels,
+    next: &ResolvedLaneModels,
+) {
+    if next.runner != resolved.runner && runner.switch_model(&next.runner).is_ok() {
+        resolved.runner = next.runner.clone();
+    }
+    crate::profile_sidecar::refresh_synthesis_lanes(
+        synth,
+        &mut resolved.synthesis,
+        next.synthesis.as_deref(),
+    );
+    crate::profile_sidecar::refresh_optional_lane(
+        arbiter,
+        &mut resolved.arbiter,
+        next.arbiter.as_deref(),
+    );
+    crate::profile_sidecar::refresh_optional_lane(
+        tie_breaker,
+        &mut resolved.tie_breaker,
+        next.tie_breaker.as_deref(),
+    );
+}
+
+/// Applies resolved per-lane effective [`ServiceTier`] overrides to all lanes in a pool.
+pub(crate) fn apply_pool_lane_tiers(
+    runner: &mut (dyn ModelBackendPort + Send),
+    synth: [Option<&mut Box<dyn ModelBackendPort + Send>>; 3],
+    arbiter: Option<&mut Box<dyn ModelBackendPort + Send>>,
+    tie_breaker: Option<&mut Box<dyn ModelBackendPort + Send>>,
+    tiers: &ResolvedLaneTiers,
+) {
+    apply_tier_to_lane("runner", runner, tiers.runner);
+    if let Some(t) = tiers.synthesis {
+        for (name, lane) in ["synthesis", "decider", "compressor"]
+            .into_iter()
+            .zip(synth)
+        {
+            if let Some(l) = lane {
+                apply_tier_to_lane(name, l.as_mut(), t);
+            }
+        }
+    }
+    if let (Some(l), Some(t)) = (arbiter, tiers.arbiter) {
+        apply_tier_to_lane("arbiter", l.as_mut(), t);
+    }
+    if let (Some(l), Some(t)) = (tie_breaker, tiers.tie_breaker) {
+        apply_tier_to_lane("tie_breaker", l.as_mut(), t);
+    }
+}
+
+/// Updates primary reasoning effort while keeping sidecar decider/compressor fast.
+pub(crate) fn apply_pool_reasoning_effort(
+    runner: &mut (dyn ModelBackendPort + Send),
+    lanes: [Option<&mut Box<dyn ModelBackendPort + Send>>; 3],
+    effort: hexcore_ports::provider::ReasoningEffort,
+) -> Result<(), String> {
+    runner
+        .set_reasoning_effort(effort)
+        .map_err(|e| format!("{e:?}"))?;
+    for lane in lanes.into_iter().flatten() {
+        if let Err(err) = lane.set_reasoning_effort(effort) {
+            eprintln!("lane reasoning effort sync skipped: {err:?}");
+        }
+    }
+    Ok(())
+}
+
 /// Applies resolved per-lane effective [`ServiceTier`] overrides without masking backend errors.
 pub(crate) fn apply_tier_to_lane(
     lane_name: &'static str,

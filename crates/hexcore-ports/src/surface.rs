@@ -9,11 +9,24 @@
 //! - `wire::encode_*` / `wire::decode_*`: `O(B)` in serialized byte length.
 //!   Space complexity: `O(Q_sub + Q_evt)` bounded queue/ring buffers.
 
-use alloc::{borrow::ToOwned, collections::{BTreeMap, VecDeque}, format, string::String, vec::Vec};
 pub use crate::topology::WorkflowKind;
-pub use hexcore_kernel::ledger::{EventId, RequestId, SessionEventRecord, SessionLedger, ToolCallId, TurnId, TurnStatus, WorkItemId};
+use alloc::{
+    borrow::ToOwned,
+    collections::{BTreeMap, VecDeque},
+    format,
+    string::String,
+    vec::Vec,
+};
+pub use hexcore_kernel::ledger::{
+    EventId, RequestId, SessionEventRecord, SessionLedger, ToolCallId, TurnId, TurnStatus,
+    WorkItemId,
+};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WorkflowStepState { Done, Active, Queued }
+pub enum WorkflowStepState {
+    Done,
+    Active,
+    Queued,
+}
 
 impl WorkflowStepState {
     /// Canonical lowercase wire label (`O(1)`).

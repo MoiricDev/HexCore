@@ -14,7 +14,7 @@ use hexcore_ports::composite::{
 };
 use hexcore_ports::model::{ModelPortError, StratifiedPrompt};
 
-use crate::composite_lanes::CompositeOrchestrator;
+use crate::composite_lanes::{CompositeOrchestrator, RerankStage, score_with_lru};
 use crate::rustc_diag::RustcDiagnosticSpan;
 
 pub const L1_TOP_K: usize = 12;
@@ -69,14 +69,6 @@ pub struct FunnelServices<'a> {
     pub reranker: &'a mut dyn RerankPort,
     pub expander: Option<&'a mut dyn ProposalExpansionPort>,
     pub file_texts: &'a BTreeMap<String, String>,
-}
-
-struct RerankStage<'a> {
-    instruction: &'a str,
-    query: &'a str,
-    query_hash: [u8; 32],
-    stage_name: &'a str,
-    stage_id: u8,
 }
 
 impl CompositeRetrievalPipeline {
@@ -137,33 +129,72 @@ impl CompositeRetrievalPipeline {
         let query_hash = sha256_digest(effective_query.as_bytes());
 
         let (mut top_l1, l1_cache_hits) = score_with_lru(
-            svc.index, svc.reranker,
-            &RerankStage { instruction: "Score Rust AST chunk relevance to query", query: &effective_query, query_hash, stage_name: "l1", stage_id: 1 },
+            svc.index,
+            svc.reranker,
+            &RerankStage {
+                instruction: "Score Rust AST chunk relevance to query",
+                query: &effective_query,
+                query_hash,
+                stage_name: "l1",
+                stage_id: 1,
+            },
             &recalled,
         )?;
-        top_l1.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.meta.chunk_id.cmp(&b.meta.chunk_id)));
+        top_l1.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.meta.chunk_id.cmp(&b.meta.chunk_id))
+        });
         top_l1.truncate(L1_TOP_K);
 
         let mut promoted: Vec<ScoredChunk> = Vec::new();
         let mut seen_paths = BTreeMap::new();
         for c in &top_l1 {
-            if seen_paths.contains_key(&c.meta.file_path) { continue; }
+            if seen_paths.contains_key(&c.meta.file_path) {
+                continue;
+            }
             seen_paths.insert(c.meta.file_path.clone(), true);
-            let full_text = svc.file_texts.get(&c.meta.file_path).cloned().unwrap_or_else(|| c.text.clone());
+            let full_text = svc
+                .file_texts
+                .get(&c.meta.file_path)
+                .cloned()
+                .unwrap_or_else(|| c.text.clone());
             let mut meta = c.meta.clone();
             meta.content_sha256 = sha256_digest(full_text.as_bytes());
-            promoted.push(ScoredChunk { meta, score: c.score, text: full_text });
+            promoted.push(ScoredChunk {
+                meta,
+                score: c.score,
+                text: full_text,
+            });
         }
 
         let (mut l2_scored, l2_cache_hits) = score_with_lru(
-            svc.index, svc.reranker,
-            &RerankStage { instruction: "Determine whether this Rust module defines types, trait bounds, or call sites required for the task", query: &effective_query, query_hash, stage_name: "l2", stage_id: 2 },
+            svc.index,
+            svc.reranker,
+            &RerankStage {
+                instruction: "Determine whether this Rust module defines types, trait bounds, or call sites required for the task",
+                query: &effective_query,
+                query_hash,
+                stage_name: "l2",
+                stage_id: 2,
+            },
             &promoted,
         )?;
-        l2_scored.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.meta.file_path.cmp(&b.meta.file_path)));
+        l2_scored.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.meta.file_path.cmp(&b.meta.file_path))
+        });
         l2_scored.truncate(L2_MAX_FILES);
 
-        let anchored_files: Vec<AnchoredFile> = l2_scored.into_iter().map(|c| AnchoredFile { file_path: c.meta.file_path, content_sha256: c.meta.content_sha256, content_utf8: c.text }).collect();
+        let anchored_files: Vec<AnchoredFile> = l2_scored
+            .into_iter()
+            .map(|c| AnchoredFile {
+                file_path: c.meta.file_path,
+                content_sha256: c.meta.content_sha256,
+                content_utf8: c.text,
+            })
+            .collect();
 
         let mut appended_delta_files = 0usize;
         let anchor = match &self.anchor {
@@ -275,50 +306,4 @@ impl CompositeRetrievalPipeline {
         self.orchestrator
             .check_cache_health(lane, turn_number, prompt_tokens, cached_tokens)
     }
-}
-
-fn score_with_lru(
-    index: &mut dyn CodeIndexPort,
-    reranker: &mut dyn RerankPort,
-    stage: &RerankStage<'_>,
-    items: &[ScoredChunk],
-) -> Result<(Vec<ScoredChunk>, usize), String> {
-    let mut results = items.to_vec();
-    let mut miss_indices = Vec::new();
-    let mut miss_docs = Vec::new();
-    let mut hits = 0usize;
-    for (idx, item) in items.iter().enumerate() {
-        if let Some(cached) =
-            index.lookup_rerank_cache(stage.query_hash, item.meta.content_sha256, stage.stage_id)
-        {
-            results[idx].score = cached;
-            hits += 1;
-        } else {
-            miss_indices.push(idx);
-            miss_docs.push(item.text.clone());
-        }
-    }
-    if !miss_docs.is_empty() {
-        let scores = reranker
-            .rerank(stage.instruction, stage.query, &miss_docs, stage.stage_name)
-            .map_err(|e| format!("{} rerank failed: {e:?}", stage.stage_name))?;
-        if scores.len() != miss_indices.len() {
-            return Err(format!(
-                "{} rerank returned {} scores for {} docs",
-                stage.stage_name,
-                scores.len(),
-                miss_indices.len()
-            ));
-        }
-        for (idx, score) in miss_indices.into_iter().zip(scores) {
-            results[idx].score = score;
-            index.store_rerank_cache(
-                stage.query_hash,
-                results[idx].meta.content_sha256,
-                stage.stage_id,
-                score,
-            );
-        }
-    }
-    Ok((results, hits))
 }

@@ -5,18 +5,15 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
-pub use hexcore_kernel::context::{ArchitectureRegime, CapabilityMask, ConvergencePolicy, ExecutionProfile, ModelDescriptor, ModelDialect, ReasoningEffortCodec, ReasoningHistoryMode, ReasoningWireMode, ServingCustody, SignatureDomain, ToolCallPrior, WeightFidelity};
+pub use hexcore_kernel::context::{
+    ArchitectureRegime, CapabilityMask, ConvergencePolicy, ExecutionProfile, ModelDescriptor,
+    ModelDialect, ReasoningEffortCodec, ReasoningHistoryMode, ReasoningWireMode, ServingCustody,
+    SignatureDomain, ToolCallPrior, WeightFidelity,
+};
 use hexcore_kernel::json::Json;
-pub use hexcore_kernel::prefix_slot::{
-    PREFIX_SLOT_CAPACITY, PrefixRestorePlan, PrefixSlotEntry, PrefixSlotKey, PrefixSlotTable,
-};
+pub use hexcore_kernel::prefix_slot::*;
 pub use hexcore_kernel::telemetry::TokenBreakdown;
-pub use hexcore_kernel::voc::{
-    CALIBRATED_VSA_CYCLE_HAMMING_HALT_Q16, EPISTEMIC_STEP_FRAME_BYTES, EpistemicStepFrame,
-    EpistemicThermodynamicBudgeter, StepEnergySample, ThermodynamicAction,
-    ThermodynamicBudgetConfig, ThermodynamicDecision, VocAction, VocHaltConfig, VocHaltDecision,
-    VocThermodynamicMonitor, VocThinkMonitor,
-};
+pub use hexcore_kernel::voc::*;
 
 pub use crate::compaction::{CompactionRequest, DynCompressionPort, SpanCompressionPort};
 pub use crate::escalation::{
@@ -488,11 +485,19 @@ pub trait ModelBackendPort: StochasticModelPort {
         crate::provider::ReasoningEffort::Auto
     }
     /// Updates the target [`crate::provider::ReasoningEffort`] for subsequent inference turns.
-    fn set_reasoning_effort(&mut self, _effort: crate::provider::ReasoningEffort) -> Result<(), ModelPortError> {
-        Err(ModelPortError::UnsupportedCapability("set_reasoning_effort"))
+    fn set_reasoning_effort(
+        &mut self,
+        _effort: crate::provider::ReasoningEffort,
+    ) -> Result<(), ModelPortError> {
+        Err(ModelPortError::UnsupportedCapability(
+            "set_reasoning_effort",
+        ))
     }
     /// Updates the lane's active [`crate::provider::ServiceTier`] (e.g. per-lane fallback to Standard).
-    fn set_service_tier(&mut self, _tier: crate::provider::ServiceTier) -> Result<(), ModelPortError> {
+    fn set_service_tier(
+        &mut self,
+        _tier: crate::provider::ServiceTier,
+    ) -> Result<(), ModelPortError> {
         Ok(())
     }
 }

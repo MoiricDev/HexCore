@@ -19,9 +19,7 @@
 //! bytes and a single bounded SSE line buffer.
 pub mod dialect_wire;
 pub mod typed_decision;
-pub use dialect_wire::{
-    RunawayThinkingGuard, effective_timeout_secs, step_down_effort_for_codec,
-};
+pub use dialect_wire::{RunawayThinkingGuard, effective_timeout_secs, step_down_effort_for_codec};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::time::{Duration, Instant};
@@ -891,18 +889,19 @@ impl OpenAiSseStream {
         });
         let reason = self.pending_stop.take().unwrap_or(StopReason::EndTurn);
         if self.emit_turn_sealed {
-            self.pending.push_back(ModelStreamDelta::TurnSealed(StochasticReceipt {
-                output: reason,
-                usage: self.last_usage,
-                timing: DispatchTiming {
-                    ttft_ns,
-                    stream_ns: self.stream_ns,
-                    sse_frames: self.sse_frames,
-                    capacity_retries: self.capacity_retries,
-                },
-                cache_hit_bytes: self.cache_hit_bytes,
-                model_fingerprint: self.model_fingerprint.clone(),
-            }));
+            self.pending
+                .push_back(ModelStreamDelta::TurnSealed(StochasticReceipt {
+                    output: reason,
+                    usage: self.last_usage,
+                    timing: DispatchTiming {
+                        ttft_ns,
+                        stream_ns: self.stream_ns,
+                        sse_frames: self.sse_frames,
+                        capacity_retries: self.capacity_retries,
+                    },
+                    cache_hit_bytes: self.cache_hit_bytes,
+                    model_fingerprint: self.model_fingerprint.clone(),
+                }));
         } else {
             self.pending.push_back(ModelStreamDelta::Terminal(reason));
         }

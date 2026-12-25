@@ -11,16 +11,21 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::alloc::Allocator;
-pub use dialect::{CapabilityMask, ConvergencePolicy, ModelDescriptor, ModelDialect, ReasoningWireMode, ServingCustody, ToolCallPrior, WeightFidelity};
-pub use pack_anchor::{AnchoredFile, ContextDelta, ContextPackAnchor};
-pub use regime::{ArchitectureRegime, ExecutionProfile, ReasoningEffortCodec, ReasoningHistoryMode};
+pub use dialect::{
+    CapabilityMask, ConvergencePolicy, ModelDescriptor, ModelDialect, ReasoningWireMode,
+    ServingCustody, ToolCallPrior, WeightFidelity,
+};
 pub use meter::{
     AtomicTokenMeter, CompactionNode, HardClampOutcome, RolloverSeed, TokenBudgetConfig,
     TokenMeterState, WatermarkDecision, commit_compaction, evaluate_watermark, resolve_hard_clamp,
 };
+pub use pack_anchor::{AnchoredFile, ContextDelta, ContextPackAnchor};
 pub use reasoning::{
     PortableThinking, ProjectedReasoning, SignatureDomain, normalize_inline_think_tags,
     project_reasoning,
+};
+pub use regime::{
+    ArchitectureRegime, ExecutionProfile, ReasoningEffortCodec, ReasoningHistoryMode,
 };
 pub use zones::{
     CacheBreakpoint, ContextError, CoreToolDescriptor, DEFAULT_INLINE_TOOL_TOKEN_CAP,

@@ -86,7 +86,9 @@ impl PooledMechanismDialectAdapter {
     #[must_use]
     pub fn regime_for_model(&self, model_id: &str) -> ArchitectureRegime {
         self.find_binding(model_id)
-            .map_or(ArchitectureRegime::StandardAttention, |b| b.execution.regime)
+            .map_or(ArchitectureRegime::StandardAttention, |b| {
+                b.execution.regime
+            })
     }
 }
 
