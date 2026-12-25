@@ -75,7 +75,8 @@ fn pooled_adapter_separates_looped_glm5p4_from_standard_glm5p3_and_other_regimes
     assert!(dlin.require_sticky_session_affinity);
 
     // 5. BlockDiffusion (Fast-dLLM v2): hard-gated away from structured tool calls.
-    let ddiff = adapter.resolve_dialect(custody, fidelity, "Efficient-Large-Model/Fast_dLLM_v2_1.5B");
+    let ddiff =
+        adapter.resolve_dialect(custody, fidelity, "Efficient-Large-Model/Fast_dLLM_v2_1.5B");
     assert_eq!(ddiff.execution.regime, ArchitectureRegime::BlockDiffusion);
     assert_eq!(
         ddiff.execution.effort_codec,

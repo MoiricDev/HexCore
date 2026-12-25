@@ -78,7 +78,16 @@ fn pure_code_index_wal_roundtrip_hybrid_recall_and_rerank_lru() {
     )
     .expect("upsert 3");
 
-    let wal_path = std::path::PathBuf::from("/data/tmp/hexcore_code_index_oracle.wal");
+    let scratch = if std::path::Path::new("/data/tmp").is_dir() {
+        std::path::PathBuf::from("/data/tmp")
+    } else if let Ok(home) = std::env::var("HOME") {
+        let p = std::path::PathBuf::from(home).join(".hexcore-ci-tmp");
+        let _ = std::fs::create_dir_all(&p);
+        p
+    } else {
+        std::env::temp_dir()
+    };
+    let wal_path = scratch.join("hexcore_code_index_oracle.wal");
     idx.persist_wal(&wal_path).expect("persist wal");
     let loaded = PureCodeIndex::load_wal(&wal_path).expect("load wal");
     let _ = std::fs::remove_file(&wal_path);

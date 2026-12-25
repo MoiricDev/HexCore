@@ -58,7 +58,10 @@ fn flex_and_spot_keep_glm5p4_and_emit_warning_when_lane_falls_back_to_standard()
     let live = fireworks_live_with_glm5p4_no_flex();
     let health = ModelHealthRegistry::new();
     let live_cl = live.clone();
-    health.set_probe(Arc::new(move || Ok(live_cl.clone())), Duration::from_secs(60));
+    health.set_probe(
+        Arc::new(move || Ok(live_cl.clone())),
+        Duration::from_secs(60),
+    );
 
     // Under ServiceTier::Flex, Runner/Synthesis/TieBreaker use Flex, while Arbiter keeps
     // glm-5p4 (NOT downgraded to glm-5p3!) on Standard with an explicit warning.
