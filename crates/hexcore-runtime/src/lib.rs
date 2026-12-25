@@ -9,6 +9,7 @@ pub mod agent_home;
 pub mod catalog;
 pub mod cloud_tools;
 mod composite_lanes;
+mod composite_pipeline;
 pub mod config;
 pub mod credentials;
 pub mod dialect_registry;
@@ -45,10 +46,7 @@ pub use agent_home::{
     AgentHomeInfo, CANONICAL_AGENT_HOME, collect_confined_files, is_forbidden_operator_path,
     render_declarative_bootstrap_spec, resolve_or_bootstrap_agent_home,
 };
-pub use config::{
-    ProfileConfig, ResolvedUserConfig, UserConfig, default_config_path, load_config, save_config,
-    validate_profile_name,
-};
+pub use config::{ProfileConfig, ResolvedUserConfig, UserConfig, default_config_path, load_config, save_config, validate_profile_name};
 pub use credentials::{
     ZeroizingString, clear_provider_key, default_store_path, load_provider_secret, load_store,
     resolve_api_key_noninteractive, store_provider_key, zeroize_string,
@@ -82,9 +80,9 @@ pub use pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nus
 pub use probes::{profile_probe_tool_spec, verify_probe_tool_spec};
 pub use profile_driver::{run_profile_pool_loop, run_profile_pool_loop_with_sandbox};
 pub use profile_router::{
-    CompositeOrchestrator, MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS, MIN_TURN2_CACHE_HIT_RATIO,
-    ProfilePoolRouter, ResolvedLaneModels, RouteReceipt, RustcDiagnosticSpan, has_error_diagnostics,
-    lane_session_affinity_key, parse_rustc_json_diagnostics, turn_is_clean_synthesis_seam,
+    CompositeOrchestrator, CompositeRetrievalPipeline, FunnelServices, MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS, MIN_TURN2_CACHE_HIT_RATIO,
+    ProfilePoolRouter, ResolvedLaneModels, RetrievalTurnReceipt, RouteReceipt, RustcDiagnosticSpan, has_error_diagnostics,
+    lane_session_affinity_key, parse_rustc_json_diagnostics, query_has_concrete_code_anchors, turn_is_clean_synthesis_seam,
 };
 pub use protocol_uds::{
     FIREWORKS_GLM_ARBITER_MODEL, FIREWORKS_GLM_FLASH_MODEL, FIREWORKS_MINIMAX_MODEL,
