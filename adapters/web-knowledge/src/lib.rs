@@ -13,20 +13,26 @@
 //! - Zero-tool claim extractor emitting span-verified [`ClaimCandidate`]s.
 //! - Deterministic `$0` offline [`FakeWebKnowledgeAdapter`] for unit/integration oracles.
 
+mod discovery;
 pub mod extract;
 pub mod fake;
+mod feed_extract;
 pub mod fetcher;
 pub mod handlers;
+mod html_extract;
 mod json_extract;
+mod json_nested;
 pub mod sanitize;
 pub mod search;
 pub mod ssrf;
 
+pub use discovery::{build_fallback_discovery_urls, is_news_or_fresh_query};
 pub use extract::{
     MAX_CLAIMS_PER_CHUNK, MAX_PROSE_SENTENCES, extract_claims_from_chunk,
     parse_iso8601_date_to_epoch_s,
 };
 pub use fake::{FakeResponse, FakeWebKnowledgeAdapter};
+pub use feed_extract::parse_rfc2822_date_to_epoch_s;
 pub use fetcher::UreqWebKnowledgeAdapter;
 pub use handlers::{PrimarySourceKind, classify_primary_source};
 pub use sanitize::{contains_prompt_injection_directive, sanitize_html_to_text, sanitize_payload};

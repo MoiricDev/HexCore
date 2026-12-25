@@ -229,7 +229,7 @@ pub fn workspace_tool_specs(_allow_write: bool) -> Vec<ToolSpec> {
         ToolSpec {
             name: String::from("web_verify_fact"),
             description: String::from(
-                "Checks local Realms canon first; on miss or stale TTL, gates a quarantined HTTPS probe through PolicyGate and pins warranted facts to EpistemicBlackboard.",
+                "Checks local Realms canon first; on miss, gates a quarantined HTTPS probe through PolicyGate. Prefer passing only query for structured auto-discovery (News RSS, HN, Wikipedia, arXiv, HuggingFace); pass url/urls only for known JSON, RSS/Atom, or static doc endpoints.",
             ),
             parameters_json: String::from(
                 "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"subject\":{\"type\":\"string\"},\"predicate\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"urls\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"ttl_s\":{\"type\":\"integer\"},\"force_refresh\":{\"type\":\"boolean\"},\"repo\":{\"type\":\"string\"}},\"required\":[\"query\"]}",

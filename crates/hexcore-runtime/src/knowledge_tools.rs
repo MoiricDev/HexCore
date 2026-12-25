@@ -46,11 +46,20 @@ use hexcore_ports::containment::{
 use hexcore_ports::knowledge::{UntrustedEvidenceChunk, WebFetchRequest, WebKnowledgePort};
 use hexcore_ports::verification::sha256_bytes;
 use hexcore_web_knowledge::{
-    UreqWebKnowledgeAdapter, build_discovery_urls, classify_primary_source,
-    parse_and_validate_https_url,
+    UreqWebKnowledgeAdapter, build_discovery_urls, build_fallback_discovery_urls,
+    classify_primary_source, parse_and_validate_https_url,
 };
 
 use crate::workspace_tools::{hex_encode, json_error};
+
+use crate::knowledge_rank::{
+    UrlDiagnostic, is_thin_html_spa_shell, query_rank_tokens, rank_and_disambiguate_excerpts,
+    rank_warranted_facts,
+};
+use crate::knowledge_render::{
+    SurfTrace, WIRE_FACTS_CAP, push_diagnostics_json, push_surf_trace_json,
+    render_local_cache_hit_json, render_resolution_json,
+};
 
 /// Default local `Realms` cache freshness TTL (`24 hours`).
 pub const DEFAULT_REALMS_TTL_S: u64 = 86_400;
@@ -622,43 +631,6 @@ fn rewrite_query_for_fallback(query: &str, subject_opt: Option<&str>) -> String 
     }
 }
 
-struct SurfTrace<'a> {
-    states: &'a [&'static str],
-    urls_probed: &'a [String],
-    hops_used: u8,
-    tie_breaker_used: bool,
-    partial_errors: &'a [String],
-}
-
-fn push_surf_trace_json(out: &mut String, trace: &SurfTrace<'_>) {
-    out.push_str(",\"surf_trace\":{\"states\":[");
-    for (idx, st) in trace.states.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        push_json_escaped(out, st);
-    }
-    out.push_str("],\"urls_probed\":[");
-    for (idx, u) in trace.urls_probed.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        push_json_escaped(out, u);
-    }
-    out.push_str(&format!(
-        "],\"hops_used\":{},\"tie_breaker_used\":{}",
-        trace.hops_used, trace.tie_breaker_used
-    ));
-    out.push_str(",\"partial_errors\":[");
-    for (idx, err) in trace.partial_errors.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        push_json_escaped(out, err);
-    }
-    out.push_str("]}");
-}
-
 /// Executes `web_verify_fact` with an explicit [`WebKnowledgePort`], [`PolicyGate`],
 /// [`EpistemicBlackboard`], [`RealmsBackend`], and `now_epoch_s` clock (`O(R_local + B + C log C)`).
 ///
@@ -730,6 +702,8 @@ pub fn exec_web_verify_fact_with_port<P: WebKnowledgePort>(
     let mut urls_probed: Vec<String> = Vec::new();
     let mut probed_set: BTreeSet<String> = BTreeSet::new();
     let mut fetch_errors: Vec<String> = Vec::new();
+    let mut url_diags: Vec<UrlDiagnostic> = Vec::new();
+    let rank_tokens = query_rank_tokens(query, subject_opt);
 
     // 1. LocalCheck: Realms canon check first (0 network bytes on fresh hit).
     debug_assert!(fsm.capabilities().allows_local_read());
@@ -821,12 +795,16 @@ pub fn exec_web_verify_fact_with_port<P: WebKnowledgePort>(
                 debug_assert!(fsm.capabilities().allows_search_discover());
                 if matches!(action, SurfAction::Tier1TieBreaker) {
                     tie_breaker_mode = true;
-                } else if matches!(action, SurfAction::RewriteQuery) && explicit_urls.is_empty() {
-                    let rewritten = rewrite_query_for_fallback(discovery_seed, subject_opt);
-                    for u in build_discovery_urls(&rewritten) {
-                        if !candidate_pool.iter().any(|existing| existing == &u) {
-                            candidate_pool.push(u);
+                } else if matches!(action, SurfAction::RewriteQuery) {
+                    if explicit_urls.is_empty() {
+                        let rewritten = rewrite_query_for_fallback(discovery_seed, subject_opt);
+                        for u in build_fallback_discovery_urls(&rewritten) {
+                            if !candidate_pool.iter().any(|existing| existing == &u) {
+                                candidate_pool.push(u);
+                            }
                         }
+                    } else if candidate_pool.iter().all(|u| probed_set.contains(u)) {
+                        break;
                     }
                 }
 
@@ -962,20 +940,54 @@ pub fn exec_web_verify_fact_with_port<P: WebKnowledgePort>(
                             continue;
                         }
                     };
+                    let mut chunk_verified_one: Vec<VerifiedClaimCandidate> = Vec::new();
                     for cand in candidates {
                         if let Ok(verified) =
                             cand.verify_into_kernel(&chunk.sanitized_bytes, computed_sha)
                         {
-                            chunk_verified.push(verified);
+                            chunk_verified_one.push(verified);
                         }
                     }
+                    let extracted_count = chunk_verified_one.len();
+                    if is_thin_html_spa_shell(
+                        &chunk.content_type,
+                        chunk.sanitized_bytes.len(),
+                        &chunk_verified_one,
+                    ) {
+                        url_diags.push(UrlDiagnostic {
+                            url: chunk.final_url.clone(),
+                            content_type: chunk.content_type.clone(),
+                            sanitized_bytes: chunk.sanitized_bytes.len(),
+                            extracted_claims: extracted_count,
+                            kept_claims: 0,
+                            hint: String::from(
+                                "HTML yielded <160B body text (likely client-rendered SPA); try RSS/Atom feed or omit urls for auto-discovery",
+                            ),
+                        });
+                        continue;
+                    }
+                    let kept_count = chunk_verified_one.len();
+                    if kept_count == 0 {
+                        url_diags.push(UrlDiagnostic {
+                            url: chunk.final_url.clone(),
+                            content_type: chunk.content_type.clone(),
+                            sanitized_bytes: chunk.sanitized_bytes.len(),
+                            extracted_claims: extracted_count,
+                            kept_claims: 0,
+                            hint: String::from(
+                                "payload extracted zero span-verified claims; try a structured JSON/RSS/Atom endpoint or omit urls for auto-discovery",
+                            ),
+                        });
+                    }
+                    chunk_verified.extend(chunk_verified_one);
                 }
-                let selected = crate::knowledge_match::select_verified_claims(
+                let mut selected = crate::knowledge_match::select_verified_claims(
                     chunk_verified,
                     subject_opt,
                     pred_opt,
                     !explicit_urls.is_empty(),
                 );
+                rank_and_disambiguate_excerpts(&mut selected, &rank_tokens);
                 verified_candidates.extend(selected);
                 let verified_count = verified_candidates.len().min(usize::from(u16::MAX)) as u16;
                 action = fsm.step(SurfEvent::ClaimsExtracted { verified_count });
@@ -1036,20 +1048,23 @@ pub fn exec_web_verify_fact_with_port<P: WebKnowledgePort>(
         let mut out = String::from("{\"ok\":false,\"error\":");
         push_json_escaped(&mut out, &msg);
         out.push_str(&format!(",\"net_bytes\":{total_net_bytes}"));
+        push_diagnostics_json(&mut out, &url_diags);
         push_surf_trace_json(&mut out, &trace);
         out.push('}');
         return (out, false, false);
     }
 
+    rank_warranted_facts(&mut warranted_facts, &rank_tokens);
+
     // 3. Pin promoted WarrantedFacts into EpistemicBlackboard and persist to Realms.
-    let mut persisted_ids: Vec<String> = Vec::new();
+    let mut persisted_count: usize = 0;
     let mut pinned_fact_ids: Vec<u64> = Vec::new();
-    for fact in &warranted_facts {
+    for fact in warranted_facts.iter().take(WIRE_FACTS_CAP) {
         if let Some(fid) = pin_warranted_fact_to_blackboard(blackboard, fact) {
             pinned_fact_ids.push(fid.0);
         }
-        if let Ok(rec) = persist_warranted_fact_to_realms(realms, fact) {
-            persisted_ids.push(rec.id);
+        if persist_warranted_fact_to_realms(realms, fact).is_ok() {
+            persisted_count += 1;
         }
     }
 
@@ -1058,7 +1073,7 @@ pub fn exec_web_verify_fact_with_port<P: WebKnowledgePort>(
         total_net_bytes,
         &warranted_facts,
         &contested_pairs,
-        &persisted_ids,
+        persisted_count,
         &pinned_fact_ids,
         &trace,
     );
@@ -1097,136 +1112,6 @@ pub(crate) fn exec_web_verify_fact_runtime(
         &backend,
         current_epoch_s(),
     )
-}
-
-fn render_local_cache_hit_json(
-    query: &str,
-    hits: &[RealmsCanonRecord],
-    ttl_remaining_s: u64,
-    pinned_fact_ids: &[u64],
-    trace: &SurfTrace<'_>,
-) -> String {
-    let mut out = String::from(
-        "{\"ok\":true,\"source\":\"realms_local_canon\",\"voc_decision\":\"local_cache_hit\",\"net_bytes\":0,\"ttl_remaining_s\":",
-    );
-    out.push_str(&ttl_remaining_s.to_string());
-    out.push_str(",\"query\":");
-    push_json_escaped(&mut out, query);
-    out.push_str(",\"warranted_facts\":[");
-    for (idx, rec) in hits.iter().take(16).enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push_str(&rec.to_json_line());
-    }
-    out.push_str("],\"contested\":[],\"blackboard_fact_ids\":[");
-    for (idx, fid) in pinned_fact_ids.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push_str(&fid.to_string());
-    }
-    out.push(']');
-    push_surf_trace_json(&mut out, trace);
-    out.push('}');
-    out
-}
-
-fn render_resolution_json(
-    query: &str,
-    net_bytes: usize,
-    warranted: &[WarrantedFact],
-    contested: &[(ClaimWitness, ClaimWitness)],
-    persisted_ids: &[String],
-    pinned_fact_ids: &[u64],
-    trace: &SurfTrace<'_>,
-) -> String {
-    let mut out = String::from(
-        "{\"ok\":true,\"source\":\"external_verified\",\"voc_decision\":\"external_probe_warranted\",\"net_bytes\":",
-    );
-    out.push_str(&net_bytes.to_string());
-    out.push_str(",\"query\":");
-    push_json_escaped(&mut out, query);
-    out.push_str(",\"warranted_facts\":[");
-    for (idx, f) in warranted.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        push_warranted_fact_json(&mut out, f);
-    }
-    out.push_str("],\"contested\":[");
-    for (idx, (wa, wb)) in contested.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"witness_a\":");
-        push_witness_json(&mut out, wa);
-        out.push_str(",\"witness_b\":");
-        push_witness_json(&mut out, wb);
-        out.push('}');
-    }
-    out.push_str("],\"realms_persisted_ids\":[");
-    for (idx, id) in persisted_ids.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        push_json_escaped(&mut out, id);
-    }
-    out.push_str("],\"blackboard_fact_ids\":[");
-    for (idx, fid) in pinned_fact_ids.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push_str(&fid.to_string());
-    }
-    out.push(']');
-    push_surf_trace_json(&mut out, trace);
-    out.push('}');
-    out
-}
-
-fn push_warranted_fact_json(out: &mut String, f: &WarrantedFact) {
-    out.push_str("{\"subject\":");
-    push_json_escaped(out, &f.triple.subject);
-    out.push_str(",\"predicate\":");
-    push_json_escaped(out, &f.triple.predicate);
-    out.push_str(",\"object\":");
-    push_json_escaped(out, &f.triple.object);
-    out.push_str(",\"tier\":");
-    push_json_escaped(out, f.tier.as_str());
-    out.push_str(",\"source_url\":");
-    push_json_escaped(out, &f.source_id);
-    out.push_str(",\"verbatim_quote\":");
-    push_json_escaped(out, &f.verbatim_quote);
-    out.push_str(",\"doc_sha256\":");
-    push_json_escaped(out, &hex_encode(&f.span_proof.doc_sha256));
-    out.push_str(&format!(
-        ",\"byte_offset\":{},\"byte_len\":{},\"valid_from\":{},\"observed_at\":{},\"corroborating_count\":{},\"invalidated_count\":{}}}",
-        f.span_proof.byte_offset,
-        f.span_proof.byte_len,
-        f.valid_from,
-        f.observed_at,
-        f.corroborating_count,
-        f.invalidated_witnesses.len()
-    ));
-}
-
-fn push_witness_json(out: &mut String, w: &ClaimWitness) {
-    out.push_str("{\"subject\":");
-    push_json_escaped(out, &w.triple.subject);
-    out.push_str(",\"predicate\":");
-    push_json_escaped(out, &w.triple.predicate);
-    out.push_str(",\"object\":");
-    push_json_escaped(out, &w.triple.object);
-    out.push_str(",\"tier\":");
-    push_json_escaped(out, w.tier.as_str());
-    out.push_str(",\"source_url\":");
-    push_json_escaped(out, &w.source_id);
-    out.push_str(",\"verbatim_quote\":");
-    push_json_escaped(out, &w.verbatim_quote);
-    out.push_str(",\"doc_sha256\":");
-    push_json_escaped(out, &hex_encode(&w.span_proof.doc_sha256));
-    out.push('}');
 }
 
 /// Validates that a `Realms` canon directory path is clean (`O(1)`).
