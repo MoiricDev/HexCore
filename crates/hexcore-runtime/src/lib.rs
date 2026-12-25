@@ -46,7 +46,14 @@ pub use agent_home::{
     AgentHomeInfo, CANONICAL_AGENT_HOME, collect_confined_files, is_forbidden_operator_path,
     render_declarative_bootstrap_spec, resolve_or_bootstrap_agent_home,
 };
-pub use config::{ProfileConfig, ResolvedUserConfig, UserConfig, default_config_path, load_config, save_config, validate_profile_name};
+pub use composite_lanes::{
+    AstChunkMeta, CodeIndexPort, ComputeTopology, DrexGateConfig, PureCodeIndex, RoutePolicy,
+    chunk_rust_source,
+};
+pub use config::{
+    ProfileConfig, ResolvedUserConfig, UserConfig, default_config_path, load_config, save_config,
+    validate_profile_name,
+};
 pub use credentials::{
     ZeroizingString, clear_provider_key, default_store_path, load_provider_secret, load_store,
     resolve_api_key_noninteractive, store_provider_key, zeroize_string,
@@ -70,8 +77,11 @@ pub use hierarchy::{
     verify_milestone_tool_spec, write_handoff_atomic,
 };
 pub use llm_acumen::{
-    AcumenClient, AcumenConfig, AcumenEdgeMetadata, AcumenEdgeStatusReport, AcumenTransportMode,
+    AcumenClient, AcumenConfig, AcumenEdgeMetadata, AcumenEdgeStatusReport, AcumenRaggedClient,
+    AcumenTransportMode,
 };
+#[cfg(feature = "cloud-openai")]
+pub use llm_openai_compat;
 pub use platonic::{
     OperatingPosture, PlatonicHandoffAssessment, PlatonicWarrantStatus, assess_platonic_handoff,
     mode_system_prompt, mode_system_prompt_for_profile,
@@ -80,9 +90,11 @@ pub use pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nus
 pub use probes::{profile_probe_tool_spec, verify_probe_tool_spec};
 pub use profile_driver::{run_profile_pool_loop, run_profile_pool_loop_with_sandbox};
 pub use profile_router::{
-    CompositeOrchestrator, CompositeRetrievalPipeline, FunnelServices, MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS, MIN_TURN2_CACHE_HIT_RATIO,
-    ProfilePoolRouter, ResolvedLaneModels, RetrievalTurnReceipt, RouteReceipt, RustcDiagnosticSpan, has_error_diagnostics,
-    lane_session_affinity_key, parse_rustc_json_diagnostics, query_has_concrete_code_anchors, turn_is_clean_synthesis_seam,
+    CompositeOrchestrator, CompositeRetrievalPipeline, FunnelServices,
+    MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS, MIN_TURN2_CACHE_HIT_RATIO,
+    ProfilePoolRouter, ResolvedLaneModels, RetrievalTurnReceipt, RouteReceipt, RustcDiagnosticSpan,
+    has_error_diagnostics, lane_session_affinity_key, parse_rustc_json_diagnostics,
+    query_has_concrete_code_anchors, turn_is_clean_synthesis_seam,
 };
 pub use protocol_uds::{
     FIREWORKS_GLM_ARBITER_MODEL, FIREWORKS_GLM_FLASH_MODEL, FIREWORKS_MINIMAX_MODEL,
@@ -108,9 +120,10 @@ pub use warrant_gate::{
     enforce_tool_slot_warrants,
 };
 pub use workspace_tools::{
-    ArenaSpillBridge, EngineeringPhase, ToolbeltProfile, build_workspace_policy_gate, build_workspace_policy_gate_session, build_workspace_policy_gate_with_phase,
-    canonicalize_repos, canonicalize_repos_with_posture, is_safe_rel_path, is_verification_spec_path, process_engineering_phase, resolve_confined_path,
-    set_process_engineering_phase, verify_citations, verify_grounded_citations, workspace_tool_specs, workspace_tool_specs_with_profile,
+    ArenaSpillBridge, EngineeringPhase, ToolbeltProfile, build_workspace_policy_gate,
+    build_workspace_policy_gate_session, build_workspace_policy_gate_with_phase,
+    canonicalize_repos, canonicalize_repos_with_posture, is_safe_rel_path,
+    is_verification_spec_path, process_engineering_phase, resolve_confined_path,
+    set_process_engineering_phase, verify_citations, verify_grounded_citations,
+    workspace_tool_specs, workspace_tool_specs_with_profile,
 };
-#[cfg(feature = "cloud-openai")]
-pub use llm_openai_compat;

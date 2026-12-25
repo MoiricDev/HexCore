@@ -256,12 +256,13 @@ impl TypedDecisionPort for OpenAiCompatAdapter {
                 build_typed_decision_payload(&wire_model, prompt, questions)
             },
         )?;
-        let body = resp.into_body().read_to_string().map_err(|e| {
-            ModelPortError::ProviderFault {
-                status: 0,
-                message: format!("read typed decision body: {e}"),
-            }
-        })?;
+        let body =
+            resp.into_body()
+                .read_to_string()
+                .map_err(|e| ModelPortError::ProviderFault {
+                    status: 0,
+                    message: format!("read typed decision body: {e}"),
+                })?;
         parse_typed_decision_response(&body, questions)
     }
 }

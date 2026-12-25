@@ -29,7 +29,10 @@ fn context_pack_anchor_sorts_dedupes_and_locks_zone2_head() {
     assert_eq!(anchor_1.files().len(), 2);
     assert_eq!(anchor_1.files()[0].file_path, "src/a.rs");
     assert_eq!(anchor_1.files()[1].file_path, "src/b.rs");
-    assert_eq!(anchor_1.sealed_prefix_floor(), anchor_1.encoded_bytes().len());
+    assert_eq!(
+        anchor_1.sealed_prefix_floor(),
+        anchor_1.encoded_bytes().len()
+    );
 
     let mut delta = ContextDelta::default();
     assert!(!delta.append_if_new(&anchor_1, f_a));

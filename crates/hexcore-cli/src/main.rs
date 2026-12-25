@@ -4,6 +4,7 @@ mod bootstrap;
 mod cli;
 mod cli_help;
 mod cmd_composable;
+mod cmd_composite;
 mod cmd_home;
 mod config;
 mod credentials;
@@ -40,10 +41,7 @@ use llm_openai_compat::{OpenAiCompatAdapter, OpenAiCompatConfig, RetryPolicy, su
 use telemetry_fabrico11y::{FabricSpindlePipeline, resolve_spindle_socket};
 
 use crate::bootstrap::CliSandboxBootstrap;
-use crate::cli::{
-    AuthCommand, CliAction, CliMode, ConfigCommand, ContextCommand, DaemonOptions, ModelsOptions,
-    ProfileCommand, RunOptions,
-};
+use crate::cli::{AuthCommand, CliAction, CliMode, ConfigCommand, ContextCommand, DaemonOptions, ModelsOptions, ProfileCommand, RunOptions};
 
 use crate::cli_help::{resolve_budget_model_id, resolve_effective_toolbelt_profile};
 
@@ -384,9 +382,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        CliAction::Execute(CliMode::Composable { subcommand, args }) => {
-            cmd_composable::run(&subcommand, &args)
-        }
+        CliAction::Execute(CliMode::Composable { subcommand, args }) => cmd_composable::run(&subcommand, &args),
         CliAction::Execute(mode) => dispatch_unimplemented_surface(mode),
     }
 }

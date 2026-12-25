@@ -259,7 +259,7 @@ where
         "home" => parse_home(iter),
         "models" => parse_models(iter),
         "run" => parse_session_invocation(iter, None, SessionSurfaceTarget::ExplicitRun),
-        "capabilities" => Ok(CliAction::Execute(CliMode::Composable {
+        "capabilities" | "composite" => Ok(CliAction::Execute(CliMode::Composable {
             subcommand: first,
             args: iter.collect(),
         })),

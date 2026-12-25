@@ -1,12 +1,14 @@
 //! Composite multi-lane orchestration helpers: per-lane sticky session affinity keys,
 //! prefix-cache anomaly detection, and `Sovereign` / `Runner` / `Tandem` / `Arbiter` routing.
 
-use hexcore_app::composite_profile::{ComputeTopology, is_topology_compatible, profile_spec};
+pub use hexcore_app::composite_profile::{ComputeTopology, is_topology_compatible, profile_spec};
 use hexcore_app::lineage::SystemProfileId;
-use hexcore_kernel::retrieval_funnel::{
+pub use hexcore_code_index::{PureCodeIndex, chunk_rust_source};
+pub use hexcore_kernel::retrieval_funnel::{
     CacheMissAnomaly, DrexGateConfig, RoutePolicy, TypedAnswerDist, detect_cache_miss_anomaly,
     evaluate_gate1, evaluate_gate3_deadlock, select_gate2_winner,
 };
+pub use hexcore_ports::composite::{AstChunkMeta, CodeIndexPort};
 
 /// Default minimum acceptable prefix-cache hit ratio on Turn >= 2 for remote cloud lanes.
 pub const MIN_TURN2_CACHE_HIT_RATIO: f32 = 0.75;
