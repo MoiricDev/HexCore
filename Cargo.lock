@@ -304,6 +304,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hexcore-code-index"
+version = "0.1.0"
+dependencies = [
+ "hexcore-kernel",
+ "hexcore-ports",
+]
+
+[[package]]
 name = "hexcore-dialect-lfm"
 version = "0.1.0"
 dependencies = [

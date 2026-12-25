@@ -24,6 +24,7 @@ members = [
     "adapters/vcs-github",
     "adapters/web-knowledge",
     "adapters/workspace",
+    "adapters/code-index",
     "xtask",
 ]
 default-members = [
@@ -49,6 +50,7 @@ default-members = [
     "adapters/vcs-github",
     "adapters/web-knowledge",
     "adapters/workspace",
+    "adapters/code-index",
 ]
 
 [workspace.package]
