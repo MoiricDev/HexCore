@@ -28,10 +28,10 @@ use crate::handlers::classify_primary_source;
 use crate::sanitize::sanitize_payload;
 use crate::ssrf::{parse_and_validate_https_url, resolve_and_validate_host, resolve_redirect_url};
 
-/// Hard ceiling on raw HTML bytes read before tag-stripping (`256 KiB`).
-const MAX_RAW_HTML_READ_BYTES: usize = 262_144;
-/// Reject responses advertising a `Content-Length` above `1 MiB` before reading.
-const MAX_ADVERTISED_CONTENT_LENGTH: usize = 1_048_576;
+/// Hard ceiling on raw HTML bytes read before tag-stripping (`1 MiB`).
+const MAX_RAW_HTML_READ_BYTES: usize = 1_048_576;
+/// Reject responses advertising a `Content-Length` above `4 MiB` before reading.
+const MAX_ADVERTISED_CONTENT_LENGTH: usize = 4_194_304;
 
 /// Quarantined HTTPS fetcher backed by [`ureq::Agent`] with zero ambient credentials.
 #[derive(Clone, Debug)]
@@ -130,7 +130,7 @@ impl WebKnowledgePort for UreqWebKnowledgeAdapter {
                 .header("User-Agent", &self.user_agent)
                 .header(
                     "Accept",
-                    "application/json, application/atom+xml, text/plain;q=0.9, text/html;q=0.5",
+                    "application/rss+xml, application/atom+xml, application/xml;q=0.9, application/json;q=0.9, text/plain;q=0.8, text/html;q=0.5",
                 )
                 .call()
                 .map_err(|err| {

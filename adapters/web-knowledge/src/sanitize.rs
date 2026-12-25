@@ -20,7 +20,7 @@ pub fn sanitize_payload(raw: &[u8], content_type: &str, max_bytes: usize) -> Vec
     let is_html = ct_lower.contains("html") || looks_like_html(&text);
 
     let cleaned = if is_html {
-        sanitize_html_to_text(&text)
+        crate::html_extract::sanitize_html_document(&text)
     } else {
         sanitize_structured_text(&text)
     };
@@ -70,7 +70,7 @@ pub fn sanitize_html_to_text(html: &str) -> String {
             // Skip entire dangerous/non-textual elements
             if matches!(
                 tag_name.as_str(),
-                "script" | "style" | "noscript" | "svg" | "iframe"
+                "script" | "style" | "noscript" | "svg" | "iframe" | "template"
             ) {
                 let close_pat = format!("</{tag_name}");
                 if let Some(close_idx) = html_lower[i..].find(&close_pat) {

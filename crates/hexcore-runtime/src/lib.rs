@@ -1,9 +1,6 @@
 //! Composition-root library wiring adapters, ports, and `hexcore-kernel`.
-//!
-//! Every CLI and batch evaluation workflow executes through [`SessionDriver`]
-//! and [`ModelRouter`] over `CoreState` and `SessionLedger` so outer surfaces
-//! never maintain parallel conversation state or invoke model ports outside
-//! the 9-phase Sans-I/O kernel lifecycle.
+//! Every CLI and evaluation workflow runs through [`SessionDriver`] and [`ModelRouter`]
+//! over `CoreState` and `SessionLedger` inside the 9-phase Sans-I/O kernel lifecycle.
 
 pub mod agent_home;
 pub mod catalog;
@@ -18,6 +15,8 @@ pub mod github_tools;
 pub mod hierarchy;
 mod home_path_guard;
 mod knowledge_match;
+mod knowledge_rank;
+mod knowledge_render;
 pub mod knowledge_tools;
 pub mod plane_tools;
 pub mod platonic;

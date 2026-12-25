@@ -7,12 +7,14 @@ use hexcore_kernel::json::Json;
 use hexcore_ports::knowledge::{ClaimCandidate, UntrustedEvidenceChunk};
 
 use crate::extract::{
-    MAX_CLAIMS_PER_CHUNK, derive_subject_from_url, find_verifiable_quote,
+    MAX_CLAIMS_PER_CHUNK, clamp_utf8_prefix, derive_subject_from_url, find_verifiable_quote,
     parse_iso8601_date_to_epoch_s, push_anchored_claim,
 };
+use crate::json_nested::{extract_nested_payload_object, root_has_parent_fields};
 
 const MAX_RECORDS: usize = 8;
 const MAX_CLAIMS_PER_RECORD: usize = 8;
+const MAX_JSON_OBJECT_BYTES: usize = 280;
 
 const RECORD_ARRAY_KEYS: &[&str] = &[
     "hits", "items", "results", "data", "entries", "records", "stories", "posts", "articles",
@@ -62,6 +64,9 @@ pub(crate) fn extract_from_generic_json(
     out: &mut Vec<ClaimCandidate>,
 ) {
     if let Some(items) = find_primary_record_array(root) {
+        if root.as_object().is_some() && root_has_parent_fields(root) {
+            extract_record_scalars(chunk, text, sha, root, out, 6);
+        }
         for entry in items.iter().take(MAX_RECORDS) {
             if out.len() >= MAX_CLAIMS_PER_CHUNK {
                 break;
@@ -69,6 +74,9 @@ pub(crate) fn extract_from_generic_json(
             let record = unwrap_record_object(entry);
             extract_record_scalars(chunk, text, sha, record, out, MAX_CLAIMS_PER_RECORD);
         }
+        return;
+    }
+    if extract_nested_payload_object(chunk, text, root, out) {
         return;
     }
     extract_record_scalars(chunk, text, sha, root, out, MAX_CLAIMS_PER_CHUNK);
@@ -191,9 +199,10 @@ fn extract_record_scalars(
         let Some(quote) = find_verifiable_quote(text, &val_str) else {
             continue;
         };
+        let bounded = clamp_utf8_prefix(quote, MAX_JSON_OBJECT_BYTES);
         let before = out.len();
         push_anchored_claim(
-            chunk, text, sha, &subject, k, &val_str, quote, valid_from, false, out,
+            chunk, text, sha, &subject, k, bounded, bounded, valid_from, false, out,
         );
         if out.len() > before {
             emitted += 1;

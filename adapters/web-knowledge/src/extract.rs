@@ -24,7 +24,20 @@ use crate::sanitize::contains_prompt_injection_directive;
 pub const MAX_CLAIMS_PER_CHUNK: usize = 64;
 
 /// Maximum span-anchored prose sentences emitted when structured/KV extraction yields zero claims.
-pub const MAX_PROSE_SENTENCES: usize = 8;
+pub const MAX_PROSE_SENTENCES: usize = 16;
+
+/// Clamps `s` to at most `max_bytes` on a valid UTF-8 char boundary (`O(1)`).
+#[must_use]
+pub(crate) fn clamp_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
 
 /// Extracts span-verified [`ClaimCandidate`]s from `chunk` with zero tool affordances.
 pub fn extract_claims_from_chunk(
@@ -43,6 +56,7 @@ pub fn extract_claims_from_chunk(
     let (kind, _inferred_tier) = classify_primary_source(&chunk.final_url);
 
     let mut parsed_json = false;
+    let mut is_feed = false;
     let mut out = Vec::new();
     match kind {
         PrimarySourceKind::OpenAiCompatModels
@@ -63,7 +77,14 @@ pub fn extract_claims_from_chunk(
         }
         PrimarySourceKind::ArxivAtom => {
             if text.contains("<entry") || text.contains("<title>") {
-                extract_from_arxiv_atom(chunk, text, computed_sha256, &mut out);
+                is_feed = true;
+                crate::feed_extract::extract_from_feed_xml(
+                    chunk,
+                    text,
+                    computed_sha256,
+                    true,
+                    &mut out,
+                );
             } else {
                 extract_from_kv_lines(chunk, text, computed_sha256, &mut out);
             }
@@ -88,16 +109,25 @@ pub fn extract_claims_from_chunk(
             if let Ok(json) = Json::parse(text) {
                 parsed_json = true;
                 extract_from_generic_json(chunk, text, computed_sha256, &json, &mut out);
+            } else if crate::feed_extract::looks_like_feed_xml(&chunk.content_type, text) {
+                is_feed = true;
+                crate::feed_extract::extract_from_feed_xml(
+                    chunk,
+                    text,
+                    computed_sha256,
+                    false,
+                    &mut out,
+                );
             } else {
                 extract_from_kv_lines(chunk, text, computed_sha256, &mut out);
             }
         }
     }
 
-    if out.is_empty() && !parsed_json {
+    if out.is_empty() && !parsed_json && !is_feed {
         extract_from_kv_lines(chunk, text, computed_sha256, &mut out);
     }
-    if out.is_empty() && !parsed_json {
+    if out.len() < 4 && !parsed_json && !is_feed {
         extract_from_prose_sentences(chunk, text, computed_sha256, &mut out);
     }
     Ok(out)
@@ -515,76 +545,6 @@ fn extract_from_duckduckgo_json(
                 }
             }
         }
-    }
-}
-
-fn extract_from_arxiv_atom(
-    chunk: &UntrustedEvidenceChunk,
-    text: &str,
-    sha: [u8; 32],
-    out: &mut Vec<ClaimCandidate>,
-) {
-    let entry_slice = match text.find("<entry") {
-        Some(idx) => &text[idx..],
-        None => text,
-    };
-    let id_val = extract_xml_tag_value(entry_slice, "id");
-    let subject = id_val
-        .as_deref()
-        .and_then(|s| s.rsplit('/').next())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&chunk.final_url);
-    let published_val = extract_xml_tag_value(entry_slice, "published");
-    let valid_from = published_val
-        .as_deref()
-        .and_then(parse_iso8601_date_to_epoch_s)
-        .unwrap_or(chunk.fetched_at_epoch_s);
-
-    if let Some(id_raw) = id_val.as_deref() {
-        push_anchored_claim(
-            chunk, text, sha, subject, "arxiv_id", id_raw, id_raw, valid_from, false, out,
-        );
-    }
-    if let Some(title) = extract_xml_tag_value(entry_slice, "title") {
-        push_anchored_claim(
-            chunk, text, sha, subject, "title", &title, &title, valid_from, false, out,
-        );
-    }
-    if let Some(pub_str) = published_val {
-        push_anchored_claim(
-            chunk,
-            text,
-            sha,
-            subject,
-            "published",
-            &pub_str,
-            &pub_str,
-            valid_from,
-            false,
-            out,
-        );
-    }
-    if let Some(summary) = extract_xml_tag_value(entry_slice, "summary") {
-        // Anchor a concise first-line/first-sentence excerpt verbatim from `summary`.
-        let excerpt: &str = summary.lines().next().unwrap_or(&summary).trim();
-        if !excerpt.is_empty() {
-            push_anchored_claim(
-                chunk, text, sha, subject, "summary", excerpt, excerpt, valid_from, false, out,
-            );
-        }
-    }
-}
-
-fn extract_xml_tag_value(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end_rel = xml[start..].find(&close)?;
-    let raw = xml[start..start + end_rel].trim();
-    if raw.is_empty() {
-        None
-    } else {
-        Some(raw.to_owned())
     }
 }
 

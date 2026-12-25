@@ -39,33 +39,21 @@ pub fn url_encode_query(q: &str) -> String {
     out
 }
 
-/// Returns `true` when `query` references AI models, weights, or checkpoint identifiers (`O(|q|)`).
-#[must_use]
-fn is_model_related_query(query: &str) -> bool {
-    let lower = query.to_ascii_lowercase();
-    const MODEL_KEYWORDS: &[&str] = &[
-        "model", "llm", "deepseek", "qwen", "llama", "flash", "v4", "gguf", "weights",
-    ];
-    MODEL_KEYWORDS.iter().any(|kw| lower.contains(kw))
-}
-
 /// Builds a bounded, prioritized list of unauthenticated public HTTPS discovery URLs (`O(|q|)`).
 ///
 /// - Direct `https://...` URLs return `[url]`.
 /// - `arxiv:<id>` queries return `[https://export.arxiv.org/api/query?id_list=<id>]`.
-/// - Bare natural-language queries return 4 prioritized public HTTPS endpoints (Wikipedia API,
-///   HuggingFace model search, arXiv Atom search, and DuckDuckGo Instant Answer JSON).
+/// - News/recency queries prioritize Google News RSS and HN `search_by_date`.
+/// - Other bare queries return Wikipedia API, HuggingFace, arXiv Atom, and DuckDuckGo JSON.
 #[must_use]
 pub fn build_discovery_urls(query: &str) -> Vec<String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
-
     if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
         return vec![trimmed.to_owned()];
     }
-
     if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("arxiv:") {
         let id = trimmed[6..].trim();
         if !id.is_empty() {
@@ -75,20 +63,7 @@ pub fn build_discovery_urls(query: &str) -> Vec<String> {
             )];
         }
     }
-
-    let enc = url_encode_query(trimmed);
-    let wiki = format!(
-        "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={enc}&srlimit=3&format=json&utf8=1"
-    );
-    let hf = format!("https://huggingface.co/api/models?search={enc}&limit=3");
-    let arxiv = format!("https://export.arxiv.org/api/query?search_query=all:{enc}&max_results=3");
-    let ddg = format!("https://api.duckduckgo.com/?q={enc}&format=json&no_html=1&skip_disambig=1");
-
-    if is_model_related_query(trimmed) {
-        vec![wiki, hf, arxiv, ddg]
-    } else {
-        vec![wiki, arxiv, ddg, hf]
-    }
+    crate::discovery::build_prioritized_urls(trimmed)
 }
 
 #[cfg(test)]
