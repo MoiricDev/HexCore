@@ -195,3 +195,151 @@ fn openai_compat_serializes_flex_router_prompt_cache_key_and_reasoning_strength_
         "expected integer V4.1 scale reasoning_effort:85 in body: {body_scale}"
     );
 }
+
+#[test]
+fn looped_dialect_serializes_tri_level_effort_preserved_history_and_guards_runaway_thinking() {
+    use hexcore_ports::dialect::{
+        ExecutionProfile, ReasoningEffortCodec, ReasoningHistoryMode,
+    };
+    use hexcore_ports::model::{ModelStreamDelta, StopReason};
+    use llm_openai_compat::{
+        RunawayThinkingGuard, effective_timeout_secs, step_down_effort_for_codec,
+    };
+
+    let mut looped_prompt = sample_prompt();
+    looped_prompt.dialect.family_id = "looped";
+    looped_prompt.dialect.execution = ExecutionProfile::looped_recurrent();
+    assert_eq!(
+        looped_prompt.dialect.execution.effort_codec,
+        ReasoningEffortCodec::TriLevelLowHighMax
+    );
+    assert_eq!(
+        looped_prompt.dialect.execution.reasoning_history,
+        ReasoningHistoryMode::Preserved
+    );
+
+    // Auto must emit explicit "high" + "reasoning_history":"preserved" (never omit -> silent max!).
+    let body_auto = capture_single_post_body(|base_url| {
+        let mut cfg = OpenAiCompatConfig::from_preset(
+            ProviderPreset::Fireworks,
+            Some(OpenAiCompatConfig::bearer_secret("fw-test-key")),
+        );
+        cfg.base_url = base_url;
+        cfg.model = String::from("accounts/fireworks/models/glm-5p4");
+        cfg.service_tier = ServiceTier::Standard;
+        cfg.reasoning_effort = ReasoningEffort::Auto;
+        let mut adapter = OpenAiCompatAdapter::new(cfg).expect("init looped adapter");
+        for d in adapter.stream(&looped_prompt).expect("stream looped auto") {
+            let _ = d.expect("delta");
+        }
+    });
+    assert!(
+        body_auto.contains("\"reasoning_effort\":\"high\""),
+        "looped Auto must emit explicit high (not omit): {body_auto}"
+    );
+    assert!(
+        body_auto.contains("\"reasoning_history\":\"preserved\""),
+        "looped dialect must emit reasoning_history:\"preserved\": {body_auto}"
+    );
+
+    // None must clamp to "low" (never "none" -> HTTP 400!).
+    let body_none = capture_single_post_body(|base_url| {
+        let mut cfg = OpenAiCompatConfig::from_preset(
+            ProviderPreset::Fireworks,
+            Some(OpenAiCompatConfig::bearer_secret("fw-test-key")),
+        );
+        cfg.base_url = base_url;
+        cfg.model = String::from("accounts/fireworks/models/glm-5p4");
+        cfg.service_tier = ServiceTier::Standard;
+        cfg.reasoning_effort = ReasoningEffort::None;
+        let mut adapter = OpenAiCompatAdapter::new(cfg).expect("init looped none");
+        for d in adapter.stream(&looped_prompt).expect("stream looped none") {
+            let _ = d.expect("delta");
+        }
+    });
+    assert!(
+        body_none.contains("\"reasoning_effort\":\"low\"")
+            && !body_none.contains("\"reasoning_effort\":\"none\""),
+        "looped None must clamp to low and never emit none: {body_none}"
+    );
+
+    // Extended timeout for looped Max + runaway-thinking guard & effort step-down.
+    assert!(
+        effective_timeout_secs(120, ReasoningEffort::Max, &looped_prompt.dialect) >= 240,
+        "looped Max must raise read timeout >= 240s"
+    );
+    assert_eq!(
+        step_down_effort_for_codec(
+            ReasoningEffort::Max,
+            ReasoningEffortCodec::TriLevelLowHighMax
+        ),
+        Some(ReasoningEffort::High)
+    );
+    assert_eq!(
+        step_down_effort_for_codec(
+            ReasoningEffort::High,
+            ReasoningEffortCodec::TriLevelLowHighMax
+        ),
+        Some(ReasoningEffort::Low)
+    );
+    assert_eq!(
+        step_down_effort_for_codec(
+            ReasoningEffort::Low,
+            ReasoningEffortCodec::TriLevelLowHighMax
+        ),
+        None
+    );
+
+    let mut guard = RunawayThinkingGuard::new(Some(32));
+    assert!(guard.observe_reasoning_bytes(80, 0, false).is_none());
+    let fault = guard.observe_reasoning_bytes(100, 0, false);
+    assert!(
+        fault.is_some(),
+        "exceeding cap (180/4=45 > 32) with zero visible output must trip runaway guard"
+    );
+    let mut visible_guard = RunawayThinkingGuard::new(Some(32));
+    assert!(
+        visible_guard.observe_reasoning_bytes(200, 10, false).is_none(),
+        "once visible bytes are emitted, runaway thinking guard must stay silent"
+    );
+
+    // Verify end-to-end SSE stream trips cleanly on runaway reasoning stream.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind runaway sse");
+    let addr = listener.local_addr().expect("addr");
+    let srv = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept");
+        let mut req_buf = [0u8; 4096];
+        let _ = sock.read(&mut req_buf);
+        let big_think = "x".repeat(600);
+        let sse = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {{\"choices\":[{{\"delta\":{{\"reasoning_content\":\"{big_think}\"}}}}]}}\n\ndata: [DONE]\n\n"
+        );
+        let _ = sock.write_all(sse.as_bytes());
+    });
+    let mut cfg = OpenAiCompatConfig::from_preset(
+        ProviderPreset::Fireworks,
+        Some(OpenAiCompatConfig::bearer_secret("fw-test-key")),
+    );
+    cfg.base_url = format!("http://{addr}/fireworks.ai/inference/v1");
+    cfg.model = String::from("accounts/fireworks/models/glm-5p4");
+    let mut adapter = OpenAiCompatAdapter::new(cfg).expect("adapter");
+    let mut capped_prompt = looped_prompt.clone();
+    capped_prompt.dialect.execution.max_reasoning_tokens_before_visible = Some(32);
+    let deltas: Vec<_> = adapter
+        .stream(&capped_prompt)
+        .expect("stream")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect deltas");
+    srv.join().expect("join");
+    assert!(
+        deltas.iter().any(|d| matches!(
+            d,
+            ModelStreamDelta::Terminal(StopReason::Fault(msg))
+                | ModelStreamDelta::TurnSealed(hexcore_ports::model::StochasticReceipt {
+                    output: StopReason::Fault(msg),
+                    ..
+                }) if msg.contains("loop_thinking_runaway")
+        )),
+        "expected loop_thinking_runaway fault delta; got {deltas:?}"
+    );
+}
