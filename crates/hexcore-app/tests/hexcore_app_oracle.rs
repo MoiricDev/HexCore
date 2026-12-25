@@ -57,6 +57,7 @@ impl ModelDialectAdapterPort for SyntheticAppAdapter {
             honors_tool_choice_none: true,
             tool_choice_mutates_prefix: false,
             supports_toolless_synthesis_turn: true,
+            execution: hexcore_ports::dialect::ExecutionProfile::standard(),
         }
     }
 

@@ -38,6 +38,7 @@ paths = [
     "crates/hexcore-cli/src/",
     "adapters/arena/src/",
     "adapters/dialect-lfm/src/",
+    "adapters/dialect-pool/src/",
     "adapters/dialect-qwen4/src/",
     "adapters/llm-acumen/src/",
     "adapters/llm-fake/src/",
