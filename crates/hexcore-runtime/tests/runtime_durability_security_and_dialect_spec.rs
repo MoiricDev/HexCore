@@ -510,35 +510,18 @@ fn canonical_13_tool_zone1_toolbelt_matches_system_prompts_with_zero_orphan_tool
         assert!(default_names.contains(must_have), "missing `{must_have}`");
     }
 
-    let known_all_tools: BTreeSet<String> = workspace_tool_specs_with_profile(
-        true,
-        ToolbeltProfile {
-            enable_forge: true,
-            enable_cloud: true,
-            enable_planes: true,
-            enable_profiling: true,
-            enable_visual: true,
-        },
-    )
-    .into_iter()
-    .map(|s| s.name)
-    .chain([
-        String::from("list_dir"),
-        String::from("read_slice"),
-        String::from("patch_apply"),
-    ])
-    .collect();
+    let known_all_tools: BTreeSet<String> =
+        workspace_tool_specs_with_profile(true, ToolbeltProfile::full())
+            .into_iter()
+            .map(|s| s.name)
+            .chain([
+                String::from("list_dir"),
+                String::from("read_slice"),
+                String::from("patch_apply"),
+            ])
+            .collect();
 
-    for profile in [
-        ToolbeltProfile::default(),
-        ToolbeltProfile {
-            enable_forge: true,
-            enable_cloud: true,
-            enable_planes: true,
-            enable_profiling: true,
-            enable_visual: true,
-        },
-    ] {
+    for profile in [ToolbeltProfile::default(), ToolbeltProfile::full()] {
         let mounted: BTreeSet<String> = workspace_tool_specs_with_profile(true, profile)
             .into_iter()
             .map(|s| s.name)
