@@ -52,7 +52,8 @@ fn skip_lexical(bytes: &[u8], i: usize) -> Option<usize> {
             while j < n {
                 if bytes[j] == b'"' {
                     let mut matched = 0usize;
-                    while matched < hashes && j + 1 + matched < n && bytes[j + 1 + matched] == b'#' {
+                    while matched < hashes && j + 1 + matched < n && bytes[j + 1 + matched] == b'#'
+                    {
                         matched += 1;
                     }
                     if matched == hashes {
@@ -106,8 +107,10 @@ fn extract_item_symbol(header: &str, module_prefix: &str) -> String {
     let mut name = String::from("item");
     for idx in 0..tokens.len() {
         let kw = tokens[idx];
-        if matches!(kw, "fn" | "struct" | "enum" | "trait" | "mod" | "type" | "const" | "static")
-            && let Some(next) = tokens.get(idx + 1)
+        if matches!(
+            kw,
+            "fn" | "struct" | "enum" | "trait" | "mod" | "type" | "const" | "static"
+        ) && let Some(next) = tokens.get(idx + 1)
         {
             name = format!("{kw}::{next}");
             break;
@@ -208,7 +211,10 @@ pub fn chunk_rust_source(module_prefix: &str, src: &str) -> Vec<RustItemChunk> {
             seen_open_brace = true;
         } else if b == b'}' && depth > 0 {
             depth -= 1;
-            if depth == 0 && seen_open_brace && let Some(start) = cur_start.take() {
+            if depth == 0
+                && seen_open_brace
+                && let Some(start) = cur_start.take()
+            {
                 let end = i + 1;
                 let text = &src[start..end];
                 chunks.push(RustItemChunk {
@@ -220,7 +226,11 @@ pub fn chunk_rust_source(module_prefix: &str, src: &str) -> Vec<RustItemChunk> {
                 });
                 seen_open_brace = false;
             }
-        } else if b == b';' && depth == 0 && !seen_open_brace && let Some(start) = cur_start.take() {
+        } else if b == b';'
+            && depth == 0
+            && !seen_open_brace
+            && let Some(start) = cur_start.take()
+        {
             let end = i + 1;
             let text = &src[start..end];
             chunks.push(RustItemChunk {
@@ -235,7 +245,9 @@ pub fn chunk_rust_source(module_prefix: &str, src: &str) -> Vec<RustItemChunk> {
         i += 1;
     }
 
-    if let Some(start) = cur_start && start < n {
+    if let Some(start) = cur_start
+        && start < n
+    {
         let text = &src[start..n];
         chunks.push(RustItemChunk {
             symbol_path: extract_item_symbol(text, module_prefix),

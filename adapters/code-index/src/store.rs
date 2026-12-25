@@ -28,7 +28,7 @@ struct StoredChunk {
 #[derive(Debug, Default)]
 pub struct PureCodeIndex {
     chunks: BTreeMap<u64, StoredChunk>,
-    by_hash: BTreeMap<[u8; 32], u64>,
+    by_hash: BTreeMap<(String, [u8; 32]), u64>,
     inverted: BTreeMap<String, Vec<u64>>,
     total_doc_len: usize,
     rerank_cache: BTreeMap<([u8; 32], [u8; 32], u8), f32>,
@@ -95,14 +95,35 @@ impl PureCodeIndex {
 
     fn bm25_top(&self, repo_rev: &str, query: &str, top_k: usize) -> Vec<(u64, f32)> {
         let q_toks = tokenize_code(query);
-        let n_docs = self.chunks.len().max(1) as f32;
-        let avg_dl = (self.total_doc_len as f32 / n_docs).max(1.0);
+        let mut n_docs_u = 0usize;
+        let mut rev_doc_len = 0usize;
+        for entry in self.chunks.values() {
+            if entry.meta.repo_rev == repo_rev {
+                n_docs_u += 1;
+                rev_doc_len += entry.doc_len;
+            }
+        }
+        let n_docs = n_docs_u.max(1) as f32;
+        let avg_dl = (rev_doc_len as f32 / n_docs).max(1.0);
         let mut scores: BTreeMap<u64, f32> = BTreeMap::new();
         for tok in q_toks {
             let Some(postings) = self.inverted.get(&tok) else {
                 continue;
             };
-            let df = postings.len() as f32;
+            let mut df_u = 0usize;
+            for &cid in postings {
+                if self
+                    .chunks
+                    .get(&cid)
+                    .is_some_and(|e| e.meta.repo_rev == repo_rev)
+                {
+                    df_u += 1;
+                }
+            }
+            if df_u == 0 {
+                continue;
+            }
+            let df = df_u as f32;
             let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln();
             for &cid in postings {
                 let Some(entry) = self.chunks.get(&cid) else {
@@ -150,8 +171,19 @@ impl CodeIndexPort for PureCodeIndex {
         if vec_1024.is_empty() {
             return Err(String::from("embedding vector must be non-empty"));
         }
-        if self.by_hash.contains_key(&meta.content_sha256) {
+        let hash_key = (meta.repo_rev.clone(), meta.content_sha256);
+        if self.by_hash.contains_key(&hash_key) {
             return Ok(());
+        }
+        if let Some(old) = self.chunks.remove(&meta.chunk_id) {
+            self.total_doc_len = self.total_doc_len.saturating_sub(old.doc_len);
+            let old_key = (old.meta.repo_rev, old.meta.content_sha256);
+            self.by_hash.remove(&old_key);
+            for tok in old.tokens.keys() {
+                if let Some(postings) = self.inverted.get_mut(tok) {
+                    postings.retain(|&id| id != meta.chunk_id);
+                }
+            }
         }
         let mut tf_map: BTreeMap<String, u32> = BTreeMap::new();
         let toks = tokenize_code(&format!("{} {text}", meta.symbol_path));
@@ -161,14 +193,17 @@ impl CodeIndexPort for PureCodeIndex {
             *count = count.saturating_add(1);
         }
         for tok in tf_map.keys() {
-            self.inverted.entry(tok.clone()).or_default().push(meta.chunk_id);
+            self.inverted
+                .entry(tok.clone())
+                .or_default()
+                .push(meta.chunk_id);
         }
         let vec_1024_l2 = l2_norm(vec_1024);
         let mrl_len = vec_1024_l2.len().min(MRL_DIM);
         let vec_256_l2 = l2_norm(&vec_1024_l2[..mrl_len]);
         append_wal_record(&mut self.wal_bytes, &meta, text, &vec_1024_l2);
         self.total_doc_len = self.total_doc_len.saturating_add(doc_len);
-        self.by_hash.insert(meta.content_sha256, meta.chunk_id);
+        self.by_hash.insert(hash_key, meta.chunk_id);
         self.chunks.insert(
             meta.chunk_id,
             StoredChunk {
@@ -210,27 +245,47 @@ impl CodeIndexPort for PureCodeIndex {
         let mut fused: Vec<(u64, f32)> = rrf.into_iter().collect();
         fused.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         fused.truncate(110);
+        let max_rrf = fused.first().map_or(1.0f32, |&(_, r)| r).max(f32::EPSILON);
         let mut rescored = Vec::with_capacity(fused.len());
-        for (cid, _) in fused {
+        for (cid, rrf_score) in fused {
             if let Some(chunk) = self.chunks.get(&cid) {
                 let exact = dot_f32(&q_1024, &chunk.vec_1024_l2);
+                let norm_rrf = rrf_score / max_rrf;
+                let blended = 0.75 * exact + 0.25 * norm_rrf;
                 rescored.push(ScoredChunk {
                     meta: chunk.meta.clone(),
-                    score: exact,
+                    score: blended,
                     text: chunk.text.clone(),
                 });
             }
         }
-        rescored.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.meta.chunk_id.cmp(&b.meta.chunk_id)));
+        rescored.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.meta.chunk_id.cmp(&b.meta.chunk_id))
+        });
         rescored.truncate(top_k);
         Ok(rescored)
     }
 
-    fn lookup_rerank_cache(&self, query_hash: [u8; 32], doc_hash: [u8; 32], stage: u8) -> Option<f32> {
-        self.rerank_cache.get(&(query_hash, doc_hash, stage)).copied()
+    fn lookup_rerank_cache(
+        &self,
+        query_hash: [u8; 32],
+        doc_hash: [u8; 32],
+        stage: u8,
+    ) -> Option<f32> {
+        self.rerank_cache
+            .get(&(query_hash, doc_hash, stage))
+            .copied()
     }
 
-    fn store_rerank_cache(&mut self, query_hash: [u8; 32], doc_hash: [u8; 32], stage: u8, score: f32) {
+    fn store_rerank_cache(
+        &mut self,
+        query_hash: [u8; 32],
+        doc_hash: [u8; 32],
+        stage: u8,
+        score: f32,
+    ) {
         let key = (query_hash, doc_hash, stage);
         if let std::collections::btree_map::Entry::Occupied(mut e) = self.rerank_cache.entry(key) {
             e.insert(score);

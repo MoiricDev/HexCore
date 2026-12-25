@@ -154,7 +154,9 @@ pub fn default_pricing_for_model(model_id: &str) -> PricingSchedule {
         PricingSchedule::known(75, 2, 300)
     } else if is_1214_slug(&lower) && lower.contains("ultrafast") {
         PricingSchedule::known(375, 8, 1_500)
-    } else if is_1214_slug(&lower) || (lower.contains("deepseek-v4p1-flash") && lower.contains("flex")) {
+    } else if is_1214_slug(&lower)
+        || (lower.contains("deepseek-v4p1-flash") && lower.contains("flex"))
+    {
         PricingSchedule::known(150, 3, 600)
     } else if lower.contains("deepseek-v4p1-flash") {
         PricingSchedule::known(300, 6, 1_200)
@@ -163,7 +165,9 @@ pub fn default_pricing_for_model(model_id: &str) -> PricingSchedule {
     }
 }
 fn is_1214_slug(l: &str) -> bool {
-    l.contains("deepseek-v4p1-flash-1214") || l.contains("deepseek-v4.1-flash-1214") || l.contains("deepseek-v4-1-flash-1214")
+    l.contains("deepseek-v4p1-flash-1214")
+        || l.contains("deepseek-v4.1-flash-1214")
+        || l.contains("deepseek-v4-1-flash-1214")
 }
 
 #[cfg(test)]

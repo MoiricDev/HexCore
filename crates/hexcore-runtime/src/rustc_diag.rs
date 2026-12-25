@@ -63,8 +63,11 @@ pub fn parse_rustc_json_diagnostics(stdout: &str) -> Vec<RustcDiagnosticSpan> {
         let (file_name, line_start, line_end) = match msg_obj
             .field("spans")
             .and_then(Json::as_array)
-            .and_then(|arr| arr.iter().find(|s| s.field("is_primary").and_then(Json::as_bool) == Some(true)).or_else(|| arr.first()))
-        {
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|s| s.field("is_primary").and_then(Json::as_bool) == Some(true))
+                    .or_else(|| arr.first())
+            }) {
             Some(span) => (
                 span.field("file_name")
                     .and_then(Json::as_str)

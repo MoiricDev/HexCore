@@ -10,9 +10,7 @@ use hexcore_ports::composite::{LocalProposalText, ProposalExpansionPort, RerankP
 use hexcore_ports::containment::SecretLeaseMaterial;
 use hexcore_ports::model::ModelPortError;
 
-use crate::http_dev::{
-    ParsedMeshEndpoint, validate_bearer_material, validate_mesh_http_endpoint,
-};
+use crate::http_dev::{ParsedMeshEndpoint, validate_bearer_material, validate_mesh_http_endpoint};
 
 const MAX_RAGGED_RESP_BYTES: usize = 16 * 1024 * 1024;
 
@@ -49,7 +47,12 @@ impl AcumenRaggedClient {
         })
     }
 
-    fn post_json(&self, suffix: &str, body: &str) -> Result<Json, ModelPortError> {
+    fn send_http(
+        &self,
+        method: &str,
+        suffix: &str,
+        body: Option<&str>,
+    ) -> Result<Json, ModelPortError> {
         let addr = (self.parsed.host.as_str(), self.parsed.port)
             .to_socket_addrs()
             .map_err(|e| ModelPortError::ProviderFault {
@@ -62,11 +65,12 @@ impl AcumenRaggedClient {
                 message: String::from("no socket address resolved"),
             })?;
         let timeout = Duration::from_millis(self.timeout_ms);
-        let mut stream =
-            TcpStream::connect_timeout(&addr, timeout).map_err(|e| ModelPortError::ProviderFault {
+        let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
+            ModelPortError::ProviderFault {
                 status: 0,
                 message: format!("connect {}: {e}", self.parsed.host_header),
-            })?;
+            }
+        })?;
         stream
             .set_nodelay(true)
             .map_err(|e| ModelPortError::ProviderFault {
@@ -79,12 +83,25 @@ impl AcumenRaggedClient {
                 status: 0,
                 message: format!("read timeout: {e}"),
             })?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|e| ModelPortError::ProviderFault {
+                status: 0,
+                message: format!("write timeout: {e}"),
+            })?;
         let path = format!("{}{suffix}", self.parsed.root_prefix);
-        let mut req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-            self.parsed.host_header,
-            body.len()
-        );
+        let payload_len = body.map_or(0, str::len);
+        let mut req = if body.is_some() {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {payload_len}\r\nConnection: close\r\n",
+                self.parsed.host_header
+            )
+        } else {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+                self.parsed.host_header
+            )
+        };
         if let Some(secret) = &self.bearer_token {
             let val = std::str::from_utf8(&secret.raw_value).map_err(|_| {
                 ModelPortError::CredentialBoundaryViolation(String::from("non-utf8 bearer token"))
@@ -95,7 +112,9 @@ impl AcumenRaggedClient {
             req.push_str("\r\n");
         }
         req.push_str("\r\n");
-        req.push_str(body);
+        if let Some(b) = body {
+            req.push_str(b);
+        }
         stream
             .write_all(req.as_bytes())
             .map_err(|e| ModelPortError::ProviderFault {
@@ -131,6 +150,21 @@ impl AcumenRaggedClient {
             });
         }
         Json::parse(payload).map_err(ModelPortError::MalformedProtocolFrame)
+    }
+
+    fn post_json(&self, suffix: &str, body: &str) -> Result<Json, ModelPortError> {
+        self.send_http("POST", suffix, Some(body))
+    }
+
+    /// Queries `GET /health` with optional bearer authentication and returns `ok`.
+    pub fn health(&self) -> Result<bool, ModelPortError> {
+        let json = self.send_http("GET", "/health", None)?;
+        Ok(json.field("ok").and_then(Json::as_bool).unwrap_or(false))
+    }
+
+    /// Queries `GET /health` returning the full JSON health payload.
+    pub fn health_json(&self) -> Result<Json, ModelPortError> {
+        self.send_http("GET", "/health", None)
     }
 
     /// Calls `POST /v1/embeddings` returning full L2 vectors and truncated f16 MRL bits.
@@ -211,9 +245,12 @@ impl RerankPort for AcumenRaggedClient {
         }
         body.push_str("]}");
         let json = self.post_json("/v1/rerank", &body)?;
-        let arr = json.field("scores").and_then(Json::as_array).ok_or_else(|| {
-            ModelPortError::MalformedProtocolFrame(String::from("missing `scores` array"))
-        })?;
+        let arr = json
+            .field("scores")
+            .and_then(Json::as_array)
+            .ok_or_else(|| {
+                ModelPortError::MalformedProtocolFrame(String::from("missing `scores` array"))
+            })?;
         arr.iter()
             .map(|v| match v {
                 Json::Float(f) => Ok(*f as f32),
@@ -237,12 +274,9 @@ impl ProposalExpansionPort for AcumenRaggedClient {
         push_json_escaped(&mut body, prompt);
         body.push_str(&format!(",\"max_blocks\":{max_blocks}}}"));
         let json = self.post_json("/v1/expand", &body)?;
-        let text = json
-            .field("text")
-            .and_then(Json::as_str)
-            .ok_or_else(|| {
-                ModelPortError::MalformedProtocolFrame(String::from("missing `text` field"))
-            })?;
+        let text = json.field("text").and_then(Json::as_str).ok_or_else(|| {
+            ModelPortError::MalformedProtocolFrame(String::from("missing `text` field"))
+        })?;
         let tokens = json
             .field("tokens")
             .and_then(Json::as_u64)

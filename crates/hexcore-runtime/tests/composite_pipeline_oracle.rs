@@ -73,11 +73,7 @@ impl RerankPort for FakeReranker {
 
 struct FakeExpander;
 impl ProposalExpansionPort for FakeExpander {
-    fn expand_proposal(
-        &mut self,
-        _p: &str,
-        _b: u8,
-    ) -> Result<LocalProposalText, ModelPortError> {
+    fn expand_proposal(&mut self, _p: &str, _b: u8) -> Result<LocalProposalText, ModelPortError> {
         Ok(LocalProposalText::from_raw(
             String::from("anchor prefix_cache"),
             2,
@@ -120,7 +116,9 @@ impl TypedDecisionPort for FakeDecider {
 fn composite_pipeline_runs_4_stage_funnel_lru_cache_and_gates() {
     assert!(query_has_concrete_code_anchors("fix `src/lib.rs`"));
     assert!(query_has_concrete_code_anchors("error at foo.rs:42"));
-    assert!(!query_has_concrete_code_anchors("how does prefix caching stay immutable"));
+    assert!(!query_has_concrete_code_anchors(
+        "how does prefix caching stay immutable"
+    ));
 
     let mut idx = MemIndex {
         chunks: vec![

@@ -36,7 +36,10 @@ fn sovereign_profile_pricing_affinity_and_rustc_diag_parser_verify() {
         id: String::from("b"),
         probs: vec![1.0, 0.0, 0.0, 0.0, 0.0],
     };
-    assert_eq!(sov.route_preflight(&ok, &direct, &low_blast), RoutePolicy::LocalOnly);
+    assert_eq!(
+        sov.route_preflight(&ok, &direct, &low_blast),
+        RoutePolicy::LocalOnly
+    );
 
     let tandem = CompositeOrchestrator::new(
         SystemProfileId::Tandem,
@@ -76,5 +79,9 @@ fn sovereign_profile_pricing_affinity_and_rustc_diag_parser_verify() {
     let diags = parse_rustc_json_diagnostics(sample_json);
     assert_eq!(diags.len(), 1);
     assert!(has_error_diagnostics(&diags));
-    assert!(diags[0].to_summary_line().contains("E0382 src/lib.rs:12-15"));
+    assert!(
+        diags[0]
+            .to_summary_line()
+            .contains("E0382 src/lib.rs:12-15")
+    );
 }

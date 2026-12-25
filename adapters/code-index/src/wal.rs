@@ -46,7 +46,9 @@ pub(crate) fn persist_wal_bytes(wal_bytes: &[u8], path: &Path) -> Result<(), Str
 }
 
 /// Decodes all WAL records from `path` into `(meta, text, vec_1024)` tuples (`O(B_wal)`).
-pub(crate) fn read_wal_records(path: &Path) -> Result<Vec<(AstChunkMeta, String, Vec<f32>)>, String> {
+pub(crate) fn read_wal_records(
+    path: &Path,
+) -> Result<Vec<(AstChunkMeta, String, Vec<f32>)>, String> {
     let bytes = fs::read(path).map_err(|e| format!("read WAL {}: {e}", path.display()))?;
     let mut out = Vec::new();
     let mut cur = 0usize;

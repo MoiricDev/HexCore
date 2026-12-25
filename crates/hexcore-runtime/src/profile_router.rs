@@ -14,10 +14,10 @@ use hexcore_ports::telemetry::TelemetryPort;
 
 pub use crate::composite_lanes::{CompositeOrchestrator, MIN_TURN2_CACHE_HIT_RATIO, lane_session_affinity_key};
 pub use crate::composite_pipeline::{CompositeRetrievalPipeline, FunnelServices, RetrievalTurnReceipt, query_has_concrete_code_anchors};
-pub use crate::rustc_diag::{RustcDiagnosticSpan, has_error_diagnostics, parse_rustc_json_diagnostics};
 pub use crate::profile_arbiter::{MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS};
 use crate::profile_sidecar::{ArbiterStageLanes, refresh_optional_lane, refresh_synthesis_lanes, run_arbiter_stage, run_sidecar_query_plan};
 pub use crate::profile_sidecar::{ResolvedLaneModels, RouteReceipt, turn_is_clean_synthesis_seam};
+pub use crate::rustc_diag::{RustcDiagnosticSpan, has_error_diagnostics, parse_rustc_json_diagnostics};
 use crate::session::attempt::{AttemptCallback, AttemptStreamEvent};
 use crate::session::{ModelRouter, PersistentSession, SessionOutcome};
 
@@ -31,31 +31,21 @@ pub struct ProfilePoolRouter {
     tie_breaker_lane: Option<Box<dyn ModelBackendPort + Send>>,
     resolved: ResolvedLaneModels,
     active_profile: SystemProfileId,
+    sovereign_only: bool,
 }
 
 impl ProfilePoolRouter {
-    /// Creates a single-lane pool (`Runner` only).
     #[must_use]
-    pub fn single(
-        runner: Box<dyn ModelBackendPort + Send>,
-        runner_model: impl Into<String>,
-    ) -> Self {
+    pub fn single(runner: Box<dyn ModelBackendPort + Send>, runner_model: impl Into<String>) -> Self {
         Self {
-            runner_lane: runner,
-            synthesis_lane: None,
-            decider_lane: None,
-            compressor_lane: None,
-            arbiter_lane: None,
-            tie_breaker_lane: None,
-            resolved: ResolvedLaneModels {
-                runner: runner_model.into(),
-                synthesis: None,
-                arbiter: None,
-                tie_breaker: None,
-            },
-            active_profile: SystemProfileId::Runner,
+            runner_lane: runner, synthesis_lane: None, decider_lane: None, compressor_lane: None, arbiter_lane: None, tie_breaker_lane: None,
+            resolved: ResolvedLaneModels { runner: runner_model.into(), synthesis: None, arbiter: None, tie_breaker: None },
+            active_profile: SystemProfileId::Runner, sovereign_only: false,
         }
     }
+
+    #[must_use]
+    pub fn with_sovereign_only(mut self, sovereign_only: bool) -> Self { self.sovereign_only = sovereign_only; self }
 
     /// Attaches isolated `synthesis`, `decider`, and `compressor` lanes enabling `Tandem`.
     #[must_use]
@@ -126,7 +116,8 @@ impl ProfilePoolRouter {
     /// Switches the active system profile, rejecting unavailable multi-lane profiles.
     pub fn set_active_profile(&mut self, profile: SystemProfileId) -> Result<(), String> {
         let ok = match profile {
-            SystemProfileId::Sovereign | SystemProfileId::Runner => true,
+            SystemProfileId::Sovereign => self.sovereign_only,
+            SystemProfileId::Runner => true,
             SystemProfileId::Tandem => self.has_tandem(),
             SystemProfileId::Arbiter => self.has_arbiter(),
         };
@@ -227,7 +218,8 @@ impl ProfilePoolRouter {
         sandbox: &mut S,
     ) -> (SessionOutcome, RouteReceipt) {
         let profile = self.active_profile;
-        if profile == SystemProfileId::Sovereign || profile == SystemProfileId::Runner
+        if profile == SystemProfileId::Sovereign
+            || profile == SystemProfileId::Runner
             || (profile == SystemProfileId::Tandem && !self.has_tandem())
         {
             let mut router = ModelRouter::from_backend(self.runner_lane.as_mut());

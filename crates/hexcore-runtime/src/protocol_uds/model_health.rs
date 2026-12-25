@@ -217,6 +217,11 @@ impl ModelHealthRegistry {
             None => {
                 let base_ctx = cfg.usable_input_tokens.max(1);
                 let mut out = vec![(SystemProfileId::Runner, base_ctx)];
+                if cfg.provider_preset == Some(ProviderPreset::Acumen)
+                    || cfg.provider_label.to_ascii_lowercase().contains("acumen")
+                {
+                    out.push((SystemProfileId::Sovereign, base_ctx));
+                }
                 if let Some((has_t, has_a)) = pool_caps {
                     if has_t {
                         out.push((SystemProfileId::Tandem, base_ctx));
