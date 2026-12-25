@@ -232,3 +232,38 @@ pub(crate) fn apply_tier_to_lane(
         eprintln!("lane `{lane_name}` tier sync skipped: {err:?}");
     }
 }
+
+type WarningKey = (String, String, &'static str);
+
+/// Filters `warnings` to entries not yet recorded in `seen` and inserts newly observed keys.
+pub fn filter_new_lane_tier_warnings<'a>(
+    seen: &mut std::collections::BTreeSet<WarningKey>,
+    warnings: &'a [LaneTierFallback],
+) -> Vec<&'a LaneTierFallback> {
+    let mut fresh = Vec::new();
+    for w in warnings {
+        let key = (
+            w.lane.to_owned(),
+            w.model_id.clone(),
+            w.requested_tier.as_str(),
+        );
+        if seen.insert(key) {
+            fresh.push(w);
+        }
+    }
+    fresh
+}
+
+/// Emits each `(lane, model_id, requested_tier)` fallback warning once per daemon lifecycle.
+pub(crate) fn emit_lane_tier_warnings_once(warnings: &[LaneTierFallback]) {
+    use std::collections::BTreeSet;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<BTreeSet<WarningKey>>> = OnceLock::new();
+    let mut guard = SEEN
+        .get_or_init(|| Mutex::new(BTreeSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for w in filter_new_lane_tier_warnings(&mut guard, warnings) {
+        eprintln!("{}", w.warning);
+    }
+}

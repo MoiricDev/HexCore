@@ -177,9 +177,7 @@ impl ModelHealthRegistry {
     /// Resolves latest healthy backing models for `Runner`, `Synthesis`, `Arbiter`, `TieBreaker`.
     pub fn resolve_lanes(&self, cfg: &SessionConfig) -> Option<ResolvedLaneModels> {
         let (lanes, tiers) = self.resolve_lanes_with_tiers(cfg)?;
-        for w in &tiers.warnings {
-            eprintln!("{}", w.warning);
-        }
+        super::tier_policy::emit_lane_tier_warnings_once(&tiers.warnings);
         Some(lanes)
     }
 

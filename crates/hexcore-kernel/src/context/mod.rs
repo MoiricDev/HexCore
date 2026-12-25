@@ -4,6 +4,7 @@ pub mod meter;
 pub mod pack_anchor;
 pub mod reasoning;
 pub mod regime;
+mod tool_view;
 pub mod zones;
 use crate::ledger::{SessionEvent, SessionLedger, StepId, ToolCallId, TurnId, TurnStatus};
 use alloc::alloc::Global;
@@ -72,9 +73,6 @@ fn push_zone2<A: Allocator>(
 }
 
 /// Projects `ledger.active_branch()` into a Three-Zone [`StratifiedContext`] inside allocator `A`.
-///
-/// Time complexity: `O(D + N_e + U_active + G + B)` where `D` is active branch depth,
-/// `N_e` is post-compaction events, and `B` is output bytes.
 pub fn project_context_in<A: Allocator>(
     ledger: &SessionLedger,
     zone1: &SessionPrefix,
@@ -153,16 +151,7 @@ pub fn project_context_in<A: Allocator>(
             && matches!(active_turn_status, TurnStatus::Active | TurnStatus::Parked);
 
         match &rec.kind {
-            SessionEvent::UserMessage { content } => {
-                push_zone2(
-                    &mut zone2_entries,
-                    DerivedTurnEntry::UserMessage {
-                        turn_id: rec_turn_id,
-                        text: content.clone(),
-                    },
-                )?;
-            }
-            SessionEvent::SteerInjected { content, .. } => {
+            SessionEvent::UserMessage { content } | SessionEvent::SteerInjected { content, .. } => {
                 push_zone2(
                     &mut zone2_entries,
                     DerivedTurnEntry::UserMessage {
@@ -230,13 +219,17 @@ pub fn project_context_in<A: Allocator>(
                 handle_ref,
                 ..
             } => {
+                let compact = proposed_names
+                    .get(tool_call_id)
+                    .and_then(|n| tool_view::compact_tool_preview_for_zone2(n, inline_preview));
+                let preview_text = compact.as_deref().unwrap_or(inline_preview);
                 let view = match handle_ref {
                     Some(locator) if locator.starts_with("spill:") => {
                         ToolOutputView::SpillPreview {
                             spill_key: locator.clone(),
-                            head_utf8: inline_preview.clone(),
+                            head_utf8: preview_text.into(),
                             tail_utf8: String::new(),
-                            total_bytes: inline_preview.len() as u64,
+                            total_bytes: preview_text.len() as u64,
                         }
                     }
                     Some(locator) => {
@@ -246,13 +239,13 @@ pub fn project_context_in<A: Allocator>(
                             .unwrap_or(0);
                         ToolOutputView::HandlePreview {
                             handle_id,
-                            head_utf8: inline_preview.clone(),
+                            head_utf8: preview_text.into(),
                             tail_utf8: String::new(),
-                            total_bytes: inline_preview.len() as u64,
+                            total_bytes: preview_text.len() as u64,
                         }
                     }
                     None => {
-                        let est_tokens = (inline_preview.len() as u64)
+                        let est_tokens = (preview_text.len() as u64)
                             .div_ceil(u64::from(cfg.shadow_bytes_per_token.max(1)));
                         if est_tokens > u64::from(cfg.inline_tool_token_cap) {
                             let max_bytes = usize::try_from(
@@ -260,16 +253,16 @@ pub fn project_context_in<A: Allocator>(
                                     .saturating_mul(u64::from(cfg.shadow_bytes_per_token.max(1))),
                             )
                             .unwrap_or(usize::MAX);
-                            let cut = inline_preview.floor_char_boundary(max_bytes);
+                            let cut = preview_text.floor_char_boundary(max_bytes);
                             ToolOutputView::HandlePreview {
                                 handle_id: 0,
-                                head_utf8: inline_preview[..cut].into(),
+                                head_utf8: preview_text[..cut].into(),
                                 tail_utf8: String::new(),
-                                total_bytes: inline_preview.len() as u64,
+                                total_bytes: preview_text.len() as u64,
                             }
                         } else {
                             ToolOutputView::Inline {
-                                utf8: inline_preview.clone(),
+                                utf8: preview_text.into(),
                             }
                         }
                     }

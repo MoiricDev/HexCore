@@ -21,7 +21,7 @@ use crate::workspace_tools::json_error;
 
 /// Dispatches `realms_query`, `hephaestus_status`, `fabric_signals`, `acumen_status`,
 /// and `moirai_route` (`W16-H2`).
-pub(crate) fn exec_plane_tool(
+pub fn exec_plane_tool(
     name: &str,
     args_json: &str,
     repos: &BTreeMap<String, PathBuf>,
@@ -80,6 +80,11 @@ pub fn exec_realms_query_with_bin(
         );
     }
 
+    let limit = parsed
+        .field("limit")
+        .and_then(Json::as_u64_lenient)
+        .map_or(8usize, |n| (n as usize).clamp(1, 25));
+    let local_canon = crate::ops_tools::search_local_realms_canon(repos, query, limit);
     if let Some(bin) = bin
         && let Some(text) = crate::shell_tools::run_host_cli_bounded(
             bin,
@@ -88,19 +93,31 @@ pub fn exec_realms_query_with_bin(
             262_144,
         )
     {
+        let trimmed = text.trim();
+        let mut json = String::from("{\"ok\":true,\"source\":\"realms-cli\",\"query\":");
+        push_json_escaped(&mut json, query);
+        json.push_str(",\"visibility\":");
+        push_json_escaped(&mut json, visibility);
+        json.push_str(",\"results\":");
+        if let Ok(cli_obj) = Json::parse(trimmed)
+            && (trimmed.starts_with('{') || trimmed.starts_with('['))
         {
-            let mut json = String::from("{\"ok\":true,\"source\":\"realms-cli\",\"query\":");
-            push_json_escaped(&mut json, query);
-            json.push_str(",\"visibility\":");
-            push_json_escaped(&mut json, visibility);
-            json.push_str(",\"results\":");
-            push_json_escaped(&mut json, text.trim());
-            json.push('}');
-            return (json, true, false);
+            json.push_str(trimmed);
+            let empty_assertions = cli_obj
+                .field("assertions")
+                .and_then(Json::as_array)
+                .is_some_and(<[_]>::is_empty);
+            if empty_assertions && !local_canon.is_empty() {
+                crate::ops_tools::push_canon_hits_json(&mut json, &local_canon);
+            }
+        } else {
+            push_json_escaped(&mut json, trimmed);
         }
+        json.push('}');
+        return (json, true, false);
     }
 
-    // Offline fallback: scan vault/ and playbooks/ inside confined repos without touching operator secrets.
+    // Offline fallback: scan `.hexcore/realms_canon.jsonl` plus vault/ and playbooks/ inside confined repos.
     let mut hits = Vec::new();
     let needle = query.to_ascii_lowercase();
     for (alias, root) in repos {
@@ -123,7 +140,7 @@ pub fn exec_realms_query_with_bin(
     let mut out = String::from("{\"ok\":true,\"source\":\"confined-vault\",\"query\":");
     push_json_escaped(&mut out, query);
     out.push_str(",\"hits\":[");
-    for (idx, (path, preview)) in hits.iter().take(16).enumerate() {
+    for (idx, (path, preview)) in hits.iter().take(limit).enumerate() {
         if idx > 0 {
             out.push(',');
         }
@@ -133,7 +150,9 @@ pub fn exec_realms_query_with_bin(
         push_json_escaped(&mut out, preview);
         out.push('}');
     }
-    out.push_str("]}");
+    out.push(']');
+    crate::ops_tools::push_canon_hits_json(&mut out, &local_canon);
+    out.push('}');
     (out, true, false)
 }
 
@@ -168,11 +187,27 @@ fn exec_fabric_signals(args_json: &str) -> (String, bool, bool) {
     let Ok(parsed) = Json::parse(args_json) else {
         return (json_error("invalid arguments JSON"), false, true);
     };
+    let signal = parsed
+        .field("signal")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("progress");
     let sock_arg = parsed.field("socket").and_then(Json::as_str);
     let sock_path = telemetry_fabrico11y::resolve_spindle_socket(sock_arg);
     let socket_live = sock_path.as_deref().is_some_and(Path::exists);
-    let mut out = String::from("{\"ok\":true,\"spindle_socket_live\":");
-    out.push_str(if socket_live { "true" } else { "false" });
+    let xdg_rt = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let daemon_live = xdg_rt
+        .as_deref()
+        .is_some_and(|d| d.join("fabrico11y/daemon.sock").exists());
+    let ingest_live = xdg_rt
+        .as_deref()
+        .is_some_and(|d| d.join("fabrico11y/ingest.sock").exists());
+    let mut out = String::from("{\"ok\":true,\"signal\":");
+    push_json_escaped(&mut out, signal);
+    out.push_str(&format!(
+        ",\"spindle_socket_live\":{socket_live},\"daemon_sock_live\":{daemon_live},\"ingest_sock_live\":{ingest_live}"
+    ));
     if let Some(p) = sock_path {
         out.push_str(",\"socket\":");
         push_json_escaped(&mut out, &p.to_string_lossy());
@@ -180,6 +215,19 @@ fn exec_fabric_signals(args_json: &str) -> (String, bool, bool) {
     if let Some(bin) = find_local_bin("fabric-query") {
         out.push_str(",\"fabric_query_bin\":");
         push_json_escaped(&mut out, &bin.to_string_lossy());
+        if matches!(signal, "progress" | "capabilities") {
+            let qres = crate::shell_tools::run_host_cli_bounded(&bin, &[signal], 2_000, 65_536);
+            out.push_str(&format!(",\"query_ok\":{}", qres.is_some()));
+            if let Some(text) = qres {
+                let trimmed = text.trim();
+                out.push_str(",\"query_output\":");
+                if Json::parse(trimmed).is_ok() && trimmed.starts_with('{') {
+                    out.push_str(trimmed);
+                } else {
+                    push_json_escaped(&mut out, trimmed);
+                }
+            }
+        }
     }
     out.push_str(",\"signal_contract\":\"tier0-5x3-no-mean-latency\"}");
     (out, true, false)
@@ -189,14 +237,47 @@ fn exec_acumen_status(args_json: &str) -> (String, bool, bool) {
     let Ok(parsed) = Json::parse(args_json) else {
         return (json_error("invalid arguments JSON"), false, true);
     };
+    let env_endpoint = env::var("ACUMEN_ENDPOINT").ok();
     let endpoint = parsed
         .field("endpoint")
         .and_then(Json::as_str)
+        .or(env_endpoint.as_deref())
         .unwrap_or("http://127.0.0.1:8090");
-    let mut out = String::from("{\"ok\":true,\"endpoint\":");
-    push_json_escaped(&mut out, endpoint);
-    out.push_str(",\"edge_tier\":\"clotho\",\"note\":\"use `hexcore attach --verify` with ACUMEN_API_KEY for live 3-pipe VRAM/NVML/RAPL telemetry\"}");
-    (out, true, false)
+    let sock_live = env::var_os("ACUMEN_SOCKET")
+        .filter(|v| !v.is_empty())
+        .is_some_and(|p| Path::new(&p).exists());
+    let parsed_ep = match llm_acumen::validate_mesh_http_endpoint(endpoint) {
+        Ok(ep) => ep,
+        Err(err) => {
+            let mut out = String::from("{\"ok\":false,\"reachable\":false,\"endpoint\":");
+            push_json_escaped(&mut out, endpoint);
+            out.push_str(",\"error\":");
+            push_json_escaped(&mut out, &format!("{err:?}"));
+            out.push('}');
+            return (out, false, false);
+        }
+    };
+    match llm_acumen::http_dev::verify_edge_status(&parsed_ep, None, 1_500) {
+        Ok(report) => {
+            let mut out = String::from("{\"ok\":true,\"reachable\":true,\"endpoint\":");
+            push_json_escaped(&mut out, endpoint);
+            out.push_str(",\"appliance_state\":");
+            push_json_escaped(&mut out, &report.appliance_state);
+            out.push_str(&format!(
+                ",\"socket_live\":{sock_live},\"vram_used_mib\":{},\"vram_total_mib\":{},\"ram_used_mib\":{}}}",
+                report.t0_vram_used_mib, report.t0_vram_total_mib, report.t1_ram_used_mib
+            ));
+            (out, true, false)
+        }
+        Err(err) => {
+            let mut out = String::from("{\"ok\":false,\"reachable\":false,\"endpoint\":");
+            push_json_escaped(&mut out, endpoint);
+            out.push_str(&format!(",\"socket_live\":{sock_live},\"error\":"));
+            push_json_escaped(&mut out, &format!("{err:?}"));
+            out.push('}');
+            (out, false, false)
+        }
+    }
 }
 
 fn exec_moirai_route(args_json: &str) -> (String, bool, bool) {
@@ -205,10 +286,14 @@ fn exec_moirai_route(args_json: &str) -> (String, bool, bool) {
     };
     let summary = parsed
         .field("task_summary")
+        .or_else(|| parsed.field("task_kind"))
         .and_then(Json::as_str)
         .unwrap_or("");
     let score = extract_f64(parsed.field("complexity_score")).unwrap_or(0.45);
-    let residual_ratio = extract_f64(parsed.field("residual_ratio")).unwrap_or(0.18);
+    let residual_ratio = extract_f64(parsed.field("residual_ratio"))
+        .or_else(|| extract_f64(parsed.field("orthogonal_residual")))
+        .or_else(|| extract_f64(parsed.field("cosine_sim")).map(|c| (1.0 - c).clamp(0.0, 1.0)))
+        .unwrap_or(0.18);
     let tau_warrant = extract_f64(parsed.field("tau_warrant")).unwrap_or(0.45);
     let tau_low = 0.35_f64;
     let tau_high = 0.68_f64;

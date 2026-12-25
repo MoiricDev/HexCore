@@ -200,6 +200,9 @@ fn exec_find_files_alias(
             norm.push_str(",\"subpath\":");
             push_json_escaped(&mut norm, sub);
         }
+        if let Some(max_hits) = parsed.field("max_hits").and_then(Json::as_u64_lenient) {
+            norm.push_str(&format!(",\"max_hits\":{max_hits}"));
+        }
         norm.push('}');
         return exec_search_files(&norm, repos, default_roots);
     }

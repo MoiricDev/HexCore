@@ -6,17 +6,37 @@ use hexcore_runtime::{OperatingPosture, ToolbeltProfile};
 /// CLI preset governing Zone-1 toolbelt breadth before per-group `--enable-*` / `--no-*` overrides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToolbeltCliPreset {
-    /// Mode- & context-window-aware default: full 27-tool profile in `Engineer`/`Research` on `>= 32,768`-token models;
-    /// lean 13-tool `<= 12 KiB` core in `Chat` or on `< 32,768`-token edge models.
+    /// Mode- & context-window-aware default: `Coding` (15 tools) in `Engineer`, planes+visual in
+    /// `Research` on `>= 32,768`-token models, and lean 13-tool core in `Chat` or edge models.
     #[default]
     Auto,
-    /// Force all 27 tools (`--full-tools`).
+    /// Coding pack: 13 canonical tools plus `emit_visual` and `realms_query` (15 tools).
+    Coding,
+    /// Ops pack: core + planes + cloud + allowlisted systemd/journald + visual (24 tools).
+    Ops,
+    /// Force all 30 tools (`--full-tools`).
     Full,
     /// Force the 13-tool `<= 12 KiB` core (`--minimal-tools`).
     Minimal,
 }
 
-/// Explicit CLI toolbelt preset and per-group `--no-*` opt-out flags.
+impl ToolbeltCliPreset {
+    /// Parses `--toolbelt <auto|minimal|coding|ops|full>`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "minimal" => Ok(Self::Minimal),
+            "coding" => Ok(Self::Coding),
+            "ops" => Ok(Self::Ops),
+            "full" => Ok(Self::Full),
+            other => Err(format!(
+                "invalid --toolbelt preset `{other}`; expected `auto`, `minimal`, `coding`, `ops`, or `full`"
+            )),
+        }
+    }
+}
+
+/// Explicit CLI toolbelt preset and per-group `--no-*` / `--enable-ops` flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ToolbeltCliOptions {
     pub preset: ToolbeltCliPreset,
@@ -24,6 +44,48 @@ pub struct ToolbeltCliOptions {
     pub no_cloud: bool,
     pub no_planes: bool,
     pub no_profiling: bool,
+    pub no_ops: bool,
+    pub enable_ops: bool,
+}
+
+pub(crate) fn try_parse_toolbelt_flag<I: Iterator<Item = String>>(
+    flag: &str,
+    iter: &mut I,
+    toolbelt: &mut ToolbeltCliOptions,
+) -> Result<bool, String> {
+    let set_once = |slot: &mut bool, name: &str| -> Result<(), String> {
+        if *slot {
+            return Err(format!("duplicate flag `{name}`"));
+        }
+        *slot = true;
+        Ok(())
+    };
+    let set_preset =
+        |tb: &mut ToolbeltCliOptions, preset: ToolbeltCliPreset| -> Result<(), String> {
+            if tb.preset != ToolbeltCliPreset::Auto {
+                return Err(String::from("conflicting or duplicate toolbelt preset"));
+            }
+            tb.preset = preset;
+            Ok(())
+        };
+    match flag {
+        "--toolbelt" => {
+            let raw = iter
+                .next()
+                .ok_or_else(|| String::from("--toolbelt requires auto|minimal|coding|ops|full"))?;
+            set_preset(toolbelt, ToolbeltCliPreset::parse(&raw)?)?;
+        }
+        "--full-tools" => set_preset(toolbelt, ToolbeltCliPreset::Full)?,
+        "--minimal-tools" => set_preset(toolbelt, ToolbeltCliPreset::Minimal)?,
+        "--enable-ops" => set_once(&mut toolbelt.enable_ops, "--enable-ops")?,
+        "--no-ops" => set_once(&mut toolbelt.no_ops, "--no-ops")?,
+        "--no-forge" => set_once(&mut toolbelt.no_forge, "--no-forge")?,
+        "--no-cloud" => set_once(&mut toolbelt.no_cloud, "--no-cloud")?,
+        "--no-planes" => set_once(&mut toolbelt.no_planes, "--no-planes")?,
+        "--no-profiling" => set_once(&mut toolbelt.no_profiling, "--no-profiling")?,
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 pub(crate) fn is_shorthand_session_flag(flag: &str) -> bool {
@@ -66,12 +128,15 @@ pub(crate) fn is_shorthand_session_flag(flag: &str) -> bool {
             | "--budget-usd"
             | "--mode"
             | "--improve"
+            | "--toolbelt"
             | "--full-tools"
             | "--minimal-tools"
             | "--no-forge"
             | "--no-cloud"
             | "--no-planes"
             | "--no-profiling"
+            | "--no-ops"
+            | "--enable-ops"
             | "--enable-forge"
             | "--enable-cloud"
             | "--enable-planes"
@@ -139,7 +204,8 @@ pub const fn usage_text() -> &'static str {
         "      --phase <open|spec-lock|synthesize> Engineer two-phase spec/impl capability lock\n",
         "      --budget-usd <usd>                Per-session spend ceiling (default: 1.00)\n",
         "      --show-reasoning | --no-reasoning Toggle visible thinking traces\n",
-        "      --full-tools | --minimal-tools    Force full 27-tool profile or lean 13-tool core (or --no-forge/--no-cloud/...)\n\n",
+        "      --toolbelt <preset>               Capability pack: auto | minimal | coding | ops | full\n",
+        "      --full-tools | --minimal-tools    Force full 30-tool profile or lean 13-tool core (or --enable-ops/--no-forge/...)\n\n",
         "Safety & Approval Defaults (AskEdits active unless overridden):\n",
         "      --ask                             Prompt [y] allow / [a] session / [n] deny on writes, shell & HTTPS (default)\n",
         "      --read-only                       Hard-deny all file mutations, writable shell, Forge writes, and network fetches\n",
@@ -198,31 +264,40 @@ pub(crate) fn resolve_effective_toolbelt_profile(
     });
     let base = match toolbelt.preset {
         ToolbeltCliPreset::Full => ToolbeltProfile::full(),
+        ToolbeltCliPreset::Ops => ToolbeltProfile::ops(),
+        ToolbeltCliPreset::Coding => ToolbeltProfile::coding(),
         ToolbeltCliPreset::Minimal => ToolbeltProfile::default(),
         ToolbeltCliPreset::Auto => {
-            if usable_input_tokens >= FULL_TOOLBELT_MIN_USABLE_INPUT_TOKENS
-                && matches!(
-                    effective_posture,
-                    OperatingPosture::Engineer | OperatingPosture::Research
-                )
-            {
-                ToolbeltProfile::full()
+            if usable_input_tokens >= FULL_TOOLBELT_MIN_USABLE_INPUT_TOKENS {
+                match effective_posture {
+                    OperatingPosture::Engineer => ToolbeltProfile::coding(),
+                    OperatingPosture::Research => ToolbeltProfile {
+                        enable_planes: true,
+                        enable_realms: true,
+                        enable_visual: true,
+                        ..ToolbeltProfile::default()
+                    },
+                    OperatingPosture::Chat => ToolbeltProfile::default(),
+                }
             } else {
                 ToolbeltProfile::default()
             }
         }
     };
+    let planes_on = !toolbelt.no_planes
+        && (base.enable_planes
+            || enable_planes
+            || (toolbelt.preset != ToolbeltCliPreset::Minimal
+                && effective_posture == OperatingPosture::Research));
     ToolbeltProfile {
         enable_forge: !toolbelt.no_forge
             && (base.enable_forge || enable_forge || allow_forge_write),
         enable_cloud: !toolbelt.no_cloud && (base.enable_cloud || enable_cloud),
-        enable_planes: !toolbelt.no_planes
-            && (base.enable_planes
-                || enable_planes
-                || (toolbelt.preset != ToolbeltCliPreset::Minimal
-                    && effective_posture == OperatingPosture::Research)),
+        enable_planes: planes_on,
         enable_profiling: !toolbelt.no_profiling && (base.enable_profiling || enable_profiling),
         enable_visual: base.enable_visual,
+        enable_realms: base.enable_realms || planes_on,
+        enable_ops: !toolbelt.no_ops && (base.enable_ops || toolbelt.enable_ops),
     }
 }
 
@@ -240,15 +315,27 @@ mod toolbelt_resolution_tests {
         assert!(qwen_tokens >= FULL_TOOLBELT_MIN_USABLE_INPUT_TOKENS);
         assert!(lfm_tokens < FULL_TOOLBELT_MIN_USABLE_INPUT_TOKENS);
 
-        // Engineer inside repo on >=32K model -> full 27-tool profile by default.
-        let eng_full = resolve_effective_toolbelt_profile(
+        // Engineer inside repo on >=32K model -> Coding 15-tool pack by default.
+        let eng_coding = resolve_effective_toolbelt_profile(
             None,
             true,
             qwen_tokens,
             ToolbeltCliOptions::default(),
             (false, false, false, false, false),
         );
-        assert_eq!(eng_full, ToolbeltProfile::full());
+        assert_eq!(eng_coding, ToolbeltProfile::coding());
+
+        let ops_pack = resolve_effective_toolbelt_profile(
+            Some(OperatingPosture::Engineer),
+            true,
+            qwen_tokens,
+            ToolbeltCliOptions {
+                preset: ToolbeltCliPreset::Ops,
+                ..ToolbeltCliOptions::default()
+            },
+            (false, false, false, false, false),
+        );
+        assert_eq!(ops_pack, ToolbeltProfile::ops());
 
         // Chat outside repo -> lean 13-tool core by default.
         let chat_lean = resolve_effective_toolbelt_profile(

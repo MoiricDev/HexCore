@@ -100,7 +100,7 @@ pub enum HomeCommand {
     BootstrapSpec { dir: Option<String> },
 }
 
-pub use crate::cli_help::{ToolbeltCliOptions, ToolbeltCliPreset, usage_text};
+pub use crate::cli_help::{ToolbeltCliOptions, usage_text};
 use crate::cli_help::{is_shorthand_session_flag, parse_repo_arg};
 
 /// Options for `hexcore run`, shorthand `hexcore "<prompt>"`, or `hexcore daemon`.
@@ -1070,26 +1070,7 @@ where
                 )?;
             }
             "--confined-home" => set_bool_flag_once(&mut confined_home, "--confined-home")?,
-            "--full-tools" => {
-                if toolbelt.preset != ToolbeltCliPreset::Auto {
-                    return Err(String::from(
-                        "conflicting or duplicate toolbelt preset (`--full-tools` vs `--minimal-tools`)",
-                    ));
-                }
-                toolbelt.preset = ToolbeltCliPreset::Full;
-            }
-            "--minimal-tools" => {
-                if toolbelt.preset != ToolbeltCliPreset::Auto {
-                    return Err(String::from(
-                        "conflicting or duplicate toolbelt preset (`--full-tools` vs `--minimal-tools`)",
-                    ));
-                }
-                toolbelt.preset = ToolbeltCliPreset::Minimal;
-            }
-            "--no-forge" => set_bool_flag_once(&mut toolbelt.no_forge, "--no-forge")?,
-            "--no-cloud" => set_bool_flag_once(&mut toolbelt.no_cloud, "--no-cloud")?,
-            "--no-planes" => set_bool_flag_once(&mut toolbelt.no_planes, "--no-planes")?,
-            "--no-profiling" => set_bool_flag_once(&mut toolbelt.no_profiling, "--no-profiling")?,
+            f if crate::cli_help::try_parse_toolbelt_flag(f, &mut iter, &mut toolbelt)? => {}
             "--enable-forge" | "--enable-forge-write" => {
                 set_bool_flag_once(&mut enable_forge, "--enable-forge")?;
             }

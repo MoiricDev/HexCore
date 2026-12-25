@@ -110,6 +110,13 @@ pub(crate) fn should_run_arbiter(
         || (plan_intent == Some(TransducerIntent::Verify) && outcome.tool_calls > 0)
 }
 
+/// Formats a compact failure witness line for `## Failed Witnesses`, preferring structured
+/// `cargo_verify` diagnostics before raw JSON truncation.
+#[must_use]
+pub fn format_failed_tool_witness(tc: &ToolExecTrace) -> String {
+    crate::verify_diag::format_witness_line(&tc.tool_name, &tc.result_json)
+}
+
 fn build_bounded_arbiter_packet(
     user_text: &str,
     outcome: &SessionOutcome,
@@ -127,8 +134,7 @@ fn build_bounded_arbiter_packet(
     for tr in &outcome.trajectory {
         for tc in &tr.tool_executions {
             if tool_exec_is_failure(tc) && witness_bytes < 8_000 {
-                let snippet = truncate_utf8(&tc.result_json, 600);
-                let line = format!("- {}: {}\n", tc.tool_name, snippet);
+                let line = format_failed_tool_witness(tc);
                 witness_bytes = witness_bytes.saturating_add(line.len());
                 pkt.push_str(&line);
             }
