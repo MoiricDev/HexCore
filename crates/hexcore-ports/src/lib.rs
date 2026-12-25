@@ -9,12 +9,11 @@
 extern crate alloc;
 #[cfg(test)]
 extern crate std;
-
 pub use hexcore_kernel::json;
-
 pub mod blackboard;
 pub mod cloud_compute;
 pub mod compaction;
+pub mod composite;
 pub mod containment;
 pub mod dialect;
 pub mod escalation;

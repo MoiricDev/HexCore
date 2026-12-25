@@ -124,7 +124,13 @@ pub fn default_pricing_for_model_and_tier(
 #[must_use]
 pub fn default_pricing_for_model(model_id: &str) -> PricingSchedule {
     let lower = model_id.to_ascii_lowercase();
-    if lower.contains("nemotron-lightning-3p5") {
+    if lower.contains("drex") {
+        PricingSchedule::known(35, 7, 0)
+    } else if lower.contains("glm-5p4") && lower.contains("flex") {
+        PricingSchedule::known(700, 130, 2_100)
+    } else if lower.contains("glm-5p4") {
+        PricingSchedule::known(1_400, 260, 4_200)
+    } else if lower.contains("nemotron-lightning-3p5") {
         PricingSchedule::known(50, 10, 200)
     } else if lower.contains("nemotron-3-ultra") {
         PricingSchedule::known(600, 120, 2_400)
@@ -140,42 +146,24 @@ pub fn default_pricing_for_model(model_id: &str) -> PricingSchedule {
         PricingSchedule::known(800, 50, 3_100)
     } else if lower.contains("minimax-m4") {
         PricingSchedule::known(1_600, 100, 6_200)
-    } else if (lower.contains("deepseek-v4p1-flash-1214")
-        || lower.contains("deepseek-v4.1-flash-1214")
-        || lower.contains("deepseek-v4-1-flash-1214"))
-        && lower.contains("spot")
-        && lower.contains("flex")
-    {
+    } else if is_1214_slug(&lower) && lower.contains("spot") && lower.contains("flex") {
         PricingSchedule::known(38, 0, 300)
-    } else if (lower.contains("deepseek-v4p1-flash-1214")
-        || lower.contains("deepseek-v4.1-flash-1214")
-        || lower.contains("deepseek-v4-1-flash-1214"))
-        && lower.contains("flex")
-    {
+    } else if is_1214_slug(&lower) && lower.contains("flex") {
         PricingSchedule::known(75, 0, 600)
-    } else if (lower.contains("deepseek-v4p1-flash-1214")
-        || lower.contains("deepseek-v4.1-flash-1214")
-        || lower.contains("deepseek-v4-1-flash-1214"))
-        && lower.contains("spot")
-    {
+    } else if is_1214_slug(&lower) && lower.contains("spot") {
         PricingSchedule::known(75, 2, 300)
-    } else if (lower.contains("deepseek-v4p1-flash-1214")
-        || lower.contains("deepseek-v4.1-flash-1214")
-        || lower.contains("deepseek-v4-1-flash-1214"))
-        && lower.contains("ultrafast")
-    {
+    } else if is_1214_slug(&lower) && lower.contains("ultrafast") {
         PricingSchedule::known(375, 8, 1_500)
-    } else if lower.contains("deepseek-v4p1-flash-1214")
-        || lower.contains("deepseek-v4.1-flash-1214")
-        || lower.contains("deepseek-v4-1-flash-1214")
-        || (lower.contains("deepseek-v4p1-flash") && lower.contains("flex"))
-    {
+    } else if is_1214_slug(&lower) || (lower.contains("deepseek-v4p1-flash") && lower.contains("flex")) {
         PricingSchedule::known(150, 3, 600)
     } else if lower.contains("deepseek-v4p1-flash") {
         PricingSchedule::known(300, 6, 1_200)
     } else {
         PricingSchedule::zero()
     }
+}
+fn is_1214_slug(l: &str) -> bool {
+    l.contains("deepseek-v4p1-flash-1214") || l.contains("deepseek-v4.1-flash-1214") || l.contains("deepseek-v4-1-flash-1214")
 }
 
 #[cfg(test)]
