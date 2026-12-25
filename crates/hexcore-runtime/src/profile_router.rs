@@ -88,30 +88,17 @@ impl ProfilePoolRouter {
     }
 
     #[must_use]
-    pub const fn active_profile(&self) -> SystemProfileId {
-        self.active_profile
-    }
+    pub const fn active_profile(&self) -> SystemProfileId { self.active_profile }
     #[must_use]
-    pub const fn has_tandem(&self) -> bool {
-        self.synthesis_lane.is_some() || self.decider_lane.is_some()
-    }
+    pub const fn has_tandem(&self) -> bool { self.synthesis_lane.is_some() || self.decider_lane.is_some() }
     #[must_use]
-    pub const fn has_arbiter(&self) -> bool {
-        self.arbiter_lane.is_some()
-    }
+    pub const fn has_arbiter(&self) -> bool { self.arbiter_lane.is_some() }
     #[must_use]
-    pub const fn has_tie_breaker(&self) -> bool {
-        self.tie_breaker_lane.is_some()
-    }
+    pub const fn has_tie_breaker(&self) -> bool { self.tie_breaker_lane.is_some() }
     #[must_use]
-    pub const fn resolved_models(&self) -> &ResolvedLaneModels {
-        &self.resolved
-    }
-    /// Borrows the sticky `runner_lane` as a unified [`ModelRouter`].
+    pub const fn resolved_models(&self) -> &ResolvedLaneModels { &self.resolved }
     #[must_use]
-    pub fn runner_router(&mut self) -> ModelRouter<'_> {
-        ModelRouter::from_backend(self.runner_lane.as_mut())
-    }
+    pub fn runner_router(&mut self) -> ModelRouter<'_> { ModelRouter::from_backend(self.runner_lane.as_mut()) }
 
     /// Switches the active system profile, rejecting unavailable multi-lane profiles.
     pub fn set_active_profile(&mut self, profile: SystemProfileId) -> Result<(), String> {
@@ -130,6 +117,20 @@ impl ProfilePoolRouter {
                 profile.as_str()
             ))
         }
+    }
+
+    /// Hot-refreshes idle lane models and effective per-lane tiers from live health polling.
+    pub fn refresh_resolved_targets_with_tiers(&mut self, next: &ResolvedLaneModels, tiers: &crate::protocol_uds::ResolvedLaneTiers) {
+        use crate::protocol_uds::tier_policy::apply_tier_to_lane;
+        self.refresh_resolved_targets(next);
+        apply_tier_to_lane("runner", self.runner_lane.as_mut(), tiers.runner);
+        if let Some(t) = tiers.synthesis {
+            if let Some(l) = self.synthesis_lane.as_mut() { apply_tier_to_lane("synthesis", l.as_mut(), t); }
+            if let Some(l) = self.decider_lane.as_mut() { apply_tier_to_lane("decider", l.as_mut(), t); }
+            if let Some(l) = self.compressor_lane.as_mut() { apply_tier_to_lane("compressor", l.as_mut(), t); }
+        }
+        if let (Some(l), Some(t)) = (self.arbiter_lane.as_mut(), tiers.arbiter) { apply_tier_to_lane("arbiter", l.as_mut(), t); }
+        if let (Some(l), Some(t)) = (self.tie_breaker_lane.as_mut(), tiers.tie_breaker) { apply_tier_to_lane("tie_breaker", l.as_mut(), t); }
     }
 
     /// Hot-refreshes idle lane target increments discovered by the live health poll.

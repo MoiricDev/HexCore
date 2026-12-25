@@ -214,6 +214,7 @@ impl ModelDialectAdapterPort for Qwen4DialectAdapter {
             honors_tool_choice_none: is_pinned,
             tool_choice_mutates_prefix: true,
             supports_toolless_synthesis_turn: true,
+            execution: hexcore_ports::dialect::ExecutionProfile::linear_hybrid(),
         }
     }
 

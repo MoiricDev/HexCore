@@ -8,8 +8,9 @@
 //! Space complexity: `O(|provider| + |model_id|)`.
 
 use hexcore_kernel::context::{
-    CapabilityMask, ConvergencePolicy, ModelDescriptor, ModelDialect, ReasoningWireMode,
-    ServingCustody, SignatureDomain, ToolCallPrior, WeightFidelity,
+    CapabilityMask, ConvergencePolicy, ExecutionProfile, ModelDescriptor, ModelDialect,
+    ReasoningEffortCodec, ReasoningHistoryMode, ReasoningWireMode, ServingCustody, SignatureDomain,
+    ToolCallPrior, WeightFidelity,
 };
 
 /// Resolves serving custody and weight fidelity from provider and model strings (`O(B)`).
@@ -123,52 +124,44 @@ pub fn resolve_model_dialect(provider: &str, model_id: &str) -> ModelDialect {
             honors_tool_choice_none: !degraded_tool_choice,
             tool_choice_mutates_prefix: true,
             supports_toolless_synthesis_turn: true,
+            execution: ExecutionProfile::standard(),
         }
     } else if lower.contains("firefunction") {
         ModelDialect {
             family_id: "firefunction",
-            signature_domain: SignatureDomain::None,
             custody,
             fidelity,
             reasoning_wire_mode: ReasoningWireMode::None,
-            user_msg_folds_prior_reasoning: false,
-            convergence_policy: ConvergencePolicy::ToolChoiceNone,
-            tool_call_prior: ToolCallPrior::NativeParallel,
-            require_sticky_session_affinity: true,
-            omit_temperature_when_thinking: false,
-            system_role_name: "system",
-            honors_tool_choice_none: true,
             tool_choice_mutates_prefix: true,
-            supports_toolless_synthesis_turn: true,
+            ..ModelDialect::generic()
         }
     } else if lower.contains("deepseek") {
         let is_v4_family = lower.contains("deepseek-v4")
             || lower.contains("deepseek-v4p1")
             || lower.contains("deepseek/deepseek-v4");
+        let exec = if lower.contains("deepseek-v4p1") || lower.contains("deepseek-v4.1") {
+            ExecutionProfile::standard()
+                .with_effort_codec(ReasoningEffortCodec::ContinuousScale100)
+                .with_reasoning_history(ReasoningHistoryMode::Preserved)
+        } else {
+            ExecutionProfile::standard()
+        };
         ModelDialect {
             family_id: "deepseek",
-            signature_domain: SignatureDomain::None,
             custody,
             fidelity,
-            reasoning_wire_mode: ReasoningWireMode::SeparateField("reasoning_content"),
-            // DeepSeek V4 / V4.1 Flash preserves `reasoning_content` as a single prefix-stable
-            // datum whenever tools are declared; legacy V3.x / R1 Jinja templates strip prior
-            // turns' `<think>` blocks on a new user turn.
             user_msg_folds_prior_reasoning: !is_v4_family,
             convergence_policy: ConvergencePolicy::TwoStageEscalation,
-            tool_call_prior: ToolCallPrior::NativeParallel,
-            require_sticky_session_affinity: true,
             omit_temperature_when_thinking: true,
-            system_role_name: "system",
             honors_tool_choice_none: is_pinned || !is_third_party_cloud,
             tool_choice_mutates_prefix: true,
-            supports_toolless_synthesis_turn: true,
+            execution: exec,
+            ..ModelDialect::generic()
         }
     } else if lower.contains("qwen3") || lower.contains("qwq") {
         let is_non_thinking = lower.contains("instruct") || lower.contains("barb-qwen3");
         ModelDialect {
             family_id: "qwen3",
-            signature_domain: SignatureDomain::None,
             custody,
             fidelity,
             reasoning_wire_mode: if is_non_thinking {
@@ -178,64 +171,49 @@ pub fn resolve_model_dialect(provider: &str, model_id: &str) -> ModelDialect {
             },
             user_msg_folds_prior_reasoning: !is_non_thinking,
             convergence_policy: ConvergencePolicy::TwoStageEscalation,
-            tool_call_prior: ToolCallPrior::NativeParallel,
-            require_sticky_session_affinity: true,
-            omit_temperature_when_thinking: false,
-            system_role_name: "system",
             honors_tool_choice_none: is_pinned || !is_third_party_cloud,
             tool_choice_mutates_prefix: true,
-            supports_toolless_synthesis_turn: true,
+            ..ModelDialect::generic()
         }
     } else if lower.contains("glm") {
+        let is_looped = lower.contains("glm-5p4") || lower.contains("glm-5.4");
+        let exec = if is_looped {
+            ExecutionProfile::looped_recurrent()
+        } else if lower.contains("glm-5p3") || lower.contains("glm-5.3") {
+            ExecutionProfile::standard()
+                .with_effort_codec(ReasoningEffortCodec::StandardLevelsNoNone)
+                .with_reasoning_history(ReasoningHistoryMode::Interleaved)
+        } else {
+            ExecutionProfile::standard()
+        };
         ModelDialect {
             family_id: "glm",
-            signature_domain: SignatureDomain::None,
             custody,
             fidelity,
-            reasoning_wire_mode: ReasoningWireMode::SeparateField("reasoning_content"),
-            user_msg_folds_prior_reasoning: true,
+            user_msg_folds_prior_reasoning: !is_looped,
             convergence_policy: ConvergencePolicy::TwoStageEscalation,
-            tool_call_prior: ToolCallPrior::NativeParallel,
-            require_sticky_session_affinity: true,
-            omit_temperature_when_thinking: false,
-            system_role_name: "system",
             honors_tool_choice_none: is_pinned || !is_third_party_cloud,
             tool_choice_mutates_prefix: true,
-            supports_toolless_synthesis_turn: true,
+            execution: exec,
+            ..ModelDialect::generic()
         }
     } else if lower.contains("gpt-oss") {
         ModelDialect {
             family_id: "gpt-oss",
-            signature_domain: SignatureDomain::None,
             custody,
             fidelity,
-            reasoning_wire_mode: ReasoningWireMode::SeparateField("reasoning_content"),
             user_msg_folds_prior_reasoning: true,
             convergence_policy: ConvergencePolicy::TwoStageEscalation,
-            tool_call_prior: ToolCallPrior::NativeParallel,
-            require_sticky_session_affinity: true,
-            omit_temperature_when_thinking: false,
-            system_role_name: "system",
             honors_tool_choice_none: is_pinned || !is_third_party_cloud,
             tool_choice_mutates_prefix: true,
-            supports_toolless_synthesis_turn: true,
+            ..ModelDialect::generic()
         }
     } else if lower.contains("kimi") {
         ModelDialect {
             family_id: "kimi",
-            signature_domain: SignatureDomain::None,
             custody,
             fidelity,
-            reasoning_wire_mode: ReasoningWireMode::SeparateField("reasoning_content"),
-            user_msg_folds_prior_reasoning: false,
-            convergence_policy: ConvergencePolicy::ToolChoiceNone,
-            tool_call_prior: ToolCallPrior::NativeParallel,
-            require_sticky_session_affinity: true,
-            omit_temperature_when_thinking: false,
-            system_role_name: "system",
-            honors_tool_choice_none: true,
-            tool_choice_mutates_prefix: false,
-            supports_toolless_synthesis_turn: true,
+            ..ModelDialect::generic()
         }
     } else if lower.contains("claude") {
         ModelDialect {
@@ -244,15 +222,9 @@ pub fn resolve_model_dialect(provider: &str, model_id: &str) -> ModelDialect {
             custody,
             fidelity,
             reasoning_wire_mode: ReasoningWireMode::SeparateField("thinking"),
-            user_msg_folds_prior_reasoning: false,
-            convergence_policy: ConvergencePolicy::ToolChoiceNone,
-            tool_call_prior: ToolCallPrior::NativeParallel,
             require_sticky_session_affinity: false,
             omit_temperature_when_thinking: true,
-            system_role_name: "system",
-            honors_tool_choice_none: true,
-            tool_choice_mutates_prefix: false,
-            supports_toolless_synthesis_turn: true,
+            ..ModelDialect::generic()
         }
     } else if lower.contains("gpt-5")
         || lower.contains("o1")
@@ -261,19 +233,13 @@ pub fn resolve_model_dialect(provider: &str, model_id: &str) -> ModelDialect {
     {
         ModelDialect {
             family_id: "openai-reasoning",
-            signature_domain: SignatureDomain::None,
             custody,
             fidelity,
             reasoning_wire_mode: ReasoningWireMode::None,
-            user_msg_folds_prior_reasoning: false,
-            convergence_policy: ConvergencePolicy::ToolChoiceNone,
-            tool_call_prior: ToolCallPrior::NativeParallel,
             require_sticky_session_affinity: false,
             omit_temperature_when_thinking: true,
             system_role_name: "developer",
-            honors_tool_choice_none: true,
-            tool_choice_mutates_prefix: false,
-            supports_toolless_synthesis_turn: true,
+            ..ModelDialect::generic()
         }
     } else if lower.contains("gemini") {
         ModelDialect {
@@ -282,15 +248,8 @@ pub fn resolve_model_dialect(provider: &str, model_id: &str) -> ModelDialect {
             custody,
             fidelity,
             reasoning_wire_mode: ReasoningWireMode::SeparateField("thought"),
-            user_msg_folds_prior_reasoning: false,
-            convergence_policy: ConvergencePolicy::ToolChoiceNone,
-            tool_call_prior: ToolCallPrior::NativeParallel,
             require_sticky_session_affinity: false,
-            omit_temperature_when_thinking: false,
-            system_role_name: "system",
-            honors_tool_choice_none: true,
-            tool_choice_mutates_prefix: false,
-            supports_toolless_synthesis_turn: true,
+            ..ModelDialect::generic()
         }
     } else {
         let mut fallback = ModelDialect::generic();

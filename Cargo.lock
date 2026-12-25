@@ -284,6 +284,7 @@ version = "0.1.0"
 dependencies = [
  "hexcore-app",
  "hexcore-dialect-lfm",
+ "hexcore-dialect-pool",
  "hexcore-dialect-qwen4",
  "hexcore-ports",
  "hexcore-protocol",
@@ -313,6 +314,14 @@ dependencies = [
 
 [[package]]
 name = "hexcore-dialect-lfm"
+version = "0.1.0"
+dependencies = [
+ "hexcore-kernel",
+ "hexcore-ports",
+]
+
+[[package]]
+name = "hexcore-dialect-pool"
 version = "0.1.0"
 dependencies = [
  "hexcore-kernel",

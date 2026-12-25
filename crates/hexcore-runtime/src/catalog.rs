@@ -127,9 +127,9 @@ pub fn default_pricing_for_model(model_id: &str) -> PricingSchedule {
     if lower.contains("drex") {
         PricingSchedule::known(35, 7, 0)
     } else if lower.contains("glm-5p4") && lower.contains("flex") {
-        PricingSchedule::known(700, 130, 2_100)
+        PricingSchedule::known(700, 130, 2_200)
     } else if lower.contains("glm-5p4") {
-        PricingSchedule::known(1_400, 260, 4_200)
+        PricingSchedule::known(1_400, 260, 4_400)
     } else if lower.contains("nemotron-lightning-3p5") {
         PricingSchedule::known(50, 10, 200)
     } else if lower.contains("nemotron-3-ultra") {

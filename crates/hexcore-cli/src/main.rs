@@ -23,6 +23,7 @@ use std::sync::atomic::AtomicU64;
 
 use hexcore_app::push_json_escaped;
 use hexcore_dialect_lfm::LfmDialectAdapter;
+use hexcore_dialect_pool::PooledMechanismDialectAdapter;
 use hexcore_dialect_qwen4::Qwen4DialectAdapter;
 use hexcore_ports::containment::{EditPosture, SandboxBootstrapPort};
 use hexcore_ports::model::{ModelBackendPort as _, ModelStreamDelta, StopReason};
@@ -105,6 +106,7 @@ fn build_default_dialect_registry() -> DialectRegistry {
     let mut registry = DialectRegistry::new();
     registry.register(Box::new(Qwen4DialectAdapter::new()));
     registry.register(Box::new(LfmDialectAdapter::new()));
+    registry.register(Box::new(PooledMechanismDialectAdapter::new()));
     registry
 }
 
