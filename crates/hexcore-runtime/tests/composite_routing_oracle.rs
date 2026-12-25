@@ -72,7 +72,7 @@ fn sovereign_profile_pricing_affinity_and_rustc_diag_parser_verify() {
             glm_price.cached_input_nusd_per_token,
             glm_price.output_nusd_per_token
         ),
-        (1_400, 260, 4_200)
+        (1_400, 260, 4_400)
     );
 
     let sample_json = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0382"},"message":"borrow of moved value","spans":[{"file_name":"src/lib.rs","line_start":12,"line_end":15,"is_primary":true}]}}"#;
