@@ -33,8 +33,14 @@ pub(crate) fn refresh_idle_pool_lanes(
     supervisor: &SessionSupervisor,
     pool: &mut ProfilePoolRouter,
 ) {
-    if let Some(lanes) = supervisor.model_health.resolve_lanes(&supervisor.base_cfg) {
-        pool.refresh_resolved_targets(&lanes);
+    if let Some((lanes, tiers)) = supervisor
+        .model_health
+        .resolve_lanes_with_tiers(&supervisor.base_cfg)
+    {
+        for w in &tiers.warnings {
+            eprintln!("{}", w.warning);
+        }
+        pool.refresh_resolved_targets_with_tiers(&lanes, &tiers);
     }
 }
 

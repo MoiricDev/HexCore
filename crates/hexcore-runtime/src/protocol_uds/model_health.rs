@@ -11,7 +11,7 @@ use crate::profile_router::ResolvedLaneModels;
 use crate::session::{ModelRouter, PersistentSession, SessionConfig};
 
 pub const FIREWORKS_GLM_FLASH_MODEL: &str = "accounts/fireworks/models/glm-5p3-flash";
-pub const FIREWORKS_GLM_ARBITER_MODEL: &str = "accounts/fireworks/models/glm-5p3";
+pub const FIREWORKS_GLM_ARBITER_MODEL: &str = "accounts/fireworks/models/glm-5p4";
 pub const FIREWORKS_MINIMAX_MODEL: &str = "accounts/fireworks/models/minimax-m4-1209";
 pub const DEFAULT_MODEL_HEALTH_TTL: Duration = Duration::from_secs(60);
 const FAILED_POLL_RETRY_TTL: Duration = Duration::from_secs(5);
@@ -46,6 +46,13 @@ pub fn is_model_live(model_id: &str, live: &[String], provider: &str, tier: Serv
     }
     let (wire, _) = resolve_provider_wire_target(provider, t, tier);
     if wire == t {
+        let has_routers = live.iter().any(|id| id.starts_with("accounts/fireworks/routers/"));
+        if tier == ServiceTier::Spot && has_routers {
+            let slug = t.rsplit('/').next().unwrap_or(t);
+            let spot_router = format!("accounts/fireworks/routers/{slug}-spot");
+            let us_spot = format!("accounts/fireworks/routers/{slug}-us-spot");
+            return live.iter().any(|id| id == &spot_router || id == &us_spot);
+        }
         return live.iter().any(|id| id == t);
     }
     let has_routers = live
@@ -53,6 +60,13 @@ pub fn is_model_live(model_id: &str, live: &[String], provider: &str, tier: Serv
         .any(|id| id.starts_with("accounts/fireworks/routers/"));
     live.iter()
         .any(|id| id == &wire || (!has_routers && id == t))
+}
+
+fn base_live_models(live: &[String]) -> Vec<String> {
+    live.iter()
+        .filter(|id| !id.starts_with("accounts/fireworks/routers/"))
+        .cloned()
+        .collect()
 }
 
 fn filter_live_for_tier(live: &[String], provider: &str, tier: ServiceTier) -> Vec<String> {
@@ -138,35 +152,43 @@ impl ModelHealthRegistry {
         Some(self.run_and_store(&probe))
     }
 
+    /// Resolves latest healthy backing models + per-lane effective tiers (falling back to
+    /// `Standard` with explicit warnings when a chosen lane model lacks `Flex`/`Spot`).
+    pub fn resolve_lanes_with_tiers(
+        &self,
+        cfg: &SessionConfig,
+    ) -> Option<(ResolvedLaneModels, super::tier_policy::ResolvedLaneTiers)> {
+        let live = self.live_models_cached()?.ok()?;
+        let base_live = base_live_models(&live);
+        let effective = if base_live.is_empty() { &live } else { &base_live };
+        let runner = resolve_latest_for_role(effective, SpecialistRole::Runner, &cfg.provider_label)
+            .unwrap_or_else(|| default_runner_for_cfg(cfg));
+        let lanes = ResolvedLaneModels {
+            runner,
+            synthesis: resolve_latest_for_role(effective, SpecialistRole::Synthesis, &cfg.provider_label),
+            arbiter: resolve_latest_for_role(effective, SpecialistRole::Arbiter, &cfg.provider_label),
+            tie_breaker: resolve_latest_for_role(effective, SpecialistRole::TieBreaker, &cfg.provider_label),
+        };
+        let tiers = super::tier_policy::resolve_all_lane_tiers(
+            &lanes,
+            &live,
+            &cfg.provider_label,
+            cfg.service_tier,
+        );
+        Some((lanes, tiers))
+    }
+
     /// Resolves latest healthy backing models for `Runner`, `Synthesis`, `Arbiter`, `TieBreaker`.
     pub fn resolve_lanes(&self, cfg: &SessionConfig) -> Option<ResolvedLaneModels> {
-        let live_res = self.live_models_cached()?;
-        let live = live_res.ok()?;
-        let tier_live = filter_live_for_tier(&live, &cfg.provider_label, cfg.service_tier);
-        let effective = if tier_live.is_empty() {
-            &live
-        } else {
-            &tier_live
-        };
-        let runner =
-            resolve_latest_for_role(effective, SpecialistRole::Runner, &cfg.provider_label)
-                .unwrap_or_else(|| default_runner_for_cfg(cfg));
-        let synthesis =
-            resolve_latest_for_role(effective, SpecialistRole::Synthesis, &cfg.provider_label);
-        let arbiter =
-            resolve_latest_for_role(effective, SpecialistRole::Arbiter, &cfg.provider_label);
-        let tie_breaker =
-            resolve_latest_for_role(effective, SpecialistRole::TieBreaker, &cfg.provider_label);
-        Some(ResolvedLaneModels {
-            runner,
-            synthesis,
-            arbiter,
-            tie_breaker,
-        })
+        let (lanes, tiers) = self.resolve_lanes_with_tiers(cfg)?;
+        for w in &tiers.warnings {
+            eprintln!("{}", w.warning);
+        }
+        Some(lanes)
     }
 
     /// Lists available `(SystemProfileId, context_window)` pairs filtered by live provider health.
-    pub fn available_profiles(
+    pub(crate) fn available_profiles(
         &self,
         cfg: Option<&SessionConfig>,
         pool_caps: Option<(bool, bool)>,

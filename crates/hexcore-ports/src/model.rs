@@ -1,21 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Driven stochastic model ports (`DeliberativeStreamPort`, `StructuredDecisionPort`,
-//! `SpanCompressionPort`, `EmbeddingPort`), their object-safe `Dyn*Port` views,
-//! and Three-Zone stratified prompt contract (`#29`, `#62`).
-//!
-//! Zero HTTP client, TLS, async executor, or provider wire structs cross this
-//! module boundary.
-
+//! Driven stochastic model ports and Three-Zone stratified prompt contract (`#29`, `#62`).
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
-
-pub use hexcore_kernel::context::{
-    CapabilityMask, ConvergencePolicy, ModelDescriptor, ModelDialect, ReasoningWireMode,
-    ServingCustody, SignatureDomain, ToolCallPrior, WeightFidelity,
-};
+pub use hexcore_kernel::context::{ArchitectureRegime, CapabilityMask, ConvergencePolicy, ExecutionProfile, ModelDescriptor, ModelDialect, ReasoningEffortCodec, ReasoningHistoryMode, ReasoningWireMode, ServingCustody, SignatureDomain, ToolCallPrior, WeightFidelity};
 use hexcore_kernel::json::Json;
 pub use hexcore_kernel::prefix_slot::{
     PREFIX_SLOT_CAPACITY, PrefixRestorePlan, PrefixSlotEntry, PrefixSlotKey, PrefixSlotTable,
@@ -471,50 +461,39 @@ pub trait DynEmbeddingPort: StochasticModelPort {
 }
 
 /// Unified multi-capability model backend seam allowing a single adapter instance
-/// (e.g., `OpenAiCompatAdapter` or `FakeLlmAdapter`) to serve deliberation, structured
-/// decisions, span compression, embeddings, and mid-session `/model` swaps without
-/// holding 4 conflicting `&mut dyn` borrows (`HX-SPEC-05`).
+/// to serve deliberation, decisions, compression, embeddings, and mid-session `/model` swaps (`HX-SPEC-05`).
 pub trait ModelBackendPort: StochasticModelPort {
     /// Shared deliberative view (`O(1)`).
     fn as_deliberative(&self) -> &dyn DynDeliberativePort;
-
     /// Required deliberative streaming view (`O(1)`).
     fn as_deliberative_mut(&mut self) -> &mut dyn DynDeliberativePort;
-
     /// Optional structured JSON Schema decision view (`O(1)`).
     fn as_decider_mut(&mut self) -> Option<&mut dyn DynDecisionPort> {
         None
     }
-
     /// Optional Phase-2 span-compression view (`O(1)`).
     fn as_compressor_mut(&mut self) -> Option<&mut dyn DynCompressionPort> {
         None
     }
-
     /// Optional embedding view (`O(1)`).
     fn as_embedder_mut(&mut self) -> Option<&mut dyn DynEmbeddingPort> {
         None
     }
-
     /// Epoch-safe mid-session `/model` switch (`O(|model_id|)`).
     fn switch_model(&mut self, _model_id: &str) -> Result<(), ModelPortError> {
         Err(ModelPortError::UnsupportedCapability("switch_model"))
     }
-
-    /// Reads the active [`crate::provider::ReasoningEffort`] configured on this backend (`O(1)`).
+    /// Reads the active [`crate::provider::ReasoningEffort`] configured on this backend.
     fn reasoning_effort(&self) -> crate::provider::ReasoningEffort {
         crate::provider::ReasoningEffort::Auto
     }
-
-    /// Updates the target [`crate::provider::ReasoningEffort`] (e.g., `Max`, `Scale(1..=100)`,
-    /// `BudgetTokens`, `None`) for subsequent inference turns (`O(1)`).
-    fn set_reasoning_effort(
-        &mut self,
-        _effort: crate::provider::ReasoningEffort,
-    ) -> Result<(), ModelPortError> {
-        Err(ModelPortError::UnsupportedCapability(
-            "set_reasoning_effort",
-        ))
+    /// Updates the target [`crate::provider::ReasoningEffort`] for subsequent inference turns.
+    fn set_reasoning_effort(&mut self, _effort: crate::provider::ReasoningEffort) -> Result<(), ModelPortError> {
+        Err(ModelPortError::UnsupportedCapability("set_reasoning_effort"))
+    }
+    /// Updates the lane's active [`crate::provider::ServiceTier`] (e.g. per-lane fallback to Standard).
+    fn set_service_tier(&mut self, _tier: crate::provider::ServiceTier) -> Result<(), ModelPortError> {
+        Ok(())
     }
 }
 

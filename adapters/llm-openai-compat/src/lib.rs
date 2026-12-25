@@ -17,7 +17,11 @@
 //! payload size and B_sse is the total SSE response stream size.
 //! Space complexity: O(B_z1 + B_z2 + B_line), holding the tracked prefix
 //! bytes and a single bounded SSE line buffer.
+pub mod dialect_wire;
 pub mod typed_decision;
+pub use dialect_wire::{
+    RunawayThinkingGuard, effective_timeout_secs, step_down_effort_for_codec,
+};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::time::{Duration, Instant};
@@ -106,7 +110,8 @@ impl OpenAiCompatAdapter {
         let is_private_or_local = is_loopback || is_private_or_local_host(host);
         let is_pinned_local =
             is_loopback || (config.api_key.is_none() && is_private_or_local_host(host));
-        let descriptor = infer_openai_descriptor(&config.base_url, &config.model, is_pinned_local);
+        let descriptor =
+            dialect_wire::infer_openai_descriptor(&config.base_url, &config.model, is_pinned_local);
         let fingerprint = format!("{}@{}", config.model, config.base_url).into_boxed_str();
         let timeout = Duration::from_secs(config.timeout_secs.max(1));
         let connect_timeout = Duration::from_secs(timeout.as_secs().min(15));
@@ -537,7 +542,7 @@ impl DeliberativeStreamPort for OpenAiCompatAdapter {
             None
         };
         let supports_logit_subset = self.descriptor.supports_logit_tool_subset;
-        self.send_stream_with_retry(
+        let mut stream = self.send_stream_with_retry(
             &endpoint,
             prompt.attempt_id,
             affinity,
@@ -574,7 +579,10 @@ impl DeliberativeStreamPort for OpenAiCompatAdapter {
                     )
                 }
             },
-        )
+        )?;
+        stream.runaway_guard =
+            RunawayThinkingGuard::new(prompt.dialect.execution.max_reasoning_tokens_before_visible);
+        Ok(stream)
     }
 }
 
@@ -717,8 +725,11 @@ impl hexcore_ports::model::ModelBackendPort for OpenAiCompatAdapter {
             validate_endpoint_parts(&self.config.base_url, self.config.api_key.is_some())?;
         let is_pinned_local =
             is_loopback || (self.config.api_key.is_none() && is_private_or_local_host(host));
-        self.descriptor =
-            infer_openai_descriptor(&self.config.base_url, &self.config.model, is_pinned_local);
+        self.descriptor = dialect_wire::infer_openai_descriptor(
+            &self.config.base_url,
+            &self.config.model,
+            is_pinned_local,
+        );
         self.fingerprint =
             format!("{}@{}", self.config.model, self.config.base_url).into_boxed_str();
         self.committed_zone1 = None;
@@ -732,6 +743,11 @@ impl hexcore_ports::model::ModelBackendPort for OpenAiCompatAdapter {
 
     fn set_reasoning_effort(&mut self, effort: ReasoningEffort) -> Result<(), ModelPortError> {
         self.config.reasoning_effort = effort;
+        Ok(())
+    }
+
+    fn set_service_tier(&mut self, tier: ServiceTier) -> Result<(), ModelPortError> {
+        self.config.service_tier = tier;
         Ok(())
     }
 }
@@ -749,7 +765,7 @@ impl ModelStreamPort for OpenAiCompatAdapter {
         } else {
             None
         };
-        self.send_stream_with_retry(
+        let mut stream = self.send_stream_with_retry(
             &endpoint,
             prompt.attempt_id,
             affinity,
@@ -786,7 +802,10 @@ impl ModelStreamPort for OpenAiCompatAdapter {
                     )
                 }
             },
-        )
+        )?;
+        stream.runaway_guard =
+            RunawayThinkingGuard::new(prompt.dialect.execution.max_reasoning_tokens_before_visible);
+        Ok(stream)
     }
 }
 
@@ -809,26 +828,8 @@ pub struct OpenAiSseStream {
     model_fingerprint: Box<str>,
     last_usage: TokenBreakdown,
     last_heartbeat_ns: u64,
-}
-
-fn infer_openai_descriptor(base_url: &str, model: &str, is_pinned_local: bool) -> ModelDescriptor {
-    let mut desc = ModelDescriptor::default();
-    let lower = model.to_ascii_lowercase();
-    let base_lower = base_url.to_ascii_lowercase();
-    if lower.contains("embed") || lower.contains("bge") || lower.contains("nomic-embed") {
-        desc.capabilities = hexcore_ports::model::CapabilityMask::EMBEDDING;
-    }
-    if is_pinned_local
-        || base_lower.contains("vllm")
-        || base_lower.contains("ollama")
-        || base_lower.contains("mistral")
-    {
-        desc.custody = hexcore_ports::model::ServingCustody::PinnedEngine {
-            non_folding_template: false,
-        };
-        desc.dialect.custody = desc.custody;
-    }
-    desc
+    runaway_guard: RunawayThinkingGuard,
+    saw_tool_call: bool,
 }
 
 impl OpenAiSseStream {
@@ -856,6 +857,8 @@ impl OpenAiSseStream {
             model_fingerprint,
             last_usage: TokenBreakdown::default(),
             last_heartbeat_ns: 0,
+            runaway_guard: RunawayThinkingGuard::new(None),
+            saw_tool_call: false,
         }
     }
 
@@ -877,39 +880,42 @@ impl OpenAiSseStream {
             .min(u128::from(u64::MAX)) as u64
     }
 
+    fn finish_stream_now(&mut self) {
+        self.stream_ns = self.elapsed_ns();
+        let ttft_ns = self.ttft_ns.unwrap_or(self.stream_ns);
+        self.pending.push_back(ModelStreamDelta::StreamTiming {
+            ttft_ns,
+            stream_ns: self.stream_ns,
+            sse_frames: self.sse_frames,
+            capacity_retries: self.capacity_retries,
+        });
+        let reason = self.pending_stop.take().unwrap_or(StopReason::EndTurn);
+        if self.emit_turn_sealed {
+            self.pending.push_back(ModelStreamDelta::TurnSealed(StochasticReceipt {
+                output: reason,
+                usage: self.last_usage,
+                timing: DispatchTiming {
+                    ttft_ns,
+                    stream_ns: self.stream_ns,
+                    sse_frames: self.sse_frames,
+                    capacity_retries: self.capacity_retries,
+                },
+                cache_hit_bytes: self.cache_hit_bytes,
+                model_fingerprint: self.model_fingerprint.clone(),
+            }));
+        } else {
+            self.pending.push_back(ModelStreamDelta::Terminal(reason));
+        }
+        self.finished = true;
+    }
+
     fn parse_sse_data(&mut self, data: &str) -> Result<(), ModelStreamError> {
         let trimmed = data.trim();
         if trimmed.is_empty() {
             return Ok(());
         }
         if trimmed == "[DONE]" {
-            self.stream_ns = self.elapsed_ns();
-            let ttft_ns = self.ttft_ns.unwrap_or(self.stream_ns);
-            self.pending.push_back(ModelStreamDelta::StreamTiming {
-                ttft_ns,
-                stream_ns: self.stream_ns,
-                sse_frames: self.sse_frames,
-                capacity_retries: self.capacity_retries,
-            });
-            let reason = self.pending_stop.take().unwrap_or(StopReason::EndTurn);
-            if self.emit_turn_sealed {
-                self.pending
-                    .push_back(ModelStreamDelta::TurnSealed(StochasticReceipt {
-                        output: reason,
-                        usage: self.last_usage,
-                        timing: DispatchTiming {
-                            ttft_ns,
-                            stream_ns: self.stream_ns,
-                            sse_frames: self.sse_frames,
-                            capacity_retries: self.capacity_retries,
-                        },
-                        cache_hit_bytes: self.cache_hit_bytes,
-                        model_fingerprint: self.model_fingerprint.clone(),
-                    }));
-            } else {
-                self.pending.push_back(ModelStreamDelta::Terminal(reason));
-            }
-            self.finished = true;
+            self.finish_stream_now();
             return Ok(());
         }
 
@@ -941,8 +947,18 @@ impl OpenAiSseStream {
                     .and_then(Json::as_str)
                     && !reasoning.is_empty()
                 {
+                    let rlen = reasoning.len();
                     self.pending
                         .push_back(ModelStreamDelta::ReasoningDelta(reasoning.to_owned()));
+                    if let Some(fault) = self.runaway_guard.observe_reasoning_bytes(
+                        rlen,
+                        self.partial_visible_bytes,
+                        self.saw_tool_call,
+                    ) {
+                        self.pending_stop = Some(StopReason::Fault(fault));
+                        self.finish_stream_now();
+                        return Ok(());
+                    }
                 }
                 if let Some(content) = delta.field("content").and_then(Json::as_str)
                     && !content.is_empty()
@@ -952,6 +968,9 @@ impl OpenAiSseStream {
                         .push_back(ModelStreamDelta::VisibleTextDelta(content.to_owned()));
                 }
                 if let Some(tool_calls) = delta.field("tool_calls").and_then(Json::as_array) {
+                    if !tool_calls.is_empty() {
+                        self.saw_tool_call = true;
+                    }
                     for tc in tool_calls {
                         let index = tc
                             .field("index")
@@ -1276,36 +1295,6 @@ fn build_chat_completions_payload(
     )
 }
 
-fn push_wire_tier_effort_and_cache(
-    out: &mut String,
-    wire_model: &str,
-    wire_tier: Option<&str>,
-    effort: ReasoningEffort,
-    prompt_cache_key: Option<&str>,
-) {
-    if let Some(tier) = wire_tier {
-        out.push_str(",\"service_tier\":");
-        push_json_str(out, tier);
-    }
-    match effort.wire_value_for_model(wire_model) {
-        ReasoningWireValue::Omit => {}
-        ReasoningWireValue::Str(level) => {
-            out.push_str(",\"reasoning_effort\":");
-            push_json_str(out, level);
-        }
-        ReasoningWireValue::Int(num) => {
-            out.push_str(",\"reasoning_effort\":");
-            out.push_str(&num.to_string());
-        }
-    }
-    if let Some(key) = prompt_cache_key
-        && !key.is_empty()
-    {
-        out.push_str(",\"prompt_cache_key\":");
-        push_json_str(out, key);
-    }
-}
-
 #[allow(dead_code)]
 fn build_chat_completions_payload_with_sampling(
     model: &str,
@@ -1345,11 +1334,12 @@ fn build_chat_completions_payload_with_wire(
     let mut out = String::with_capacity(320 + z1.len() + user_content.len());
     out.push_str("{\"model\":");
     push_json_str(&mut out, model);
-    push_wire_tier_effort_and_cache(
+    dialect_wire::push_dialect_wire_fields(
         &mut out,
         model,
         wire_tier,
         reasoning_effort,
+        &prompt.dialect,
         prompt_cache_key,
     );
     out.push_str(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
@@ -1442,11 +1432,12 @@ fn build_structured_payload_with_wire(
     let mut out = String::with_capacity(1024);
     out.push_str("{\"model\":");
     push_json_str(&mut out, model);
-    push_wire_tier_effort_and_cache(
+    dialect_wire::push_dialect_wire_fields(
         &mut out,
         model,
         wire_tier,
         reasoning_effort,
+        dialect,
         prompt_cache_key,
     );
     out.push_str(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
@@ -1614,11 +1605,12 @@ fn build_decision_payload_with_wire(
     let mut out = String::with_capacity(512 + schema.schema_json.len());
     out.push_str("{\"model\":");
     push_json_str(&mut out, model);
-    push_wire_tier_effort_and_cache(
+    dialect_wire::push_dialect_wire_fields(
         &mut out,
         model,
         wire_tier,
         reasoning_effort,
+        &prompt.dialect,
         prompt_cache_key,
     );
     out.push_str(",\"stream\":false");

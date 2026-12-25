@@ -208,7 +208,7 @@ pub(crate) fn run_bounded_arbiter_pass(
     let Some((mut directive, mut usage)) = drain_visible_and_usage(stream) else {
         return empty_fail(pkt_tokens);
     };
-    let arb_full = arbiter_model.unwrap_or("glm-5p3");
+    let arb_full = arbiter_model.unwrap_or("glm-5p4");
     let pricing = default_pricing_for_model_and_tier(arb_full, session.config().service_tier);
     let mut cost_nusd =
         pricing.cost_nusd(usage.billed_input, usage.cached_read, usage.billed_output);

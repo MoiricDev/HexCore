@@ -1,20 +1,12 @@
 #![forbid(unsafe_code)]
 
 //! Zero-dependency provider preset, service tier, reasoning strength, retry policy,
-//! and bearer secret contract shared across `hexcore-runtime`, `hexcore-cli`, and
-//! optional egress adapters.
-//!
-//! Keeping these pure value types in `hexcore-ports` allows sovereign default builds of
-//! `hexcore-runtime` and `hexcore-cli` to operate with `0` external runtime crates while
-//! gating HTTP/TLS (`llm-openai-compat` / `ureq`) strictly behind `--features cloud-openai`.
-//!
-//! Time complexity: `O(|model| + |base_url|)` for [`resolve_provider_wire_target`];
-//! `O(1)` for enum operations and jittered backoff computation; `O(B_key)` for [`bearer_secret`].
-//! Space complexity: `O(|model|)` for [`resolve_provider_wire_target`], `O(B_key)` for [`bearer_secret`].
+//! and bearer secret contract shared across runtime, CLI, and optional egress adapters.
 
 use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
+use hexcore_kernel::context::ReasoningEffortCodec;
 
 use crate::containment::SecretLeaseMaterial;
 
@@ -38,10 +30,9 @@ pub const ACUMEN_DEFAULT_MODEL: &str = "acumen-sovereign";
 
 /// Fireworks / OpenAI-compatible serverless execution tier.
 ///
-/// On Fireworks Serverless, `Standard`, `Priority`, and `Spot` use the base `models/<slug>` ID
-/// with an optional JSON `service_tier` body field, whereas `Flex` and `Ultrafast` route via
-/// dedicated `accounts/fireworks/routers/<slug>-flex` / `-ultrafast` endpoints with `service_tier`
-/// omitted (`FlexSpot` combines the `-flex` router ID with `"service_tier": "spot"`).
+/// `Standard`/`Priority`/`Spot` target `models/<slug>` with optional `service_tier`;
+/// `Flex`/`Ultrafast` route through `accounts/fireworks/routers/<slug>-{flex,ultrafast}`
+/// (`FlexSpot` combines `-flex` router + `"service_tier": "spot"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ServiceTier {
     #[default]
@@ -67,10 +58,6 @@ impl ServiceTier {
     }
 
     /// Generic OpenAI-compatible `service_tier` JSON field value for non-Fireworks providers.
-    ///
-    /// Call [`resolve_provider_wire_target`] when constructing live HTTP payloads so Fireworks
-    /// `Flex` and `Ultrafast` rewrite the router model ID rather than emitting unsupported
-    /// `service_tier` strings.
     #[must_use]
     pub const fn wire_value(self) -> Option<&'static str> {
         match self {
@@ -153,17 +140,7 @@ fn strip_fireworks_slug(model: &str) -> Option<&str> {
     (!base.is_empty()).then_some(base)
 }
 
-/// Resolves the exact wire `(model_id, service_tier_json_field)` pair for `(base_url, model, tier)`
-/// (`O(|model| + |base_url|)`).
-///
-/// Honors Fireworks Serverless routing rules:
-/// - `Standard`: keeps `model` as-is (or `accounts/fireworks/models/<slug>`), `service_tier = None`.
-/// - `Priority`: `accounts/fireworks/models/<slug>` + `Some("priority")`.
-/// - `Spot`: `accounts/fireworks/models/<slug>` + `Some("spot")` (if `model` was already a `-flex`
-///   router ID, preserves the `-flex` router + `Some("spot")`).
-/// - `Flex`: `accounts/fireworks/routers/<slug>-flex` + `None` (never sends `"service_tier": "flex"`).
-/// - `FlexSpot`: `accounts/fireworks/routers/<slug>-flex` + `Some("spot")`.
-/// - `Ultrafast`: `accounts/fireworks/routers/<slug>-ultrafast` + `None`.
+/// Resolves the exact wire `(model_id, service_tier_json_field)` pair for `(base_url, model, tier)`.
 #[must_use]
 pub fn resolve_provider_wire_target(
     base_url: &str,
@@ -218,12 +195,6 @@ pub enum ReasoningWireValue {
 }
 
 /// Target reasoning depth / thinking effort forwarded to reasoning-capable backends (`HX-SPEC-01`).
-///
-/// On Fireworks DeepSeek V4.1 Flash (`deepseek-v4p1-flash-1214`), omitting `reasoning_effort`
-/// defaults to `High` (`75` on the `1..=100` vendor scale); targeting [`Self::Max`] (`"max"` / `100`)
-/// unlocks full maximum-effort reasoning, [`Self::Scale`] targets any continuous `1..=100` point,
-/// [`Self::BudgetTokens`] enforces a hard `>= 1024` thinking-token cap, and [`Self::None`] disables
-/// thinking for low-latency utility calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReasoningEffort {
     #[default]
@@ -273,36 +244,41 @@ impl ReasoningEffort {
         }
     }
 
-    /// Resolves the model-safe wire representation for `"reasoning_effort"` (`O(|model|)`).
-    ///
-    /// DeepSeek V4.1 accepts `1..=100` natively as its continuous prompt scale; other model
-    /// families receive the closest canonical string tier (`"low" | "medium" | "high" | "max"`)
-    /// so `Scale(1..=100)` never triggers an HTTP 400 validation failure.
+    /// Resolves `"reasoning_effort"` strictly from a declarative [`ReasoningEffortCodec`].
+    #[must_use]
+    pub const fn wire_value_for_codec(self, codec: ReasoningEffortCodec) -> ReasoningWireValue {
+        let (kind, scale, budget) = match self {
+            Self::Auto => (0, 0, 0),
+            Self::None => (1, 0, 0),
+            Self::Low => (2, 0, 0),
+            Self::Medium => (3, 0, 0),
+            Self::High => (4, 0, 0),
+            Self::XHigh => (5, 0, 0),
+            Self::Max => (6, 0, 0),
+            Self::Scale(n) => (7, n, 0),
+            Self::BudgetTokens(t) => (8, 0, t),
+        };
+        match codec.encode_effort(kind, scale, budget) {
+            (Some(s), _) => ReasoningWireValue::Str(s),
+            (None, Some(n)) => ReasoningWireValue::Int(n),
+            (None, None) => ReasoningWireValue::Omit,
+        }
+    }
+
+    /// Fallback model-name effort resolution when caller supplies a generic unresolved dialect.
     #[must_use]
     pub fn wire_value_for_model(self, model: &str) -> ReasoningWireValue {
-        match self {
-            Self::Auto => ReasoningWireValue::Omit,
-            Self::None => ReasoningWireValue::Str("none"),
-            Self::Low => ReasoningWireValue::Str("low"),
-            Self::Medium => ReasoningWireValue::Str("medium"),
-            Self::High => ReasoningWireValue::Str("high"),
-            Self::XHigh => ReasoningWireValue::Str("xhigh"),
-            Self::Max => ReasoningWireValue::Str("max"),
-            Self::Scale(raw) => {
-                let clamped = raw.clamp(1, 100);
-                if is_deepseek_v4p1_model(model) {
-                    ReasoningWireValue::Int(u32::from(clamped))
-                } else {
-                    match clamped {
-                        1..=55 => ReasoningWireValue::Str("low"),
-                        56..=70 => ReasoningWireValue::Str("medium"),
-                        71..=89 => ReasoningWireValue::Str("high"),
-                        _ => ReasoningWireValue::Str("max"),
-                    }
-                }
-            }
-            Self::BudgetTokens(tokens) => ReasoningWireValue::Int(tokens.max(1_024)),
-        }
+        let lower = model.to_ascii_lowercase();
+        let codec = if is_deepseek_v4p1_model(&lower) {
+            ReasoningEffortCodec::ContinuousScale100
+        } else if lower.contains("glm-5p4") || lower.contains("glm-5.4") {
+            ReasoningEffortCodec::TriLevelLowHighMax
+        } else if lower.contains("glm-5p3") || lower.contains("glm-5.3") {
+            ReasoningEffortCodec::StandardLevelsNoNone
+        } else {
+            ReasoningEffortCodec::StandardLevels
+        };
+        self.wire_value_for_codec(codec)
     }
 
     /// Parses a reasoning strength specifier (`auto`, `none`/`off`, `low`, `medium`, `high`,

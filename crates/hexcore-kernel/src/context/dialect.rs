@@ -9,6 +9,7 @@
 use core::ops::{BitAnd, BitOr};
 
 use crate::context::reasoning::SignatureDomain;
+use crate::context::regime::ExecutionProfile;
 
 /// Operational custody and template-control boundary behind a model endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +217,8 @@ pub struct ModelDialect {
     pub tool_choice_mutates_prefix: bool,
     /// True when omitting `tools` on the terminal synthesis turn cleanly suppresses tool emission.
     pub supports_toolless_synthesis_turn: bool,
+    /// Orthogonal forward-pass execution regime, effort codec, and reasoning-history policy.
+    pub execution: ExecutionProfile,
 }
 
 impl ModelDialect {
@@ -248,6 +251,7 @@ impl ModelDialect {
             honors_tool_choice_none: true,
             tool_choice_mutates_prefix: false,
             supports_toolless_synthesis_turn: true,
+            execution: ExecutionProfile::standard(),
         }
     }
 }

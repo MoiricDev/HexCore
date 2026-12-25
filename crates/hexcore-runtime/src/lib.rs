@@ -98,7 +98,8 @@ pub use profile_router::{
 };
 pub use protocol_uds::{
     FIREWORKS_GLM_ARBITER_MODEL, FIREWORKS_GLM_FLASH_MODEL, FIREWORKS_MINIMAX_MODEL,
-    ModelHealthProbe, configured_model_ids,
+    LaneTierFallback, ModelHealthProbe, ModelHealthRegistry, ResolvedLaneTiers,
+    configured_model_ids, resolve_all_lane_tiers, resolve_lane_tier_with_fallback,
 };
 pub use session::{
     ExtraToolHandler, ExtraToolOutput, ModelRouter, NeurosymbolicArm, PersistentSession,

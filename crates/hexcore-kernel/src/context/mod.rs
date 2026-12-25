@@ -1,12 +1,9 @@
 //! Stratified Context Physics, Dual-Horizon Reasoning Hygiene, and Token Metering (`#10`).
-//!
-//! Pure `#![no_std]` + `alloc` projection and metering over `SessionLedger` slices
-//! (`#11`, `#12`, `#13`) with `#![forbid(unsafe_code)]`.
-
 pub mod dialect;
 pub mod meter;
 pub mod pack_anchor;
 pub mod reasoning;
+pub mod regime;
 pub mod zones;
 use crate::ledger::{SessionEvent, SessionLedger, StepId, ToolCallId, TurnId, TurnStatus};
 use alloc::alloc::Global;
@@ -14,12 +11,9 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::alloc::Allocator;
+pub use dialect::{CapabilityMask, ConvergencePolicy, ModelDescriptor, ModelDialect, ReasoningWireMode, ServingCustody, ToolCallPrior, WeightFidelity};
 pub use pack_anchor::{AnchoredFile, ContextDelta, ContextPackAnchor};
-
-pub use dialect::{
-    CapabilityMask, ConvergencePolicy, ModelDescriptor, ModelDialect, ReasoningWireMode,
-    ServingCustody, ToolCallPrior, WeightFidelity,
-};
+pub use regime::{ArchitectureRegime, ExecutionProfile, ReasoningEffortCodec, ReasoningHistoryMode};
 pub use meter::{
     AtomicTokenMeter, CompactionNode, HardClampOutcome, RolloverSeed, TokenBudgetConfig,
     TokenMeterState, WatermarkDecision, commit_compaction, evaluate_watermark, resolve_hard_clamp,

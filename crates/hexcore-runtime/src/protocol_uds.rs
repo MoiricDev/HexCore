@@ -11,6 +11,7 @@ pub(crate) mod route_evidence;
 pub(crate) mod state;
 pub(crate) mod submit_val;
 pub(crate) mod telemetry;
+pub(crate) mod tier_policy;
 
 use std::time::Duration;
 
@@ -20,7 +21,10 @@ use crate::surface_driver::SurfaceChannel;
 
 pub use model_health::{
     DEFAULT_MODEL_HEALTH_TTL, FIREWORKS_GLM_ARBITER_MODEL, FIREWORKS_GLM_FLASH_MODEL,
-    FIREWORKS_MINIMAX_MODEL, ModelHealthProbe,
+    FIREWORKS_MINIMAX_MODEL, ModelHealthProbe, ModelHealthRegistry,
+};
+pub use tier_policy::{
+    LaneTierFallback, ResolvedLaneTiers, resolve_all_lane_tiers, resolve_lane_tier_with_fallback,
 };
 pub use queries::configured_model_ids;
 pub use state::V1ChannelState;
