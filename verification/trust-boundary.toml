@@ -49,4 +49,5 @@ paths = [
     "adapters/topology/src/",
     "adapters/verification/src/",
     "adapters/workspace/src/",
+    "adapters/code-index/src/",
 ]
