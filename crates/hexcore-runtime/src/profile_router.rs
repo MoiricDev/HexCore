@@ -12,12 +12,12 @@ use hexcore_ports::model::ModelBackendPort;
 use hexcore_ports::provider::ReasoningEffort;
 use hexcore_ports::telemetry::TelemetryPort;
 
-use crate::profile_arbiter::should_run_arbiter;
-pub use crate::profile_arbiter::{MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS};
-use crate::profile_sidecar::{
-    ArbiterStageLanes, refresh_optional_lane, refresh_synthesis_lanes, run_arbiter_stage,
-    run_sidecar_query_plan,
+pub use crate::composite_lanes::{
+    CompositeOrchestrator, MIN_TURN2_CACHE_HIT_RATIO, lane_session_affinity_key,
 };
+pub use crate::rustc_diag::{RustcDiagnosticSpan, has_error_diagnostics, parse_rustc_json_diagnostics};
+pub use crate::profile_arbiter::{MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS};
+use crate::profile_sidecar::{ArbiterStageLanes, refresh_optional_lane, refresh_synthesis_lanes, run_arbiter_stage, run_sidecar_query_plan};
 pub use crate::profile_sidecar::{ResolvedLaneModels, RouteReceipt, turn_is_clean_synthesis_seam};
 use crate::session::attempt::{AttemptCallback, AttemptStreamEvent};
 use crate::session::{ModelRouter, PersistentSession, SessionOutcome};
@@ -127,7 +127,7 @@ impl ProfilePoolRouter {
     /// Switches the active system profile, rejecting unavailable multi-lane profiles.
     pub fn set_active_profile(&mut self, profile: SystemProfileId) -> Result<(), String> {
         let ok = match profile {
-            SystemProfileId::Runner => true,
+            SystemProfileId::Sovereign | SystemProfileId::Runner => true,
             SystemProfileId::Tandem => self.has_tandem(),
             SystemProfileId::Arbiter => self.has_arbiter(),
         };
@@ -228,7 +228,7 @@ impl ProfilePoolRouter {
         sandbox: &mut S,
     ) -> (SessionOutcome, RouteReceipt) {
         let profile = self.active_profile;
-        if profile == SystemProfileId::Runner
+        if profile == SystemProfileId::Sovereign || profile == SystemProfileId::Runner
             || (profile == SystemProfileId::Tandem && !self.has_tandem())
         {
             let mut router = ModelRouter::from_backend(self.runner_lane.as_mut());
@@ -325,7 +325,7 @@ impl ProfilePoolRouter {
         );
         if profile == SystemProfileId::Arbiter
             && session.parked_checkpoint().is_none()
-            && should_run_arbiter(&outcome, plan_intent)
+            && crate::profile_arbiter::should_run_arbiter(&outcome, plan_intent)
             && let Some(arb) = self.arbiter_lane.as_mut()
         {
             let tb = self.tie_breaker_lane.as_deref_mut().map(|b| &mut *b as _);

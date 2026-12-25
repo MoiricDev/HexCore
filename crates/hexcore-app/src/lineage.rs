@@ -7,43 +7,43 @@ use alloc::vec::Vec;
 /// Capability-defined system routing profile exposed over UDS and Milieu surfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum SystemProfileId {
+    Sovereign,
     #[default]
     Runner,
     Tandem,
     Arbiter,
 }
-
 impl SystemProfileId {
     /// Canonical wire slug carried in `model_id` over `hexcore-protocol` v1.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Sovereign => "sovereign",
             Self::Runner => "runner",
             Self::Tandem => "tandem",
             Self::Arbiter => "arbiter",
         }
     }
-
     /// Plain-language display label for UI surfaces (never exposes raw vendor SKUs).
     #[must_use]
     pub const fn display_name(self) -> &'static str {
         match self {
+            Self::Sovereign => "Sovereign · Local Zero-Egress Funnel",
             Self::Runner => "Runner · Fast Sticky Execution",
             Self::Tandem => "Tandem · Pooled Runner + Synthesis",
             Self::Arbiter => "Arbiter · Cross-Family Verification",
         }
     }
-
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "sovereign" => Some(Self::Sovereign),
             "runner" => Some(Self::Runner),
             "tandem" => Some(Self::Tandem),
             "arbiter" => Some(Self::Arbiter),
             _ => None,
         }
     }
-
     /// Normalizes a stored session label, migrating legacy raw vendor IDs to `Runner`.
     #[must_use]
     pub fn normalize_requested_profile_or_legacy(raw: &str) -> Self {

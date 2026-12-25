@@ -10,7 +10,6 @@
 //! structurally absent and additionally denied via `clippy.toml`.
 
 extern crate alloc;
-
 pub mod agenda;
 pub mod aletheia;
 pub mod cloud_policy;
@@ -23,6 +22,7 @@ pub mod lease;
 pub mod ledger;
 pub mod prefix_slot;
 pub mod reasoning_budget;
+pub mod retrieval_funnel;
 pub mod step;
 pub mod surf_fsm;
 pub mod telemetry;

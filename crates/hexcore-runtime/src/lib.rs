@@ -8,6 +8,7 @@
 pub mod agent_home;
 pub mod catalog;
 pub mod cloud_tools;
+mod composite_lanes;
 pub mod config;
 pub mod credentials;
 pub mod dialect_registry;
@@ -28,6 +29,7 @@ pub mod profile_driver;
 pub mod profile_router;
 mod profile_sidecar;
 pub mod protocol_uds;
+mod rustc_diag;
 pub mod session;
 pub mod shell_tools;
 pub mod surface_driver;
@@ -80,8 +82,9 @@ pub use pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nus
 pub use probes::{profile_probe_tool_spec, verify_probe_tool_spec};
 pub use profile_driver::{run_profile_pool_loop, run_profile_pool_loop_with_sandbox};
 pub use profile_router::{
-    MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS, ProfilePoolRouter,
-    ResolvedLaneModels, RouteReceipt, turn_is_clean_synthesis_seam,
+    CompositeOrchestrator, MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS, MIN_TURN2_CACHE_HIT_RATIO,
+    ProfilePoolRouter, ResolvedLaneModels, RouteReceipt, RustcDiagnosticSpan, has_error_diagnostics,
+    lane_session_affinity_key, parse_rustc_json_diagnostics, turn_is_clean_synthesis_seam,
 };
 pub use protocol_uds::{
     FIREWORKS_GLM_ARBITER_MODEL, FIREWORKS_GLM_FLASH_MODEL, FIREWORKS_MINIMAX_MODEL,
@@ -107,13 +110,9 @@ pub use warrant_gate::{
     enforce_tool_slot_warrants,
 };
 pub use workspace_tools::{
-    ArenaSpillBridge, EngineeringPhase, ToolbeltProfile, build_workspace_policy_gate,
-    build_workspace_policy_gate_session, build_workspace_policy_gate_with_phase,
-    canonicalize_repos, canonicalize_repos_with_posture, is_safe_rel_path,
-    is_verification_spec_path, process_engineering_phase, resolve_confined_path,
-    set_process_engineering_phase, verify_citations, verify_grounded_citations,
-    workspace_tool_specs, workspace_tool_specs_with_profile,
+    ArenaSpillBridge, EngineeringPhase, ToolbeltProfile, build_workspace_policy_gate, build_workspace_policy_gate_session, build_workspace_policy_gate_with_phase,
+    canonicalize_repos, canonicalize_repos_with_posture, is_safe_rel_path, is_verification_spec_path, process_engineering_phase, resolve_confined_path,
+    set_process_engineering_phase, verify_citations, verify_grounded_citations, workspace_tool_specs, workspace_tool_specs_with_profile,
 };
-
 #[cfg(feature = "cloud-openai")]
 pub use llm_openai_compat;

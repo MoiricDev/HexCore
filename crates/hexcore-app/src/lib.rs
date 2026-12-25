@@ -11,10 +11,10 @@ extern crate alloc;
 
 pub mod capabilities;
 pub mod catalog;
+pub mod composite_profile;
 pub mod dialect_registry;
 pub mod lineage;
 pub mod workflows;
-
 pub use capabilities::{
     CAPABILITY_DESCRIPTORS, CapabilityDescriptor, parse_json_document, parse_json_document_strict,
 };

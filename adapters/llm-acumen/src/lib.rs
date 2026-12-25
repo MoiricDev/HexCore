@@ -21,8 +21,8 @@ use hexcore_ports::verification::sha256_bytes;
 
 pub mod escalation;
 pub mod http_dev;
+pub mod ragged_client;
 pub mod wire;
-
 pub use http_dev::{
     AcumenEdgeMetadata, AcumenEdgeStatusReport, HttpChatStream, IncrementalSseStream, MeshHostKind,
     ParsedMeshEndpoint, is_allowed_mesh_ip, is_allowed_mesh_or_loopback_ip,
