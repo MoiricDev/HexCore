@@ -198,9 +198,7 @@ fn openai_compat_serializes_flex_router_prompt_cache_key_and_reasoning_strength_
 
 #[test]
 fn looped_dialect_serializes_tri_level_effort_preserved_history_and_guards_runaway_thinking() {
-    use hexcore_ports::dialect::{
-        ExecutionProfile, ReasoningEffortCodec, ReasoningHistoryMode,
-    };
+    use hexcore_ports::dialect::{ExecutionProfile, ReasoningEffortCodec, ReasoningHistoryMode};
     use hexcore_ports::model::{ModelStreamDelta, StopReason};
     use llm_openai_compat::{
         RunawayThinkingGuard, effective_timeout_secs, step_down_effort_for_codec,
@@ -299,7 +297,9 @@ fn looped_dialect_serializes_tri_level_effort_preserved_history_and_guards_runaw
     );
     let mut visible_guard = RunawayThinkingGuard::new(Some(32));
     assert!(
-        visible_guard.observe_reasoning_bytes(200, 10, false).is_none(),
+        visible_guard
+            .observe_reasoning_bytes(200, 10, false)
+            .is_none(),
         "once visible bytes are emitted, runaway thinking guard must stay silent"
     );
 
@@ -324,7 +324,10 @@ fn looped_dialect_serializes_tri_level_effort_preserved_history_and_guards_runaw
     cfg.model = String::from("accounts/fireworks/models/glm-5p4");
     let mut adapter = OpenAiCompatAdapter::new(cfg).expect("adapter");
     let mut capped_prompt = looped_prompt.clone();
-    capped_prompt.dialect.execution.max_reasoning_tokens_before_visible = Some(32);
+    capped_prompt
+        .dialect
+        .execution
+        .max_reasoning_tokens_before_visible = Some(32);
     let deltas: Vec<_> = adapter
         .stream(&capped_prompt)
         .expect("stream")
