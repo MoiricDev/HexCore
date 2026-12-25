@@ -12,9 +12,8 @@ use hexcore_ports::model::ModelBackendPort;
 use hexcore_ports::provider::ReasoningEffort;
 use hexcore_ports::telemetry::TelemetryPort;
 
-pub use crate::composite_lanes::{
-    CompositeOrchestrator, MIN_TURN2_CACHE_HIT_RATIO, lane_session_affinity_key,
-};
+pub use crate::composite_lanes::{CompositeOrchestrator, MIN_TURN2_CACHE_HIT_RATIO, lane_session_affinity_key};
+pub use crate::composite_pipeline::{CompositeRetrievalPipeline, FunnelServices, RetrievalTurnReceipt, query_has_concrete_code_anchors};
 pub use crate::rustc_diag::{RustcDiagnosticSpan, has_error_diagnostics, parse_rustc_json_diagnostics};
 pub use crate::profile_arbiter::{MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS};
 use crate::profile_sidecar::{ArbiterStageLanes, refresh_optional_lane, refresh_synthesis_lanes, run_arbiter_stage, run_sidecar_query_plan};
