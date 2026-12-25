@@ -174,7 +174,7 @@ fn cmd_query(args: &[String]) -> Result<String, (u8, String)> {
     let flags = parse_kv_args(args)?;
     let (ws, wal, query) = (req(&flags, "--workspace")?, req(&flags, "--wal")?, req(&flags, "--query")?);
     let repo_rev = flags.get("--repo-rev").map_or("HEAD", String::as_str);
-    let do_expand = parse_bool(&flags, "--expand", true)?;
+    let do_expand = parse_bool(&flags, "--expand", false)?;
     let do_drex = parse_bool(&flags, "--drex", false)?;
 
     let (_, mut client) = make_client(&flags)?;
