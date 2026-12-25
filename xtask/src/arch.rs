@@ -923,7 +923,7 @@ fn verify_zone1_toolbelt_budget() -> Result<(), String> {
         .iter()
         .map(|s| s.name.len() + s.description.len() + s.parameters_json.len() + 48)
         .sum();
-    if full_specs.len() < core_specs.len() || full_specs.len() > 28 || full_bytes > 22_528 {
+    if full_specs.len() < core_specs.len() || full_specs.len() > 30 || full_bytes > 22_528 {
         return Err(format!(
             "Zone-1 full-featured toolbelt budget exceeded: {} tools ({full_bytes} bytes > 22_528)",
             full_specs.len()

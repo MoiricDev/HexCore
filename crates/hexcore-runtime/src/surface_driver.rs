@@ -263,7 +263,7 @@ pub(crate) fn classify_tool_workflow_stage(
         "find_files" | "read_file" | "read_batch" | "grep_search" | "ast_outline"
         | "arena_slice" | "diff_status" | "web_verify_fact" | "realms_query" | "fabric_signals"
         | "acumen_status" | "moirai_route" | "hephaestus_status" | "gh_issue_list"
-        | "gh_pr_status" | "gh_pr_checks" => 1.min(last),
+        | "gh_pr_status" | "gh_pr_checks" | "service_status" | "journal_tail" => 1.min(last),
         "edit_file" | "write_file" | "cloud_offload_plan" => 2.min(last),
         "cargo_verify"
         | "verify_probe"

@@ -170,10 +170,14 @@ pub(crate) fn exec_shell_exec<S: OsSandboxPort>(
             .field("writable")
             .and_then(Json::as_bool)
             .unwrap_or(false);
+    let prev_cwd = shell_state.cwd_rel.clone();
+    let prev_env = shell_state.env.clone();
     update_persistent_shell_prefix(cmd_raw, root, shell_state);
     let att = match sandbox.verify_confinement() {
         Ok(a) => a,
         Err(e) => {
+            shell_state.cwd_rel = prev_cwd;
+            shell_state.env = prev_env;
             return (
                 json_error(&format!("sandbox verify failed: {e:?}")),
                 false,
@@ -182,6 +186,8 @@ pub(crate) fn exec_shell_exec<S: OsSandboxPort>(
         }
     };
     let Ok(confined) = attest_sandbox_confined(&att) else {
+        shell_state.cwd_rel = prev_cwd;
+        shell_state.env = prev_env;
         return (json_error("sandbox attestation failed"), false, false);
     };
     let timeout_ms = parsed
@@ -205,11 +211,11 @@ pub(crate) fn exec_shell_exec<S: OsSandboxPort>(
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
-        4 * 1024 * 1024 * 1024,
+        8 * 1024 * 1024 * 1024,
         cpu_secs,
     );
     spec.wall_timeout_ms = timeout_ms;
-    run_and_emit_receipt(
+    let res = run_and_emit_receipt(
         alias,
         cmd_raw,
         spec,
@@ -220,11 +226,14 @@ pub(crate) fn exec_shell_exec<S: OsSandboxPort>(
         &confined,
         shell_state,
         receipts,
-    )
+    );
+    if !res.1 {
+        shell_state.cwd_rel = prev_cwd;
+        shell_state.env = prev_env;
+    }
+    res
 }
 
-/// Runs `spec` via `OsSandboxPort::spawn_confined_shell`, hashes stdout into an
-/// [`ExecutionReceipt`], and spills overflow output (`O(B_out)`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_and_emit_receipt<S: OsSandboxPort>(
     alias: &str,
@@ -238,28 +247,18 @@ pub(crate) fn run_and_emit_receipt<S: OsSandboxPort>(
     shell_state: &mut PersistentShellState,
     receipts: &mut Vec<ExecutionReceipt>,
 ) -> (String, bool, bool) {
-    let writable = spec.writable_workspace;
-    let cwd_rel = spec.cwd_rel.clone();
-    let t0 = Instant::now();
-    let out = match sandbox.spawn_confined_shell(spec, lease_proof, gate_proof, confined) {
-        Ok(o) => o,
-        Err(e) => return (json_error(&format!("{e:?}")), false, false),
-    };
-    let duration_ms = t0.elapsed().as_millis().max(1) as u64;
-    finalize_shell_receipt(
+    let env = crate::verify_diag::ReceiptCtx {
         alias,
         cmd_str,
-        out.exit_code,
-        &out.stdout_preview,
-        &out.stderr_preview,
-        duration_ms,
-        true,
-        writable,
-        &cwd_rel,
         spill,
+        sandbox,
+        lease_proof,
+        gate_proof,
+        confined,
         shell_state,
         receipts,
-    )
+    };
+    crate::verify_diag::run_and_emit_receipt_with_raw(env, spec, false)
 }
 
 /// Executes an unconfined host shell command ONLY when [`EditPosture::NoBars`] is explicitly armed.
@@ -401,7 +400,7 @@ fn exec_shell_exec_host_nobars(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finalize_shell_receipt(
+pub(crate) fn finalize_shell_receipt(
     alias: &str,
     cmd_str: &str,
     exit_code: i32,

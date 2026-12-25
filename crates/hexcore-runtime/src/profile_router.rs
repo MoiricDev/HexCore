@@ -1,14 +1,14 @@
 //! Multi-lane KV-cache-preserving [`ProfilePoolRouter`] and zero-switch-tax routing.
-
-use std::sync::atomic::AtomicU64;
-
 use hexcore_app::lineage::SystemProfileId;
 use hexcore_ports::containment::OsSandboxPort;
 use hexcore_ports::model::ModelBackendPort;
 use hexcore_ports::provider::ReasoningEffort;
 use hexcore_ports::telemetry::TelemetryPort;
+use std::sync::atomic::AtomicU64;
 
-pub use crate::profile_arbiter::{MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS};
+pub use crate::profile_arbiter::{
+    MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS, format_failed_tool_witness,
+};
 use crate::profile_sidecar::{ArbiterStageLanes, run_arbiter_stage, run_sidecar_query_plan};
 pub use crate::profile_sidecar::{ResolvedLaneModels, RouteReceipt, turn_is_clean_synthesis_seam};
 use crate::session::attempt::{AttemptCallback, AttemptStreamEvent};

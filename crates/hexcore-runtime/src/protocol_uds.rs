@@ -26,7 +26,8 @@ pub use model_health::{
 pub use queries::configured_model_ids;
 pub use state::V1ChannelState;
 pub use tier_policy::{
-    LaneTierFallback, ResolvedLaneTiers, resolve_all_lane_tiers, resolve_lane_tier_with_fallback,
+    LaneTierFallback, ResolvedLaneTiers, filter_new_lane_tier_warnings, resolve_all_lane_tiers,
+    resolve_lane_tier_with_fallback,
 };
 
 impl SurfaceChannel {

@@ -21,11 +21,40 @@ pub struct ToolbeltProfile {
     pub enable_planes: bool,
     pub enable_profiling: bool,
     pub enable_visual: bool,
+    pub enable_realms: bool,
+    pub enable_ops: bool,
 }
 
 impl ToolbeltProfile {
-    /// Full 28-tool single-brain capability profile (workspace, verification, knowledge, visual,
-    /// GitHub Forge, Nomos Cloud, Sovereign Planes, and profiling), governed at Tier 0 by `EditPosture`.
+    /// Coding pack: 13 canonical core tools plus `emit_visual` and `realms_query` (15 tools).
+    #[must_use]
+    pub const fn coding() -> Self {
+        Self {
+            enable_forge: false,
+            enable_cloud: false,
+            enable_planes: false,
+            enable_profiling: false,
+            enable_visual: true,
+            enable_realms: true,
+            enable_ops: false,
+        }
+    }
+
+    /// Ops pack: core tools plus planes, cloud, allowlisted systemd/journald, and visual (24 tools).
+    #[must_use]
+    pub const fn ops() -> Self {
+        Self {
+            enable_forge: false,
+            enable_cloud: true,
+            enable_planes: true,
+            enable_profiling: false,
+            enable_visual: true,
+            enable_realms: true,
+            enable_ops: true,
+        }
+    }
+
+    /// Full 30-tool single-brain capability profile, governed at Tier 0 by `EditPosture`.
     #[must_use]
     pub const fn full() -> Self {
         Self {
@@ -34,6 +63,8 @@ impl ToolbeltProfile {
             enable_planes: true,
             enable_profiling: true,
             enable_visual: true,
+            enable_realms: true,
+            enable_ops: true,
         }
     }
 }
@@ -54,6 +85,11 @@ pub fn workspace_tool_specs_with_profile(
     }
     if profile.enable_planes {
         specs.extend(plane_tool_specs());
+    } else if profile.enable_realms {
+        specs.push(crate::ops_tools::realms_query_tool_spec());
+    }
+    if profile.enable_ops {
+        specs.extend(crate::ops_tools::ops_tool_specs());
     }
     if profile.enable_profiling {
         specs.push(profile_probe_tool_spec());

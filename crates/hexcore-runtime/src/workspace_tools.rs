@@ -222,7 +222,7 @@ pub fn workspace_tool_specs(_allow_write: bool) -> Vec<ToolSpec> {
                 "Runs confined `cargo check|test|clippy|fmt --locked --offline` and records an `ExecutionReceipt`.",
             ),
             parameters_json: String::from(
-                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"check\",\"test\",\"clippy\",\"fmt\"]},\"package\":{\"type\":\"string\"}},\"required\":[]}",
+                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"check\",\"test\",\"clippy\",\"fmt\"]},\"package\":{\"type\":\"string\"},\"test\":{\"type\":\"string\"}},\"required\":[]}",
             ),
         },
         verify_probe_tool_spec(),
@@ -238,19 +238,9 @@ pub fn workspace_tool_specs(_allow_write: bool) -> Vec<ToolSpec> {
     ]
 }
 
-/// Sovereign plane query & Moirai routing tool specifications mounted when `enable_planes` is set.
-#[must_use]
 pub fn plane_tool_specs() -> Vec<ToolSpec> {
     vec![
-        ToolSpec {
-            name: String::from("realms_query"),
-            description: String::from(
-                "Queries local Realms graph / workspace knowledge index for typed grounding facts.",
-            ),
-            parameters_json: String::from(
-                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[]}",
-            ),
-        },
+        crate::ops_tools::realms_query_tool_spec(),
         ToolSpec {
             name: String::from("hephaestus_status"),
             description: String::from(
@@ -281,10 +271,10 @@ pub fn plane_tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: String::from("moirai_route"),
             description: String::from(
-                "Evaluates Moirai lane routing and Platonic reasoning warrant (`arXiv:2611.41696`) given cosine similarity and orthogonal residual.",
+                "Evaluates Moirai lane routing and Platonic warrant (accepts canonical args or legacy aliases).",
             ),
             parameters_json: String::from(
-                "{\"type\":\"object\",\"properties\":{\"task_kind\":{\"type\":\"string\"},\"cosine_sim\":{\"type\":\"number\"},\"orthogonal_residual\":{\"type\":\"number\"}},\"required\":[]}",
+                "{\"type\":\"object\",\"properties\":{\"task_summary\":{\"type\":\"string\"},\"complexity_score\":{\"type\":\"number\"},\"residual_ratio\":{\"type\":\"number\"},\"tau_warrant\":{\"type\":\"number\"}},\"required\":[]}",
             ),
         },
     ]
@@ -326,6 +316,8 @@ const WORKSPACE_TOOL_NAMES: &[&str] = &[
     "verify_probe",
     "profile_probe",
     "emit_visual",
+    "service_status",
+    "journal_tail",
     "gh_issue_list",
     "gh_pr_status",
     "gh_pr_checks",
@@ -610,7 +602,9 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
             | "gh_pr_status"
             | "gh_pr_checks"
             | "gh_pr_comment"
-            | "emit_visual" => {}
+            | "emit_visual"
+            | "service_status"
+            | "journal_tail" => {}
             "gh_pr_create" => {
                 if let Some(head) = parsed.field("head_branch").and_then(Json::as_str)
                     && is_protected_branch(head)
@@ -1176,6 +1170,7 @@ where
     G: FnMut() -> Result<RuntimeGatedProof, String>,
 {
     if let Some(res) = exec_plane_tool(name, args_json, repos)
+        .or_else(|| crate::ops_tools::exec_ops_tool(name, args_json))
         .or_else(|| exec_cloud_tool(name, args_json))
         .or_else(|| exec_github_tool(name, args_json))
     {

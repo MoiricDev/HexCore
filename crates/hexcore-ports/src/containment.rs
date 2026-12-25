@@ -162,7 +162,7 @@ pub struct ConfinedCommand {
     pub masked_rel_paths: Vec<String>,
 }
 
-/// Extended persistent-shell specification dispatched to [`OsSandboxPort::spawn_confined_shell`].
+/// Extended persistent-shell specification for `OsSandboxPort::spawn_confined_shell`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfinedShellSpec {
     pub command: ConfinedCommand,
@@ -171,9 +171,9 @@ pub struct ConfinedShellSpec {
     pub env_overrides: Vec<(String, String)>,
     pub max_memory_bytes: u64,
     pub max_cpu_secs: u64,
-    /// Wall-clock deadline in milliseconds (`0` falls back to `max_cpu_secs * 1_000`).
     pub wall_timeout_ms: u64,
     pub extra_ro_binds: Vec<(String, String)>,
+    pub extra_rw_binds: Vec<(String, String)>,
 }
 
 /// Bounded child output returned across anonymous OS pipes.
@@ -214,11 +214,10 @@ impl CredentialHandleId {
                 "credential handle id length must be 2..=64 bytes",
             )));
         }
-        let first = bytes[0];
-        if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
-            return Err(SandboxError::PolicyViolation(String::from(
-                "credential handle id must start with [a-z0-9]",
-            )));
+        if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+            return Err(SandboxError::PolicyViolation(
+                "credential handle id must start with [a-z0-9]".into(),
+            ));
         }
         if !bytes[1..]
             .iter()

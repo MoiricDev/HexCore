@@ -1,24 +1,14 @@
 //! Deny-by-default OS containment adapter (`openat2`, Landlock LSM, seccomp-BPF, `bwrap`).
-//!
-//! Provides kernel-enforced beneath-root read opening (`openat2(RESOLVE_BENEATH |
-//! RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`), pre-main core-dump and ptrace
-//! hardening, fail-closed in-process confinement (Landlock LSM + seccomp-BPF
-//! including `io_uring` and `socket` lockdown + verified environment
-//! scrubbing), and isolated child execution via `bubblewrap --seccomp` (`OsSandboxPort`).
-//!
-//! Time complexity:
-//! - `harden_process_pre_main`: `O(1)` syscalls (`setrlimit`, `getrlimit`, `prctl`/`ptrace`).
-//! - `open_beneath_readonly`: `O(L_path)` kernel path walk in `openat2`.
-//! - `confine_current_process`: `O(P + S + E_env)` where `P` is Landlock paths,
-//!   `S` is blocked syscalls, and `E_env` is environment variable count.
-//! - `LinuxOsSandbox::spawn_confined`: `O(S + B_out)` bounded pipe copy capped at `max_output_bytes`.
-//!
-//! Space complexity: `O(B_out)` capped stdout/stderr buffers plus `O(S)` BPF instructions.
+//! Provides beneath-root read opening, pre-main hardening, Landlock + seccomp confinement,
+//! and isolated child execution via `bubblewrap --seccomp` (`OsSandboxPort`).
+//! Time: `O(L_path)` open, `O(P + S + E_env)` confine, `O(S + B_out)` spawn. Space: `O(B_out)`.
 
 use std::path::Path;
 
+pub mod bind_mounts;
 pub mod confined_fs;
 mod os_sandbox;
+pub use bind_mounts::validate_extra_rw_bind;
 pub use confined_fs::LinuxConfinedFs;
 pub use os_sandbox::{LinuxOsSandbox, configure_isolated_process_group};
 
@@ -930,6 +920,7 @@ mod imp {
                 cmd.args(["--ro-bind", src, dst]);
             }
         }
+        bind_mounts::append_extra_rw_binds(&mut cmd, &shell_spec.extra_rw_binds)?;
         for (k, v) in &shell_spec.env_overrides {
             if is_safe_env_override(k, v) {
                 cmd.args(["--setenv", k, v]);

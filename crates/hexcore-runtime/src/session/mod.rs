@@ -415,29 +415,26 @@ impl PersistentSession {
         self.tools.iter().map(|t| t.name.clone()).collect()
     }
 
-    /// Returns cryptographic [`ExecutionReceipt`]s captured during `shell_exec`/`cargo_verify` (`O(1)`).
     #[must_use]
     pub fn execution_receipts(&self) -> &[ExecutionReceipt] {
         &self.execution_receipts
     }
-
-    /// Reads this session's isolated [`hexcore_ports::containment::EditPosture`] (`O(1)`).
+    #[must_use]
+    pub fn shell_state(&self) -> &PersistentShellState {
+        &self.shell_state
+    }
     #[must_use]
     pub fn edit_posture(&self) -> hexcore_ports::containment::EditPosture {
         hexcore_ports::containment::EditPosture::from_u8(
             self.session_edit_posture.load(Ordering::Acquire),
         )
     }
-
-    /// Updates this session's isolated [`hexcore_ports::containment::EditPosture`] (`O(1)`).
     pub fn set_edit_posture(&mut self, posture: hexcore_ports::containment::EditPosture) {
         self.session_edit_posture
             .store(posture.to_u8(), Ordering::Release);
         self.cfg.edit_posture = Some(posture);
         self.cfg.posture_label = posture.tui_label().to_owned();
     }
-
-    /// Reads this session's isolated [`EngineeringPhase`] (`O(1)`).
     #[must_use]
     pub fn engineering_phase(&self) -> EngineeringPhase {
         EngineeringPhase::from_u8(self.session_engineering_phase.load(Ordering::Acquire))

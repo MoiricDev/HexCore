@@ -19,7 +19,7 @@ use hexcore_ports::containment::{
 };
 
 use crate::fs_tools::exec_list_dir;
-use crate::shell_tools::{ExecutionReceipt, PersistentShellState, run_and_emit_receipt};
+use crate::shell_tools::{ExecutionReceipt, PersistentShellState};
 use crate::workspace_tools::{json_error, resolve_repo_entry};
 
 /// Executes confined VCS status (`jj --no-pager status` / `git status --short`) or
@@ -158,6 +158,18 @@ pub(crate) fn exec_cargo_verify<S: OsSandboxPort>(
             args.push(pkg.to_owned());
         }
     }
+    if mode == "check" || mode == "clippy" {
+        args.push(String::from("--message-format=json"));
+    }
+    if mode == "test"
+        && let Some(test_name) = parsed
+            .field("test")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && !t.starts_with('-'))
+    {
+        args.push(test_name.to_owned());
+    }
     if mode == "clippy" {
         args.push(String::from("--"));
         args.push(String::from("-D"));
@@ -171,35 +183,18 @@ pub(crate) fn exec_cargo_verify<S: OsSandboxPort>(
         return (json_error("sandbox attestation failed"), false, false);
     };
     let cmd_str = format!("cargo {}", args.join(" "));
-    let spec = build_toolchain_shell_spec(
-        ConfinedCommand {
-            program: String::from("cargo"),
-            args,
-            workspace_root: root.to_string_lossy().into_owned(),
-            is_mcp_server: false,
-            masked_rel_paths: masked.to_vec(),
-        },
-        String::new(),
-        false,
-        vec![(
-            String::from("CARGO_TARGET_DIR"),
-            String::from("/tmp/cargo-target"),
-        )],
-        8 * 1024 * 1024 * 1024,
-        120,
-    );
-    run_and_emit_receipt(
+    let ctx = crate::verify_diag::ReceiptCtx {
         alias,
-        &cmd_str,
-        spec,
+        cmd_str: &cmd_str,
         spill,
         sandbox,
         lease_proof,
         gate_proof,
-        &confined,
+        confined: &confined,
         shell_state,
         receipts,
-    )
+    };
+    crate::verify_diag::exec_cargo_verify_confined(ctx, root, masked, mode, args)
 }
 
 /// Discovers the canonical host Verus toolchain directory portably (`VERUS_HOME` -> `PATH`
@@ -361,6 +356,7 @@ pub(crate) fn build_toolchain_shell_spec(
         max_cpu_secs,
         wall_timeout_ms: max_cpu_secs.saturating_mul(1_000),
         extra_ro_binds: ro_binds,
+        extra_rw_binds: Vec::new(),
     }
 }
 

@@ -1,6 +1,4 @@
 //! Composition-root library wiring adapters, ports, and `hexcore-kernel`.
-//! Every CLI and evaluation workflow runs through [`SessionDriver`] and [`ModelRouter`]
-//! over `CoreState` and `SessionLedger` inside the 9-phase Sans-I/O kernel lifecycle.
 
 pub mod agent_home;
 pub mod catalog;
@@ -18,6 +16,7 @@ mod knowledge_match;
 mod knowledge_rank;
 mod knowledge_render;
 pub mod knowledge_tools;
+pub mod ops_tools;
 pub mod plane_tools;
 pub mod platonic;
 mod posture;
@@ -35,6 +34,7 @@ pub mod shell_tools;
 pub mod surface_driver;
 pub mod toolbelt_profile;
 pub mod transducer;
+mod verify_diag;
 pub mod verify_tools;
 pub mod visual_tool;
 pub mod warrant_gate;

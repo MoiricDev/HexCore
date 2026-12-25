@@ -33,12 +33,27 @@ pub(crate) fn append_visual_prompt_note(prompt: &mut String, enabled: bool) {
     }
 }
 
+fn clamp_chars_ellipsis(input: &str, max_chars: usize) -> (String, bool) {
+    if input.chars().count() <= max_chars {
+        return (String::from(input), false);
+    }
+    let keep = max_chars.saturating_sub(1);
+    let end = input
+        .char_indices()
+        .nth(keep)
+        .map_or(input.len(), |(idx, _)| idx);
+    let mut out = String::with_capacity(end + 3);
+    out.push_str(&input[..end]);
+    out.push('…');
+    (out, true)
+}
+
 /// Decodes and validates an `emit_visual` JSON payload without touching the filesystem.
 ///
 /// Returns `(result_json, ok, policy_denied)`.
 #[must_use]
 pub fn exec_emit_visual(args_json: &str) -> (String, bool, bool) {
-    let doc = match decode_document(args_json) {
+    let mut doc = match decode_document(args_json) {
         Ok(d) => d,
         Err(err) => {
             let mut out = String::from("{\"ok\":false,\"errors\":[");
@@ -47,6 +62,16 @@ pub fn exec_emit_visual(args_json: &str) -> (String, bool, bool) {
             return (out, false, false);
         }
     };
+    let (clamped_title, title_clamped) =
+        clamp_chars_ellipsis(&doc.title, graph_ir::validate::MAX_TITLE_CHARS);
+    doc.title = clamped_title;
+    let mut caption_clamped = title_clamped;
+    if let Some(cap) = doc.caption.take() {
+        let (clamped_cap, did_clamp) =
+            clamp_chars_ellipsis(&cap, graph_ir::validate::MAX_CAPTION_CHARS);
+        doc.caption = Some(clamped_cap);
+        caption_clamped |= did_clamp;
+    }
     if let Err(errs) = validate_document(&doc) {
         let mut out = String::from("{\"ok\":false,\"errors\":[");
         for (i, e) in errs.iter().enumerate() {
@@ -61,12 +86,16 @@ pub fn exec_emit_visual(args_json: &str) -> (String, bool, bool) {
     let canonical = encode_document(&doc);
     let kind = doc.spec.kind_str();
     let count = doc.spec.primary_count();
-    let mut out = String::with_capacity(canonical.len() + 128);
+    let mut out = String::with_capacity(canonical.len() + 160);
     out.push_str("{\"ok\":true,\"kind\":");
     push_json_escaped(&mut out, kind);
     out.push_str(",\"title\":");
     push_json_escaped(&mut out, &doc.title);
-    out.push_str(&format!(",\"count\":{count},\"visual_json\":"));
+    out.push_str(&format!(",\"count\":{count}"));
+    if caption_clamped {
+        out.push_str(",\"caption_clamped\":true");
+    }
+    out.push_str(",\"visual_json\":");
     push_json_escaped(&mut out, &canonical);
     out.push('}');
     (out, true, false)
