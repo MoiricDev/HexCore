@@ -55,7 +55,9 @@ fn descriptor_to_json(d: &CapabilityDescriptor) -> String {
 
 /// Executes `hexcore capabilities` and maps outcomes strictly to exit codes `0|1|2`.
 pub(crate) fn run(subcommand: &str, args: &[String]) -> ExitCode {
-    if subcommand == "composite" { return crate::cmd_composite::run(args); }
+    if subcommand == "composite" {
+        return crate::cmd_composite::run(args);
+    }
     if subcommand != "capabilities" {
         eprintln!("hexcore usage error: unknown command `{subcommand}` (use `hexcore --help`)");
         return ExitCode::from(2);
@@ -93,11 +95,15 @@ fn run_capabilities(args: &[String]) -> Result<(), (u8, String)> {
             }
             "--output" => {
                 i += 1;
-                let Some(val) = args.get(i) else { return Err((2, String::from("--output requires a file path or `-`"))); };
+                let Some(val) = args.get(i) else {
+                    return Err((2, String::from("--output requires a file path or `-`")));
+                };
                 if val == "--" || (val.starts_with("--") && val.len() > 2) {
                     return Err((2, format!("--output requires a path before `{val}`")));
                 }
-                if output_path.is_some() { return Err((2, String::from("duplicate flag `--output`"))); }
+                if output_path.is_some() {
+                    return Err((2, String::from("duplicate flag `--output`")));
+                }
                 output_path = Some(val.clone());
             }
             other => {

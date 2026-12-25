@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
-
-//! Zero-dependency `UnixStream`, loopback HTTP/1.1 dev-serve, and authenticated
-//! private-mesh HTTP/1.1 streaming adapter for Acumen.
+//! Zero-dependency `UnixStream`, loopback HTTP/1.1, and private-mesh Acumen adapter.
 
 use core::fmt;
 use std::path::{Component, Path, PathBuf};
@@ -23,7 +21,11 @@ pub mod escalation;
 pub mod http_dev;
 pub mod ragged_client;
 pub mod wire;
-pub use http_dev::{AcumenEdgeMetadata, AcumenEdgeStatusReport, HttpChatStream, IncrementalSseStream, MeshHostKind, ParsedMeshEndpoint, is_allowed_mesh_ip, is_allowed_mesh_or_loopback_ip, validate_bearer_material, validate_mesh_http_endpoint};
+pub use http_dev::{
+    AcumenEdgeMetadata, AcumenEdgeStatusReport, HttpChatStream, IncrementalSseStream, MeshHostKind,
+    ParsedMeshEndpoint, is_allowed_mesh_ip, is_allowed_mesh_or_loopback_ip,
+    validate_bearer_material, validate_mesh_http_endpoint,
+};
 pub use ragged_client::{AcumenRaggedClient, RaggedEmbedding};
 
 /// Transport endpoint mode for [`AcumenClient`].

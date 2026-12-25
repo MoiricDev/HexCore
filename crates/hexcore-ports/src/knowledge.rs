@@ -17,7 +17,12 @@
 
 use alloc::{string::String, vec::Vec};
 use core::fmt;
-pub use hexcore_kernel::aletheia::{ClaimTriple, ClaimWitness, DEFAULT_VOC_NET_THRESHOLD_Q16, ResolutionOutcome, SourceTier, SpanInclusionProof, VerifiedClaimCandidate, VocNetGateDecision, VocNetGateInput, VocNetGateOutcome, WarrantedFact, decide_voc_net_gate, evaluate_voc_net_gate, resolve_claim_groups, resolve_claims, verify_span_inclusion};
+pub use hexcore_kernel::aletheia::{
+    ClaimTriple, ClaimWitness, DEFAULT_VOC_NET_THRESHOLD_Q16, ResolutionOutcome, SourceTier,
+    SpanInclusionProof, VerifiedClaimCandidate, VocNetGateDecision, VocNetGateInput,
+    VocNetGateOutcome, WarrantedFact, decide_voc_net_gate, evaluate_voc_net_gate,
+    resolve_claim_groups, resolve_claims, verify_span_inclusion,
+};
 
 /// Hard payload ceiling (`64 KiB`) enforced on every untrusted external evidence chunk.
 pub const MAX_WEB_EVIDENCE_BYTES: usize = 65_536;

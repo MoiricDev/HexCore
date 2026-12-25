@@ -45,38 +45,17 @@ pub fn is_model_live(model_id: &str, live: &[String], provider: &str, tier: Serv
         return false;
     }
     let (wire, _) = resolve_provider_wire_target(provider, t, tier);
-    if wire == t {
-        let has_routers = live.iter().any(|id| id.starts_with("accounts/fireworks/routers/"));
-        if tier == ServiceTier::Spot && has_routers {
-            let slug = t.rsplit('/').next().unwrap_or(t);
-            let spot_router = format!("accounts/fireworks/routers/{slug}-spot");
-            let us_spot = format!("accounts/fireworks/routers/{slug}-us-spot");
-            return live.iter().any(|id| id == &spot_router || id == &us_spot);
-        }
-        return live.iter().any(|id| id == t);
-    }
     let has_routers = live
         .iter()
         .any(|id| id.starts_with("accounts/fireworks/routers/"));
+    if wire == t {
+        if tier == ServiceTier::Spot && has_routers {
+            return super::tier_policy::has_spot_router(t, live);
+        }
+        return live.iter().any(|id| id == t);
+    }
     live.iter()
         .any(|id| id == &wire || (!has_routers && id == t))
-}
-
-fn base_live_models(live: &[String]) -> Vec<String> {
-    live.iter()
-        .filter(|id| !id.starts_with("accounts/fireworks/routers/"))
-        .cloned()
-        .collect()
-}
-
-fn filter_live_for_tier(live: &[String], provider: &str, tier: ServiceTier) -> Vec<String> {
-    live.iter()
-        .filter(|id| {
-            !id.starts_with("accounts/fireworks/routers/")
-                && is_model_live(id, live, provider, tier)
-        })
-        .cloned()
-        .collect()
 }
 
 fn default_runner_for_cfg(cfg: &SessionConfig) -> String {
@@ -159,15 +138,32 @@ impl ModelHealthRegistry {
         cfg: &SessionConfig,
     ) -> Option<(ResolvedLaneModels, super::tier_policy::ResolvedLaneTiers)> {
         let live = self.live_models_cached()?.ok()?;
-        let base_live = base_live_models(&live);
-        let effective = if base_live.is_empty() { &live } else { &base_live };
-        let runner = resolve_latest_for_role(effective, SpecialistRole::Runner, &cfg.provider_label)
-            .unwrap_or_else(|| default_runner_for_cfg(cfg));
+        let base_live = super::tier_policy::base_live_models(&live);
+        let effective = if base_live.is_empty() {
+            &live
+        } else {
+            &base_live
+        };
+        let runner =
+            resolve_latest_for_role(effective, SpecialistRole::Runner, &cfg.provider_label)
+                .unwrap_or_else(|| default_runner_for_cfg(cfg));
         let lanes = ResolvedLaneModels {
             runner,
-            synthesis: resolve_latest_for_role(effective, SpecialistRole::Synthesis, &cfg.provider_label),
-            arbiter: resolve_latest_for_role(effective, SpecialistRole::Arbiter, &cfg.provider_label),
-            tie_breaker: resolve_latest_for_role(effective, SpecialistRole::TieBreaker, &cfg.provider_label),
+            synthesis: resolve_latest_for_role(
+                effective,
+                SpecialistRole::Synthesis,
+                &cfg.provider_label,
+            ),
+            arbiter: resolve_latest_for_role(
+                effective,
+                SpecialistRole::Arbiter,
+                &cfg.provider_label,
+            ),
+            tie_breaker: resolve_latest_for_role(
+                effective,
+                SpecialistRole::TieBreaker,
+                &cfg.provider_label,
+            ),
         };
         let tiers = super::tier_policy::resolve_all_lane_tiers(
             &lanes,
@@ -199,7 +195,11 @@ impl ModelHealthRegistry {
         match self.live_models_cached() {
             Some(Err(_)) => Err(()),
             Some(Ok(live)) => {
-                let tier_live = filter_live_for_tier(&live, &cfg.provider_label, cfg.service_tier);
+                let tier_live = super::tier_policy::filter_live_for_tier(
+                    &live,
+                    &cfg.provider_label,
+                    cfg.service_tier,
+                );
                 let runner = resolve_latest_for_role(
                     &tier_live,
                     SpecialistRole::Runner,

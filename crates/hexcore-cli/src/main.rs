@@ -1,16 +1,15 @@
 //! Single fat-LTO CLI entrypoint and composition root for `hexcore`.
-
 mod bootstrap;
 mod cli;
 mod cli_help;
 mod cmd_composable;
 mod cmd_composite;
+mod cmd_composite_drex;
 mod cmd_home;
 mod config;
 mod credentials;
 mod model_health;
 mod profile_daemon;
-
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt::Write as _;
@@ -42,7 +41,10 @@ use llm_openai_compat::{OpenAiCompatAdapter, OpenAiCompatConfig, RetryPolicy, su
 use telemetry_fabrico11y::{FabricSpindlePipeline, resolve_spindle_socket};
 
 use crate::bootstrap::CliSandboxBootstrap;
-use crate::cli::{AuthCommand, CliAction, CliMode, ConfigCommand, ContextCommand, DaemonOptions, ModelsOptions, ProfileCommand, RunOptions};
+use crate::cli::{
+    AuthCommand, CliAction, CliMode, ConfigCommand, ContextCommand, DaemonOptions, ModelsOptions,
+    ProfileCommand, RunOptions,
+};
 
 use crate::cli_help::{resolve_budget_model_id, resolve_effective_toolbelt_profile};
 
@@ -100,8 +102,7 @@ fn resolve_grounded_system_prompt(
     mode_system_prompt_for_profile(posture, profile, Some(&extra))
 }
 
-/// Builds the composition-root [`DialectRegistry`] registering outer model-dialect
-/// adapters (`hexcore-dialect-qwen4`, `hexcore-dialect-lfm`) strictly at `hexcore-cli` (`O(1)`).
+/// Registers outer model-dialect adapters at the `hexcore-cli` composition root.
 fn build_default_dialect_registry() -> DialectRegistry {
     let mut registry = DialectRegistry::new();
     registry.register(Box::new(Qwen4DialectAdapter::new()));
@@ -110,9 +111,7 @@ fn build_default_dialect_registry() -> DialectRegistry {
     registry
 }
 
-/// Constructs a [`SessionConfig`] and applies registered outer dialect adapters
-/// (`dialect` + `usable_input_tokens`) for all live (non-`llm_fake`) sessions (`O(A)`).
-/// Walks upward from `start` to locate an enclosing Jujutsu (`.jj`) or Git (`.git`) workspace root (`HX-SPEC-05`).
+/// Walks upward from `start` to locate an enclosing `.jj` or `.git` workspace root.
 fn detect_enclosing_vcs_root(start: &Path) -> Option<(String, std::path::PathBuf)> {
     let canon_home = env::var_os("HOME")
         .filter(|v| !v.is_empty())
@@ -384,7 +383,9 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        CliAction::Execute(CliMode::Composable { subcommand, args }) => cmd_composable::run(&subcommand, &args),
+        CliAction::Execute(CliMode::Composable { subcommand, args }) => {
+            cmd_composable::run(&subcommand, &args)
+        }
         CliAction::Execute(mode) => dispatch_unimplemented_surface(mode),
     }
 }

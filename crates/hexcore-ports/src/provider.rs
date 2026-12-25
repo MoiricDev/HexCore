@@ -6,7 +6,9 @@
 use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
-use hexcore_kernel::context::ReasoningEffortCodec;
+use hexcore_kernel::context::regime::{
+    ReasoningEffortCodec, fallback_codec_for_model, parse_effort_spec,
+};
 
 use crate::containment::SecretLeaseMaterial;
 
@@ -268,67 +270,42 @@ impl ReasoningEffort {
     /// Fallback model-name effort resolution when caller supplies a generic unresolved dialect.
     #[must_use]
     pub fn wire_value_for_model(self, model: &str) -> ReasoningWireValue {
-        let lower = model.to_ascii_lowercase();
-        let codec = if is_deepseek_v4p1_model(&lower) {
-            ReasoningEffortCodec::ContinuousScale100
-        } else if lower.contains("glm-5p4") || lower.contains("glm-5.4") {
-            ReasoningEffortCodec::TriLevelLowHighMax
-        } else if lower.contains("glm-5p3") || lower.contains("glm-5.3") {
-            ReasoningEffortCodec::StandardLevelsNoNone
-        } else {
-            ReasoningEffortCodec::StandardLevels
-        };
-        self.wire_value_for_codec(codec)
+        self.wire_value_for_codec(fallback_codec_for_model(model))
     }
 
     /// Parses a reasoning strength specifier (`auto`, `none`/`off`, `low`, `medium`, `high`,
     /// `xhigh`, `max`, `1..=100` / `scale:<1..=100>`, or `<>=1024>` / `budget:<>=1024>`).
+    ///
+    /// Accepted forms:
+    /// - Named effort tiers: `auto`/`default`, `none`/`off`/`disabled`/`false`, `low`,
+    ///   `medium`/`med`, `high`, `xhigh`/`x-high`/`extra-high`, `max`/`maximum`.
+    /// - Continuous prompt scales (`1..=100` or `scale:<1..=100>`).
+    /// - Explicit thinking-token caps (`>= 1024` or `budget:<>=1024>`).
+    ///
+    /// Note that values in `101..=1023` are rejected as ambiguous so callers never silently
+    /// confuse a continuous scale point with a thinking-token budget cap.
+    ///
+    /// Wire encoding is subsequently governed by [`ReasoningEffortCodec`] (for example,
+    /// `TriLevelLowHighMax` clamps `None` to `"low"` and `Auto` to `"high"`, while
+    /// `ContinuousScale100` emits `1..=100` integers natively).
+    ///
+    /// Time complexity: `O(|raw|)`. Space complexity: `O(|raw|)` for ASCII case folding.
+    ///
+    /// # Errors
+    /// Returns a human-readable validation error when `raw` is unrecognized or out of range.
     pub fn parse(raw: &str) -> Result<Self, String> {
-        let lower = raw.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            "auto" | "default" => return Ok(Self::Auto),
-            "none" | "off" | "disabled" | "false" => return Ok(Self::None),
-            "low" => return Ok(Self::Low),
-            "medium" | "med" => return Ok(Self::Medium),
-            "high" => return Ok(Self::High),
-            "xhigh" | "x-high" | "extra-high" => return Ok(Self::XHigh),
-            "max" | "maximum" => return Ok(Self::Max),
-            _ => {}
-        }
-        if let Some(rest) = lower.strip_prefix("scale:") {
-            let val = rest.trim().parse::<u8>().map_err(|_| {
-                format!("invalid reasoning scale `{raw}`; expected integer in 1..=100")
-            })?;
-            if !(1..=100).contains(&val) {
-                return Err(format!(
-                    "reasoning scale `{val}` out of range; expected 1..=100"
-                ));
-            }
-            return Ok(Self::Scale(val));
-        }
-        if let Some(rest) = lower.strip_prefix("budget:") {
-            let val = rest.trim().parse::<u32>().map_err(|_| {
-                format!("invalid reasoning token budget `{raw}`; expected integer >= 1024")
-            })?;
-            if val < 1_024 {
-                return Err(format!(
-                    "reasoning token budget `{val}` too small; minimum is 1024 tokens"
-                ));
-            }
-            return Ok(Self::BudgetTokens(val));
-        }
-        if let Ok(num) = lower.parse::<u32>() {
-            return match num {
-                1..=100 => Ok(Self::Scale(num as u8)),
-                1_024..=u32::MAX => Ok(Self::BudgetTokens(num)),
-                _ => Err(format!(
-                    "ambiguous numeric reasoning effort `{num}`; use `1..=100` for DeepSeek V4.1 prompt scale or `>= 1024` for a thinking-token cap"
-                )),
-            };
-        }
-        Err(format!(
-            "unsupported reasoning effort `{raw}`; expected `auto`, `none`, `low`, `medium`, `high`, `xhigh`, `max`, `1..=100`, or `>=1024`"
-        ))
+        let (kind, scale, budget) = parse_effort_spec(raw)?;
+        Ok(match kind {
+            0 => Self::Auto,
+            1 => Self::None,
+            2 => Self::Low,
+            3 => Self::Medium,
+            4 => Self::High,
+            5 => Self::XHigh,
+            6 => Self::Max,
+            7 => Self::Scale(scale),
+            _ => Self::BudgetTokens(budget),
+        })
     }
 }
 

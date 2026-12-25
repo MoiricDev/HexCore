@@ -5,10 +5,10 @@ pub use hexcore_app::composite_profile::{ComputeTopology, is_topology_compatible
 use hexcore_app::lineage::SystemProfileId;
 pub use hexcore_code_index::{PureCodeIndex, chunk_rust_source};
 pub use hexcore_kernel::retrieval_funnel::{
-    CacheMissAnomaly, DrexGateConfig, RoutePolicy, TypedAnswerDist, detect_cache_miss_anomaly,
-    evaluate_gate1, evaluate_gate3_deadlock, select_gate2_winner,
+    CacheMissAnomaly, DrexGateConfig, RoutePolicy, ScoredChunk, TypedAnswerDist,
+    detect_cache_miss_anomaly, evaluate_gate1, evaluate_gate3_deadlock, select_gate2_winner,
 };
-pub use hexcore_ports::composite::{AstChunkMeta, CodeIndexPort};
+pub use hexcore_ports::composite::{AstChunkMeta, CodeIndexPort, RerankPort};
 
 /// Default minimum acceptable prefix-cache hit ratio on Turn >= 2 for remote cloud lanes.
 pub const MIN_TURN2_CACHE_HIT_RATIO: f32 = 0.75;
@@ -102,4 +102,58 @@ impl CompositeOrchestrator {
             MIN_TURN2_CACHE_HIT_RATIO,
         )
     }
+}
+
+pub(crate) struct RerankStage<'a> {
+    pub instruction: &'a str,
+    pub query: &'a str,
+    pub query_hash: [u8; 32],
+    pub stage_name: &'a str,
+    pub stage_id: u8,
+}
+
+pub(crate) fn score_with_lru(
+    index: &mut dyn CodeIndexPort,
+    reranker: &mut dyn RerankPort,
+    stage: &RerankStage<'_>,
+    items: &[ScoredChunk],
+) -> Result<(Vec<ScoredChunk>, usize), String> {
+    let mut results = items.to_vec();
+    let mut miss_indices = Vec::new();
+    let mut miss_docs = Vec::new();
+    let mut hits = 0usize;
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(cached) =
+            index.lookup_rerank_cache(stage.query_hash, item.meta.content_sha256, stage.stage_id)
+        {
+            results[idx].score = cached;
+            hits += 1;
+        } else {
+            miss_indices.push(idx);
+            miss_docs.push(item.text.clone());
+        }
+    }
+    if !miss_docs.is_empty() {
+        let scores = reranker
+            .rerank(stage.instruction, stage.query, &miss_docs, stage.stage_name)
+            .map_err(|e| format!("{} rerank failed: {e:?}", stage.stage_name))?;
+        if scores.len() != miss_indices.len() {
+            return Err(format!(
+                "{} rerank returned {} scores for {} docs",
+                stage.stage_name,
+                scores.len(),
+                miss_indices.len()
+            ));
+        }
+        for (idx, score) in miss_indices.into_iter().zip(scores) {
+            results[idx].score = score;
+            index.store_rerank_cache(
+                stage.query_hash,
+                results[idx].meta.content_sha256,
+                stage.stage_id,
+                score,
+            );
+        }
+    }
+    Ok((results, hits))
 }

@@ -87,12 +87,13 @@ pub const fn effective_timeout_secs(
     } else {
         base_timeout_secs
     };
-    if matches!(dialect.execution.regime, ArchitectureRegime::LoopedRecurrent)
-        && matches!(
-            effort,
-            ReasoningEffort::High | ReasoningEffort::XHigh | ReasoningEffort::Max
-        )
-        && dialect.execution.max_effort_timeout_secs > base
+    if matches!(
+        dialect.execution.regime,
+        ArchitectureRegime::LoopedRecurrent
+    ) && matches!(
+        effort,
+        ReasoningEffort::High | ReasoningEffort::XHigh | ReasoningEffort::Max
+    ) && dialect.execution.max_effort_timeout_secs > base
     {
         return dialect.execution.max_effort_timeout_secs;
     }

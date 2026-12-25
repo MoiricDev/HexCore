@@ -1,9 +1,7 @@
 //! Declarative mechanism bindings mapping model IDs to orthogonal execution regimes
 //! (`LoopedRecurrent`, `LinearHybrid`, `StandardAttention`, `BlockDiffusion`).
 
-use hexcore_ports::dialect::{
-    ExecutionProfile, ReasoningEffortCodec, ReasoningHistoryMode,
-};
+use hexcore_ports::dialect::{ExecutionProfile, ReasoningEffortCodec, ReasoningHistoryMode};
 
 /// Single declarative binding from a case-insensitive model-ID substring to an execution mechanism.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -23,11 +23,11 @@ pub use model_health::{
     DEFAULT_MODEL_HEALTH_TTL, FIREWORKS_GLM_ARBITER_MODEL, FIREWORKS_GLM_FLASH_MODEL,
     FIREWORKS_MINIMAX_MODEL, ModelHealthProbe, ModelHealthRegistry,
 };
+pub use queries::configured_model_ids;
+pub use state::V1ChannelState;
 pub use tier_policy::{
     LaneTierFallback, ResolvedLaneTiers, resolve_all_lane_tiers, resolve_lane_tier_with_fallback,
 };
-pub use queries::configured_model_ids;
-pub use state::V1ChannelState;
 
 impl SurfaceChannel {
     /// Returns the daemon's immutable boot `stream_epoch` (32 lowercase hex chars).

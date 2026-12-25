@@ -13,7 +13,9 @@ use hexcore_surface_http::{SurfaceDaemonConfig, SurfaceDaemonHandle};
 #[cfg(feature = "cloud-openai")]
 use hexcore_ports::containment::SecretLeaseMaterial;
 #[cfg(feature = "cloud-openai")]
-use hexcore_ports::provider::{FIREWORKS_DEFAULT_MODEL, ProviderPreset, ReasoningEffort, ServiceTier};
+use hexcore_ports::provider::{
+    FIREWORKS_DEFAULT_MODEL, ProviderPreset, ReasoningEffort, ServiceTier,
+};
 #[cfg(feature = "cloud-openai")]
 use hexcore_runtime::{
     FIREWORKS_GLM_ARBITER_MODEL, FIREWORKS_GLM_FLASH_MODEL, FIREWORKS_MINIMAX_MODEL,
