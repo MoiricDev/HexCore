@@ -23,6 +23,14 @@ const NEWS_KEYWORDS: &[&str] = &[
     "breaking",
     "happening",
     "current",
+    "new",
+    "released",
+    "launch",
+    "launched",
+    "publication",
+    "published",
+    "2025",
+    "2026",
 ];
 
 const MODEL_KEYWORDS: &[&str] = &[
@@ -32,8 +40,8 @@ const MODEL_KEYWORDS: &[&str] = &[
 /// Returns `true` when `query` asks for current news, headlines, or recent updates (`O(|q|)`).
 #[must_use]
 pub fn is_news_or_fresh_query(query: &str) -> bool {
-    let lower = query.to_ascii_lowercase();
-    NEWS_KEYWORDS.iter().any(|kw| lower.contains(kw))
+    let f = |w: &str| NEWS_KEYWORDS.iter().any(|kw| w.eq_ignore_ascii_case(kw));
+    query.split(|c: char| !c.is_ascii_alphanumeric()).any(f)
 }
 
 #[must_use]

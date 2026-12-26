@@ -231,6 +231,7 @@ impl ProfilePoolRouter {
             || profile == SystemProfileId::Runner
             || (profile == SystemProfileId::Tandem && !self.has_tandem())
         {
+            let t0 = std::time::Instant::now();
             let mut router = ModelRouter::from_backend(self.runner_lane.as_mut());
             let outcome = session.run_user_turn_v1(
                 user_text,
@@ -240,12 +241,11 @@ impl ProfilePoolRouter {
                 on_attempt,
                 sandbox,
             );
-            let receipt = RouteReceipt::from_outcome(
+            let receipt = crate::perf_telemetry::finalize_single_receipt(
                 profile,
-                "runner",
                 self.resolved.runner.clone(),
-                None,
                 &outcome,
+                t0,
             );
             return (outcome, receipt);
         }
@@ -258,7 +258,6 @@ impl ProfilePoolRouter {
             spent_nusd,
         );
         let plan_intent = sidecar.intent;
-        let sidecar_summary = sidecar.summary;
         let clean_seam = plan_intent.is_some_and(|intent| {
             turn_is_clean_synthesis_seam(
                 intent,
@@ -267,6 +266,7 @@ impl ProfilePoolRouter {
             )
         });
 
+        let p_t0 = std::time::Instant::now();
         let (primary_lane, primary_model, mut outcome) = {
             let has_cb = on_attempt.is_some();
             let mut fwd =
@@ -281,7 +281,7 @@ impl ProfilePoolRouter {
                 session.sync_lane_model_params(&model);
                 let mut router = ModelRouter::new(synth.as_deliberative_mut());
                 let out = session.run_user_turn_with_plan(
-                    (user_text, sidecar.plan),
+                    (user_text, sidecar.plan.clone()),
                     &mut router,
                     spent_nusd,
                     telemetry,
@@ -303,7 +303,7 @@ impl ProfilePoolRouter {
                     router = router.with_compressor(comp);
                 }
                 let out = session.run_user_turn_with_plan(
-                    (user_text, sidecar.plan),
+                    (user_text, sidecar.plan.clone()),
                     &mut router,
                     spent_nusd,
                     telemetry,
@@ -314,14 +314,12 @@ impl ProfilePoolRouter {
             }
         };
 
-        outcome.tokens.accum_assign(&sidecar.usage);
-        outcome.cost_nusd = outcome.cost_nusd.saturating_add(sidecar.cost_nusd);
-        let mut receipt = RouteReceipt::from_outcome(
+        let mut receipt = crate::perf_telemetry::finalize_routed_receipt(
             profile,
-            primary_lane,
-            primary_model,
-            sidecar_summary,
-            &outcome,
+            (primary_lane, primary_model),
+            sidecar,
+            &mut outcome,
+            p_t0,
         );
         if profile == SystemProfileId::Arbiter
             && session.parked_checkpoint().is_none()

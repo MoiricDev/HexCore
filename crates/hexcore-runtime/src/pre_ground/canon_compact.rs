@@ -18,8 +18,21 @@ pub const CANON_HIT_MAX_OBJECT_CHARS: usize = 280;
 pub const CANON_WIRE_CAP_BYTES: usize = 3_500;
 
 pub(crate) fn count_token_hits(text: &str, tokens: &[String]) -> usize {
-    let lower = text.to_ascii_lowercase();
-    tokens.iter().filter(|t| lower.contains(t.as_str())).count()
+    let words: BTreeSet<String> = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    tokens
+        .iter()
+        .filter(|t| {
+            let s = t.as_str();
+            words.contains(s)
+                || (s.len() >= 5 && words.contains(&format!("{s}s")))
+                || s.strip_suffix('s')
+                    .is_some_and(|st| st.len() >= 4 && words.contains(st))
+        })
+        .count()
 }
 
 /// Truncates a string to at most `max_chars` characters, adding `…` when clipped.

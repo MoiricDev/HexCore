@@ -14,7 +14,8 @@ use hexcore_surface_http::{SurfaceDaemonConfig, SurfaceDaemonHandle};
 use hexcore_ports::containment::SecretLeaseMaterial;
 #[cfg(feature = "cloud-openai")]
 use hexcore_ports::provider::{
-    FIREWORKS_DEFAULT_MODEL, ProviderPreset, ReasoningEffort, ServiceTier,
+    FIREWORKS_DEFAULT_MODEL, ProviderPreset, ReasoningEffort, RetryPolicy, ServiceTier,
+    SpotFallback,
 };
 #[cfg(feature = "cloud-openai")]
 use hexcore_runtime::{
@@ -83,14 +84,25 @@ fn build_lane_adapter(
     tier: ServiceTier,
     effort: ReasoningEffort,
     timeout_secs: u64,
+    fail_fast: bool,
 ) -> Result<OpenAiCompatAdapter, String> {
+    let retry_policy = if fail_fast {
+        RetryPolicy {
+            max_capacity_retries: 0,
+            base_backoff_ms: 0,
+            max_backoff_ms: 0,
+            spot_fallback: SpotFallback::None,
+        }
+    } else {
+        base.retry_policy
+    };
     OpenAiCompatAdapter::new(OpenAiCompatConfig {
         base_url: base.base_url.clone(),
         model: String::from(model),
         api_key: base.api_key.as_ref().map(clone_secret),
         service_tier: tier,
         reasoning_effort: effort,
-        retry_policy: base.retry_policy,
+        retry_policy,
         timeout_secs,
     })
     .map_err(|err| format!("lane adapter init failed for `{model}`: {err:?}"))
@@ -134,9 +146,9 @@ pub(crate) fn build_cloud_profile_pool(
         runner_tier,
         base_cfg.reasoning_effort,
         base_cfg.timeout_secs,
+        false,
     )?;
     let mut pool = ProfilePoolRouter::single(Box::new(runner_adapter), runner_model);
-
     if preset == ProviderPreset::Fireworks {
         let synth_model = String::from(FIREWORKS_GLM_FLASH_MODEL);
         let synth_tier = lane_tier_or_warn("synthesis", &synth_model, live.as_deref(), base_cfg);
@@ -146,20 +158,23 @@ pub(crate) fn build_cloud_profile_pool(
             synth_tier,
             base_cfg.reasoning_effort,
             base_cfg.timeout_secs,
+            false,
         )?;
         let decider = build_lane_adapter(
             base_cfg,
             &synth_model,
             synth_tier,
             ReasoningEffort::Low,
-            base_cfg.timeout_secs,
+            base_cfg.timeout_secs.min(10),
+            true,
         )?;
         let compressor = build_lane_adapter(
             base_cfg,
             &synth_model,
             synth_tier,
             ReasoningEffort::Low,
-            base_cfg.timeout_secs,
+            base_cfg.timeout_secs.min(30),
+            true,
         )?;
         pool = pool.with_synthesis_lanes(
             Box::new(synth),
@@ -167,19 +182,17 @@ pub(crate) fn build_cloud_profile_pool(
             Box::new(compressor),
             synth_model,
         );
-
         let arb_model = String::from(FIREWORKS_GLM_ARBITER_MODEL);
         let arb_tier = lane_tier_or_warn("arbiter", &arb_model, live.as_deref(), base_cfg);
-        let arb_timeout = base_cfg.timeout_secs.max(240);
         let arbiter = build_lane_adapter(
             base_cfg,
             &arb_model,
             arb_tier,
             base_cfg.reasoning_effort,
-            arb_timeout,
+            base_cfg.timeout_secs.max(240),
+            false,
         )?;
         pool = pool.with_arbiter_lane(Box::new(arbiter), arb_model);
-
         let tb_model = String::from(FIREWORKS_MINIMAX_MODEL);
         let tb_tier = lane_tier_or_warn("tie_breaker", &tb_model, live.as_deref(), base_cfg);
         let tie_breaker = build_lane_adapter(
@@ -188,6 +201,7 @@ pub(crate) fn build_cloud_profile_pool(
             tb_tier,
             base_cfg.reasoning_effort,
             base_cfg.timeout_secs,
+            false,
         )?;
         pool = pool.with_tie_breaker_lane(Box::new(tie_breaker), tb_model);
     }

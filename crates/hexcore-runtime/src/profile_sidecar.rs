@@ -1,19 +1,19 @@
 //! Sidecar `QueryPlan` routing, clean-seam gating, and `RouteReceipt` types for [`crate::profile_router::ProfilePoolRouter`].
 
-use std::sync::atomic::AtomicU64;
-
-use hexcore_app::lineage::SystemProfileId;
-use hexcore_kernel::telemetry::TokenBreakdown;
-use hexcore_ports::model::{
-    BoxedModelDeltaStream, ModelBackendPort, ModelStreamDelta, SamplingPolicy, ToolGrammarMode,
-};
-
 use crate::catalog::default_pricing_for_model_and_tier;
+use crate::lane_economics::{LaneEconomics, kv_hit_pct_of, record_repair_lane, short_slug};
 use crate::pricing::reconcile_budget_nusd;
 use crate::profile_arbiter::run_bounded_arbiter_pass;
 use crate::session::attempt::{AttemptCallback, AttemptStreamEvent};
 use crate::session::{PersistentSession, SessionOutcome};
 use crate::transducer::{QueryPlan, TransducerIntent, transduce_query_plan};
+use hexcore_app::lineage::SystemProfileId;
+use hexcore_kernel::telemetry::TokenBreakdown;
+use hexcore_ports::model::{
+    BoxedModelDeltaStream, ModelBackendPort, ModelStreamDelta, SamplingPolicy, ToolGrammarMode,
+};
+use std::sync::atomic::AtomicU64;
+use std::time::Instant;
 
 /// Latest healthy backing model identifiers resolved per specialist lane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +36,7 @@ pub struct RouteReceipt {
     pub cached_tokens: u64,
     pub arbiter_packet_tokens: Option<u64>,
     pub council_disagreement: bool,
+    pub lane_economics: Vec<LaneEconomics>,
 }
 
 impl RouteReceipt {
@@ -52,10 +53,11 @@ impl RouteReceipt {
             primary_model,
             sidecar_summary,
             arbiter_summary: None,
-            kv_hit_pct: kv_hit_pct_from(outcome),
+            kv_hit_pct: kv_hit_pct_of(outcome.tokens),
             cached_tokens: outcome.tokens.cached_read,
             arbiter_packet_tokens: None,
             council_disagreement: false,
+            lane_economics: Vec::new(),
         }
     }
 }
@@ -67,10 +69,7 @@ pub(crate) struct SidecarPlanOutcome {
     pub summary: Option<String>,
     pub usage: TokenBreakdown,
     pub cost_nusd: u64,
-}
-
-pub(crate) fn short_slug(raw: &str) -> &str {
-    raw.rsplit('/').next().unwrap_or(raw)
+    pub lane_econ: Option<LaneEconomics>,
 }
 
 /// Returns `true` when routing primary output to `synthesis_lane` incurs zero KV switch tax.
@@ -81,18 +80,6 @@ pub const fn turn_is_clean_synthesis_seam(
     tools_needed: bool,
 ) -> bool {
     matches!(intent, TransducerIntent::Chat) && !tools_needed && sealed_zone2_bytes_len == 0
-}
-
-pub(crate) fn kv_hit_pct_from(outcome: &SessionOutcome) -> u8 {
-    match outcome
-        .tokens
-        .cached_read
-        .saturating_mul(100)
-        .checked_div(outcome.tokens.billed_input)
-    {
-        Some(pct) => pct.min(100) as u8,
-        None => 0,
-    }
 }
 
 pub(crate) fn drain_visible_and_usage(
@@ -136,29 +123,33 @@ pub(crate) fn run_sidecar_query_plan(
         summary: None,
         usage: TokenBreakdown::default(),
         cost_nusd: 0,
+        lane_econ: None,
     };
     if let Some(dec_box) = decider_lane
         && let Some(decider) = dec_box.as_decider_mut()
     {
         let dialect = decider.descriptor().dialect;
+        let t0 = Instant::now();
         if let Ok((plan, usage)) =
             transduce_query_plan(decider, user_text, &session_cfg.seed_paths, dialect, 1)
         {
+            let wall_ms = t0.elapsed().as_millis().max(1) as u64;
             out.intent = Some(plan.intent);
             out.tools_needed = !plan.target_files.is_empty() || !plan.target_symbols.is_empty();
             out.plan = Some(plan);
-            let pricing = default_pricing_for_model_and_tier(
-                synth_model.unwrap_or("glm-5p3-flash"),
-                session_cfg.service_tier,
-            );
+            let model_name = synth_model.unwrap_or("glm-5p3-flash");
+            let pricing = default_pricing_for_model_and_tier(model_name, session_cfg.service_tier);
             let cost =
                 pricing.cost_nusd(usage.billed_input, usage.cached_read, usage.billed_output);
             reconcile_budget_nusd(spent_nusd, session_cfg.limit_nusd, 0, cost);
-            let slug = synth_model.map_or("synthesis", short_slug);
+            let slug = short_slug(model_name);
             let tok = usage.billed_input.saturating_add(usage.billed_output);
             out.usage = usage;
             out.cost_nusd = cost;
             out.summary = Some(format!("plan={slug}(low, {tok} tok)"));
+            out.lane_econ = Some(LaneEconomics::from_usage(
+                "sidecar", slug, usage, cost, wall_ms,
+            ));
         }
     }
     out
@@ -178,6 +169,7 @@ pub(crate) fn run_arbiter_repair_and_stream(
     let Some(prompt) = session.build_arbiter_repair_prompt(directive) else {
         return;
     };
+    let t0 = Instant::now();
     let Ok(stream) = runner.as_deliberative_mut().stream_turn_dyn(
         &prompt,
         ToolGrammarMode::None,
@@ -188,6 +180,7 @@ pub(crate) fn run_arbiter_repair_and_stream(
     let Some((repaired, rep_usage)) = drain_visible_and_usage(stream) else {
         return;
     };
+    let rep_ms = t0.elapsed().as_millis().max(1) as u64;
     if repaired.trim().is_empty() {
         return;
     }
@@ -222,7 +215,8 @@ pub(crate) fn run_arbiter_repair_and_stream(
     outcome.final_visible = repaired;
     outcome.tokens.accum_assign(&rep_usage);
     outcome.cost_nusd = outcome.cost_nusd.saturating_add(rep_cost);
-    receipt.kv_hit_pct = kv_hit_pct_from(outcome);
+    record_repair_lane(receipt, rep_usage, rep_cost, rep_ms);
+    receipt.kv_hit_pct = kv_hit_pct_of(outcome.tokens);
     receipt.cached_tokens = outcome.tokens.cached_read;
 }
 
@@ -259,6 +253,7 @@ pub(crate) fn run_arbiter_stage(
     receipt.arbiter_summary = res.summary;
     receipt.arbiter_packet_tokens = res.packet_tokens;
     receipt.council_disagreement = res.council_disagreement;
+    receipt.lane_economics.extend(res.lanes);
     if res.council_disagreement
         && outcome.error.is_none()
         && let Some(ref directive) = res.directive

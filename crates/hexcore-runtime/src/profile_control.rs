@@ -254,6 +254,7 @@ pub(crate) fn execute_pool_prompt_loop<S: OsSandboxPort>(
         );
 
         if session.parked_checkpoint().is_some() || outcome.status == "parked" {
+            crate::lane_economics::record_parked_turn_context(wi, &receipt);
             let prompt = "Approval required for tool execution";
             emit::record_v1_parked_workflow(channel.v1_state(), wi, workflow);
             emit_parked_turn(channel, session, turn_id, ("Apply", "action"), prompt);

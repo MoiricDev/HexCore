@@ -281,7 +281,7 @@ pub(crate) fn search_local_realms_canon(
             let score = if tokens.is_empty() {
                 usize::from(needle.is_empty() || hay.contains(&needle))
             } else {
-                tokens.iter().filter(|t| hay.contains(t.as_str())).count()
+                crate::pre_ground::canon_compact::count_token_hits(&hay, &tokens)
             };
             if score == 0 {
                 continue;

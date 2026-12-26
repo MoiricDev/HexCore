@@ -16,6 +16,7 @@ mod knowledge_match;
 mod knowledge_rank;
 mod knowledge_render;
 pub mod knowledge_tools;
+mod lane_economics;
 pub mod ops_tools;
 pub mod perf_telemetry;
 pub mod plane_tools;
@@ -82,6 +83,7 @@ pub use hierarchy::{
     build_deterministic_handoff, enforce_handoff_word_limit, scaffold_context_dir,
     verify_milestone_tool_spec, write_handoff_atomic,
 };
+pub use lane_economics::{LaneEconomics, ParkedTurnContext};
 pub use llm_acumen::{
     AcumenClient, AcumenConfig, AcumenEdgeMetadata, AcumenEdgeStatusReport, AcumenRaggedClient,
     AcumenTransportMode,

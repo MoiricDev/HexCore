@@ -307,6 +307,7 @@ fn perf_json_encodes_token_physics_origin_lanes_and_tool_breakdown() {
         cached_tokens: 14_100,
         arbiter_packet_tokens: None,
         council_disagreement: false,
+        lane_economics: Vec::new(),
     };
     let pg = PreGroundStats {
         local_hits: 2,
@@ -478,6 +479,7 @@ fn perf_json_reports_lane_downgrade_from_resolved_tiers_without_hardcoding() {
         cached_tokens: 1_000,
         arbiter_packet_tokens: None,
         council_disagreement: false,
+        lane_economics: Vec::new(),
     };
     let tiers = ResolvedLaneTiers {
         runner: ServiceTier::Standard,

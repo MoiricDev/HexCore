@@ -168,3 +168,15 @@ impl RunawayThinkingGuard {
         }
     }
 }
+
+/// Returns `true` when an HTTP transport error warrants a single timeout retry.
+#[must_use]
+pub fn should_retry_timeout(
+    attempt: u8,
+    policy: hexcore_ports::provider::RetryPolicy,
+    err_msg: &str,
+) -> bool {
+    attempt == 0
+        && policy.max_capacity_retries > 0
+        && err_msg.to_ascii_lowercase().contains("timeout")
+}
