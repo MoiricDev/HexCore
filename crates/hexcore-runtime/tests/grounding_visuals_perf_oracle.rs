@@ -6,21 +6,20 @@ use std::fs;
 use std::time::Duration;
 
 use hexcore_app::lineage::SystemProfileId;
-use hexcore_kernel::aletheia::{ClaimTriple, EvidenceTier, SpanProof, WarrantedFact};
+use hexcore_kernel::aletheia::{ClaimTriple, SourceTier, SpanInclusionProof, WarrantedFact};
+use hexcore_kernel::epistemic::EpistemicStatus;
 use hexcore_kernel::json::Json;
 use hexcore_kernel::telemetry::TokenBreakdown;
 use hexcore_ports::provider::{FIREWORKS_BASE_URL, ProviderPreset, ReasoningEffort, ServiceTier};
 use hexcore_protocol::{EventPayload, EvidenceAdmission};
-use hexcore_runtime::canon_compact::build_multi_source_index;
 use hexcore_runtime::perf_telemetry::{
     PreGroundStats, build_turn_perf_json, emit_v1_resumed_turn_telemetry, preview_tool_output,
 };
 use hexcore_runtime::pre_ground::{
-    filter_handoff_for_prompt, filter_relevant_facts, run_local_pre_ground,
+    build_multi_source_index, filter_handoff_for_prompt, filter_relevant_facts,
+    run_local_pre_ground,
 };
-use hexcore_runtime::protocol_uds::ResolvedLaneTiers;
-use hexcore_runtime::protocol_uds::state::V1ChannelState;
-use hexcore_runtime::protocol_uds::telemetry::emit_v1_telemetry_and_evidence;
+use hexcore_runtime::protocol_uds::{ResolvedLaneTiers, V1ChannelState};
 use hexcore_runtime::{
     RouteReceipt, SessionConfig, SessionOutcome, ToolExecTrace, TurnTrace, exec_emit_visual,
 };
@@ -125,14 +124,13 @@ fn emit_visual_tool_card_preserves_full_json_while_other_tools_truncate() {
 
     let wi = 42u128;
     let v1 = V1ChannelState::new(wi);
-    emit_v1_telemetry_and_evidence(
+    emit_v1_resumed_turn_telemetry(
         &v1,
         wi,
         1,
+        &sample_cfg(ServiceTier::Flex),
         &outcome,
-        200_000,
-        Duration::from_millis(19_020),
-        true,
+        (200_000, Duration::from_millis(19_020)),
     );
     let events: Vec<EventPayload> = v1
         .inner
@@ -402,15 +400,18 @@ fn sample_fact(subject: &str, object: &str, url: &str, sha_byte: u8) -> Warrante
             predicate: String::from("excerpt"),
             object: String::from(object),
         },
+        tier: SourceTier::SecondaryWeb,
+        status: EpistemicStatus::Verified,
+        valid_from: 1_700_000_000,
+        valid_to: None,
+        observed_at: 1_700_000_000,
         source_id: String::from(url),
-        tier: EvidenceTier::SecondaryWeb,
         verbatim_quote: String::from(object),
-        span_proof: SpanProof {
+        span_proof: SpanInclusionProof {
             doc_sha256: [sha_byte; 32],
             byte_offset: 0,
             byte_len: object.len() as u32,
         },
-        valid_from: 1_700_000_000,
         corroborating_count: 1,
         invalidated_witnesses: Vec::new(),
     }
