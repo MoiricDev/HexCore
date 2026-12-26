@@ -1,0 +1,334 @@
+//! Room-1 verifier oracles for live `emit_visual` previews, resumed turn cards,
+//! pre-reasoning handoff/local grounding, canon filtering, and `perf · turn` JSON telemetry.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::time::Duration;
+
+use hexcore_app::lineage::SystemProfileId;
+use hexcore_kernel::json::Json;
+use hexcore_kernel::telemetry::TokenBreakdown;
+use hexcore_ports::provider::{FIREWORKS_BASE_URL, ProviderPreset, ReasoningEffort, ServiceTier};
+use hexcore_protocol::{EventPayload, EvidenceAdmission};
+use hexcore_runtime::perf_telemetry::{
+    PreGroundStats, build_turn_perf_json, emit_resumed_post_turn_cards, preview_tool_output,
+};
+use hexcore_runtime::pre_ground::{filter_handoff_for_prompt, run_local_pre_ground};
+use hexcore_runtime::protocol_uds::state::V1ChannelState;
+use hexcore_runtime::protocol_uds::telemetry::emit_v1_telemetry_and_evidence;
+use hexcore_runtime::{
+    RouteReceipt, SessionConfig, SessionOutcome, ToolExecTrace, TurnTrace, exec_emit_visual,
+};
+
+fn sample_cfg(tier: ServiceTier) -> SessionConfig {
+    let mut cfg = SessionConfig::new(
+        "oracle-perf",
+        "You are HexCore.",
+        "Explain diffusion vs AR.",
+        FIREWORKS_BASE_URL,
+        "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+        4,
+        1_024,
+        BTreeMap::new(),
+        false,
+        false,
+    );
+    cfg.provider_preset = Some(ProviderPreset::Fireworks);
+    cfg.set_service_tier(tier, false);
+    cfg.reasoning_effort = ReasoningEffort::Medium;
+    cfg
+}
+
+fn sample_outcome_with_visual() -> SessionOutcome {
+    let valid_args = r#"{"title":"AI Paradigm Matrix","caption":"Architecture vs learning signal","spec":{"kind":"matrix","rows":["AR","JEPA","Diffusion"],"cols":["Signal","Strength"],"cells":[{"row":0,"col":0,"text":"Next-token"},{"row":0,"col":1,"text":"Scale"},{"row":1,"col":0,"text":"Latent pred"},{"row":1,"col":1,"text":"World model"},{"row":2,"col":0,"text":"Denoise"},{"row":2,"col":1,"text":"Editing"}]}}"#;
+    let (visual_json, ok, denied) = exec_emit_visual(valid_args);
+    assert!(ok && !denied, "emit_visual failed: {visual_json}");
+    assert!(
+        visual_json.len() > 160,
+        "fixture must exceed 160-char preview cap: {}",
+        visual_json.len()
+    );
+    let long_web = format!("{{\"ok\":true,\"data\":\"{}\"}}", "x".repeat(500));
+    SessionOutcome {
+        status: "ok",
+        custody: "remote-api",
+        fidelity: "exact",
+        convergence_policy: "strict",
+        turns: 2,
+        tool_calls: 2,
+        tokens: TokenBreakdown::from_provider_usage(18_240, 14_100, 6_034, 4_783),
+        verified_citations: 0,
+        ungrounded_citations: 0,
+        invalid_citations: 0,
+        verified_symbols: 0,
+        ungrounded_symbols: 0,
+        model_inefficiencies: Vec::new(),
+        harness_inefficiencies: Vec::new(),
+        trajectory: vec![TurnTrace {
+            turn_index: 1,
+            tokens: TokenBreakdown::from_provider_usage(18_240, 14_100, 6_034, 4_783),
+            ttft_ns: 100_000_000,
+            stream_ns: 500_000_000,
+            sse_frames: 12,
+            capacity_retries: 0,
+            cache_hit_bytes: 0,
+            model_fingerprint: String::from("deepseek-v4p1-flash-1214"),
+            reasoning_content: "r".repeat(1200),
+            visible_output: "v".repeat(400),
+            tool_calls: Vec::new(),
+            tool_executions: vec![
+                ToolExecTrace {
+                    tool_name: String::from("web_verify_fact"),
+                    arguments_json: String::from("{\"query\":\"diffusion vs AR\"}"),
+                    result_json: long_web,
+                    ok: true,
+                    policy_denied: false,
+                    duration_ns: 45_000_000,
+                },
+                ToolExecTrace {
+                    tool_name: String::from("emit_visual"),
+                    arguments_json: String::from(valid_args),
+                    result_json: visual_json,
+                    ok: true,
+                    policy_denied: false,
+                    duration_ns: 3_000_000,
+                },
+            ],
+            model_inefficiencies: Vec::new(),
+            harness_inefficiencies: Vec::new(),
+        }],
+        cost_nusd: 4_210_000,
+        wall_ms: 19_020,
+        final_visible: "v".repeat(400),
+        verified_read_paths: std::collections::BTreeSet::new(),
+        error: None,
+    }
+}
+
+#[test]
+fn emit_visual_tool_card_preserves_full_json_while_other_tools_truncate() {
+    let outcome = sample_outcome_with_visual();
+    let visual_res = &outcome.trajectory[0].tool_executions[1].result_json;
+    let (v_prev, v_omit) = preview_tool_output("emit_visual", true, visual_res, visual_res);
+    assert_eq!(v_omit, 0);
+    assert_eq!(&v_prev, visual_res);
+
+    let web_res = &outcome.trajectory[0].tool_executions[0].result_json;
+    let (w_prev, w_omit) = preview_tool_output("web_verify_fact", true, web_res, web_res);
+    assert_eq!(w_prev.chars().count(), 160);
+    assert!(w_omit > 0);
+
+    let wi = 42u128;
+    let v1 = V1ChannelState::new(wi);
+    emit_v1_telemetry_and_evidence(
+        &v1,
+        wi,
+        1,
+        &outcome,
+        200_000,
+        Duration::from_millis(19_020),
+        true,
+    );
+    let events: Vec<EventPayload> = v1
+        .inner
+        .lock()
+        .expect("v1 lock")
+        .sessions
+        .get(&wi)
+        .expect("session exists")
+        .events
+        .iter()
+        .map(|se| se.payload.clone())
+        .collect();
+    let mut saw_visual_full = false;
+    let mut saw_web_trunc = false;
+    for ev in events {
+        if let EventPayload::ToolCallCard {
+            tool_name,
+            output_preview,
+            truncated,
+            ..
+        } = ev
+        {
+            if tool_name == "emit_visual" {
+                assert!(truncated.is_none(), "emit_visual must not be truncated");
+                let parsed = Json::parse(&output_preview).expect("preview must parse as JSON");
+                assert_eq!(parsed.field("ok").and_then(Json::as_bool), Some(true));
+                saw_visual_full = true;
+            } else if tool_name == "web_verify_fact" {
+                assert!(truncated.is_some(), "non-visual tools must still truncate");
+                assert_eq!(output_preview.chars().count(), 160);
+                saw_web_trunc = true;
+            }
+        }
+    }
+    assert!(saw_visual_full && saw_web_trunc);
+}
+
+#[test]
+fn resumed_post_turn_cards_emit_both_visual_and_perf_evidence() {
+    let outcome = sample_outcome_with_visual();
+    let cfg = sample_cfg(ServiceTier::Flex);
+    let wi = 99u128;
+    let v1 = V1ChannelState::new(wi);
+    emit_resumed_post_turn_cards(&v1, wi, 2, &cfg, &outcome, 200_000, Duration::from_secs(5));
+    let events: Vec<EventPayload> = v1
+        .inner
+        .lock()
+        .expect("v1 lock")
+        .sessions
+        .get(&wi)
+        .expect("session exists")
+        .events
+        .iter()
+        .map(|se| se.payload.clone())
+        .collect();
+    let mut has_visual = false;
+    let mut has_perf = false;
+    for ev in events {
+        if let EventPayload::EvidencePublished {
+            title,
+            summary,
+            admission,
+            ..
+        } = ev
+        {
+            if title == "visual · matrix" {
+                assert_eq!(admission, EvidenceAdmission::Checked);
+                assert!(summary.contains("AI Paradigm Matrix"), "{summary}");
+                has_visual = true;
+            } else if title == "perf · turn" {
+                assert_eq!(admission, EvidenceAdmission::Checked);
+                let j = Json::parse(&summary).expect("perf · turn summary must be valid JSON");
+                assert_eq!(j.field("turn_id").and_then(Json::as_u64_lenient), Some(2));
+                assert_eq!(
+                    j.field("provider").and_then(Json::as_str),
+                    Some("fireworks")
+                );
+                has_perf = true;
+            }
+        }
+    }
+    assert!(has_visual, "resumed turn must emit visual · matrix");
+    assert!(has_perf, "resumed turn must emit perf · turn");
+}
+
+#[test]
+fn handoff_filter_drops_unrelated_session_and_prunes_stale_dead_ends() {
+    let stale_handoff = "## Current Target\nDebug Google News RSS feed extraction.\n\n## Completed\n- Probed blog.google RSS endpoint.\n\n## Dead Ends Tried\n- Google News RSS returned 97393 bytes with zero span-verified claims.\n";
+    let unrelated = "What does the field look like for AI? AR, JEPA, diffusion LMs, SSMs.";
+    assert!(
+        filter_handoff_for_prompt(stale_handoff, unrelated).is_none(),
+        "unrelated Turn 1 prompt must not inherit stale RSS handoff"
+    );
+
+    let continuing = "Continue debugging the Google News RSS extraction error.";
+    let kept = filter_handoff_for_prompt(stale_handoff, continuing)
+        .expect("overlapping session must keep handoff");
+    assert!(kept.contains("Google News RSS"));
+
+    let mixed = "## Current Target\nFix HexCore pre-grounding relevance floor.\n\n## Dead Ends Tried\n- Google News RSS returned zero claims.\n- Old pre-grounding regex dropped valid Rust symbols.\n";
+    let filtered = filter_handoff_for_prompt(mixed, "Refine HexCore pre-grounding relevance floor")
+        .expect("matching target keeps handoff");
+    assert!(filtered.contains("Fix HexCore pre-grounding"));
+    assert!(filtered.contains("Old pre-grounding regex"));
+    assert!(
+        !filtered.contains("Google News RSS"),
+        "unrelated dead end must be pruned: {filtered}"
+    );
+}
+
+#[test]
+fn local_pre_ground_skips_short_chat_and_caps_high_confidence_hits() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock ok")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("hexcore-preground-oracle-{nanos}"));
+    let canon_dir = root.join(".hexcore");
+    fs::create_dir_all(&canon_dir).expect("mkdir .hexcore");
+    let big_obj = "diffusion language models decode tokens in parallel using bidirectional attention ".repeat(12);
+    let line_hit = format!(
+        "{{\"subject\":\"diffusion_lm\",\"predicate\":\"excerpt\",\"object\":\"{big_obj}\",\"source_url\":\"https://example.org/dlm\",\"tier\":\"PrimaryPaper\",\"doc_sha256\":\"abcdef0123456789\"}}\n"
+    );
+    let line_noise = "{\"subject\":\"robotics_yt\",\"predicate\":\"excerpt\",\"object\":\"youtube robotics demo arm grasping\",\"source_url\":\"https://youtube.com/x\",\"tier\":\"SecondaryWeb\",\"doc_sha256\":\"1111222233334444\"}\n";
+    fs::write(
+        canon_dir.join("realms_canon.jsonl"),
+        format!("{line_hit}{line_hit}{line_noise}"),
+    )
+    .expect("write canon");
+    let mut repos = BTreeMap::new();
+    repos.insert(String::from("demo"), root.clone());
+
+    assert!(run_local_pre_ground(&repos, "hi there").is_none());
+    let (block, hits, _saved) = run_local_pre_ground(
+        &repos,
+        "Compare diffusion language models with bidirectional attention",
+    )
+    .expect("matching canon must produce pre-ground block");
+    assert!(hits >= 1);
+    assert!(block.contains("[PRE_GROUNDED_LOCAL_CANON]"));
+    assert!(!block.contains("robotics_yt"), "single-token/off-topic noise excluded");
+    assert!(block.len() <= 1_500, "block exceeded 1500B: {}", block.len());
+
+    let _cleanup = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn perf_json_encodes_token_physics_origin_lanes_and_tool_breakdown() {
+    let outcome = sample_outcome_with_visual();
+    let cfg = sample_cfg(ServiceTier::Flex);
+    let receipt = RouteReceipt {
+        profile: SystemProfileId::Tandem,
+        primary_lane: "runner",
+        primary_model: String::from("accounts/fireworks/models/deepseek-v4p1-flash-1214"),
+        sidecar_summary: Some(String::from("plan=glm-5p3-flash(low, 220 tok)")),
+        arbiter_summary: None,
+        kv_hit_pct: 77,
+        cached_tokens: 14_100,
+        arbiter_packet_tokens: None,
+        council_disagreement: false,
+    };
+    let pg = PreGroundStats {
+        local_hits: 2,
+        web_queries: 1,
+        saved_bytes: 3_400,
+    };
+    let json_str = build_turn_perf_json(
+        1,
+        &cfg,
+        Some(&receipt),
+        &outcome,
+        200_000,
+        Duration::from_millis(19_020),
+        &pg,
+    );
+    let j = Json::parse(&json_str).expect("perf JSON must parse");
+    assert_eq!(j.field("profile").and_then(Json::as_str), Some("tandem"));
+    assert_eq!(j.field("provider").and_then(Json::as_str), Some("fireworks"));
+    assert_eq!(j.field("requested_tier").and_then(Json::as_str), Some("flex"));
+    assert_eq!(j.field("effective_tier").and_then(Json::as_str), Some("flex"));
+    assert_eq!(
+        j.field("custody").and_then(Json::as_str),
+        Some("remote-serverless")
+    );
+    assert_eq!(j.field("cost_uusd").and_then(Json::as_u64_lenient), Some(4_210));
+    let tokens = j.field("tokens").expect("tokens object");
+    assert_eq!(tokens.field("input").and_then(Json::as_u64_lenient), Some(18_240));
+    assert_eq!(tokens.field("cached_read").and_then(Json::as_u64_lenient), Some(14_100));
+    assert_eq!(tokens.field("kv_hit_pct").and_then(Json::as_u64_lenient), Some(77));
+    assert_eq!(tokens.field("reasoning").and_then(Json::as_u64_lenient), Some(4_783));
+    assert_eq!(tokens.field("visible_output").and_then(Json::as_u64_lenient), Some(1_251));
+    let tools = j.field("tools").expect("tools object");
+    assert_eq!(tools.field("calls").and_then(Json::as_u64_lenient), Some(2));
+    assert_eq!(tools.field("errors").and_then(Json::as_u64_lenient), Some(0));
+    let by_tool = tools
+        .field("by_tool")
+        .and_then(Json::as_array)
+        .expect("by_tool array");
+    assert_eq!(by_tool.len(), 2);
+    let pre = j.field("pre_ground").expect("pre_ground object");
+    assert_eq!(pre.field("local_hits").and_then(Json::as_u64_lenient), Some(2));
+    assert_eq!(pre.field("web_queries").and_then(Json::as_u64_lenient), Some(1));
+    assert_eq!(pre.field("saved_bytes").and_then(Json::as_u64_lenient), Some(3_400));
+}
