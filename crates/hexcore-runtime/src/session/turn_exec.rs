@@ -95,25 +95,18 @@ impl PersistentSession {
             .cfg
             .neurosymbolic_arm
             .contains(NeurosymbolicArm::GROUNDED_TRANSDUCER);
-        let base_user_text = if self.human_turn_count == 1 {
-            match self
-                .hierarchy
+        let base_user_text = crate::pre_ground::assemble_turn_user_text(
+            self.cfg.work_item_id,
+            user_text,
+            self.hierarchy
                 .as_ref()
-                .and_then(|h| h.handoff_markdown.as_deref())
-                .filter(|s| !s.trim().is_empty())
-            {
-                Some(handoff) => {
-                    format!("[Prior Session Handoff]\n{}\n\n{user_text}", handoff.trim())
-                }
-                None => user_text.to_owned(),
-            }
-        } else {
-            user_text.to_owned()
-        };
+                .and_then(|h| h.handoff_markdown.as_deref()),
+            &self.cfg.repos,
+            self.human_turn_count == 1,
+        );
         let mut transducer_tokens = TokenBreakdown::default();
         let mut transducer_cost = 0u64;
-        let mut plan_extra_files: Vec<String> = Vec::new();
-        let mut plan_extra_symbols: Vec<String> = Vec::new();
+        let mut plan_extras = (Vec::new(), Vec::new(), Vec::new());
         let mut skip_pregrounding = false;
         let resolved_plan = if let Some(plan) = precomputed_plan {
             Some(plan)
@@ -140,31 +133,38 @@ impl PersistentSession {
             None
         };
         if let Some(plan) = resolved_plan {
-            plan_extra_files = plan.target_files;
-            plan_extra_symbols = plan.target_symbols;
-            if plan.intent == TransducerIntent::Chat
+            skip_pregrounding = plan.intent == TransducerIntent::Chat
                 && self.cfg.seed_paths.is_empty()
-                && plan_extra_files.is_empty()
-            {
-                skip_pregrounding = true;
-            }
+                && plan.target_files.is_empty();
+            plan_extras = (plan.target_files, plan.target_symbols, plan.web_queries);
         }
-        let initial_user_text = if transducer_enabled
+        let use_code = transducer_enabled
             && !skip_pregrounding
             && !self.cfg.repos.is_empty()
-            && (!self.cfg.seed_paths.is_empty() || !plan_extra_files.is_empty())
-        {
+            && (!self.cfg.seed_paths.is_empty() || !plan_extras.0.is_empty());
+        let initial_user_text = if use_code {
             run_grounded_transducer_pregrounding(
                 &base_user_text,
                 &self.cfg,
-                &plan_extra_files,
-                &plan_extra_symbols,
+                &plan_extras.0,
+                &plan_extras.1,
                 &mut self.gate,
                 &mut self.verified_read_paths,
                 &mut self.blackboard,
             )
         } else {
-            base_user_text
+            let net_ok = self.cfg.allow_net
+                || self
+                    .session_net_approved
+                    .load(std::sync::atomic::Ordering::Relaxed);
+            crate::pre_ground::apply_sidecar_web_pre_ground(
+                self.cfg.work_item_id,
+                base_user_text,
+                &plan_extras.2,
+                &self.cfg.repos,
+                net_ok,
+                &mut self.blackboard,
+            )
         };
         (
             transducer_enabled,

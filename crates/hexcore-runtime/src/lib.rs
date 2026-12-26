@@ -17,9 +17,11 @@ mod knowledge_rank;
 mod knowledge_render;
 pub mod knowledge_tools;
 pub mod ops_tools;
+pub mod perf_telemetry;
 pub mod plane_tools;
 pub mod platonic;
 mod posture;
+pub mod pre_ground;
 pub mod pricing;
 pub mod probes;
 mod profile_arbiter;
@@ -46,11 +48,9 @@ pub use agent_home::{
     render_declarative_bootstrap_spec, resolve_or_bootstrap_agent_home,
 };
 pub use composite_lanes::{
-    AstChunkMeta, CodeIndexPort, ComputeTopology, DrexGateConfig, PureCodeIndex, RoutePolicy,
-    chunk_rust_source,
-};
-pub use composite_lanes::{
-    CompositeOrchestrator, MIN_TURN2_CACHE_HIT_RATIO, lane_session_affinity_key,
+    AstChunkMeta, CodeIndexPort, CompositeOrchestrator, ComputeTopology, DrexGateConfig,
+    MIN_TURN2_CACHE_HIT_RATIO, PureCodeIndex, RoutePolicy, chunk_rust_source,
+    lane_session_affinity_key,
 };
 pub use composite_pipeline::{
     CompositeRetrievalPipeline, FunnelServices, RetrievalTurnReceipt,

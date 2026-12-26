@@ -13,13 +13,12 @@ use hexcore_protocol::TurnStopReason;
 
 use crate::profile_router::ProfilePoolRouter;
 use crate::protocol_uds::helpers::DeltaStageCtx;
-use crate::protocol_uds::{driver_bridge, emit, reconcile, telemetry as uds_tel};
+use crate::protocol_uds::{driver_bridge, emit, reconcile};
 use crate::session::PersistentSession;
 use crate::surface_driver::{
     SessionSupervisor, SurfaceChannel, build_workflow_progress, classify_tool_workflow_stage,
     emit_parked_turn, emit_turn_telemetry_and_evidence_bridge, workflow_stage_labels,
 };
-use crate::visual_tool::emit_v1_post_turn_cards;
 
 pub(crate) struct PoolTurnDeps<'a, S: OsSandboxPort> {
     pub channel: &'a SurfaceChannel,
@@ -37,9 +36,7 @@ pub(crate) fn refresh_idle_pool_lanes(
         .model_health
         .resolve_lanes_with_tiers(&supervisor.base_cfg)
     {
-        for w in &tiers.warnings {
-            eprintln!("{}", w.warning);
-        }
+        crate::protocol_uds::tier_policy::emit_lane_tier_warnings_once(&tiers.warnings);
         pool.refresh_resolved_targets_with_tiers(&lanes, &tiers);
     }
 }
@@ -246,16 +243,15 @@ pub(crate) fn execute_pool_prompt_loop<S: OsSandboxPort>(
             deps.usable_input_tokens,
             t0.elapsed(),
         );
-        uds_tel::emit_v1_telemetry_and_evidence(
+        crate::perf_telemetry::emit_v1_completed_turn_telemetry(
             channel.v1_state(),
             wi,
             turn_id.0,
+            session.config(),
+            &receipt,
             &outcome,
-            deps.usable_input_tokens,
-            t0.elapsed(),
-            session.config().pricing.is_known,
+            (deps.usable_input_tokens, t0.elapsed()),
         );
-        emit_v1_post_turn_cards(channel.v1_state(), wi, turn_id.0, &receipt, &outcome);
 
         if session.parked_checkpoint().is_some() || outcome.status == "parked" {
             let prompt = "Approval required for tool execution";

@@ -54,7 +54,6 @@ use crate::workspace_tools::{hex_encode, json_error};
 
 use crate::knowledge_rank::{
     UrlDiagnostic, is_thin_html_spa_shell, query_rank_tokens, rank_and_disambiguate_excerpts,
-    rank_warranted_facts,
 };
 use crate::knowledge_render::{
     SurfTrace, WIRE_FACTS_CAP, push_diagnostics_json, push_surf_trace_json,
@@ -1054,7 +1053,7 @@ pub fn exec_web_verify_fact_with_port<P: WebKnowledgePort>(
         return (out, false, false);
     }
 
-    rank_warranted_facts(&mut warranted_facts, &rank_tokens);
+    crate::pre_ground::filter_and_rank_facts(&mut warranted_facts, &rank_tokens);
 
     // 3. Pin promoted WarrantedFacts into EpistemicBlackboard and persist to Realms.
     let mut persisted_count: usize = 0;

@@ -84,6 +84,8 @@ pub struct QueryPlan {
     pub target_symbols: Vec<String>,
     pub questions: Vec<String>,
     pub needs_clarification: bool,
+    pub web_queries: Vec<String>,
+    pub needs_visual: bool,
 }
 
 /// Explicit epistemic warrant tier on each Pass 3 claim.
@@ -132,7 +134,7 @@ pub struct GroundedReport {
     pub next_checks: Vec<String>,
 }
 
-const QUERY_PLAN_SCHEMA_JSON: &str = r#"{"type":"object","additionalProperties":false,"required":["intent","target_files","target_symbols","questions","needs_clarification"],"properties":{"intent":{"type":"string","enum":["chat","inspect","code_edit","verify"]},"target_files":{"type":"array","items":{"type":"string"}},"target_symbols":{"type":"array","items":{"type":"string"}},"questions":{"type":"array","items":{"type":"string"}},"needs_clarification":{"type":"boolean"}}}"#;
+const QUERY_PLAN_SCHEMA_JSON: &str = r#"{"type":"object","additionalProperties":false,"required":["intent","target_files","target_symbols","questions","needs_clarification"],"properties":{"intent":{"type":"string","enum":["chat","inspect","code_edit","verify"]},"target_files":{"type":"array","items":{"type":"string"}},"target_symbols":{"type":"array","items":{"type":"string"}},"questions":{"type":"array","items":{"type":"string"}},"needs_clarification":{"type":"boolean"},"web_queries":{"type":"array","maxItems":3,"items":{"type":"string"}},"needs_visual":{"type":"boolean"}}}"#;
 
 const GROUNDED_REPORT_SCHEMA_JSON: &str = r#"{"type":"object","additionalProperties":false,"required":["claims","gaps","next_checks"],"properties":{"claims":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["topic","statement","cited_files","cited_symbols","epistemic_status"],"properties":{"topic":{"type":"string"},"statement":{"type":"string"},"cited_files":{"type":"array","items":{"type":"string"}},"cited_symbols":{"type":"array","items":{"type":"string"}},"epistemic_status":{"type":"string","enum":["verified","observed","unknown"]}}}},"gaps":{"type":"array","items":{"type":"string"}},"next_checks":{"type":"array","items":{"type":"string"}}}}"#;
 
@@ -177,20 +179,7 @@ pub fn parse_query_plan(raw_json: &str) -> Result<QueryPlan, String> {
         .ok_or_else(|| String::from("missing `intent` string"))?;
     let intent = TransducerIntent::parse(intent_str)
         .ok_or_else(|| format!("invalid `intent` value `{intent_str}`"))?;
-    let target_files = parse_string_array(&root, "target_files")?;
-    let target_symbols = parse_string_array(&root, "target_symbols")?;
-    let questions = parse_string_array(&root, "questions")?;
-    let needs_clarification = root
-        .field("needs_clarification")
-        .and_then(Json::as_bool)
-        .ok_or_else(|| String::from("missing `needs_clarification` boolean"))?;
-    Ok(QueryPlan {
-        intent,
-        target_files,
-        target_symbols,
-        questions,
-        needs_clarification,
-    })
+    crate::pre_ground::canon_compact::build_query_plan(&root, intent)
 }
 
 /// Parses a Pass 3 `GroundedReport` JSON object (`O(B)`).

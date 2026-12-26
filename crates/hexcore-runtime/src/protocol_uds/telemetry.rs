@@ -81,13 +81,12 @@ pub fn emit_v1_telemetry_and_evidence(
                     .and_then(|j| j.field("unified_diff"))
                     .and_then(Json::as_str)
                     .map(str::to_owned);
-                let raw_out = parsed
-                    .as_ref()
-                    .and_then(|j| j.field("output").or_else(|| j.field("status")))
-                    .and_then(Json::as_str)
-                    .map_or(tc.result_json.as_str(), |s| s);
-                let output_preview: String = raw_out.chars().take(160).collect();
-                let omitted = raw_out.len().saturating_sub(output_preview.len());
+                let (output_preview, omitted) = crate::perf_telemetry::preview_parsed_tool_output(
+                    &tc.tool_name,
+                    tc.ok,
+                    parsed.as_ref(),
+                    &tc.result_json,
+                );
                 let truncated = (omitted > 0).then(|| ToolOutputTruncated {
                     spilled_ref: format!("spill-{turn_id}-{call_seq}"),
                     omitted_bytes: omitted as u64,
