@@ -1372,8 +1372,7 @@ fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(
     let wal_dir = default_sessions_wal_dir();
     emit_edit_posture_warning(edit_posture);
     let saved = load_user_config_fail_closed(opts.profile.is_some())?;
-    let effective = saved.resolve_effective(opts.profile.as_deref())?;
-
+    let effective = profile_daemon::resolve_daemon_effective(&saved, opts.profile.as_deref())?;
     let spindle_app = "hexcore-daemon";
     let telemetry: Arc<dyn TelemetryPort> = if opts.no_fabric {
         Arc::new(NoopTelemetryPort)
@@ -1631,7 +1630,8 @@ fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(
         );
         apply_interactive_extras(&mut session_cfg, extras);
         session_cfg.provider_preset = Some(preset);
-
+        let active_prof = effective.active_profile.as_deref();
+        profile_daemon::apply_initial_system_profile(&mut pool, &mut session_cfg, active_prof)?;
         let res = profile_daemon::run_pool_resident_daemon(
             &sock_path,
             &session_cfg,

@@ -231,9 +231,8 @@ pub(crate) fn record_execution_receipt(
     let exit_code = match rec.field("exit_code") {
         Some(hexcore_kernel::json::Json::Int(n)) => *n,
         Some(hexcore_kernel::json::Json::Uint(n)) => *n as i64,
-        other => other
-            .and_then(hexcore_kernel::json::Json::as_u64_lenient)
-            .map_or(0, |u| u as i64),
+        Some(hexcore_kernel::json::Json::Str(s)) => s.trim().parse::<i64>().unwrap_or(-1),
+        _ => -1,
     };
     let sha = rec
         .field("stdout_sha256")
