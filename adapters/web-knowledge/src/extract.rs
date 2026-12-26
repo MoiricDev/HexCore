@@ -127,7 +127,7 @@ pub fn extract_claims_from_chunk(
     if out.is_empty() && !parsed_json && !is_feed {
         extract_from_kv_lines(chunk, text, computed_sha256, &mut out);
     }
-    if out.len() < 4 && !parsed_json && !is_feed {
+    if out.len() < 6 && !parsed_json && !is_feed {
         extract_from_prose_sentences(chunk, text, computed_sha256, &mut out);
     }
     Ok(out)

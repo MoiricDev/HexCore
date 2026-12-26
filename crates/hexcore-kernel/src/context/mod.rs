@@ -86,11 +86,19 @@ pub fn project_context_in<A: Allocator>(
     let mut sealed_turns = BTreeSet::new();
     let mut last_compaction: Option<(usize, u64)> = None;
     let mut compaction_epoch: u64 = 0;
+    let mut proposed_names: BTreeMap<ToolCallId, String> = BTreeMap::new();
 
     for (idx, rec) in branch.iter().enumerate() {
         match &rec.kind {
             SessionEvent::TurnSealed { turn_id } => {
                 sealed_turns.insert(*turn_id);
+            }
+            SessionEvent::ToolCallProposed {
+                tool_call_id,
+                tool_name,
+                ..
+            } => {
+                proposed_names.insert(*tool_call_id, tool_name.clone());
             }
             SessionEvent::CompactionSummary {
                 covered_through_event,
@@ -110,7 +118,6 @@ pub fn project_context_in<A: Allocator>(
 
     let mut zone2_entries = Vec::new_in(alloc);
     let mut anchored_event_seq: u64 = 0;
-    let mut proposed_names: BTreeMap<ToolCallId, String> = BTreeMap::new();
 
     let min_surface_seq = if let Some((comp_idx, covered_seq)) = last_compaction {
         let comp_rec = branch[comp_idx];
@@ -198,7 +205,6 @@ pub fn project_context_in<A: Allocator>(
                 tool_name,
                 concrete_args_json,
             } => {
-                proposed_names.insert(*tool_call_id, tool_name.clone());
                 if let Some(DerivedTurnEntry::AssistantStep {
                     tool_call_ids,
                     tool_calls,
@@ -219,9 +225,10 @@ pub fn project_context_in<A: Allocator>(
                 handle_ref,
                 ..
             } => {
-                let compact = proposed_names
-                    .get(tool_call_id)
-                    .and_then(|n| tool_view::compact_tool_preview_for_zone2(n, inline_preview));
+                let compact = tool_view::compact_tool_preview_for_zone2(
+                    proposed_names.get(tool_call_id).map(String::as_str),
+                    inline_preview,
+                );
                 let preview_text = compact.as_deref().unwrap_or(inline_preview);
                 let view = match handle_ref {
                     Some(locator) if locator.starts_with("spill:") => {

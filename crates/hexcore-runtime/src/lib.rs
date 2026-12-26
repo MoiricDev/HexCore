@@ -1,6 +1,7 @@
 //! Composition-root library wiring adapters, ports, and `hexcore-kernel`.
 
 pub mod agent_home;
+pub(crate) mod arbiter_verdict;
 pub mod catalog;
 pub mod cloud_tools;
 mod composite_lanes;
@@ -28,6 +29,8 @@ pub mod probes;
 mod profile_arbiter;
 mod profile_control;
 pub mod profile_driver;
+pub(crate) mod profile_gate;
+pub(crate) mod profile_park;
 pub mod profile_router;
 mod profile_sidecar;
 pub mod protocol_uds;

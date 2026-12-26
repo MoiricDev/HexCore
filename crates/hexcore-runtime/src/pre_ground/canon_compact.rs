@@ -59,6 +59,7 @@ pub(crate) fn compact_canon_hits(
     max_obj_chars: usize,
 ) {
     let min_score = if tokens.len() >= 3 { 2 } else { 1 };
+    let distinctive = super::relevance::distinctive_query_tokens(tokens);
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
     let mut kept: Vec<LocalCanonHit> = Vec::with_capacity(hits.len());
     for mut h in hits.drain(..) {
@@ -67,7 +68,9 @@ pub(crate) fn compact_canon_hits(
                 "{} {} {} {}",
                 h.subject, h.predicate, h.object, h.source_url
             );
-            if count_token_hits(&hay, tokens) < min_score {
+            if count_token_hits(&hay, tokens) < min_score
+                || !super::relevance::matches_distinctive_tokens(&hay, &distinctive)
+            {
                 continue;
             }
         }

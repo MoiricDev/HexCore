@@ -363,7 +363,7 @@ pub(crate) fn update_blackboard_after_tool(
         }
     }
 
-    if !ok && tool_name == "verify_probe" {
+    if !ok && matches!(tool_name, "verify_probe" | "cargo_verify" | "shell_exec") {
         let witness = extract_counterexample_witness(
             OracleKind::TestSuite,
             result_json.as_bytes(),
@@ -384,9 +384,16 @@ pub(crate) fn update_blackboard_after_tool(
         return Some(delta);
     }
 
+    if ok
+        && tool_name == "web_verify_fact"
+        && let Some(warn) = crate::pre_ground::relevance::record_web_verify_facts(bb, result_json)
+    {
+        return Some(warn);
+    }
+
     if ok && !paths.is_empty() {
         let digest = sha256_bytes(result_json.as_bytes());
-        if tool_name == "patch_apply" {
+        if matches!(tool_name, "patch_apply" | "edit_file" | "write_file") {
             let mut invalidated = 0u32;
             for path in &paths {
                 let path_hash = sha256_bytes(path.as_bytes());
@@ -407,31 +414,6 @@ pub(crate) fn update_blackboard_after_tool(
             return None;
         }
         if let Ok(res_json) = Json::parse(result_json) {
-            if tool_name == "web_verify_fact"
-                && ok
-                && let Some(facts) = res_json.field("warranted_facts").and_then(Json::as_array)
-            {
-                for item in facts {
-                    if let (Some(subj), Some(pred), Some(obj)) = (
-                        item.field("subject").and_then(Json::as_str),
-                        item.field("predicate").and_then(Json::as_str),
-                        item.field("object").and_then(Json::as_str),
-                    ) {
-                        let digest = sha256_bytes(format!("{subj}:{pred}={obj}").as_bytes());
-                        let anchor = DigestAnchor {
-                            repo_hash: 0,
-                            path_hash: digest,
-                            pre_image: digest,
-                        };
-                        let _ = bb.ingest_observed(
-                            subj.to_owned(),
-                            hexcore_ports::blackboard::RelationKind::Supports,
-                            format!("{pred}={obj}"),
-                            anchor,
-                        );
-                    }
-                }
-            }
             if let Some(content) = res_json.field("content").and_then(Json::as_str)
                 && let Some(path) = res_json
                     .field("rel_path")
@@ -453,7 +435,7 @@ pub(crate) fn update_blackboard_after_tool(
                     pre_image,
                 };
                 let _ = bb.ingest_observed_code(path, content, anchor);
-                if tool_name == "read_slice"
+                if matches!(tool_name, "read_slice" | "read_file")
                     && let (Some(sl), Some(el), Some(tl)) = (
                         res_json
                             .field("start_line")
@@ -578,7 +560,9 @@ pub(crate) fn update_blackboard_after_tool(
                 for m in matches {
                     if let (Some(path), Some(body)) = (
                         m.field("rel_path").and_then(Json::as_str),
-                        m.field("body").and_then(Json::as_str),
+                        m.field("content")
+                            .or_else(|| m.field("body"))
+                            .and_then(Json::as_str),
                     ) {
                         let anchor = DigestAnchor {
                             repo_hash: 1,
@@ -616,32 +600,23 @@ pub(crate) fn update_blackboard_after_tool(
         }
         let _ = bb.derive_fixpoint();
     }
-    if let Ok(res_json) = Json::parse(result_json)
-        && let Some(rec) = res_json.field("execution_receipt")
-    {
-        let trace_id = rec
-            .field("trace_id")
-            .and_then(Json::as_u64_lenient)
-            .unwrap_or(0);
-        let cmd = rec.field("cmd").and_then(Json::as_str).unwrap_or("");
-        let exit_code = rec
-            .field("exit_code")
-            .and_then(Json::as_u64_lenient)
-            .map(|u| u as i64)
-            .unwrap_or(0);
-        let sha = rec
-            .field("stdout_sha256")
-            .and_then(Json::as_str)
-            .unwrap_or("");
-        let subj = format!("ExecutionReceipt:{trace_id}");
-        let obj = format!("cmd={cmd} exit_code={exit_code} stdout_sha256={sha}");
-        let anchor = DigestAnchor {
-            repo_hash: 1,
-            path_hash: sha256_bytes(subj.as_bytes()),
-            pre_image: sha256_bytes(result_json.as_bytes()),
-        };
-        let _ = bb.ingest_observed(subj, RelationKind::Supports, obj, anchor);
-        let _ = bb.derive_fixpoint();
+    crate::pre_ground::relevance::record_execution_receipt(bb, tool_name, result_json)
+}
+
+pub(super) fn maybe_record_cegis_failure(
+    bb: &mut EpistemicBlackboard,
+    enabled: bool,
+    tool_name: &str,
+    canonical_args: &str,
+    res: &mut String,
+) {
+    if enabled && matches!(tool_name, "cargo_verify" | "verify_probe") {
+        let note = crate::pre_ground::relevance::record_cegis_failure_witness(
+            bb,
+            tool_name,
+            canonical_args,
+            res,
+        );
+        super::append_tool_result_notice(res, &note);
     }
-    None
 }

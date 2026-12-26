@@ -140,7 +140,7 @@ pub fn validate_submission(
             approved,
             approved_digest,
             scope,
-            note: _,
+            note,
         } => {
             let Some(park) = sess.parked.clone() else {
                 return Err(wire_err(WireErrorKind::NotParked, "turn is not parked"));
@@ -163,7 +163,7 @@ pub fn validate_submission(
                         turn_id: TurnId(*turn_id),
                         approved: false,
                         approved_digest: None,
-                        note: None,
+                        note: note.clone(),
                     },
                     park_res: Some(ParkResAction {
                         turn_id: *turn_id,
@@ -236,7 +236,7 @@ pub fn validate_submission(
                     turn_id: TurnId(*turn_id),
                     approved: true,
                     approved_digest: Some(dig_bytes),
-                    note: None,
+                    note: note.clone(),
                 },
                 park_res: Some(ParkResAction {
                     turn_id: *turn_id,

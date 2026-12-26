@@ -197,6 +197,16 @@ pub fn resolve_model_dialect(provider: &str, model_id: &str) -> ModelDialect {
             execution: exec,
             ..ModelDialect::generic()
         }
+    } else if lower.contains("minimax") {
+        ModelDialect {
+            family_id: "minimax",
+            custody,
+            fidelity,
+            convergence_policy: ConvergencePolicy::TwoStageEscalation,
+            honors_tool_choice_none: is_pinned || !is_third_party_cloud,
+            tool_choice_mutates_prefix: true,
+            ..ModelDialect::generic()
+        }
     } else if lower.contains("gpt-oss") {
         ModelDialect {
             family_id: "gpt-oss",

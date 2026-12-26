@@ -13,10 +13,13 @@ use crate::json::{Json, push_json_escaped};
 /// Time complexity: `O(|inline_preview|)` single JSON scan.
 /// Space complexity: `O(|title| + |kind|)` compact receipt string.
 pub(crate) fn compact_tool_preview_for_zone2(
-    tool_name: &str,
+    tool_name: Option<&str>,
     inline_preview: &str,
 ) -> Option<String> {
-    if tool_name != "emit_visual" {
+    if let Some(name) = tool_name
+        && !name.is_empty()
+        && name != "emit_visual"
+    {
         return None;
     }
     let parsed = Json::parse(inline_preview).ok()?;

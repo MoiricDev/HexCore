@@ -253,7 +253,7 @@ pub fn transduce_query_plan(
         Vec::new(),
         0,
         tail.into_bytes(),
-        0,
+        256,
         attempt_id,
     );
     prompt.dialect = dialect;
@@ -560,8 +560,15 @@ pub fn is_prose_tool_roleplay(visible: &str) -> bool {
     let head = trimmed.trim_start_matches('`').trim_start();
     let starts_with_tool = [
         "read_batch",
-        "read_slice",
+        "read_file",
         "read_symbol",
+        "edit_file",
+        "write_file",
+        "grep_search",
+        "find_files",
+        "ast_outline",
+        "cargo_verify",
+        "shell_exec",
         "inspect_work_item",
         "search_files",
         "search_literals",
@@ -580,7 +587,7 @@ pub fn is_prose_tool_roleplay(visible: &str) -> bool {
     }
     trimmed.len() < 320
         && (trimmed.contains("files = [") || trimmed.contains("requests = ["))
-        && (trimmed.contains("read_batch") || trimmed.contains("read_slice"))
+        && (trimmed.contains("read_batch") || trimmed.contains("read_file"))
 }
 
 /// Deterministic output-integrity guard closing the "green-status illusion" (`O(B)`).
@@ -598,6 +605,9 @@ pub fn detect_output_integrity_fault(
         || visible.contains("<function=")
     {
         return Some("leaked_tool_call_markup");
+    }
+    if crate::session::pre_seal::has_malformed_visual_fence(visible) {
+        return Some("malformed_visual_fence");
     }
     if zero_tool_mode && is_prose_tool_roleplay(visible) {
         return Some("prose_tool_roleplay");

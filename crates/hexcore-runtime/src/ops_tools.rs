@@ -245,6 +245,7 @@ pub(crate) fn search_local_realms_canon(
         return Vec::new();
     }
     let tokens = query_rank_tokens(query, None);
+    let distinctive = crate::pre_ground::relevance::distinctive_query_tokens(&tokens);
     let needle = query.trim().to_ascii_lowercase();
     let mut scored: Vec<(usize, Option<u64>, LocalCanonHit)> = Vec::new();
     for (alias, root) in repos {
@@ -283,7 +284,13 @@ pub(crate) fn search_local_realms_canon(
             } else {
                 crate::pre_ground::canon_compact::count_token_hits(&hay, &tokens)
             };
-            if score == 0 {
+            if score == 0
+                || (!tokens.is_empty()
+                    && !crate::pre_ground::relevance::matches_distinctive_tokens(
+                        &hay,
+                        &distinctive,
+                    ))
+            {
                 continue;
             }
             scored.push((
