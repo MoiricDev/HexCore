@@ -222,7 +222,7 @@ fn apply_interactive_extras(cfg: &mut SessionConfig, ex: InteractiveExtras) {
     cfg.reasoning_effort = ex.reasoning;
     cfg.toolbelt_profile = ex.toolbelt;
     if ex.mode.unwrap_or_default() == OperatingPosture::Chat {
-        cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
+        cfg.neurosymbolic_arm = cfg.neurosymbolic_arm | NeurosymbolicArm::RELATIONAL_BLACKBOARD;
     }
     cfg.allow_net = ex.allow_net;
     cfg.preapprove_forge_writes = ex.allow_forge_write;

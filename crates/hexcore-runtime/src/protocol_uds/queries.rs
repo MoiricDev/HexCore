@@ -49,7 +49,7 @@ pub fn project_visible_records(ledger: &SessionLedger) -> Vec<VisibleRecord> {
         .filter_map(|rec| {
             let payload = match &rec.kind {
                 SessionEvent::UserMessage { content } => VisibleRecordKind::UserMessage {
-                    content: content.clone(),
+                    content: crate::pre_ground::strip_legacy_preground_preambles(content),
                 },
                 SessionEvent::SteerInjected {
                     request_id,

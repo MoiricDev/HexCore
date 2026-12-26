@@ -130,26 +130,37 @@ pub(crate) fn run_sidecar_query_plan(
     {
         let dialect = decider.descriptor().dialect;
         let t0 = Instant::now();
-        if let Ok((plan, usage)) =
-            transduce_query_plan(decider, user_text, &session_cfg.seed_paths, dialect, 1)
-        {
-            let wall_ms = t0.elapsed().as_millis().max(1) as u64;
-            out.intent = Some(plan.intent);
-            out.tools_needed = !plan.target_files.is_empty() || !plan.target_symbols.is_empty();
-            out.plan = Some(plan);
-            let model_name = synth_model.unwrap_or("glm-5p3-flash");
-            let pricing = default_pricing_for_model_and_tier(model_name, session_cfg.service_tier);
-            let cost =
-                pricing.cost_nusd(usage.billed_input, usage.cached_read, usage.billed_output);
-            reconcile_budget_nusd(spent_nusd, session_cfg.limit_nusd, 0, cost);
-            let slug = short_slug(model_name);
-            let tok = usage.billed_input.saturating_add(usage.billed_output);
-            out.usage = usage;
-            out.cost_nusd = cost;
-            out.summary = Some(format!("plan={slug}(low, {tok} tok)"));
-            out.lane_econ = Some(LaneEconomics::from_usage(
-                "sidecar", slug, usage, cost, wall_ms,
-            ));
+        let model_name = synth_model.unwrap_or("glm-5p3-flash");
+        let slug = short_slug(model_name);
+        match transduce_query_plan(decider, user_text, &session_cfg.seed_paths, dialect, 1) {
+            Ok((plan, usage)) => {
+                let wall_ms = t0.elapsed().as_millis().max(1) as u64;
+                out.intent = Some(plan.intent);
+                out.tools_needed = !plan.target_files.is_empty() || !plan.target_symbols.is_empty();
+                out.plan = Some(plan);
+                let pricing =
+                    default_pricing_for_model_and_tier(model_name, session_cfg.service_tier);
+                let cost =
+                    pricing.cost_nusd(usage.billed_input, usage.cached_read, usage.billed_output);
+                reconcile_budget_nusd(spent_nusd, session_cfg.limit_nusd, 0, cost);
+                let tok = usage.billed_input.saturating_add(usage.billed_output);
+                out.usage = usage;
+                out.cost_nusd = cost;
+                out.summary = Some(format!("plan={slug}(low, {tok} tok)"));
+                out.lane_econ = Some(LaneEconomics::from_usage(
+                    "sidecar", slug, usage, cost, wall_ms,
+                ));
+            }
+            Err(_) => {
+                let wall_ms = t0.elapsed().as_millis().max(1) as u64;
+                out.lane_econ = Some(LaneEconomics::from_usage(
+                    "sidecar",
+                    slug,
+                    TokenBreakdown::default(),
+                    0,
+                    wall_ms,
+                ));
+            }
         }
     }
     out
@@ -172,7 +183,7 @@ pub(crate) fn run_arbiter_repair_and_stream(
     let t0 = Instant::now();
     let Ok(stream) = runner.as_deliberative_mut().stream_turn_dyn(
         &prompt,
-        ToolGrammarMode::None,
+        ToolGrammarMode::Auto,
         SamplingPolicy::deterministic(),
     ) else {
         return;
@@ -281,6 +292,8 @@ pub(crate) fn refresh_synthesis_lanes(
         for lane in lanes.into_iter().flatten() {
             if let Err(err) = lane.switch_model(synth) {
                 eprintln!("synthesis lane refresh failed: {err:?}");
+            } else {
+                crate::profile_gate::sync_lane_descriptor(lane.as_mut(), synth);
             }
         }
         *slot = Some(synth.to_owned());
@@ -297,6 +310,7 @@ pub(crate) fn refresh_optional_lane(
             if let Some(b) = lane.as_mut()
                 && b.switch_model(target).is_ok()
             {
+                crate::profile_gate::sync_lane_descriptor(b.as_mut(), target);
                 *slot = Some(target.to_owned());
             }
         }

@@ -185,33 +185,30 @@ pub fn run_profile_pool_loop_with_sandbox<S: OsSandboxPort>(
                 turn_id,
                 approved,
                 approved_digest,
-                note: _,
+                note,
             } => {
-                let mut router = pool.runner_router();
-                let next_steer = driver_bridge::handle_resolve_park_worker(
+                let usable_in = supervisor.usable_input_tokens();
+                let mut deps = PoolTurnDeps {
                     channel,
+                    usable_input_tokens: usable_in,
+                    spent_nusd,
+                    telemetry,
+                    sandbox,
+                };
+                let next_steer = crate::profile_park::handle_pool_resolve_park(
+                    &mut deps,
                     &mut supervisor,
+                    pool,
                     ParkAction {
                         turn_id,
                         approved,
                         approved_digest,
                         active_workflow,
                     },
-                    &mut router,
-                    spent_nusd,
-                    telemetry,
-                    sandbox,
+                    note,
                 );
                 if let Some((steer_text, wf)) = next_steer {
                     active_workflow = wf;
-                    let usable_in = supervisor.usable_input_tokens();
-                    let mut deps = PoolTurnDeps {
-                        channel,
-                        usable_input_tokens: usable_in,
-                        spent_nusd,
-                        telemetry,
-                        sandbox,
-                    };
                     last_aborted_turn = execute_pool_prompt_loop(
                         &mut deps,
                         supervisor.active_mut(),

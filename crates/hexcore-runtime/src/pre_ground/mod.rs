@@ -15,10 +15,11 @@ use hexcore_kernel::json::push_json_escaped;
 use hexcore_memory::EpistemicBlackboard;
 
 pub(crate) mod canon_compact;
-mod relevance;
+pub(crate) mod relevance;
 pub use self::canon_compact::build_multi_source_index;
 use self::canon_compact::{compact_canon_hits, count_token_hits};
 pub use self::relevance::filter_relevant_facts;
+pub(crate) use self::relevance::strip_legacy_preground_preambles;
 use crate::knowledge_rank::query_rank_tokens;
 use crate::ops_tools::search_local_realms_canon;
 use crate::perf_telemetry::PreGroundStats;
@@ -254,35 +255,34 @@ pub(crate) fn run_sidecar_web_pre_ground(
     Some((out.trim_end().to_owned(), ran, 0))
 }
 
-/// Applies Stage 1–2 sidecar web pre-grounding and updates recorded `PreGroundStats`.
+/// Applies Stage 1–2 sidecar web pre-grounding, updates recorded `PreGroundStats`,
+/// and returns the volatile Zone-3 `[PRE_GROUNDED_EVIDENCE]` or `[SUGGESTED_WEB_QUERIES]` block.
 pub(crate) fn apply_sidecar_web_pre_ground(
     wi: u128,
-    base_user_text: String,
     web_queries: &[String],
     repos: &BTreeMap<String, PathBuf>,
     allow_net: bool,
     blackboard: &mut EpistemicBlackboard,
-) -> String {
-    let Some((web_ctx, wq_count, _)) =
-        run_sidecar_web_pre_ground(web_queries, repos, allow_net, blackboard)
-    else {
-        return base_user_text;
-    };
+) -> Option<String> {
+    let (web_ctx, wq_count, _) =
+        run_sidecar_web_pre_ground(web_queries, repos, allow_net, blackboard)?;
     let mut st = take_pre_ground_stats(wi);
     st.web_queries = wq_count;
     record_pre_ground_stats(wi, st);
-    format!("{web_ctx}\n\n{base_user_text}")
+    Some(web_ctx)
 }
 
-/// Combines handoff filtering and Stage 0 local canon pre-grounding into Turn 1 user text
+/// Combines Turn 1 handoff filtering (Zone 2) and Stage 0 local canon pre-grounding (Zone 3)
 /// while recording `PreGroundStats` for `perf · turn` telemetry.
+///
+/// Returns `(persisted_user_text, optional_zone3_local_canon)`.
 pub(crate) fn assemble_turn_user_text(
     wi: u128,
     user_text: &str,
     handoff: Option<&str>,
     repos: &BTreeMap<String, PathBuf>,
     is_first_turn: bool,
-) -> String {
+) -> (String, Option<String>) {
     let mut parts: Vec<String> = Vec::new();
     let mut stats = PreGroundStats {
         local_hits: 0,
@@ -295,12 +295,15 @@ pub(crate) fn assemble_turn_user_text(
     {
         parts.push(format!("[Prior Session Handoff]\n{filtered}"));
     }
-    if let Some((local_block, hits, saved)) = run_local_pre_ground(repos, user_text) {
-        stats.local_hits = hits;
-        stats.saved_bytes = saved;
-        parts.push(local_block);
-    }
+    let local_zone3 =
+        if let Some((local_block, hits, saved)) = run_local_pre_ground(repos, user_text) {
+            stats.local_hits = hits;
+            stats.saved_bytes = saved;
+            Some(local_block)
+        } else {
+            None
+        };
     record_pre_ground_stats(wi, stats);
     parts.push(user_text.to_owned());
-    parts.join("\n\n")
+    (parts.join("\n\n"), local_zone3)
 }

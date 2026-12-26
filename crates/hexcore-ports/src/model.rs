@@ -477,14 +477,14 @@ pub trait ModelBackendPort: StochasticModelPort {
         None
     }
     /// Epoch-safe mid-session `/model` switch (`O(|model_id|)`).
-    fn switch_model(&mut self, _model_id: &str) -> Result<(), ModelPortError> {
+    fn switch_model(&mut self, _id: &str) -> Result<(), ModelPortError> {
         Err(ModelPortError::UnsupportedCapability("switch_model"))
     }
-    /// Reads the active [`crate::provider::ReasoningEffort`] configured on this backend.
+    /// Reads the active [`crate::provider::ReasoningEffort`].
     fn reasoning_effort(&self) -> crate::provider::ReasoningEffort {
         crate::provider::ReasoningEffort::Auto
     }
-    /// Updates the target [`crate::provider::ReasoningEffort`] for subsequent inference turns.
+    /// Updates the target [`crate::provider::ReasoningEffort`] for subsequent turns.
     fn set_reasoning_effort(
         &mut self,
         _effort: crate::provider::ReasoningEffort,
@@ -493,13 +493,12 @@ pub trait ModelBackendPort: StochasticModelPort {
             "set_reasoning_effort",
         ))
     }
-    /// Updates the lane's active [`crate::provider::ServiceTier`] (e.g. per-lane fallback to Standard).
-    fn set_service_tier(
-        &mut self,
-        _tier: crate::provider::ServiceTier,
-    ) -> Result<(), ModelPortError> {
+    /// Updates the lane's active [`crate::provider::ServiceTier`].
+    fn set_service_tier(&mut self, _t: crate::provider::ServiceTier) -> Result<(), ModelPortError> {
         Ok(())
     }
+    /// Updates the resolved [`ModelDescriptor`] (`O(1)`).
+    fn set_descriptor(&mut self, _descriptor: ModelDescriptor) {}
 }
 
 impl<T> DynEmbeddingPort for T

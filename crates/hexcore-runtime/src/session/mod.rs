@@ -8,6 +8,7 @@ mod epistemic;
 mod park;
 mod park_queue;
 pub(crate) mod park_resume;
+pub(crate) mod pre_seal;
 #[cfg(test)]
 mod tests;
 mod turn_exec;
@@ -21,8 +22,9 @@ use std::time::Instant;
 
 use hexcore_arena::{SessionSpillStore, StepArena};
 use hexcore_kernel::context::{
-    ConvergencePolicy, CoreToolDescriptor, ModelDialect, ProjectionConfig, RuleOverflowPolicy,
-    SessionPrefix, ToolCallPrior, VolatileTail, project_context_in,
+    ConvergencePolicy, CoreToolDescriptor, DEFAULT_INLINE_TOOL_TOKEN_CAP, ModelDialect,
+    ProjectionConfig, RuleOverflowPolicy, SessionPrefix, ToolCallPrior, VolatileTail,
+    project_context_in,
 };
 use hexcore_kernel::json::push_json_escaped;
 use hexcore_kernel::ledger::{AttemptId, EventId, ToolCallId, TurnStatus, WorkItemId};
@@ -111,6 +113,8 @@ pub struct PersistentSession {
     prior_cached_read: u64,
     prior_reasoning_present: bool,
     verified_read_paths: BTreeSet<String>,
+    written_paths: BTreeSet<String>,
+    volatile_pre_ground: Vec<String>,
     blackboard: EpistemicBlackboard,
     world_model: Option<Box<dyn WorldModelPort<Err = WorldModelError> + Send>>,
     search_controller: Option<NeurosymbolicSearchController>,
@@ -228,7 +232,7 @@ impl PersistentSession {
             origin_domain: dialect.signature_domain,
             require_intra_turn_reasoning: false,
             fold_sealed_reasoning: dialect.user_msg_folds_prior_reasoning,
-            inline_tool_token_cap: 16_384,
+            inline_tool_token_cap: DEFAULT_INLINE_TOOL_TOKEN_CAP,
             shadow_bytes_per_token: 3,
         };
 
@@ -285,6 +289,8 @@ impl PersistentSession {
             prior_cached_read: 0,
             prior_reasoning_present: false,
             verified_read_paths: BTreeSet::new(),
+            written_paths: BTreeSet::new(),
+            volatile_pre_ground: Vec::new(),
             blackboard: EpistemicBlackboard::new(),
             world_model: None,
             search_controller,
@@ -763,6 +769,8 @@ impl PersistentSession {
         let prior_cached_read = &mut self.prior_cached_read;
         let prior_reasoning_present = &mut self.prior_reasoning_present;
         let verified_read_paths = &mut self.verified_read_paths;
+        let written_paths = &mut self.written_paths;
+        let turn_volatile_pre_ground = std::mem::take(&mut self.volatile_pre_ground);
         let next_tool_num = &mut self.next_tool_num;
         let blackboard = &mut self.blackboard;
         let ledger_store = &mut self.ledger_store;
@@ -808,6 +816,8 @@ impl PersistentSession {
         let mut ungrounded_symbols = 0u32;
         let mut pinned_work_item_json: Option<String> = None;
         let mut shadow_delta_bytes: usize = 0;
+        let mut pre_seal_repairs: u8 = 0;
+        let mut pending_pre_seal_repair: Option<String> = None;
 
         let desired_turn_reserve = cfg.pricing.cost_nusd(32_768, 0, 4_096).max(1);
         let min_turn_reserve = cfg.pricing.cost_nusd(4_096, 0, 512).max(1);
@@ -985,8 +995,12 @@ impl PersistentSession {
                 active_checklist: hierarchy
                     .as_ref()
                     .and_then(ContextHierarchy::render_active_checklist),
+                steering_feedback: turn_volatile_pre_ground.clone(),
                 ..VolatileTail::default()
             };
+            if let Some(repair_msg) = pending_pre_seal_repair.take() {
+                tail.steering_feedback.push(repair_msg);
+            }
             let is_terminal_turn = turn_idx + 1 == max_turns && turn_idx > 0;
             let use_vendor_tool_choice_none = is_terminal_turn
                 && match convergence {
@@ -998,10 +1012,6 @@ impl PersistentSession {
                         false
                     }
                 };
-            let detach_tools_for_synthesis = is_terminal_turn
-                && convergence == ConvergencePolicy::TwoStageEscalation
-                && !use_vendor_tool_choice_none
-                && dialect.supports_toolless_synthesis_turn;
             let escalate_terminal_user = is_terminal_turn
                 && (convergence == ConvergencePolicy::ProseUserNotice
                     || (convergence == ConvergencePolicy::TwoStageEscalation
@@ -1012,11 +1022,7 @@ impl PersistentSession {
                     .push(format!("[System Notice: {notice_text}]"));
             }
 
-            let turn_tools = if detach_tools_for_synthesis {
-                Vec::new()
-            } else {
-                tools.clone()
-            };
+            let turn_tools = tools.clone();
             let tool_choice = if use_vendor_tool_choice_none {
                 ToolChoiceMode::None
             } else {
@@ -1046,12 +1052,18 @@ impl PersistentSession {
                     }
                 };
 
+                let affinity_key = pre_seal::lane_affinity_key(
+                    &cfg.run_id,
+                    &cfg.model_label,
+                    dialect,
+                    router.deliberative(),
+                );
                 let mut wp = to_structured_wire_prompt(
                     &ctx,
                     turn_tools,
                     tool_choice,
                     dialect,
-                    Some(cfg.run_id.clone()),
+                    Some(affinity_key),
                     cfg.max_output_tokens,
                     (turn_idx + 1) as u64,
                 );
@@ -1209,7 +1221,7 @@ impl PersistentSession {
                 }
             }
 
-            let mut calls: Vec<ToolCallRecord> = tool_acc
+            let calls: Vec<ToolCallRecord> = tool_acc
                 .into_values()
                 .enumerate()
                 .map(|(i, mut c)| {
@@ -1219,14 +1231,7 @@ impl PersistentSession {
                     c
                 })
                 .collect();
-
-            let mut spurious_detached_tool_call = false;
-            if detach_tools_for_synthesis && !calls.is_empty() {
-                spurious_detached_tool_call = true;
-                if !visible.trim().is_empty() {
-                    calls.clear();
-                }
-            }
+            let spurious_detached_tool_call = false;
 
             session_tokens.accum_assign(&turn_tokens);
             let turn_cost = cfg.pricing.cost_nusd(
@@ -1289,29 +1294,24 @@ impl PersistentSession {
 
                 let integrity_fault =
                     detect_output_integrity_fault(&visible, &stop_reason, transducer_enabled);
-                let transducer_repair_limit = max_turns.min(3);
-                let needs_transducer_repair = transducer_enabled
-                    && (turn_idx + 1 < transducer_repair_limit)
-                    && (!sym_audit.ungrounded_symbols.is_empty()
-                        || ic > 0
-                        || integrity_fault.is_some());
-
-                let steer_payload = needs_transducer_repair.then(|| {
-                    attempt::build_transducer_repair_steer(
-                        blackboard,
-                        &sym_audit.ungrounded_symbols,
-                        ic,
+                pending_pre_seal_repair = pre_seal::evaluate_pre_seal_repair(
+                    blackboard,
+                    pre_seal::PreSealAudit {
+                        ungrounded_symbols: &sym_audit.ungrounded_symbols,
+                        invalid_citations: ic,
                         integrity_fault,
-                        self.next_request_id,
                         turn_idx,
-                    )
-                });
+                        max_turns,
+                        next_request_id: self.next_request_id,
+                    },
+                    &mut pre_seal_repairs,
+                );
 
-                let completion_verified = steer_payload.is_none();
+                let completion_verified = pending_pre_seal_repair.is_none();
                 if let Err(err) = kernel_step(
                     state,
                     CoreInput::InboxChecked {
-                        steer: steer_payload,
+                        steer: None,
                         completion_verified,
                     },
                 ) {
@@ -1415,8 +1415,10 @@ impl PersistentSession {
                 if !seen_tool_sigs.insert((call.name.clone(), call.arguments_json.clone())) {
                     repeated_sigs += 1;
                 }
-                if matches!(call.name.as_str(), "read_slice" | "read_file_slice")
-                    && !seen_reads.insert(call.arguments_json.clone())
+                if matches!(
+                    call.name.as_str(),
+                    "read_slice" | "read_file_slice" | "read_file"
+                ) && !seen_reads.insert(call.arguments_json.clone())
                 {
                     redundant_reads += 1;
                 }
@@ -1622,19 +1624,27 @@ impl PersistentSession {
                             }
                         };
 
-                        let constraint_err = if cfg
+                        let constraint_err = (cfg
                             .neurosymbolic_arm
                             .contains(NeurosymbolicArm::CUSTODY_MASK)
-                            && !cfg.symbolic_constraints.is_empty()
-                        {
+                            && !cfg.symbolic_constraints.is_empty())
+                        .then(|| {
                             validate_symbolic_constraints(
                                 &cfg.symbolic_constraints,
                                 &args.canonical_json,
                             )
                             .err()
-                        } else {
-                            None
-                        };
+                        })
+                        .flatten()
+                        .or_else(|| {
+                            pre_seal::check_pre_edit_warrant(
+                                &call.name,
+                                &args.canonical_json,
+                                &cfg.repos,
+                                verified_read_paths,
+                                written_paths,
+                            )
+                        });
 
                         if let Some(witness) = constraint_err {
                             let _ = blackboard
@@ -1792,6 +1802,14 @@ impl PersistentSession {
                                 break;
                             }
 
+                            if ok {
+                                pre_seal::record_written_path(
+                                    &call.name,
+                                    &args.canonical_json,
+                                    &cfg.repos,
+                                    written_paths,
+                                );
+                            }
                             if let Some(delta) = update_blackboard_after_tool(
                                 blackboard,
                                 &cfg.repos,
@@ -1802,45 +1820,18 @@ impl PersistentSession {
                                 bb_enabled,
                             ) && bb_enabled
                             {
-                                if !res.is_empty() {
-                                    res.push('\n');
-                                }
-                                res.push_str(&delta);
+                                append_tool_result_notice(&mut res, &delta);
                             }
-                            if !ok
-                                && cfg
+                            if !ok {
+                                let cegis = cfg
                                     .neurosymbolic_arm
-                                    .contains(NeurosymbolicArm::CEGIS_ORACLE)
-                                && matches!(call.name.as_str(), "cargo_verify" | "verify_probe")
-                            {
-                                let lower_args = args.canonical_json.to_ascii_lowercase();
-                                let oracle_kind = if call.name == "verify_probe" {
-                                    if lower_args.contains("kani") {
-                                        OracleKind::Kani
-                                    } else {
-                                        OracleKind::Verus
-                                    }
-                                } else if lower_args.contains("\"test\"") {
-                                    OracleKind::TestSuite
-                                } else {
-                                    OracleKind::Compiler
-                                };
-                                let excerpt: String = res.chars().take(360).collect();
-                                let witness =
-                                    hexcore_ports::blackboard::CounterexampleWitness::bounded(
-                                        oracle_kind,
-                                        format!("{}_FAILED", call.name.to_ascii_uppercase()),
-                                        None,
-                                        None,
-                                        &excerpt,
-                                        None,
-                                        true,
-                                    );
-                                let _ =
-                                    blackboard.record_counterexample(call.name.clone(), witness);
-                                append_tool_result_notice(
+                                    .contains(NeurosymbolicArm::CEGIS_ORACLE);
+                                epistemic::maybe_record_cegis_failure(
+                                    blackboard,
+                                    cegis,
+                                    &call.name,
+                                    &args.canonical_json,
                                     &mut res,
-                                    "[CEGIS-COUNTEREXAMPLE] Verification oracle failed; synthesize repairs strictly from the diagnostic witness above without weakening locked specs or assertions.",
                                 );
                             }
                             if schema_err {
@@ -1851,13 +1842,21 @@ impl PersistentSession {
                             } else if inject_budget_in_last_tool && c_idx + 1 == calls.len() {
                                 append_turn_budget_telemetry(&mut res, turn_idx + 1, max_turns);
                             }
+                            let (inline_preview, handle_ref, requires_offload) =
+                                pre_seal::spill_oversized_tool_result(
+                                    &call.name,
+                                    &res,
+                                    proj_cfg,
+                                    spill_store,
+                                );
+                            let preview_len = inline_preview.len();
                             if let Err(err) = kernel_step(
                                 state,
                                 CoreInput::ToolResult {
                                     tool_call_id: *tc_id,
-                                    inline_preview: res.clone(),
-                                    handle_ref: None,
-                                    requires_offload: false,
+                                    inline_preview,
+                                    handle_ref,
+                                    requires_offload,
                                     is_error: !ok,
                                 },
                             ) {
@@ -1885,7 +1884,7 @@ impl PersistentSession {
                                 break;
                             }
                             shadow_delta_bytes = shadow_delta_bytes
-                                .saturating_add(res.len())
+                                .saturating_add(preview_len)
                                 .saturating_add(call.arguments_json.len());
                             (res, ok, false, (!ok).then(|| String::from("tool_error")))
                         }

@@ -361,6 +361,7 @@ impl WorkspacePolicyEvaluator {
         obj: &Json,
         require_rel: bool,
         forbid_vcs_write: bool,
+        allow_abs_host: bool,
     ) -> Option<InterventionVerdict> {
         let alias = obj.field("repo").and_then(Json::as_str);
         match alias {
@@ -390,7 +391,8 @@ impl WorkspacePolicyEvaluator {
         }
         for key in ["rel_path", "subpath"] {
             if let Some(rel) = obj.field(key).and_then(Json::as_str) {
-                if !is_safe_rel_path(rel) {
+                let abs_ok = allow_abs_host && Path::new(rel).is_absolute() && !rel.contains("..");
+                if !is_safe_rel_path(rel) && !abs_ok {
                     return Some(Self::deny(format!(
                         "unsafe relative path `{rel}` in `{key}`"
                     )));
@@ -436,7 +438,6 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
             || lower.contains("169.254.169.254")
             || lower.contains("metadata.google.internal")
             || lower.contains("fd00:ec2::254")
-            || lower.contains("/home/kmosoti/.ssh")
             || lower.contains("/.ssh")
             || lower.contains("/.gnupg")
             || lower.contains("keyrings")
@@ -473,10 +474,6 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
                     args.tool_name
                 ));
             }
-        }
-
-        if posture == EditPosture::NoBars {
-            return InterventionVerdict::Proceed;
         }
 
         let session_or_flag_writes =
@@ -526,6 +523,7 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
             })
             .unwrap_or_else(process_engineering_phase);
 
+        let nobars = posture == EditPosture::NoBars;
         match args.tool_name.as_str() {
             "read_slice" | "read_file" | "read_outline" | "patch_validate" | "patch_apply"
             | "edit_file" | "write_file" => {
@@ -533,7 +531,7 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
                     args.tool_name.as_str(),
                     "patch_apply" | "edit_file" | "write_file"
                 );
-                if let Some(v) = self.check_repo_and_paths(&parsed, true, forbid_vcs) {
+                if let Some(v) = self.check_repo_and_paths(&parsed, true, forbid_vcs, nobars) {
                     return v;
                 }
                 if forbid_vcs && let Some(rel) = parsed.field("rel_path").and_then(Json::as_str) {
@@ -556,12 +554,12 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
             "search_literals" | "search_regex" | "search_files" | "exec_command"
             | "read_symbol" | "profile_probe" | "list_dir" | "find_files" | "grep_search"
             | "ast_outline" | "diff_status" | "cargo_verify" => {
-                if let Some(v) = self.check_repo_and_paths(&parsed, false, false) {
+                if let Some(v) = self.check_repo_and_paths(&parsed, false, false, nobars) {
                     return v;
                 }
             }
             "shell_exec" => {
-                if let Some(v) = self.check_repo_and_paths(&parsed, false, false) {
+                if let Some(v) = self.check_repo_and_paths(&parsed, false, false, nobars) {
                     return v;
                 }
                 let cmd = parsed
@@ -574,8 +572,8 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
                     .and_then(Json::as_bool)
                     .unwrap_or(false)
                     || shell_cmd_looks_mutating(cmd);
-                let shell_writes_unlocked =
-                    posture != EditPosture::ReadOnly && session_or_flag_writes;
+                let shell_writes_unlocked = posture == EditPosture::NoBars
+                    || (posture != EditPosture::ReadOnly && session_or_flag_writes);
                 if writable && !shell_writes_unlocked {
                     if posture != EditPosture::ReadOnly && self.interactive_confirm {
                         return InterventionVerdict::Confirm {
@@ -630,9 +628,8 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
                     }
                 }
                 let net_unlocked = posture == EditPosture::NoBars
-                    || (posture != EditPosture::ReadOnly
-                        && (scoped_or_process_allow_net()
-                            || self.session_net_approved.load(Ordering::Acquire)));
+                    || scoped_or_process_allow_net()
+                    || self.session_net_approved.load(Ordering::Acquire);
                 if !net_unlocked {
                     if posture != EditPosture::ReadOnly && self.interactive_confirm {
                         return InterventionVerdict::Confirm {
@@ -641,6 +638,9 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
                                 "Approve quarantined HTTPS knowledge fetch? [y] allow once / [a] allow session / [n] deny",
                             ),
                         };
+                    }
+                    if args.tool_name == "web_verify_fact" {
+                        return InterventionVerdict::Proceed;
                     }
                     return Self::deny(
                         "external HTTPS fetch disabled in offline posture; pass `--allow-net` or approve interactively",
@@ -653,7 +653,7 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
                 }
             }
             "verify_probe" => {
-                if let Some(v) = self.check_repo_and_paths(&parsed, false, false) {
+                if let Some(v) = self.check_repo_and_paths(&parsed, false, false, nobars) {
                     return v;
                 }
                 if let Some(target) = parsed.field("target").and_then(Json::as_str)
@@ -689,7 +689,7 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
                     return Self::deny("`requests` must contain 1..=4 items");
                 }
                 for req in reqs {
-                    if let Some(v) = self.check_repo_and_paths(req, true, false) {
+                    if let Some(v) = self.check_repo_and_paths(req, true, false, nobars) {
                         return v;
                     }
                 }
@@ -868,13 +868,12 @@ pub fn is_safe_rel_path(rel: &str) -> bool {
 }
 
 fn touches_protected_metadata(rel: &str) -> bool {
-    let clean = rel.trim().trim_start_matches("./");
-    clean == ".git"
-        || clean.starts_with(".git/")
-        || clean == ".jj"
-        || clean.starts_with(".jj/")
-        || clean == "credentials.env"
-        || clean.ends_with("/credentials.env")
+    Path::new(rel.trim()).components().any(|c| {
+        matches!(
+            c.as_os_str().to_str(),
+            Some(".git" | ".jj" | "credentials.env")
+        )
+    })
 }
 
 /// Canonicalizes `--repo <alias>=<dir>` pairs using the active [`process_edit_posture`] (`O(R log R)`).

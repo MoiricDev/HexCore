@@ -95,7 +95,8 @@ impl PersistentSession {
             .cfg
             .neurosymbolic_arm
             .contains(NeurosymbolicArm::GROUNDED_TRANSDUCER);
-        let base_user_text = crate::pre_ground::assemble_turn_user_text(
+        self.volatile_pre_ground.clear();
+        let (base_user_text, local_zone3) = crate::pre_ground::assemble_turn_user_text(
             self.cfg.work_item_id,
             user_text,
             self.hierarchy
@@ -104,6 +105,9 @@ impl PersistentSession {
             &self.cfg.repos,
             self.human_turn_count == 1,
         );
+        if let Some(local_block) = local_zone3 {
+            self.volatile_pre_ground.push(local_block);
+        }
         let mut transducer_tokens = TokenBreakdown::default();
         let mut transducer_cost = 0u64;
         let mut plan_extras = (Vec::new(), Vec::new(), Vec::new());
@@ -157,14 +161,16 @@ impl PersistentSession {
                 || self
                     .session_net_approved
                     .load(std::sync::atomic::Ordering::Relaxed);
-            crate::pre_ground::apply_sidecar_web_pre_ground(
+            if let Some(web_ctx) = crate::pre_ground::apply_sidecar_web_pre_ground(
                 self.cfg.work_item_id,
-                base_user_text,
                 &plan_extras.2,
                 &self.cfg.repos,
                 net_ok,
                 &mut self.blackboard,
-            )
+            ) {
+                self.volatile_pre_ground.push(web_ctx);
+            }
+            base_user_text
         };
         (
             transducer_enabled,

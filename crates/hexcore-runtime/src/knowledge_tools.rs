@@ -237,24 +237,12 @@ impl RealmsCanonRecord {
         {
             return false;
         }
-        let q = query.trim().to_ascii_lowercase();
-        if q.is_empty() {
-            return true;
-        }
         let hay = format!(
-            "{} {} {} {} {}",
-            self.subject, self.predicate, self.object, self.verbatim_quote, self.source_url
+            "{} {} {} {}",
+            self.subject, self.predicate, self.object, self.verbatim_quote
         )
         .to_ascii_lowercase();
-        if hay.contains(&q) {
-            return true;
-        }
-        // Token overlap: every significant token (>= 3 chars) matches.
-        let tokens: Vec<&str> = q
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '.')
-            .filter(|t| t.len() >= 3)
-            .collect();
-        !tokens.is_empty() && tokens.iter().all(|t| hay.contains(t))
+        crate::pre_ground::relevance::matches_record_query(&hay, query)
     }
 }
 

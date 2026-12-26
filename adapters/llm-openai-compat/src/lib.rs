@@ -17,6 +17,7 @@
 //! payload size and B_sse is the total SSE response stream size.
 //! Space complexity: O(B_z1 + B_z2 + B_line), holding the tracked prefix
 //! bytes and a single bounded SSE line buffer.
+mod dialect_timeout;
 pub mod dialect_wire;
 pub mod typed_decision;
 pub use dialect_wire::{RunawayThinkingGuard, effective_timeout_secs, step_down_effort_for_codec};
@@ -91,6 +92,8 @@ pub struct OpenAiCompatAdapter {
     descriptor: ModelDescriptor,
     fingerprint: Box<str>,
     agent: ureq::Agent,
+    agent_timeout_secs: u64,
+    is_private_or_local: bool,
     committed_session: Option<String>,
     committed_epoch: u64,
     committed_turn_id: Option<u64>,
@@ -108,30 +111,25 @@ impl OpenAiCompatAdapter {
         let is_private_or_local = is_loopback || is_private_or_local_host(host);
         let is_pinned_local =
             is_loopback || (config.api_key.is_none() && is_private_or_local_host(host));
+        let d = &config;
         let descriptor =
-            dialect_wire::infer_openai_descriptor(&config.base_url, &config.model, is_pinned_local);
-        let fingerprint = format!("{}@{}", config.model, config.base_url).into_boxed_str();
-        let timeout = Duration::from_secs(config.timeout_secs.max(1));
-        let connect_timeout = Duration::from_secs(timeout.as_secs().min(15));
-        let per_read_timeout = timeout;
-        let tls_cfg = ureq::tls::TlsConfig::builder()
-            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-            .build();
-        let mut builder = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_connect(Some(connect_timeout))
-            .timeout_recv_response(Some(timeout))
-            .timeout_per_read(Some(per_read_timeout))
-            .tls_config(tls_cfg);
-        if is_private_or_local {
-            builder = builder.proxy(None);
-        }
-        let agent_cfg = builder.build();
+            dialect_timeout::resolve_openai_descriptor(&d.base_url, &d.model, is_pinned_local);
+        let fingerprint = format!("{}@{}", d.model, d.base_url).into_boxed_str();
+        let dia = &descriptor.dialect;
+        let agent_timeout_secs = effective_timeout_secs(d.timeout_secs, d.reasoning_effort, dia);
+        let agent = dialect_timeout::build_ureq_agent(
+            d.timeout_secs,
+            d.reasoning_effort,
+            dia,
+            is_private_or_local,
+        );
         Ok(Self {
             config,
             descriptor,
             fingerprint,
-            agent: ureq::Agent::new_with_config(agent_cfg),
+            agent,
+            agent_timeout_secs,
+            is_private_or_local,
             committed_session: None,
             committed_epoch: 0,
             committed_turn_id: None,
@@ -141,10 +139,21 @@ impl OpenAiCompatAdapter {
         })
     }
 
+    fn ensure_agent_timeout(&mut self, dialect: &ModelDialect) {
+        let (t, r) = (self.config.timeout_secs, self.config.reasoning_effort);
+        let eff_secs = effective_timeout_secs(t, r, dialect);
+        if eff_secs != self.agent_timeout_secs {
+            self.agent = dialect_timeout::build_ureq_agent(t, r, dialect, self.is_private_or_local);
+            self.agent_timeout_secs = eff_secs;
+        }
+    }
+
     /// Overrides the [`ModelDescriptor`] advertised by this adapter.
     #[must_use]
     pub fn with_descriptor(mut self, descriptor: ModelDescriptor) -> Self {
         self.descriptor = descriptor;
+        let d = self.descriptor.dialect;
+        self.ensure_agent_timeout(&d);
         self
     }
 
@@ -534,7 +543,10 @@ impl DeliberativeStreamPort for OpenAiCompatAdapter {
         let (endpoint, _) =
             normalize_and_validate_endpoint(&self.config.base_url, self.config.api_key.is_some())?;
         let cache_hit_bytes = self.enforce_prefix_immutability(prompt)?;
-        let affinity = if prompt.dialect.require_sticky_session_affinity {
+        let eff_dialect =
+            *dialect_timeout::effective_prompt_dialect(&prompt.dialect, &self.descriptor.dialect);
+        self.ensure_agent_timeout(&eff_dialect);
+        let affinity = if eff_dialect.require_sticky_session_affinity {
             prompt.session_affinity_key.as_deref()
         } else {
             None
@@ -560,26 +572,26 @@ impl DeliberativeStreamPort for OpenAiCompatAdapter {
                         self.config.reasoning_effort,
                         cache_key,
                         view,
-                        &prompt.dialect,
+                        &eff_dialect,
                         prompt.max_output_tokens,
                         tool_grammar,
                         sampling,
                         supports_logit_subset,
                     )
                 } else {
-                    build_chat_completions_payload_with_wire(
-                        &wire_model,
-                        wire_tier,
+                    dialect_timeout::build_chat_payload_with_dialect(
+                        (&wire_model, wire_tier),
                         self.config.reasoning_effort,
                         cache_key,
                         prompt,
+                        &eff_dialect,
                         sampling,
                     )
                 }
             },
         )?;
         stream.runaway_guard =
-            RunawayThinkingGuard::new(prompt.dialect.execution.max_reasoning_tokens_before_visible);
+            RunawayThinkingGuard::new(eff_dialect.execution.max_reasoning_tokens_before_visible);
         Ok(stream)
     }
 }
@@ -610,7 +622,10 @@ impl StructuredDecisionPort for OpenAiCompatAdapter {
         let (endpoint, _) =
             normalize_and_validate_endpoint(&self.config.base_url, self.config.api_key.is_some())?;
         let cache_hit_bytes = self.enforce_prefix_immutability(prompt)?;
-        let affinity = if prompt.dialect.require_sticky_session_affinity {
+        let eff_dialect =
+            *dialect_timeout::effective_prompt_dialect(&prompt.dialect, &self.descriptor.dialect);
+        self.ensure_agent_timeout(&eff_dialect);
+        let affinity = if eff_dialect.require_sticky_session_affinity {
             prompt.session_affinity_key.as_deref()
         } else {
             None
@@ -629,6 +644,7 @@ impl StructuredDecisionPort for OpenAiCompatAdapter {
                     self.config.reasoning_effort,
                     cache_key,
                     prompt,
+                    &eff_dialect,
                     schema,
                     sampling,
                 )
@@ -723,7 +739,7 @@ impl hexcore_ports::model::ModelBackendPort for OpenAiCompatAdapter {
             validate_endpoint_parts(&self.config.base_url, self.config.api_key.is_some())?;
         let is_pinned_local =
             is_loopback || (self.config.api_key.is_none() && is_private_or_local_host(host));
-        self.descriptor = dialect_wire::infer_openai_descriptor(
+        self.descriptor = dialect_timeout::resolve_openai_descriptor(
             &self.config.base_url,
             &self.config.model,
             is_pinned_local,
@@ -732,6 +748,8 @@ impl hexcore_ports::model::ModelBackendPort for OpenAiCompatAdapter {
             format!("{}@{}", self.config.model, self.config.base_url).into_boxed_str();
         self.committed_zone1 = None;
         self.committed_zone2.clear();
+        let d = self.descriptor.dialect;
+        self.ensure_agent_timeout(&d);
         Ok(())
     }
 
@@ -741,12 +759,20 @@ impl hexcore_ports::model::ModelBackendPort for OpenAiCompatAdapter {
 
     fn set_reasoning_effort(&mut self, effort: ReasoningEffort) -> Result<(), ModelPortError> {
         self.config.reasoning_effort = effort;
+        let d = self.descriptor.dialect;
+        self.ensure_agent_timeout(&d);
         Ok(())
     }
 
     fn set_service_tier(&mut self, tier: ServiceTier) -> Result<(), ModelPortError> {
         self.config.service_tier = tier;
         Ok(())
+    }
+
+    fn set_descriptor(&mut self, descriptor: ModelDescriptor) {
+        self.descriptor = descriptor;
+        let d = self.descriptor.dialect;
+        self.ensure_agent_timeout(&d);
     }
 }
 
@@ -758,7 +784,10 @@ impl ModelStreamPort for OpenAiCompatAdapter {
         let (endpoint, _) =
             normalize_and_validate_endpoint(&self.config.base_url, self.config.api_key.is_some())?;
         let cache_hit_bytes = self.enforce_prefix_immutability(prompt)?;
-        let affinity = if prompt.dialect.require_sticky_session_affinity {
+        let eff_dialect =
+            *dialect_timeout::effective_prompt_dialect(&prompt.dialect, &self.descriptor.dialect);
+        self.ensure_agent_timeout(&eff_dialect);
+        let affinity = if eff_dialect.require_sticky_session_affinity {
             prompt.session_affinity_key.as_deref()
         } else {
             None
@@ -783,26 +812,26 @@ impl ModelStreamPort for OpenAiCompatAdapter {
                         self.config.reasoning_effort,
                         cache_key,
                         view,
-                        &prompt.dialect,
+                        &eff_dialect,
                         prompt.max_output_tokens,
                         ToolGrammarMode::from(view.tool_choice),
                         SamplingPolicy::default(),
                         false,
                     )
                 } else {
-                    build_chat_completions_payload_with_wire(
-                        &wire_model,
-                        wire_tier,
+                    dialect_timeout::build_chat_payload_with_dialect(
+                        (&wire_model, wire_tier),
                         self.config.reasoning_effort,
                         cache_key,
                         prompt,
+                        &eff_dialect,
                         SamplingPolicy::default(),
                     )
                 }
             },
         )?;
         stream.runaway_guard =
-            RunawayThinkingGuard::new(prompt.dialect.execution.max_reasoning_tokens_before_visible);
+            RunawayThinkingGuard::new(eff_dialect.execution.max_reasoning_tokens_before_visible);
         Ok(stream)
     }
 }
@@ -1263,7 +1292,11 @@ fn parse_usage_fields(usage: &Json) -> (u64, u64, u64, u64, u64) {
     )
 }
 
-fn push_sampling_fields(out: &mut String, sampling: SamplingPolicy, omit_temperature: bool) {
+pub(crate) fn push_sampling_fields(
+    out: &mut String,
+    sampling: SamplingPolicy,
+    omit_temperature: bool,
+) {
     if let Some(temp_milli) = sampling.temperature_milli
         && !omit_temperature
     {
@@ -1319,53 +1352,14 @@ fn build_chat_completions_payload_with_wire(
     prompt: &StratifiedPrompt,
     sampling: SamplingPolicy,
 ) -> String {
-    let z1 = String::from_utf8_lossy(&prompt.zone1_immutable_prefix);
-    let z2 = String::from_utf8_lossy(&prompt.zone2_event_surface);
-    let z3 = String::from_utf8_lossy(&prompt.zone3_volatile_tail);
-
-    let mut user_content = String::with_capacity(z2.len() + z3.len() + 2);
-    user_content.push_str(&z2);
-    if !z2.is_empty() && !z3.is_empty() {
-        user_content.push_str("\n\n");
-    }
-    user_content.push_str(&z3);
-
-    let mut out = String::with_capacity(320 + z1.len() + user_content.len());
-    out.push_str("{\"model\":");
-    push_json_str(&mut out, model);
-    dialect_wire::push_dialect_wire_fields(
-        &mut out,
-        model,
-        wire_tier,
+    dialect_timeout::build_chat_payload_with_dialect(
+        (model, wire_tier),
         reasoning_effort,
-        &prompt.dialect,
         prompt_cache_key,
-    );
-    out.push_str(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
-    if prompt.max_output_tokens > 0 {
-        out.push_str(",\"max_tokens\":");
-        out.push_str(&prompt.max_output_tokens.to_string());
-    }
-    push_sampling_fields(
-        &mut out,
+        prompt,
+        &prompt.dialect,
         sampling,
-        prompt.dialect.omit_temperature_when_thinking,
-    );
-    out.push_str(",\"messages\":[");
-    let mut need_comma = false;
-    if !z1.is_empty() {
-        out.push_str("{\"role\":\"system\",\"content\":");
-        push_json_str(&mut out, &z1);
-        out.push('}');
-        need_comma = true;
-    }
-    if need_comma {
-        out.push(',');
-    }
-    out.push_str("{\"role\":\"user\",\"content\":");
-    push_json_str(&mut out, &user_content);
-    out.push_str("}]}");
-    out
+    )
 }
 
 pub use hexcore_ports::json::push_json_escaped;
@@ -1586,6 +1580,7 @@ fn build_decision_payload(
         ReasoningEffort::Auto,
         None,
         prompt,
+        &prompt.dialect,
         schema,
         sampling,
     )
@@ -1598,6 +1593,7 @@ fn build_decision_payload_with_wire(
     reasoning_effort: ReasoningEffort,
     prompt_cache_key: Option<&str>,
     prompt: &StratifiedPrompt,
+    dialect: &ModelDialect,
     schema: &CanonicalJsonSchema,
     sampling: SamplingPolicy,
 ) -> String {
@@ -1609,7 +1605,7 @@ fn build_decision_payload_with_wire(
         model,
         wire_tier,
         reasoning_effort,
-        &prompt.dialect,
+        dialect,
         prompt_cache_key,
     );
     out.push_str(",\"stream\":false");
@@ -1617,11 +1613,7 @@ fn build_decision_payload_with_wire(
         out.push_str(",\"max_tokens\":");
         out.push_str(&prompt.max_output_tokens.to_string());
     }
-    push_sampling_fields(
-        &mut out,
-        sampling,
-        prompt.dialect.omit_temperature_when_thinking,
-    );
+    push_sampling_fields(&mut out, sampling, dialect.omit_temperature_when_thinking);
     out.push_str(",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":");
     push_json_str(&mut out, &schema.name);
     out.push_str(",\"strict\":");
@@ -1630,7 +1622,7 @@ fn build_decision_payload_with_wire(
     out.push_str(&schema.schema_json);
     out.push_str("}},\"messages\":[");
     if let Some(view) = &prompt.structured {
-        append_projected_messages(&mut out, &view.messages, &prompt.dialect);
+        append_projected_messages(&mut out, &view.messages, dialect);
     } else {
         let z1 = String::from_utf8_lossy(&prompt.zone1_immutable_prefix);
         let z2 = String::from_utf8_lossy(&prompt.zone2_event_surface);
@@ -1644,7 +1636,7 @@ fn build_decision_payload_with_wire(
         let mut need_comma = false;
         if !z1.is_empty() {
             out.push_str("{\"role\":");
-            push_json_str(&mut out, prompt.dialect.system_role_name);
+            push_json_str(&mut out, dialect.system_role_name);
             out.push_str(",\"content\":");
             push_json_str(&mut out, &z1);
             out.push('}');

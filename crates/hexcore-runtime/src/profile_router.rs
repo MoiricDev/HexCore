@@ -1,4 +1,6 @@
 //! Multi-lane KV-cache-preserving [`ProfilePoolRouter`] and zero-switch-tax routing.
+use crate::{arbiter_verdict, profile_gate, profile_park};
+
 use hexcore_app::lineage::SystemProfileId;
 use hexcore_ports::containment::OsSandboxPort;
 use hexcore_ports::model::ModelBackendPort;
@@ -9,9 +11,9 @@ use std::sync::atomic::AtomicU64;
 pub use crate::profile_arbiter::{
     MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS, format_failed_tool_witness,
 };
-use crate::profile_sidecar::{ArbiterStageLanes, run_arbiter_stage, run_sidecar_query_plan};
+use crate::profile_sidecar::run_sidecar_query_plan;
 pub use crate::profile_sidecar::{ResolvedLaneModels, RouteReceipt, turn_is_clean_synthesis_seam};
-use crate::session::attempt::{AttemptCallback, AttemptStreamEvent};
+use crate::session::attempt::AttemptCallback;
 use crate::session::{ModelRouter, PersistentSession, SessionOutcome};
 
 /// Persistent multi-lane router owning isolated backend instances per specialist lane.
@@ -25,6 +27,7 @@ pub struct ProfilePoolRouter {
     resolved: ResolvedLaneModels,
     active_profile: SystemProfileId,
     sovereign_only: bool,
+    sticky: profile_gate::PoolStickyState,
 }
 
 impl ProfilePoolRouter {
@@ -48,6 +51,7 @@ impl ProfilePoolRouter {
             },
             active_profile: SystemProfileId::Runner,
             sovereign_only: false,
+            sticky: profile_gate::PoolStickyState::default(),
         }
     }
 
@@ -123,18 +127,12 @@ impl ProfilePoolRouter {
     }
 
     pub fn set_active_profile(&mut self, profile: SystemProfileId) -> Result<(), String> {
-        let ok = match profile {
-            SystemProfileId::Sovereign => self.sovereign_only,
-            SystemProfileId::Runner => true,
-            SystemProfileId::Tandem => self.has_tandem(),
-            SystemProfileId::Arbiter => self.has_arbiter(),
-        };
-        if !ok {
-            return Err(format!(
-                "Profile `{}` is unavailable on active provider",
-                profile.as_str()
-            ));
-        }
+        crate::profile_arbiter::check_profile_available(
+            profile,
+            self.sovereign_only,
+            self.has_tandem(),
+            self.has_arbiter(),
+        )?;
         self.active_profile = profile;
         Ok(())
     }
@@ -146,13 +144,14 @@ impl ProfilePoolRouter {
         tiers: &crate::protocol_uds::ResolvedLaneTiers,
     ) {
         self.refresh_resolved_targets(next);
+        let opt = [
+            self.synthesis_lane.as_mut(),
+            self.decider_lane.as_mut(),
+            self.compressor_lane.as_mut(),
+        ];
         crate::protocol_uds::tier_policy::apply_pool_lane_tiers(
             self.runner_lane.as_mut(),
-            [
-                self.synthesis_lane.as_mut(),
-                self.decider_lane.as_mut(),
-                self.compressor_lane.as_mut(),
-            ],
+            opt,
             self.arbiter_lane.as_mut(),
             self.tie_breaker_lane.as_mut(),
             tiers,
@@ -161,13 +160,14 @@ impl ProfilePoolRouter {
 
     /// Hot-refreshes idle lane target increments discovered by the live health poll.
     pub fn refresh_resolved_targets(&mut self, next: &ResolvedLaneModels) {
-        crate::protocol_uds::tier_policy::refresh_pool_models(
+        let opt = [
+            self.synthesis_lane.as_mut(),
+            self.decider_lane.as_mut(),
+            self.compressor_lane.as_mut(),
+        ];
+        arbiter_verdict::refresh_pool_targets(
             self.runner_lane.as_mut(),
-            [
-                self.synthesis_lane.as_mut(),
-                self.decider_lane.as_mut(),
-                self.compressor_lane.as_mut(),
-            ],
+            opt,
             &mut self.arbiter_lane,
             &mut self.tie_breaker_lane,
             &mut self.resolved,
@@ -216,6 +216,34 @@ impl ProfilePoolRouter {
         self.run_user_turn_routed(session, user_text, spent_nusd, telemetry, None, sandbox)
     }
 
+    /// Resumes a parked turn with operator note forwarding and Arbiter audit when active.
+    pub(crate) fn resume_parked_turn_routed<S: OsSandboxPort>(
+        &mut self,
+        session: &mut PersistentSession,
+        res_req: (
+            crate::session::park_resume::V1ParkResolutionRequest<'_>,
+            Option<&str>,
+        ),
+        spent_nusd: &AtomicU64,
+        telemetry: &dyn TelemetryPort,
+        on_attempt: Option<AttemptCallback<'_>>,
+        sandbox: &mut S,
+    ) -> (SessionOutcome, RouteReceipt) {
+        let lanes = profile_park::PoolResumeLanes {
+            runner: self.runner_lane.as_mut(),
+            decider: self.decider_lane.as_deref_mut().map(|b| &mut *b as _),
+            compressor: self.compressor_lane.as_deref_mut().map(|b| &mut *b as _),
+            arbiter: self.arbiter_lane.as_deref_mut().map(|b| &mut *b as _),
+            tie_breaker: self.tie_breaker_lane.as_deref_mut().map(|b| &mut *b as _),
+            resolved: &self.resolved,
+            active_profile: self.active_profile,
+            sticky: &mut self.sticky,
+        };
+        profile_park::run_resumed_park_with_arbiter(
+            lanes, session, res_req, spent_nusd, telemetry, on_attempt, sandbox,
+        )
+    }
+
     /// Executes one user turn according to the active [`SystemProfileId`] with zero switch-tax.
     pub(crate) fn run_user_turn_routed<S: OsSandboxPort>(
         &mut self,
@@ -227,93 +255,72 @@ impl ProfilePoolRouter {
         sandbox: &mut S,
     ) -> (SessionOutcome, RouteReceipt) {
         let profile = self.active_profile;
+        self.sticky
+            .sync_session(&session.config().run_id, session.sealed_zone2_bytes_len());
         if profile == SystemProfileId::Sovereign
             || profile == SystemProfileId::Runner
             || (profile == SystemProfileId::Tandem && !self.has_tandem())
         {
-            let t0 = std::time::Instant::now();
-            let mut router = ModelRouter::from_backend(self.runner_lane.as_mut());
-            let outcome = session.run_user_turn_v1(
-                user_text,
-                &mut router,
-                spent_nusd,
-                telemetry,
+            return profile_gate::run_single_lane_turn(
+                (self.runner_lane.as_mut(), &self.resolved.runner, profile),
+                &mut self.sticky,
+                (session, user_text, spent_nusd, telemetry),
                 on_attempt,
                 sandbox,
             );
-            let receipt = crate::perf_telemetry::finalize_single_receipt(
-                profile,
-                self.resolved.runner.clone(),
-                &outcome,
-                t0,
-            );
-            return (outcome, receipt);
         }
 
-        let sidecar = run_sidecar_query_plan(
-            self.decider_lane.as_mut(),
-            self.resolved.synthesis.as_deref(),
+        let sidecar = if profile_gate::gate0_should_bypass_decider(
             user_text,
-            session.config(),
-            spent_nusd,
-        );
+            session.sealed_zone2_bytes_len(),
+            self.sticky.last_primary_lane,
+            &session.config().repos,
+        ) {
+            profile_gate::bypassed_sidecar_outcome()
+        } else {
+            run_sidecar_query_plan(
+                self.decider_lane.as_mut(),
+                self.resolved.synthesis.as_deref(),
+                user_text,
+                session.config(),
+                spent_nusd,
+            )
+        };
         let plan_intent = sidecar.intent;
-        let clean_seam = plan_intent.is_some_and(|intent| {
-            turn_is_clean_synthesis_seam(
-                intent,
+        let clean_seam = plan_intent.is_some_and(|i| {
+            profile_gate::should_route_to_synthesis(
+                i,
                 session.sealed_zone2_bytes_len(),
                 sidecar.tools_needed,
+                self.sticky.last_primary_lane,
             )
         });
-
         let p_t0 = std::time::Instant::now();
-        let (primary_lane, primary_model, mut outcome) = {
-            let has_cb = on_attempt.is_some();
-            let mut fwd =
-                |ev: AttemptStreamEvent<'_>| on_attempt.as_deref_mut().map_or(Ok(()), |cb| cb(ev));
-            let cb_opt = has_cb.then_some(&mut fwd as AttemptCallback<'_>);
-            if clean_seam && let Some(synth) = self.synthesis_lane.as_mut() {
-                let model = self
-                    .resolved
-                    .synthesis
-                    .clone()
-                    .unwrap_or_else(|| self.resolved.runner.clone());
-                session.sync_lane_model_params(&model);
-                let mut router = ModelRouter::new(synth.as_deliberative_mut());
-                let out = session.run_user_turn_with_plan(
-                    (user_text, sidecar.plan.clone()),
-                    &mut router,
-                    spent_nusd,
-                    telemetry,
-                    cb_opt,
-                    sandbox,
-                );
-                session.sync_lane_model_params(&self.resolved.runner);
-                ("synthesis", model, out)
-            } else {
-                let mut router = ModelRouter::new(self.runner_lane.as_deliberative_mut());
-                if let Some(dec) = self.decider_lane.as_mut().and_then(|b| b.as_decider_mut()) {
-                    router = router.with_decider(dec);
-                }
-                if let Some(comp) = self
-                    .compressor_lane
-                    .as_mut()
-                    .and_then(|b| b.as_compressor_mut())
-                {
-                    router = router.with_compressor(comp);
-                }
-                let out = session.run_user_turn_with_plan(
-                    (user_text, sidecar.plan.clone()),
-                    &mut router,
-                    spent_nusd,
-                    telemetry,
-                    cb_opt,
-                    sandbox,
-                );
-                ("runner", self.resolved.runner.clone(), out)
-            }
+        let d_lanes = profile_gate::PrimaryDispatchLanes {
+            runner: self.runner_lane.as_mut(),
+            synth: self.synthesis_lane.as_deref_mut().map(|b| &mut *b as _),
+            decider: self.decider_lane.as_deref_mut().map(|b| &mut *b as _),
+            compressor: self.compressor_lane.as_deref_mut().map(|b| &mut *b as _),
+            runner_model: &self.resolved.runner,
+            synth_model: self.resolved.synthesis.as_deref(),
         };
-
+        let (primary_lane, primary_model, mut outcome) = profile_gate::dispatch_primary_with_cb(
+            clean_seam,
+            d_lanes,
+            (session, user_text, sidecar.plan.clone()),
+            (spent_nusd, telemetry, &mut on_attempt),
+            sandbox,
+        );
+        if let Some(ref sc) = sidecar.lane_econ {
+            outcome.wall_ms = outcome.wall_ms.saturating_add(u128::from(sc.wall_ms));
+        }
+        self.sticky.record_turn(
+            &session.config().run_id,
+            primary_lane,
+            session.parked_checkpoint().is_some(),
+            user_text,
+            plan_intent,
+        );
         let mut receipt = crate::perf_telemetry::finalize_routed_receipt(
             profile,
             (primary_lane, primary_model),
@@ -321,28 +328,20 @@ impl ProfilePoolRouter {
             &mut outcome,
             p_t0,
         );
-        if profile == SystemProfileId::Arbiter
-            && session.parked_checkpoint().is_none()
-            && crate::profile_arbiter::should_run_arbiter(&outcome, plan_intent)
-            && let Some(arb) = self.arbiter_lane.as_mut()
-        {
-            let tb = self.tie_breaker_lane.as_deref_mut().map(|b| &mut *b as _);
-            let lanes = ArbiterStageLanes {
-                runner: self.runner_lane.as_mut(),
-                arbiter: arb.as_mut(),
-                tie_breaker: tb,
-                resolved: &self.resolved,
-            };
-            run_arbiter_stage(
-                lanes,
-                user_text,
-                session,
-                spent_nusd,
-                &mut on_attempt,
-                &mut outcome,
-                &mut receipt,
-            );
-        }
+        let a_lanes = arbiter_verdict::ArbiterMaybeLanes {
+            runner: self.runner_lane.as_mut(),
+            arbiter: self.arbiter_lane.as_deref_mut().map(|b| &mut *b as _),
+            tie_breaker: self.tie_breaker_lane.as_deref_mut().map(|b| &mut *b as _),
+            resolved: &self.resolved,
+        };
+        arbiter_verdict::maybe_run_arbiter_stage(
+            profile,
+            a_lanes,
+            (user_text, plan_intent),
+            session,
+            spent_nusd,
+            (&mut on_attempt, &mut outcome, &mut receipt),
+        );
         (outcome, receipt)
     }
 }
