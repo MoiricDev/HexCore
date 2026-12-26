@@ -216,7 +216,7 @@ uds_only_adapters = ["surface-http"]
 "crates/hexcore-runtime/src/session/attempt.rs" = { max_lines = 293, max_masks = 0, max_loops = 1 }
 "crates/hexcore-runtime/src/session/driver.rs" = { max_lines = 292, max_masks = 0, max_loops = 1 }
 "crates/hexcore-runtime/src/session/effects.rs" = { max_lines = 458, max_masks = 4, max_loops = 4 }
-"crates/hexcore-runtime/src/session/epistemic.rs" = { max_lines = 647, max_masks = 22, max_loops = 17 }
+"crates/hexcore-runtime/src/session/epistemic.rs" = { max_lines = 622, max_masks = 22, max_loops = 17 }
 "crates/hexcore-runtime/src/session/mod.rs" = { max_lines = 2101, max_masks = 10, max_loops = 4 }
 "crates/hexcore-runtime/src/session/park.rs" = { max_lines = 569, max_masks = 10, max_loops = 1 }
 "crates/hexcore-runtime/src/session/park_queue.rs" = { max_lines = 317, max_masks = 0, max_loops = 2 }

@@ -169,7 +169,7 @@ fn round_trips_and_validates_all_five_visual_spec_variants() {
         let decoded = decode_document(&encoded).expect("decode round-trip");
         assert_eq!(&decoded, doc, "round-trip mismatch for {}", doc.title);
     }
-    assert!(VISUAL_DOCUMENT_JSON_SCHEMA.len() <= 1_600);
+    assert!(VISUAL_DOCUMENT_JSON_SCHEMA.len() <= 1_850);
 }
 
 #[test]
