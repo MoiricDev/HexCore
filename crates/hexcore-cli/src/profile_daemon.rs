@@ -25,6 +25,36 @@ use hexcore_runtime::{
 #[cfg(feature = "cloud-openai")]
 use llm_openai_compat::{OpenAiCompatAdapter, OpenAiCompatConfig};
 
+/// Resolves daemon config, allowing built-in system profiles even without a `[profiles.<name>]` table.
+pub(crate) fn resolve_daemon_effective(
+    saved: &hexcore_runtime::config::UserConfig,
+    profile_override: Option<&str>,
+) -> Result<hexcore_runtime::config::ResolvedUserConfig, String> {
+    if let Some(name) = profile_override
+        && !saved.profiles.contains_key(name)
+        && let Some(sys) = hexcore_app::SystemProfileId::parse(name)
+    {
+        let mut eff = saved.resolve_effective(None)?;
+        eff.active_profile = Some(String::from(sys.as_str()));
+        return Ok(eff);
+    }
+    saved.resolve_effective(profile_override)
+}
+
+/// Applies the requested startup [`hexcore_app::SystemProfileId`] after dialect sizing completes.
+#[cfg(feature = "cloud-openai")]
+pub(crate) fn apply_initial_system_profile(
+    pool: &mut ProfilePoolRouter,
+    session_cfg: &mut SessionConfig,
+    active_profile: Option<&str>,
+) -> Result<(), String> {
+    if let Some(sys_prof) = active_profile.and_then(hexcore_app::SystemProfileId::parse) {
+        pool.set_active_profile(sys_prof)?;
+        session_cfg.model_label = String::from(sys_prof.as_str());
+    }
+    Ok(())
+}
+
 /// Runs the resident UDS daemon backed by a multi-lane [`ProfilePoolRouter`].
 pub(crate) fn run_pool_resident_daemon(
     sock_path: &Path,
