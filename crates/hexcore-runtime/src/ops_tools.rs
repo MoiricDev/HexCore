@@ -303,36 +303,16 @@ pub(crate) fn search_local_realms_canon(
         }
     }
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    scored.into_iter().take(limit).map(|(_, _, h)| h).collect()
+    let mut hits: Vec<LocalCanonHit> = scored.into_iter().map(|(_, _, h)| h).collect();
+    crate::pre_ground::canon_compact::compact_canon_hits(
+        &mut hits,
+        &tokens,
+        crate::pre_ground::canon_compact::CANON_HIT_MAX_OBJECT_CHARS,
+    );
+    hits.into_iter().take(limit).collect()
 }
 
-/// Appends JSON-encoded `local_canon_hits` array fields to an open JSON object buffer.
+/// Appends JSON-encoded `local_canon_hits` array fields bounded to `CANON_WIRE_CAP_BYTES`.
 pub(crate) fn push_canon_hits_json(out: &mut String, hits: &[LocalCanonHit]) {
-    out.push_str(",\"canon_count\":");
-    out.push_str(&hits.len().to_string());
-    out.push_str(",\"local_canon_hits\":[");
-    for (idx, h) in hits.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"repo\":");
-        push_json_escaped(out, &h.repo);
-        out.push_str(",\"subject\":");
-        push_json_escaped(out, &h.subject);
-        out.push_str(",\"predicate\":");
-        push_json_escaped(out, &h.predicate);
-        out.push_str(",\"object\":");
-        push_json_escaped(out, &h.object);
-        out.push_str(",\"source_url\":");
-        push_json_escaped(out, &h.source_url);
-        out.push_str(",\"tier\":");
-        push_json_escaped(out, &h.tier);
-        out.push_str(",\"doc_sha256\":");
-        push_json_escaped(out, &h.doc_sha256);
-        match h.recorded_at {
-            Some(ts) => out.push_str(&format!(",\"recorded_at\":{ts}}}")),
-            None => out.push_str(",\"recorded_at\":null}"),
-        }
-    }
-    out.push(']');
+    crate::pre_ground::canon_compact::push_canon_hits_bounded(out, hits);
 }

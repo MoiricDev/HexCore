@@ -25,7 +25,6 @@ use super::reconcile::handle_attempt_event;
 pub use super::reconcile::{
     clear_park_in_v1_on_abort, drain_pending_steer_into_v1, handle_idle_v1_ticks,
 };
-use super::telemetry::emit_v1_telemetry_and_evidence;
 
 pub fn emit_recovered_park_if_any(
     channel: &SurfaceChannel,
@@ -263,14 +262,13 @@ pub fn handle_resolve_park_worker<S: OsSandboxPort>(
         usable_in,
         t0.elapsed(),
     );
-    emit_v1_telemetry_and_evidence(
+    crate::perf_telemetry::emit_v1_resumed_turn_telemetry(
         channel.v1_state(),
         wi,
         turn_id.0,
+        session.config(),
         &outcome,
-        usable_in,
-        t0.elapsed(),
-        session.config().pricing.is_known,
+        (usable_in, t0.elapsed()),
     );
     if session.parked_checkpoint().is_some() {
         let ledger = &session.core_state().ledger;

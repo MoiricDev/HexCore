@@ -130,42 +130,26 @@ pub(crate) fn render_resolution_json(
     let common_url = common_value(slice, |f| f.source_id.as_str());
     let common_tier = common_value(slice, |f| f.tier.as_str());
     let common_sha = common_sha_prefix(slice);
-    if common_url.is_some() || common_tier.is_some() || common_sha.is_some() {
-        out.push_str(",\"source_defaults\":{");
-        let mut need_comma = false;
-        if let Some(u) = common_url {
-            out.push_str("\"source_url\":");
-            push_json_escaped(&mut out, u);
-            need_comma = true;
-        }
-        if let Some(t) = common_tier {
-            if need_comma {
-                out.push(',');
-            }
-            out.push_str("\"tier\":");
-            push_json_escaped(&mut out, t);
-            need_comma = true;
-        }
-        if let Some(s) = common_sha.as_deref() {
-            if need_comma {
-                out.push(',');
-            }
-            out.push_str("\"doc_sha256\":");
-            push_json_escaped(&mut out, s);
-        }
-        out.push('}');
-    }
+    let src_indices = crate::pre_ground::canon_compact::append_source_header(
+        &mut out,
+        slice,
+        common_url,
+        common_tier,
+        common_sha.as_deref(),
+    );
     out.push_str(",\"warranted_facts\":[");
     for (idx, f) in slice.iter().enumerate() {
         if idx > 0 {
             out.push(',');
         }
+        let s_idx = src_indices.as_ref().and_then(|v| v.get(idx).copied());
         push_warranted_fact_json(
             &mut out,
             f,
-            common_url.is_none(),
-            common_tier.is_none(),
-            common_sha.is_none(),
+            s_idx,
+            s_idx.is_none() && common_url.is_none(),
+            s_idx.is_none() && common_tier.is_none(),
+            s_idx.is_none() && common_sha.is_none(),
         );
     }
     out.push(']');
@@ -250,6 +234,7 @@ fn common_sha_prefix(facts: &[WarrantedFact]) -> Option<String> {
 fn push_warranted_fact_json(
     out: &mut String,
     f: &WarrantedFact,
+    src_idx: Option<usize>,
     include_url: bool,
     include_tier: bool,
     include_sha: bool,
@@ -260,6 +245,9 @@ fn push_warranted_fact_json(
     push_json_escaped(out, &f.triple.predicate);
     out.push_str(",\"object\":");
     push_json_escaped(out, &f.triple.object);
+    if let Some(i) = src_idx {
+        out.push_str(&format!(",\"src\":{i}"));
+    }
     if include_tier {
         out.push_str(",\"tier\":");
         push_json_escaped(out, f.tier.as_str());

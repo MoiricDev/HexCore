@@ -385,14 +385,12 @@ fn emit_turn_telemetry_and_evidence(
                     .and_then(|j| j.field("unified_diff"))
                     .and_then(Json::as_str)
                     .map(ToOwned::to_owned);
-                let output_preview: String = parsed
-                    .as_ref()
-                    .and_then(|j| j.field("output").or_else(|| j.field("status")))
-                    .and_then(Json::as_str)
-                    .unwrap_or(&tc.result_json)
-                    .chars()
-                    .take(160)
-                    .collect();
+                let (output_preview, _) = crate::perf_telemetry::preview_parsed_tool_output(
+                    &tc.tool_name,
+                    tc.ok,
+                    parsed.as_ref(),
+                    &tc.result_json,
+                );
                 let elapsed_ms = (tc.duration_ns / 1_000_000).max(1);
                 let args_preview: String = tc.arguments_json.chars().take(160).collect();
                 channel.push_event(SurfaceEvent::ToolCallCard {
