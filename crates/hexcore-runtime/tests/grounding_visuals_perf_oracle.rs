@@ -6,14 +6,19 @@ use std::fs;
 use std::time::Duration;
 
 use hexcore_app::lineage::SystemProfileId;
+use hexcore_kernel::aletheia::{ClaimTriple, EvidenceTier, SpanProof, WarrantedFact};
 use hexcore_kernel::json::Json;
 use hexcore_kernel::telemetry::TokenBreakdown;
 use hexcore_ports::provider::{FIREWORKS_BASE_URL, ProviderPreset, ReasoningEffort, ServiceTier};
 use hexcore_protocol::{EventPayload, EvidenceAdmission};
+use hexcore_runtime::canon_compact::build_multi_source_index;
 use hexcore_runtime::perf_telemetry::{
-    PreGroundStats, build_turn_perf_json, emit_resumed_post_turn_cards, preview_tool_output,
+    PreGroundStats, build_turn_perf_json, emit_v1_resumed_turn_telemetry, preview_tool_output,
 };
-use hexcore_runtime::pre_ground::{filter_handoff_for_prompt, run_local_pre_ground};
+use hexcore_runtime::pre_ground::{
+    filter_handoff_for_prompt, filter_relevant_facts, run_local_pre_ground,
+};
+use hexcore_runtime::protocol_uds::ResolvedLaneTiers;
 use hexcore_runtime::protocol_uds::state::V1ChannelState;
 use hexcore_runtime::protocol_uds::telemetry::emit_v1_telemetry_and_evidence;
 use hexcore_runtime::{
@@ -171,7 +176,14 @@ fn resumed_post_turn_cards_emit_both_visual_and_perf_evidence() {
     let cfg = sample_cfg(ServiceTier::Flex);
     let wi = 99u128;
     let v1 = V1ChannelState::new(wi);
-    emit_resumed_post_turn_cards(&v1, wi, 2, &cfg, &outcome, 200_000, Duration::from_secs(5));
+    emit_v1_resumed_turn_telemetry(
+        &v1,
+        wi,
+        2,
+        &cfg,
+        &outcome,
+        (200_000, Duration::from_secs(5)),
+    );
     let events: Vec<EventPayload> = v1
         .inner
         .lock()
@@ -247,7 +259,9 @@ fn local_pre_ground_skips_short_chat_and_caps_high_confidence_hits() {
     let root = std::env::temp_dir().join(format!("hexcore-preground-oracle-{nanos}"));
     let canon_dir = root.join(".hexcore");
     fs::create_dir_all(&canon_dir).expect("mkdir .hexcore");
-    let big_obj = "diffusion language models decode tokens in parallel using bidirectional attention ".repeat(12);
+    let big_obj =
+        "diffusion language models decode tokens in parallel using bidirectional attention "
+            .repeat(12);
     let line_hit = format!(
         "{{\"subject\":\"diffusion_lm\",\"predicate\":\"excerpt\",\"object\":\"{big_obj}\",\"source_url\":\"https://example.org/dlm\",\"tier\":\"PrimaryPaper\",\"doc_sha256\":\"abcdef0123456789\"}}\n"
     );
@@ -268,8 +282,15 @@ fn local_pre_ground_skips_short_chat_and_caps_high_confidence_hits() {
     .expect("matching canon must produce pre-ground block");
     assert!(hits >= 1);
     assert!(block.contains("[PRE_GROUNDED_LOCAL_CANON]"));
-    assert!(!block.contains("robotics_yt"), "single-token/off-topic noise excluded");
-    assert!(block.len() <= 1_500, "block exceeded 1500B: {}", block.len());
+    assert!(
+        !block.contains("robotics_yt"),
+        "single-token/off-topic noise excluded"
+    );
+    assert!(
+        block.len() <= 1_500,
+        "block exceeded 1500B: {}",
+        block.len()
+    );
 
     let _cleanup = fs::remove_dir_all(&root);
 }
@@ -299,36 +320,196 @@ fn perf_json_encodes_token_physics_origin_lanes_and_tool_breakdown() {
         &cfg,
         Some(&receipt),
         &outcome,
-        200_000,
-        Duration::from_millis(19_020),
+        (200_000, Duration::from_millis(19_020)),
+        None,
         &pg,
     );
     let j = Json::parse(&json_str).expect("perf JSON must parse");
     assert_eq!(j.field("profile").and_then(Json::as_str), Some("tandem"));
-    assert_eq!(j.field("provider").and_then(Json::as_str), Some("fireworks"));
-    assert_eq!(j.field("requested_tier").and_then(Json::as_str), Some("flex"));
-    assert_eq!(j.field("effective_tier").and_then(Json::as_str), Some("flex"));
+    assert_eq!(
+        j.field("provider").and_then(Json::as_str),
+        Some("fireworks")
+    );
+    assert_eq!(
+        j.field("requested_tier").and_then(Json::as_str),
+        Some("flex")
+    );
+    assert_eq!(
+        j.field("effective_tier").and_then(Json::as_str),
+        Some("flex")
+    );
     assert_eq!(
         j.field("custody").and_then(Json::as_str),
         Some("remote-serverless")
     );
-    assert_eq!(j.field("cost_uusd").and_then(Json::as_u64_lenient), Some(4_210));
+    assert_eq!(
+        j.field("cost_uusd").and_then(Json::as_u64_lenient),
+        Some(4_210)
+    );
     let tokens = j.field("tokens").expect("tokens object");
-    assert_eq!(tokens.field("input").and_then(Json::as_u64_lenient), Some(18_240));
-    assert_eq!(tokens.field("cached_read").and_then(Json::as_u64_lenient), Some(14_100));
-    assert_eq!(tokens.field("kv_hit_pct").and_then(Json::as_u64_lenient), Some(77));
-    assert_eq!(tokens.field("reasoning").and_then(Json::as_u64_lenient), Some(4_783));
-    assert_eq!(tokens.field("visible_output").and_then(Json::as_u64_lenient), Some(1_251));
+    assert_eq!(
+        tokens.field("input").and_then(Json::as_u64_lenient),
+        Some(18_240)
+    );
+    assert_eq!(
+        tokens.field("cached_read").and_then(Json::as_u64_lenient),
+        Some(14_100)
+    );
+    assert_eq!(
+        tokens.field("kv_hit_pct").and_then(Json::as_u64_lenient),
+        Some(77)
+    );
+    assert_eq!(
+        tokens.field("reasoning").and_then(Json::as_u64_lenient),
+        Some(4_783)
+    );
+    assert_eq!(
+        tokens
+            .field("visible_output")
+            .and_then(Json::as_u64_lenient),
+        Some(1_251)
+    );
     let tools = j.field("tools").expect("tools object");
     assert_eq!(tools.field("calls").and_then(Json::as_u64_lenient), Some(2));
-    assert_eq!(tools.field("errors").and_then(Json::as_u64_lenient), Some(0));
+    assert_eq!(
+        tools.field("errors").and_then(Json::as_u64_lenient),
+        Some(0)
+    );
     let by_tool = tools
         .field("by_tool")
         .and_then(Json::as_array)
         .expect("by_tool array");
     assert_eq!(by_tool.len(), 2);
     let pre = j.field("pre_ground").expect("pre_ground object");
-    assert_eq!(pre.field("local_hits").and_then(Json::as_u64_lenient), Some(2));
-    assert_eq!(pre.field("web_queries").and_then(Json::as_u64_lenient), Some(1));
-    assert_eq!(pre.field("saved_bytes").and_then(Json::as_u64_lenient), Some(3_400));
+    assert_eq!(
+        pre.field("local_hits").and_then(Json::as_u64_lenient),
+        Some(2)
+    );
+    assert_eq!(
+        pre.field("web_queries").and_then(Json::as_u64_lenient),
+        Some(1)
+    );
+    assert_eq!(
+        pre.field("saved_bytes").and_then(Json::as_u64_lenient),
+        Some(3_400)
+    );
+}
+
+fn sample_fact(subject: &str, object: &str, url: &str, sha_byte: u8) -> WarrantedFact {
+    WarrantedFact {
+        triple: ClaimTriple {
+            subject: String::from(subject),
+            predicate: String::from("excerpt"),
+            object: String::from(object),
+        },
+        source_id: String::from(url),
+        tier: EvidenceTier::SecondaryWeb,
+        verbatim_quote: String::from(object),
+        span_proof: SpanProof {
+            doc_sha256: [sha_byte; 32],
+            byte_offset: 0,
+            byte_len: object.len() as u32,
+        },
+        valid_from: 1_700_000_000,
+        corroborating_count: 1,
+        invalidated_witnesses: Vec::new(),
+    }
+}
+
+#[test]
+fn relevance_filter_drops_off_topic_wiki_and_multi_source_index_compacts() {
+    let tokens: Vec<String> = ["diffusion", "language", "model", "autoregressive"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let mut facts = vec![
+        sample_fact(
+            "T5 encoder-decoder",
+            "T5 is a text-to-text transfer transformer introduced by Google.",
+            "https://en.wikipedia.org/wiki/T5_(language_model)",
+            1,
+        ),
+        sample_fact(
+            "Diffusion language model",
+            "Diffusion language models refine masked tokens iteratively vs autoregressive decoding.",
+            "https://arxiv.org/abs/2501.00001",
+            2,
+        ),
+    ];
+    filter_relevant_facts(&mut facts, &tokens);
+    assert_eq!(facts.len(), 1);
+    assert!(facts[0].triple.subject.contains("Diffusion"));
+
+    let mut multi = Vec::new();
+    for i in 0..8 {
+        let (url, sha) = if i % 2 == 0 {
+            ("https://arxiv.org/abs/2501.00001-very-long-paper-url", 0xAA)
+        } else {
+            (
+                "https://en.wikipedia.org/wiki/Very_Long_Diffusion_Page",
+                0xBB,
+            )
+        };
+        multi.push(sample_fact("Diffusion", "Parallel decode", url, sha));
+    }
+    let (table_json, idxs) = build_multi_source_index(&multi).expect("must index multi-source");
+    assert_eq!(idxs.len(), 8);
+    assert!(table_json.contains("\"sources\":["));
+    let repeated_bytes: usize = multi.iter().map(|f| f.source_id.len() + 36).sum();
+    let compact_bytes = table_json.len() + multi.len() * 8;
+    assert!(
+        compact_bytes * 100 <= repeated_bytes * 70,
+        "expected >=30% reduction: compact={compact_bytes} repeated={repeated_bytes}"
+    );
+}
+
+#[test]
+fn perf_json_reports_lane_downgrade_from_resolved_tiers_without_hardcoding() {
+    let outcome = sample_outcome_with_visual();
+    let cfg = sample_cfg(ServiceTier::Flex);
+    let receipt = RouteReceipt {
+        profile: SystemProfileId::Arbiter,
+        primary_lane: "runner",
+        primary_model: String::from("custom-org/custom-model"),
+        sidecar_summary: None,
+        arbiter_summary: Some(String::from("custom-org/custom-arbiter")),
+        kv_hit_pct: 50,
+        cached_tokens: 1_000,
+        arbiter_packet_tokens: None,
+        council_disagreement: false,
+    };
+    let tiers = ResolvedLaneTiers {
+        runner: ServiceTier::Standard,
+        synthesis: Some(ServiceTier::Flex),
+        arbiter: Some(ServiceTier::Standard),
+        tie_breaker: None,
+        warnings: Vec::new(),
+    };
+    let json_str = build_turn_perf_json(
+        3,
+        &cfg,
+        Some(&receipt),
+        &outcome,
+        (200_000, Duration::from_secs(2)),
+        Some(&tiers),
+        &PreGroundStats::default(),
+    );
+    let j = Json::parse(&json_str).expect("perf JSON must parse");
+    assert_eq!(
+        j.field("requested_tier").and_then(Json::as_str),
+        Some("flex")
+    );
+    assert_eq!(
+        j.field("effective_tier").and_then(Json::as_str),
+        Some("standard")
+    );
+    let lanes = j.field("lanes").and_then(Json::as_array).expect("lanes");
+    assert_eq!(
+        lanes[0].field("effective_tier").and_then(Json::as_str),
+        Some("standard")
+    );
+    assert_eq!(
+        lanes[1].field("effective_tier").and_then(Json::as_str),
+        Some("standard")
+    );
 }
