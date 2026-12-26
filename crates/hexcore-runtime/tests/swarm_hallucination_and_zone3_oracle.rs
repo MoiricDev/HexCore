@@ -690,6 +690,82 @@ fn epistemic_tracks_canonical_read_edit_write_nonzero_receipt_and_query_web_veri
     );
 }
 
+struct NullExitReceiptStub;
+impl ExtraToolHandler for NullExitReceiptStub {
+    fn tool_specs(&self) -> Vec<ToolSpec> {
+        Vec::new()
+    }
+    fn execute(&mut self, tool_name: &str, _args_json: &str) -> Option<ExtraToolOutput> {
+        if tool_name == "shell_exec" {
+            return Some(ExtraToolOutput {
+                result_json: String::from(
+                    r#"{"ok":true,"execution_receipt":{"trace_id":77,"cmd":"cargo test","exit_code":null,"stdout_sha256":"deadbeef"}}"#,
+                ),
+                ok: true,
+                schema_error: false,
+            });
+        }
+        None
+    }
+}
+
+#[test]
+fn missing_or_null_execution_receipt_exit_code_records_contradicts_not_supports() {
+    let tmp = ScratchDir::new("null-exit-receipt");
+    fs::create_dir_all(tmp.0.join("src")).expect("mkdir");
+    fs::write(tmp.0.join("src/lib.rs"), "pub fn ok() -> u32 { 1 }\n").expect("seed");
+
+    let mut fake = FakeLlmAdapter::new(128);
+    fake.push_script(FakeTurnScript::reasoning_with_tools(
+        "run shell_exec with null exit_code",
+        None,
+        vec![tool_call("t1", "shell_exec", r#"{"cmd":"cargo test"}"#)],
+    ));
+    fake.push_script(FakeTurnScript::text("Done."));
+
+    let mut cfg = SessionConfig::new(
+        "null-exit",
+        "test",
+        "verify missing exit code fails closed",
+        "fake",
+        "llm-fake",
+        3,
+        128,
+        single_repo("app", &tmp.0),
+        false,
+        true,
+    );
+    cfg.edit_posture = Some(EditPosture::AutoWorkspace);
+    cfg.toolbelt_profile = ToolbeltProfile::full();
+    cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
+
+    let spent = AtomicU64::new(0);
+    let mut sandbox = LinuxOsSandbox::default();
+    let mut stub = NullExitReceiptStub;
+    let mut router = ModelRouter::new(&mut fake);
+    let mut session = PersistentSession::open(cfg, &router, Some(&stub)).expect("open");
+    let out = session.run_user_turn(
+        "run receipt probe",
+        &mut router,
+        &spent,
+        &NoopTelemetryPort,
+        Some(&mut stub),
+        None,
+        &mut sandbox,
+    );
+    assert!(out.error.is_none(), "turn err: {:?}", out.error);
+    let res = &out.trajectory[0].tool_executions[0].result_json;
+    assert!(
+        res.contains("[CONTRADICTS]"),
+        "null execution_receipt exit_code must emit [CONTRADICTS]: {res}"
+    );
+    let bb_slice = session.blackboard_snapshot_for_arbiter(4_096);
+    assert!(
+        bb_slice.contains(" contradicts ") && !bb_slice.contains("supports cmd=cargo test"),
+        "null exit_code must record Contradicts (never Supports) on blackboard: {bb_slice}"
+    );
+}
+
 #[test]
 fn always_on_pre_seal_check_bounds_warm_kv_zone3_repair_to_one_step() {
     let combined = (NeurosymbolicArm::RELATIONAL_BLACKBOARD | NeurosymbolicArm::CEGIS_ORACLE)
