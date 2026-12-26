@@ -9,7 +9,9 @@ use hexcore_kernel::aletheia::{VerifiedClaimCandidate, WarrantedFact};
 
 const RANK_STOPWORDS: &[&str] = &[
     "the", "and", "for", "with", "from", "what", "whats", "about", "that", "this", "are", "was",
-    "were", "how", "why", "when", "where", "who",
+    "were", "how", "why", "when", "where", "who", "new", "well", "yeah", "seems", "missed",
+    "latest", "recent", "really", "thing", "some", "into", "over", "look", "like", "just", "more",
+    "does", "there", "their", "they", "have", "been", "will", "would", "could", "should", "also",
 ];
 
 /// Per-URL diagnostic summary emitted on empty/failed extraction.

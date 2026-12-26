@@ -21,6 +21,7 @@ pub mod fetcher;
 pub mod handlers;
 mod html_extract;
 mod json_extract;
+mod json_fields;
 mod json_nested;
 pub mod sanitize;
 pub mod search;

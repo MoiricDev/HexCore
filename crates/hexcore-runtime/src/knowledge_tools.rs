@@ -32,9 +32,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hexcore_kernel::aletheia::{
-    ClaimWitness, DEFAULT_VOC_NET_THRESHOLD_Q16, ResolutionOutcome, SourceTier,
-    VerifiedClaimCandidate, VocNetGateDecision, VocNetGateInput, WarrantedFact,
-    evaluate_voc_net_gate, resolve_claim_groups,
+    ClaimWitness, DEFAULT_VOC_NET_THRESHOLD_Q16, SourceTier, VerifiedClaimCandidate,
+    VocNetGateDecision, VocNetGateInput, WarrantedFact, evaluate_voc_net_gate,
+    resolve_claim_groups,
 };
 use hexcore_kernel::epistemic::FactId;
 use hexcore_kernel::json::{Json, push_json_escaped};
@@ -994,15 +994,13 @@ pub fn exec_web_verify_fact_with_port<P: WebKnowledgePort>(
             }
             SurfAction::Synthesize { .. } => {
                 let outcomes = resolve_claim_groups(&verified_candidates, now_epoch_s);
-                warranted_facts.clear();
-                contested_pairs.clear();
-                for outcome in outcomes {
-                    match outcome {
-                        ResolutionOutcome::Warranted(fact) => warranted_facts.push(fact),
-                        ResolutionOutcome::Contested(wa, wb) => contested_pairs.push((wa, wb)),
-                        ResolutionOutcome::Invalidated(_) | ResolutionOutcome::Indeterminate => {}
-                    }
-                }
+                let ft = explicit_urls.is_empty().then_some(rank_tokens.as_slice());
+                crate::lane_economics::partition_and_filter_outcomes(
+                    outcomes,
+                    ft,
+                    &mut warranted_facts,
+                    &mut contested_pairs,
+                );
 
                 let resolution = if !contested_pairs.is_empty()
                     && !fsm.budget().tie_breaker_used

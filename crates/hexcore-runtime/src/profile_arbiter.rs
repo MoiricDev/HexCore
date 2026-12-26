@@ -1,7 +1,11 @@
 //! Bounded-Blackboard cross-family arbitration helper for [`crate::profile_router::ProfilePoolRouter`].
 
-use std::sync::atomic::AtomicU64;
-
+use crate::catalog::default_pricing_for_model_and_tier;
+use crate::lane_economics::{LaneEconomics, short_hex8, short_slug, truncate_utf8};
+use crate::pricing::reconcile_budget_nusd;
+use crate::profile_sidecar::drain_visible_and_usage;
+use crate::session::{PersistentSession, SessionOutcome, ToolExecTrace};
+use crate::transducer::TransducerIntent;
 use hexcore_app::grade_council_disagreement;
 use hexcore_app::lineage::parse_model_increment;
 use hexcore_kernel::council::{DeterministicVerifierRules, TeacherTrace, sha256_digest};
@@ -9,12 +13,8 @@ use hexcore_kernel::json::Json;
 use hexcore_kernel::telemetry::TokenBreakdown;
 use hexcore_kernel::tool_call::JsonObjectToolCallParser;
 use hexcore_ports::model::{ModelBackendPort, SamplingPolicy, StratifiedPrompt, ToolGrammarMode};
-
-use crate::catalog::default_pricing_for_model_and_tier;
-use crate::pricing::reconcile_budget_nusd;
-use crate::profile_sidecar::{drain_visible_and_usage, short_slug};
-use crate::session::{PersistentSession, SessionOutcome, ToolExecTrace};
-use crate::transducer::TransducerIntent;
+use std::sync::atomic::AtomicU64;
+use std::time::Instant;
 
 /// Hard token ceiling on bounded Blackboard packets sent to the cross-family `arbiter` lane.
 pub const MAX_ARBITER_BLACKBOARD_TOKENS: usize = 8_192;
@@ -33,24 +33,7 @@ pub(crate) struct ArbiterPassOutcome {
     pub directive: Option<String>,
     pub usage: TokenBreakdown,
     pub cost_nusd: u64,
-}
-
-fn short_hex8(bytes: &[u8; 32]) -> String {
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3]
-    )
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    pub lanes: Vec<LaneEconomics>,
 }
 
 fn tool_exec_is_failure(tc: &ToolExecTrace) -> bool {
@@ -190,8 +173,7 @@ pub(crate) fn run_bounded_arbiter_pass(
     session: &mut PersistentSession,
     spent_nusd: &AtomicU64,
 ) -> ArbiterPassOutcome {
-    let runner_model = lanes.runner.as_str();
-    let arbiter_model = lanes.arbiter.as_deref();
+    let (runner_model, arbiter_model) = (lanes.runner.as_str(), lanes.arbiter.as_deref());
     let empty_fail = |pkt_tokens| ArbiterPassOutcome {
         summary: None,
         packet_tokens: Some(pkt_tokens),
@@ -199,11 +181,14 @@ pub(crate) fn run_bounded_arbiter_pass(
         directive: None,
         usage: TokenBreakdown::default(),
         cost_nusd: 0,
+        lanes: Vec::new(),
     };
     let packet = build_bounded_arbiter_packet(user_text, outcome, session);
-    let pkt_tokens = (packet.len() as u64).div_ceil(3);
-    let pkt_sha = sha256_digest(packet.as_bytes());
-    let prompt = build_blackboard_prompt(arbiter, &packet);
+    let (pkt_tokens, pkt_sha) = (
+        (packet.len() as u64).div_ceil(3),
+        sha256_digest(packet.as_bytes()),
+    );
+    let (prompt, arb_t0) = (build_blackboard_prompt(arbiter, &packet), Instant::now());
     let Ok(stream) = arbiter.as_deliberative_mut().stream_turn_dyn(
         &prompt,
         ToolGrammarMode::None,
@@ -214,13 +199,18 @@ pub(crate) fn run_bounded_arbiter_pass(
     let Some((mut directive, mut usage)) = drain_visible_and_usage(stream) else {
         return empty_fail(pkt_tokens);
     };
-    let arb_full = arbiter_model.unwrap_or("glm-5p4");
+    let (arb_ms, arb_full) = (
+        arb_t0.elapsed().as_millis().max(1) as u64,
+        arbiter_model.unwrap_or("glm-5p4"),
+    );
     let pricing = default_pricing_for_model_and_tier(arb_full, session.config().service_tier);
     let mut cost_nusd =
         pricing.cost_nusd(usage.billed_input, usage.cached_read, usage.billed_output);
     reconcile_budget_nusd(spent_nusd, session.config().limit_nusd, 0, cost_nusd);
-
     let arb_slug = short_slug(arb_full);
+    let mut pass_lanes = vec![LaneEconomics::from_usage(
+        "arbiter", arb_slug, usage, cost_nusd, arb_ms,
+    )];
     let mut runner_claims = Vec::new();
     if consecutive_tool_failures(outcome) >= 2 {
         runner_claims.push(String::from("unverified_tool_deadlock"));
@@ -278,12 +268,14 @@ pub(crate) fn run_bounded_arbiter_pass(
         let t_stem = parse_model_increment(tb_full).family_stem;
         if t_stem != r_stem && t_stem != a_stem {
             let tb_prompt = build_blackboard_prompt(tb, &packet);
+            let tb_t0 = Instant::now();
             if let Ok(tb_stream) = tb.as_deliberative_mut().stream_turn_dyn(
                 &tb_prompt,
                 ToolGrammarMode::None,
                 SamplingPolicy::deterministic(),
             ) && let Some((tb_text, tb_usage)) = drain_visible_and_usage(tb_stream)
             {
+                let tb_ms = tb_t0.elapsed().as_millis().max(1) as u64;
                 let tb_pricing =
                     default_pricing_for_model_and_tier(tb_full, session.config().service_tier);
                 let tb_cost = tb_pricing.cost_nusd(
@@ -295,6 +287,13 @@ pub(crate) fn run_bounded_arbiter_pass(
                 usage.accum_assign(&tb_usage);
                 cost_nusd = cost_nusd.saturating_add(tb_cost);
                 let tb_slug = short_slug(tb_full);
+                pass_lanes.push(LaneEconomics::from_usage(
+                    "tie_breaker",
+                    tb_slug,
+                    tb_usage,
+                    tb_cost,
+                    tb_ms,
+                ));
                 let tb_trace = TeacherTrace {
                     teacher_id: String::from("tie_breaker"),
                     model_revision: String::from(tb_slug),
@@ -338,5 +337,6 @@ pub(crate) fn run_bounded_arbiter_pass(
         directive: (!directive.trim().is_empty()).then_some(directive),
         usage,
         cost_nusd,
+        lanes: pass_lanes,
     }
 }

@@ -37,25 +37,6 @@ const SUBJECT_KEYS: &[&str] = &[
 
 const TIME_KEYS: &[&str] = &["created_at", "published_at", "updated_at", "timestamp"];
 
-const ENVELOPE_NOISE_KEYS: &[&str] = &[
-    "_highlightResult",
-    "_tags",
-    "nbHits",
-    "nbPages",
-    "hitsPerPage",
-    "processingTimeMS",
-    "exhaustiveNbHits",
-    "exhaustiveTypo",
-    "params",
-    "serverTimeMS",
-    "total_count",
-    "incomplete_results",
-    "page",
-    "per_page",
-    "cursor",
-    "next_cursor",
-];
-
 pub(crate) fn extract_from_generic_json(
     chunk: &UntrustedEvidenceChunk,
     text: &str,
@@ -161,13 +142,6 @@ fn pick_valid_from(record: &Json, fallback_epoch_s: u64) -> u64 {
     fallback_epoch_s
 }
 
-fn is_noise_key(key: &str, subject: &str, val_str: &str) -> bool {
-    if ENVELOPE_NOISE_KEYS.contains(&key) {
-        return true;
-    }
-    key == "objectID" && subject != val_str
-}
-
 fn extract_record_scalars(
     chunk: &UntrustedEvidenceChunk,
     text: &str,
@@ -182,7 +156,7 @@ fn extract_record_scalars(
     let subject = pick_subject(record, &chunk.final_url);
     let valid_from = pick_valid_from(record, chunk.fetched_at_epoch_s);
     let mut emitted = 0usize;
-    for (k, v) in obj {
+    for (k, v) in crate::json_fields::ordered_scalar_entries(obj) {
         if emitted >= max_for_record || out.len() >= MAX_CLAIMS_PER_CHUNK {
             break;
         }
@@ -193,7 +167,7 @@ fn extract_record_scalars(
             Json::Bool(b) => b.to_string(),
             _ => continue,
         };
-        if is_noise_key(k, &subject, &val_str) {
+        if crate::json_fields::is_noise_key(k, &subject, &val_str) {
             continue;
         }
         let Some(quote) = find_verifiable_quote(text, &val_str) else {

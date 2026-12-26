@@ -60,10 +60,6 @@ fn custody_label(provider: &str, outcome_custody: &str) -> &'static str {
     }
 }
 
-fn short_model(raw: &str) -> &str {
-    raw.rsplit('/').next().unwrap_or(raw)
-}
-
 fn resolve_lane_effective_tier(
     lane: &str,
     req: ServiceTier,
@@ -79,77 +75,6 @@ fn resolve_lane_effective_tier(
     }
 }
 
-fn push_lane_json(
-    out: &mut String,
-    lane: &str,
-    model: &str,
-    origin: &str,
-    req_eff: (ServiceTier, ServiceTier),
-    custody: &str,
-) {
-    let (req, eff) = req_eff;
-    out.push('{');
-    for (i, (k, v)) in [
-        ("lane", lane),
-        ("model", short_model(model)),
-        ("origin", origin),
-        ("requested_tier", req.as_str()),
-        ("effective_tier", eff.as_str()),
-        ("tier", eff.as_str()),
-        ("custody", custody),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        push_kv_str(out, i == 0, k, v);
-    }
-    out.push('}');
-}
-
-fn push_lanes_array(
-    out: &mut String,
-    cfg: &SessionConfig,
-    receipt: Option<&RouteReceipt>,
-    tiers: Option<&ResolvedLaneTiers>,
-    provider: &str,
-    custody: &str,
-) {
-    let req = cfg.service_tier;
-    out.push_str(",\"lanes\":[");
-    if let Some(r) = receipt {
-        let pe = resolve_lane_effective_tier(r.primary_lane, req, tiers);
-        push_lane_json(
-            out,
-            r.primary_lane,
-            &r.primary_model,
-            provider,
-            (req, pe),
-            custody,
-        );
-        if let Some(ref s) = r.sidecar_summary {
-            let se = resolve_lane_effective_tier("sidecar", req, tiers);
-            out.push(',');
-            push_lane_json(out, "sidecar", s, provider, (req, se), custody);
-        }
-        if let Some(ref a) = r.arbiter_summary {
-            let ae = resolve_lane_effective_tier("arbiter", req, tiers);
-            out.push(',');
-            push_lane_json(out, "arbiter", a, provider, (req, ae), custody);
-        }
-    } else {
-        let re = resolve_lane_effective_tier("runner", req, tiers);
-        push_lane_json(
-            out,
-            "runner",
-            &cfg.model_label,
-            provider,
-            (req, re),
-            custody,
-        );
-    }
-    out.push(']');
-}
-
 /// Builds a compact `perf · turn` JSON summary using live `ResolvedLaneTiers`
 /// when available (zero hardcoded model-name tier checks).
 #[must_use]
@@ -162,6 +87,28 @@ pub fn build_turn_perf_json(
     resolved_tiers: Option<&ResolvedLaneTiers>,
     pre_ground: &PreGroundStats,
 ) -> String {
+    build_turn_perf_json_with_fallback(
+        turn_id,
+        cfg,
+        receipt,
+        outcome,
+        usable_elapsed,
+        (resolved_tiers, None),
+        pre_ground,
+    )
+}
+
+#[must_use]
+pub(crate) fn build_turn_perf_json_with_fallback(
+    turn_id: u64,
+    cfg: &SessionConfig,
+    receipt: Option<&RouteReceipt>,
+    outcome: &SessionOutcome,
+    usable_elapsed: (u64, Duration),
+    resolved: (Option<&ResolvedLaneTiers>, Option<&str>),
+    pre_ground: &PreGroundStats,
+) -> String {
+    let (resolved_tiers, fallback_runner) = resolved;
     let (usable_input_tokens, elapsed) = usable_elapsed;
     let provider = provider_slug(cfg);
     let custody = custody_label(provider, outcome.custody);
@@ -213,7 +160,15 @@ pub fn build_turn_perf_json(
         "reasoning_effort",
         &cfg.reasoning_effort.as_config_string(),
     );
-    push_lanes_array(&mut out, cfg, receipt, resolved_tiers, provider, custody);
+    crate::lane_economics::push_lanes_array_json(
+        &mut out,
+        cfg,
+        receipt,
+        (resolved_tiers, fallback_runner),
+        (provider, custody),
+        outcome,
+        wall_ms,
+    );
     out.push_str(&format!(
         ",\"tokens\":{{\"input\":{},\"cached_read\":{},\"uncached_input\":{},\"output\":{},\"reasoning\":{},\"visible_output\":{},\"kv_hit_pct\":{kv_hit_pct},\"zone2_ctx_pct\":{zone2_ctx_pct}}}",
         tk.billed_input, tk.cached_read, tk.uncached_input, tk.billed_output, tk.reasoning_tokens, tk.visible_output_tokens
@@ -253,18 +208,26 @@ pub fn emit_turn_perf_evidence(
     outcome: &SessionOutcome,
     usable_elapsed: (u64, Duration),
 ) {
-    let live_tiers = v1
-        .model_health
-        .resolve_lanes_with_tiers(cfg)
-        .map(|(_, t)| t);
+    let resolved = v1.model_health.resolve_lanes_with_tiers(cfg);
+    let live_models = resolved.as_ref().map(|(m, _)| m.runner.as_str());
+    let live_tiers = resolved.as_ref().map(|(_, t)| t);
+    let parked_ctx = if receipt.is_none() {
+        crate::lane_economics::take_parked_turn_context(wi)
+    } else {
+        None
+    };
+    let fallback_runner = parked_ctx
+        .as_ref()
+        .map(|p| p.primary_model.as_str())
+        .or(live_models);
     let pre_ground = crate::pre_ground::take_pre_ground_stats(wi);
-    let summary = build_turn_perf_json(
+    let summary = build_turn_perf_json_with_fallback(
         turn_id,
         cfg,
         receipt,
         outcome,
         usable_elapsed,
-        live_tiers.as_ref(),
+        (live_tiers, fallback_runner),
         &pre_ground,
     );
     emit_v1_event(
@@ -324,4 +287,50 @@ pub fn emit_v1_resumed_turn_telemetry(
     );
     crate::visual_tool::emit_v1_visual_evidence(v1, wi, turn_id, outcome);
     emit_turn_perf_evidence(v1, wi, turn_id, cfg, None, outcome, usable_elapsed);
+}
+
+/// Builds a single-lane [`RouteReceipt`] populated with primary `LaneEconomics`.
+pub(crate) fn finalize_single_receipt(
+    profile: hexcore_app::lineage::SystemProfileId,
+    model: String,
+    outcome: &SessionOutcome,
+    started: std::time::Instant,
+) -> RouteReceipt {
+    let mut receipt = RouteReceipt::from_outcome(profile, "runner", model, None, outcome);
+    let ms = started.elapsed().as_millis().max(1) as u64;
+    crate::lane_economics::attach_receipt_lanes(
+        &mut receipt,
+        outcome.tokens,
+        outcome.cost_nusd,
+        ms,
+        None,
+    );
+    receipt
+}
+
+/// Merges sidecar usage into `outcome` and populates primary + sidecar [`crate::lane_economics::LaneEconomics`].
+pub(crate) fn finalize_routed_receipt(
+    profile: hexcore_app::lineage::SystemProfileId,
+    primary: (&'static str, String),
+    sidecar: crate::profile_sidecar::SidecarPlanOutcome,
+    outcome: &mut SessionOutcome,
+    primary_started: std::time::Instant,
+) -> RouteReceipt {
+    let (p_ms, p_tok, p_cost) = (
+        primary_started.elapsed().as_millis().max(1) as u64,
+        outcome.tokens,
+        outcome.cost_nusd,
+    );
+    outcome.tokens.accum_assign(&sidecar.usage);
+    outcome.cost_nusd = outcome.cost_nusd.saturating_add(sidecar.cost_nusd);
+    let mut receipt =
+        RouteReceipt::from_outcome(profile, primary.0, primary.1, sidecar.summary, outcome);
+    crate::lane_economics::attach_receipt_lanes(
+        &mut receipt,
+        p_tok,
+        p_cost,
+        p_ms,
+        sidecar.lane_econ,
+    );
+    receipt
 }

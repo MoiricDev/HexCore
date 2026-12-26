@@ -322,7 +322,7 @@ impl OpenAiCompatAdapter {
                 Ok(resp) => break (resp, dispatch_instant),
                 Err(err) => {
                     let msg = format!("HTTP transport error: {err}");
-                    if attempt == 0 && msg.to_ascii_lowercase().contains("timeout") {
+                    if dialect_wire::should_retry_timeout(attempt, self.config.retry_policy, &msg) {
                         attempt += 1;
                         std::thread::sleep(Duration::from_millis(500));
                         continue;

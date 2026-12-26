@@ -11,13 +11,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-use hexcore_kernel::aletheia::WarrantedFact;
 use hexcore_kernel::json::push_json_escaped;
 use hexcore_memory::EpistemicBlackboard;
 
 pub(crate) mod canon_compact;
+mod relevance;
 pub use self::canon_compact::build_multi_source_index;
 use self::canon_compact::{compact_canon_hits, count_token_hits};
+pub use self::relevance::filter_relevant_facts;
 use crate::knowledge_rank::query_rank_tokens;
 use crate::ops_tools::search_local_realms_canon;
 use crate::perf_telemetry::PreGroundStats;
@@ -182,34 +183,11 @@ pub fn run_local_pre_ground(
     Some((block.trim_end().to_owned(), count, saved))
 }
 
-/// Filters `warranted_facts` by query-token relevance to eliminate off-topic Wikipedia dumps.
-pub fn filter_relevant_facts(facts: &mut Vec<WarrantedFact>, tokens: &[String]) {
-    if tokens.is_empty() || facts.is_empty() {
-        return;
-    }
-    let min_wiki_hits = if tokens.len() >= 3 { 2 } else { 1 };
-    let scored: Vec<(usize, WarrantedFact)> = facts
-        .drain(..)
-        .map(|f| {
-            let hay = format!("{} {}", f.triple.subject, f.triple.object);
-            (count_token_hits(&hay, tokens), f)
-        })
-        .collect();
-    let has_positive = scored.iter().any(|(s, _)| *s > 0);
-    for (score, f) in scored {
-        if has_positive && score == 0 {
-            continue;
-        }
-        let is_wiki = f.source_id.to_ascii_lowercase().contains("wikipedia.org");
-        if is_wiki && score < min_wiki_hits {
-            continue;
-        }
-        facts.push(f);
-    }
-}
-
 /// Filters off-topic facts and delegates relevance ranking to `knowledge_rank`.
-pub(crate) fn filter_and_rank_facts(facts: &mut Vec<WarrantedFact>, tokens: &[String]) {
+pub(crate) fn filter_and_rank_facts(
+    facts: &mut Vec<hexcore_kernel::aletheia::WarrantedFact>,
+    tokens: &[String],
+) {
     filter_relevant_facts(facts, tokens);
     crate::knowledge_rank::rank_warranted_facts(facts, tokens);
 }

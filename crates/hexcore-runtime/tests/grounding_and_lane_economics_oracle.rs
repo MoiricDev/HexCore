@@ -307,7 +307,10 @@ fn make_session_cfg(base: &std::path::Path) -> SessionConfig {
     fs::create_dir_all(&repo).expect("mkdir repo");
     fs::create_dir_all(&wal).expect("mkdir wal");
     let mut repos = BTreeMap::new();
-    repos.insert(String::from("demo"), fs::canonicalize(&repo).expect("canon"));
+    repos.insert(
+        String::from("demo"),
+        fs::canonicalize(&repo).expect("canon"),
+    );
     let mut cfg = SessionConfig::new(
         "econ-oracle",
         "You are HexCore.",
