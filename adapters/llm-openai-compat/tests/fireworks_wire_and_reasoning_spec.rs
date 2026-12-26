@@ -346,3 +346,71 @@ fn looped_dialect_serializes_tri_level_effort_preserved_history_and_guards_runaw
         "expected loop_thinking_runaway fault delta; got {deltas:?}"
     );
 }
+
+#[test]
+fn zero_retry_policy_does_not_retry_on_http_timeout() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use hexcore_ports::provider::{RetryPolicy, SpotFallback};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let addr = listener.local_addr().expect("local addr");
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let count_srv = Arc::clone(&accept_count);
+    let done_srv = Arc::clone(&done);
+    let srv = thread::spawn(move || {
+        let mut held = Vec::new();
+        while !done_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((sock, _)) => {
+                    count_srv.fetch_add(1, Ordering::Relaxed);
+                    held.push(sock);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(held);
+    });
+
+    let cfg = OpenAiCompatConfig {
+        base_url: format!("http://{addr}/fireworks.ai/inference/v1"),
+        model: String::from("accounts/fireworks/models/glm-5p3-flash"),
+        api_key: Some(OpenAiCompatConfig::bearer_secret("fw-test-key")),
+        service_tier: ServiceTier::Flex,
+        reasoning_effort: ReasoningEffort::Low,
+        retry_policy: RetryPolicy {
+            max_capacity_retries: 0,
+            base_backoff_ms: 0,
+            max_backoff_ms: 0,
+            spot_fallback: SpotFallback::None,
+        },
+        timeout_secs: 1,
+    };
+    let mut adapter = OpenAiCompatAdapter::new(cfg).expect("adapter");
+    let t0 = Instant::now();
+    let res = adapter.stream(&sample_prompt());
+    let elapsed = t0.elapsed();
+    done.store(true, Ordering::Relaxed);
+    srv.join().expect("join");
+
+    assert!(
+        res.is_err(),
+        "stalled zero-retry request must fail with timeout error"
+    );
+    assert_eq!(
+        accept_count.load(Ordering::Relaxed),
+        1,
+        "zero-retry adapter must not perform a second timeout retry connection"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "zero-retry timeout must fail fast (<3s), got {elapsed:?}"
+    );
+}
