@@ -10,23 +10,19 @@ fn visual_schema_stays_within_zone1_budget_and_types_matrix_cells() {
         VISUAL_DOCUMENT_JSON_SCHEMA.len()
     );
     assert!(
-        VISUAL_DOCUMENT_JSON_SCHEMA
-            .contains(r#""row":{"type":"integer"}"#),
+        VISUAL_DOCUMENT_JSON_SCHEMA.contains(r#""row":{"type":"integer"}"#),
         "matrix cell row must be typed integer: {VISUAL_DOCUMENT_JSON_SCHEMA}"
     );
     assert!(
-        VISUAL_DOCUMENT_JSON_SCHEMA
-            .contains(r#""col":{"type":"integer"}"#),
+        VISUAL_DOCUMENT_JSON_SCHEMA.contains(r#""col":{"type":"integer"}"#),
         "matrix cell col must be typed integer: {VISUAL_DOCUMENT_JSON_SCHEMA}"
     );
     assert!(
-        VISUAL_DOCUMENT_JSON_SCHEMA
-            .contains(r#""text":{"type":"string"}"#),
+        VISUAL_DOCUMENT_JSON_SCHEMA.contains(r#""text":{"type":"string"}"#),
         "matrix cell text must be typed string: {VISUAL_DOCUMENT_JSON_SCHEMA}"
     );
     assert!(
-        VISUAL_DOCUMENT_JSON_SCHEMA
-            .contains(r#""required":["row","col","text"]"#),
+        VISUAL_DOCUMENT_JSON_SCHEMA.contains(r#""required":["row","col","text"]"#),
         "matrix cell required must declare row, col, text: {VISUAL_DOCUMENT_JSON_SCHEMA}"
     );
 }
