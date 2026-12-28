@@ -50,6 +50,9 @@ pub(crate) fn take_pre_ground_stats(wi: u128) -> PreGroundStats {
         local_hits: 0,
         web_queries: 0,
         saved_bytes: 0,
+        stale_prevented: 0,
+        contested_claims: 0,
+        unanchored_rejected: 0,
     })
 }
 
@@ -288,6 +291,9 @@ pub(crate) fn assemble_turn_user_text(
         local_hits: 0,
         web_queries: 0,
         saved_bytes: 0,
+        stale_prevented: 0,
+        contested_claims: 0,
+        unanchored_rejected: 0,
     };
     if is_first_turn
         && let Some(raw_h) = handoff

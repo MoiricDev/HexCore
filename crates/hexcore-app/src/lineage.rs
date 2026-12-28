@@ -202,7 +202,31 @@ fn is_language_chat_model(model_id: &str) -> bool {
         .any(|needle| l.contains(needle))
 }
 
+/// Returns `true` for user-owned custom API adapters (`accounts/<acct>/models/<slug>` where
+/// `<acct>` is non-empty and not `"fireworks"`, case-insensitive).
+#[must_use]
+pub fn is_custom_account_adapter(model_id: &str) -> bool {
+    let trimmed = model_id.trim();
+    let mut parts = trimmed.split('/');
+    let (Some(p0), Some(acct), Some(p2), Some(slug), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    p0.eq_ignore_ascii_case("accounts")
+        && p2.eq_ignore_ascii_case("models")
+        && !acct.is_empty()
+        && !slug.is_empty()
+        && !acct.eq_ignore_ascii_case("fireworks")
+}
+
 /// Prunes superseded model snapshots and router duplicates, keeping only latest increments.
+/// Preserves user-owned custom account adapters in isolated buckets so they are never pruned
+/// against upstream catalog models.
 #[must_use]
 pub fn prune_superseded_increments(live_ids: &[String]) -> Vec<String> {
     let mut best: BTreeMap<(String, String), (ModelLineageKey, bool, String)> = BTreeMap::new();
@@ -213,7 +237,14 @@ pub fn prune_superseded_increments(live_ids: &[String]) -> Vec<String> {
         }
         let key = parse_model_increment(trimmed);
         let canonical = !is_router_alias(trimmed);
-        let bucket = (key.family_stem.clone(), key.tier_tag.clone());
+        let bucket = if is_custom_account_adapter(trimmed) {
+            (
+                alloc::format!("adapter:{}", trimmed.to_ascii_lowercase()),
+                String::new(),
+            )
+        } else {
+            (key.family_stem.clone(), key.tier_tag.clone())
+        };
         let replace = match best.get(&bucket) {
             None => true,
             Some((pk, pc, pid)) => {
@@ -370,8 +401,6 @@ mod adapter_tests {
             "accounts/fireworks/models/deepseek-v4p1-flash-1214"
         )));
         assert!(kept.contains(&String::from("accounts/moiric/models/atropos-rust-lora")));
-        assert!(kept.contains(&String::from(
-            "accounts/moiric/models/moiric-zone2-compact"
-        )));
+        assert!(kept.contains(&String::from("accounts/moiric/models/moiric-zone2-compact")));
     }
 }

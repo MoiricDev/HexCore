@@ -19,8 +19,9 @@ pub use capabilities::{
     CAPABILITY_DESCRIPTORS, CapabilityDescriptor, parse_json_document, parse_json_document_strict,
 };
 pub use catalog::{
-    default_usable_input_tokens, resolve_custody_and_fidelity, resolve_model_descriptor,
-    resolve_model_dialect,
+    default_usable_input_tokens, default_usable_input_tokens_with_base,
+    resolve_custody_and_fidelity, resolve_effective_catalog_model, resolve_model_descriptor,
+    resolve_model_descriptor_with_base, resolve_model_dialect, resolve_model_dialect_with_base,
 };
 pub use dialect_registry::DialectRegistry;
 pub use hexcore_kernel::context::{
@@ -79,8 +80,8 @@ pub use hexcore_kernel::warrant::{
 };
 pub use hexcore_ports::dialect::ModelDialectAdapterPort;
 pub use lineage::{
-    ModelLineageKey, SpecialistRole, SystemProfileId, parse_model_increment,
-    prune_superseded_increments, resolve_latest_for_role,
+    ModelLineageKey, SpecialistRole, SystemProfileId, is_custom_account_adapter,
+    parse_model_increment, prune_superseded_increments, resolve_latest_for_role,
 };
 pub use workflows::{
     OwnedToolArgBinding, OwnedToolSlotSpec, PrefixOpOutcome, PrefixPlanReport, PrefixSlotOperation,

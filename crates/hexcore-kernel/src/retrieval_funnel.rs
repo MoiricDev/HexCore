@@ -276,6 +276,89 @@ pub fn detect_cache_miss_anomaly(
     }
 }
 
+/// Floor mixing weight (`eta = 0.01`) for the unreflected conformal supermartingale (`BH-09`).
+pub const CONFORMAL_EPROCESS_ETA_BPS: u64 = 100;
+/// Ville anytime-valid alarm threshold in Q16 fixed-point (`W_t >= 20.0`, `alpha <= 0.05`).
+pub const CONFORMAL_EPROCESS_VILLE_ALARM_Q16: u64 = 20 * 65_536;
+/// Overflow-safe upper clamp for supermartingale wealth (`10,000.0` in Q16).
+pub const CONFORMAL_EPROCESS_MAX_WEALTH_Q16: u64 = 10_000 * 65_536;
+
+/// Output of one [`ConformalEProcessTracker::observe`] update (`O(1)`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConformalStepOutcome {
+    pub wealth_q16: u64,
+    pub brier_err_bps: u32,
+    pub ville_alarm: bool,
+}
+
+/// Pure `#![no_std]` integer unreflected wealth-floored conformal supermartingale and EWMA Brier
+/// tracker pairing Gate-1 confidence predictions (`p_hat_bps`) with binary verifier warrants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConformalEProcessTracker {
+    wealth_q16: u64,
+    brier_err_bps: u32,
+    observations: u64,
+    bet_lambda_bps: u16,
+    ewma_alpha_bps: u16,
+}
+
+impl Default for ConformalEProcessTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConformalEProcessTracker {
+    /// Initializes a unit-wealth (`1.0` in Q16) tracker with `lambda = 0.50` and `alpha = 0.20`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            wealth_q16: 65_536,
+            brier_err_bps: 0,
+            observations: 0,
+            bet_lambda_bps: 5_000,
+            ewma_alpha_bps: 2_000,
+        }
+    }
+
+    /// Updates the unreflected wealth-floored supermartingale and EWMA Brier error (`O(1)`).
+    ///
+    /// Under a calibrated predictor (`E[p_hat - y] = 0`), `E[E_t] = 1`, preserving Ville's
+    /// supermartingale bound without Page's CUSUM reflection inflation.
+    pub fn observe(&mut self, p_hat_bps: u16, warranted: bool) -> ConformalStepOutcome {
+        let p = p_hat_bps.min(10_000) as i64;
+        let y = if warranted { 10_000i64 } else { 0i64 };
+        let diff = p - y;
+
+        let bet_term = (i64::from(self.bet_lambda_bps) * diff) / 10_000i64;
+        let e_bps = (10_000i64 + bet_term).clamp(1_000, 20_000) as u64;
+
+        let raw_next = (u128::from(self.wealth_q16) * u128::from(e_bps)) / 10_000u128;
+        let eta = u128::from(CONFORMAL_EPROCESS_ETA_BPS);
+        let floored = ((10_000u128 - eta) * raw_next + eta * 65_536u128) / 10_000u128;
+        self.wealth_q16 = floored.min(u128::from(CONFORMAL_EPROCESS_MAX_WEALTH_Q16)) as u64;
+
+        let abs_diff = u128::from(diff.unsigned_abs());
+        let sq_bps = ((abs_diff * abs_diff) / 10_000u128) as u32;
+        if self.observations == 0 {
+            self.brier_err_bps = sq_bps;
+        } else {
+            let alpha = u128::from(self.ewma_alpha_bps);
+            let ewma = (alpha * u128::from(sq_bps)
+                + (10_000u128 - alpha) * u128::from(self.brier_err_bps))
+                / 10_000u128;
+            self.brier_err_bps = ewma as u32;
+        }
+        self.observations = self.observations.saturating_add(1);
+
+        ConformalStepOutcome {
+            wealth_q16: self.wealth_q16,
+            brier_err_bps: self.brier_err_bps,
+            ville_alarm: self.wealth_q16 >= CONFORMAL_EPROCESS_VILLE_ALARM_Q16,
+        }
+    }
+}
+
 #[cfg(test)]
 mod conformal_tests {
     use super::*;

@@ -5,11 +5,36 @@
 //! Time complexity: `O(|provider| + |model_id|)` per lookup. Space complexity: `O(|provider| + |model_id|)`.
 
 pub use hexcore_app::catalog::{
-    default_usable_input_tokens, resolve_custody_and_fidelity, resolve_model_descriptor,
-    resolve_model_dialect,
+    default_usable_input_tokens, default_usable_input_tokens_with_base,
+    resolve_custody_and_fidelity, resolve_effective_catalog_model, resolve_model_descriptor,
+    resolve_model_descriptor_with_base, resolve_model_dialect, resolve_model_dialect_with_base,
 };
 
 use crate::pricing::PricingSchedule;
+
+/// Returns the nano-USD pricing schedule for `(model_id, tier)` resolving optional backing
+/// `base_model` overrides (or inline `@base=...`) so serverless LoRA adapters inherit exact
+/// zero-markup base-model pricing (`O(|model_id|)`).
+#[must_use]
+pub fn default_pricing_for_model_and_tier_with_base(
+    model_id: &str,
+    base_model: Option<&str>,
+    tier: hexcore_ports::provider::ServiceTier,
+) -> PricingSchedule {
+    let effective = resolve_effective_catalog_model(model_id, base_model);
+    default_pricing_for_model_and_tier(effective, tier)
+}
+
+/// Returns the default nano-USD pricing schedule resolving optional backing `base_model`
+/// overrides (or inline `@base=...`) (`O(|model_id|)`).
+#[must_use]
+pub fn default_pricing_for_model_with_base(
+    model_id: &str,
+    base_model: Option<&str>,
+) -> PricingSchedule {
+    let effective = resolve_effective_catalog_model(model_id, base_model);
+    default_pricing_for_model(effective)
+}
 
 /// Returns the nano-USD token pricing schedule for `(model_id, tier)` (`O(|model_id|)`).
 ///
@@ -286,17 +311,11 @@ mod tests {
         );
 
         let inline = "accounts/moiric/models/atropos-rust-lora@base=accounts/fireworks/models/deepseek-v4p1-flash-1214";
-        let inline_price = default_pricing_for_model_and_tier_with_base(
-            inline,
-            None,
-            ServiceTier::FlexSpot,
-        );
+        let inline_price =
+            default_pricing_for_model_and_tier_with_base(inline, None, ServiceTier::FlexSpot);
         assert!(inline_price.is_known);
         assert_eq!(inline_price.input_nusd_per_token, 38);
         assert_eq!(inline_price.output_nusd_per_token, 300);
-        assert_eq!(
-            resolve_effective_catalog_model(inline, None),
-            base
-        );
+        assert_eq!(resolve_effective_catalog_model(inline, None), base);
     }
 }

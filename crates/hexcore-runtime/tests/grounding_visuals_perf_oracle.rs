@@ -329,11 +329,15 @@ fn perf_json_encodes_token_physics_origin_lanes_and_tool_breakdown() {
     let j = Json::parse(&json_str).expect("perf JSON must parse");
     let pg_json = j.field("pre_ground").expect("pre_ground block");
     assert_eq!(
-        pg_json.field("stale_prevented").and_then(Json::as_u64_lenient),
+        pg_json
+            .field("stale_prevented")
+            .and_then(Json::as_u64_lenient),
         Some(3)
     );
     assert_eq!(
-        pg_json.field("contested_claims").and_then(Json::as_u64_lenient),
+        pg_json
+            .field("contested_claims")
+            .and_then(Json::as_u64_lenient),
         Some(1)
     );
     assert_eq!(
