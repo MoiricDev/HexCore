@@ -20,12 +20,15 @@ use crate::protocol_uds::emit::emit_v1_event;
 use crate::protocol_uds::state::V1ChannelState;
 use crate::session::{SessionConfig, SessionOutcome};
 
-/// Compact summary of pre-reasoning grounding savings for a single turn.
+/// Compact summary of pre-reasoning grounding savings and Aletheia bitemporal counters (`BH-08`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PreGroundStats {
     pub local_hits: u32,
     pub web_queries: u32,
     pub saved_bytes: u64,
+    pub stale_prevented: u32,
+    pub contested_claims: u32,
+    pub unanchored_rejected: u32,
 }
 
 fn push_kv_str(out: &mut String, first: bool, key: &str, val: &str) {
@@ -192,8 +195,13 @@ pub(crate) fn build_turn_perf_json_with_fallback(
         ));
     }
     out.push_str(&format!(
-        "]}},\"pre_ground\":{{\"local_hits\":{},\"web_queries\":{},\"saved_bytes\":{}}}}}",
-        pre_ground.local_hits, pre_ground.web_queries, pre_ground.saved_bytes
+        "]}},\"pre_ground\":{{\"local_hits\":{},\"web_queries\":{},\"saved_bytes\":{},\"stale_prevented\":{},\"contested_claims\":{},\"unanchored_rejected\":{}}}}}",
+        pre_ground.local_hits,
+        pre_ground.web_queries,
+        pre_ground.saved_bytes,
+        pre_ground.stale_prevented,
+        pre_ground.contested_claims,
+        pre_ground.unanchored_rejected
     ));
     out
 }

@@ -39,6 +39,7 @@ const FORBIDDEN_SECRET_KEYS: &[&str] = &[
 pub struct ProfileConfig {
     pub provider: Option<ProviderPreset>,
     pub model: Option<String>,
+    pub base_model: Option<String>,
     pub base_url: Option<String>,
     pub service_tier: Option<ServiceTier>,
     pub spot_fallback: Option<SpotFallback>,
@@ -55,6 +56,7 @@ pub struct ResolvedUserConfig {
     pub active_profile: Option<String>,
     pub provider: Option<ProviderPreset>,
     pub model: Option<String>,
+    pub base_model: Option<String>,
     pub base_url: Option<String>,
     pub service_tier: Option<ServiceTier>,
     pub spot_fallback: Option<SpotFallback>,
@@ -70,6 +72,7 @@ pub struct UserConfig {
     pub active_profile: Option<String>,
     pub provider: Option<ProviderPreset>,
     pub model: Option<String>,
+    pub base_model: Option<String>,
     pub base_url: Option<String>,
     pub service_tier: Option<ServiceTier>,
     pub spot_fallback: Option<SpotFallback>,
@@ -103,6 +106,7 @@ impl UserConfig {
                 active_profile: None,
                 provider: self.provider,
                 model: self.model.clone(),
+                base_model: self.base_model.clone(),
                 base_url: self.base_url.clone(),
                 service_tier: self.service_tier,
                 spot_fallback: self.spot_fallback,
@@ -122,6 +126,13 @@ impl UserConfig {
             model: profile.model.clone().or_else(|| {
                 if same_provider {
                     self.model.clone()
+                } else {
+                    None
+                }
+            }),
+            base_model: profile.base_model.clone().or_else(|| {
+                if same_provider {
+                    self.base_model.clone()
                 } else {
                     None
                 }
@@ -458,6 +469,13 @@ pub fn load_config(path: &Path) -> Result<UserConfig, String> {
                     }
                     profile.model = Some(s);
                 }
+                "base_model" => {
+                    let s = parse_toml_string(v_raw, key, path)?;
+                    if s.is_empty() {
+                        return Err(format!("empty `base_model` in `[profiles.{prof_name}]`"));
+                    }
+                    profile.base_model = Some(s);
+                }
                 "base_url" => {
                     let s = parse_toml_string(v_raw, key, path)?;
                     if s.is_empty() {
@@ -519,6 +537,13 @@ pub fn load_config(path: &Path) -> Result<UserConfig, String> {
                         return Err(format!("empty `model` in {}", path.display()));
                     }
                     cfg.model = Some(s);
+                }
+                "base_model" => {
+                    let s = parse_toml_string(v_raw, key, path)?;
+                    if s.is_empty() {
+                        return Err(format!("empty `base_model` in {}", path.display()));
+                    }
+                    cfg.base_model = Some(s);
                 }
                 "base_url" => {
                     let s = parse_toml_string(v_raw, key, path)?;
@@ -598,6 +623,9 @@ pub fn save_config(path: &Path, cfg: &UserConfig) -> Result<(), String> {
     if let Some(m) = &cfg.model {
         out.push_str(&format!("model = \"{}\"\n", escape_toml(m)));
     }
+    if let Some(bm) = &cfg.base_model {
+        out.push_str(&format!("base_model = \"{}\"\n", escape_toml(bm)));
+    }
     if let Some(u) = &cfg.base_url {
         out.push_str(&format!("base_url = \"{}\"\n", escape_toml(u)));
     }
@@ -629,6 +657,9 @@ pub fn save_config(path: &Path, cfg: &UserConfig) -> Result<(), String> {
         }
         if let Some(m) = &prof.model {
             out.push_str(&format!("model = \"{}\"\n", escape_toml(m)));
+        }
+        if let Some(bm) = &prof.base_model {
+            out.push_str(&format!("base_model = \"{}\"\n", escape_toml(bm)));
         }
         if let Some(u) = &prof.base_url {
             out.push_str(&format!("base_url = \"{}\"\n", escape_toml(u)));
