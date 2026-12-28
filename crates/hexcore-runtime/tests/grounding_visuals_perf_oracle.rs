@@ -313,6 +313,9 @@ fn perf_json_encodes_token_physics_origin_lanes_and_tool_breakdown() {
         local_hits: 2,
         web_queries: 1,
         saved_bytes: 3_400,
+        stale_prevented: 3,
+        contested_claims: 1,
+        unanchored_rejected: 2,
     };
     let json_str = build_turn_perf_json(
         1,
@@ -324,6 +327,21 @@ fn perf_json_encodes_token_physics_origin_lanes_and_tool_breakdown() {
         &pg,
     );
     let j = Json::parse(&json_str).expect("perf JSON must parse");
+    let pg_json = j.field("pre_ground").expect("pre_ground block");
+    assert_eq!(
+        pg_json.field("stale_prevented").and_then(Json::as_u64_lenient),
+        Some(3)
+    );
+    assert_eq!(
+        pg_json.field("contested_claims").and_then(Json::as_u64_lenient),
+        Some(1)
+    );
+    assert_eq!(
+        pg_json
+            .field("unanchored_rejected")
+            .and_then(Json::as_u64_lenient),
+        Some(2)
+    );
     assert_eq!(j.field("profile").and_then(Json::as_str), Some("tandem"));
     assert_eq!(
         j.field("provider").and_then(Json::as_str),

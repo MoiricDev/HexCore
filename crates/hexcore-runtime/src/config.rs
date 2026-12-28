@@ -678,6 +678,9 @@ mod tests {
             model: Some(String::from(
                 "accounts/fireworks/models/nemotron-3-5-lightning-30b-a3b",
             )),
+            base_model: Some(String::from(
+                "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+            )),
             base_url: None,
             service_tier: Some(ServiceTier::Spot),
             spot_fallback: Some(SpotFallback::None),

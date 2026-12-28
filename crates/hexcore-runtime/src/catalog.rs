@@ -254,4 +254,49 @@ mod tests {
         );
         assert!(thinking.user_msg_folds_prior_reasoning);
     }
+
+    #[test]
+    fn resolves_fireworks_smi_lora_pricing_dialect_custody_and_context_from_base_model() {
+        use hexcore_kernel::context::ReasoningEffortCodec;
+        use hexcore_ports::provider::ServiceTier;
+
+        let adapter = "accounts/moiric/models/atropos-rust-lora";
+        let base = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
+
+        let price = default_pricing_for_model_and_tier_with_base(
+            adapter,
+            Some(base),
+            ServiceTier::FlexSpot,
+        );
+        assert!(price.is_known);
+        assert_eq!(price.input_nusd_per_token, 38);
+        assert_eq!(price.cached_input_nusd_per_token, 0);
+        assert_eq!(price.output_nusd_per_token, 300);
+
+        let dialect = resolve_model_dialect_with_base("fireworks", adapter, Some(base));
+        assert_eq!(dialect.family_id, "deepseek");
+        assert_eq!(dialect.custody, ServingCustody::ManagedOpenWeights);
+        assert_eq!(
+            dialect.execution.effort_codec,
+            ReasoningEffortCodec::ContinuousScale100
+        );
+        assert_eq!(
+            default_usable_input_tokens_with_base(adapter, Some(base)),
+            983_040
+        );
+
+        let inline = "accounts/moiric/models/atropos-rust-lora@base=accounts/fireworks/models/deepseek-v4p1-flash-1214";
+        let inline_price = default_pricing_for_model_and_tier_with_base(
+            inline,
+            None,
+            ServiceTier::FlexSpot,
+        );
+        assert!(inline_price.is_known);
+        assert_eq!(inline_price.input_nusd_per_token, 38);
+        assert_eq!(inline_price.output_nusd_per_token, 300);
+        assert_eq!(
+            resolve_effective_catalog_model(inline, None),
+            base
+        );
+    }
 }

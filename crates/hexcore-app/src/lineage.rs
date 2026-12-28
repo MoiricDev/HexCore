@@ -344,3 +344,34 @@ pub fn resolve_latest_for_role(
         }
     }
 }
+
+#[cfg(test)]
+mod adapter_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_custom_account_adapters_alongside_upstream_models() {
+        assert!(is_custom_account_adapter(
+            "accounts/moiric/models/atropos-rust-lora"
+        ));
+        assert!(!is_custom_account_adapter(
+            "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+        ));
+        assert!(!is_custom_account_adapter("local-qwen3-4b"));
+
+        let live = alloc::vec![
+            String::from("accounts/fireworks/models/deepseek-v4p1-flash-1017"),
+            String::from("accounts/fireworks/models/deepseek-v4p1-flash-1214"),
+            String::from("accounts/moiric/models/atropos-rust-lora"),
+            String::from("accounts/moiric/models/moiric-zone2-compact"),
+        ];
+        let kept = prune_superseded_increments(&live);
+        assert!(kept.contains(&String::from(
+            "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+        )));
+        assert!(kept.contains(&String::from("accounts/moiric/models/atropos-rust-lora")));
+        assert!(kept.contains(&String::from(
+            "accounts/moiric/models/moiric-zone2-compact"
+        )));
+    }
+}

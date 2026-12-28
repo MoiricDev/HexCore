@@ -275,3 +275,51 @@ pub fn detect_cache_miss_anomaly(
         None
     }
 }
+
+#[cfg(test)]
+mod conformal_tests {
+    use super::*;
+
+    #[test]
+    fn unreflected_conformal_eprocess_stays_below_ville_on_calibrated_and_alarms_on_overconfidence()
+    {
+        assert_eq!(CONFORMAL_EPROCESS_ETA_BPS, 100);
+        assert_eq!(CONFORMAL_EPROCESS_VILLE_ALARM_Q16, 20 * 65_536);
+
+        // Calibrated alternating stream: p = 0.50, y = 0, 1, 0, 1... stays well below Ville alarm.
+        let mut cal = ConformalEProcessTracker::new();
+        for i in 0..200u32 {
+            let out = cal.observe(5_000, i % 2 == 1);
+            assert!(
+                !out.ville_alarm,
+                "calibrated stream alarmed at step {i}: wealth_q16={}",
+                out.wealth_q16
+            );
+            assert!(out.wealth_q16 < CONFORMAL_EPROCESS_VILLE_ALARM_Q16);
+        }
+
+        // Overconfident miscalibrated stream: p = 0.90, y = false repeated trips Ville alarm.
+        let mut mis = ConformalEProcessTracker::new();
+        let mut tripped = false;
+        let mut last = ConformalStepOutcome::default();
+        for _ in 0..40 {
+            last = mis.observe(9_000, false);
+            if last.ville_alarm {
+                tripped = true;
+            }
+        }
+        assert!(
+            tripped,
+            "miscalibrated stream must trip Ville alarm; wealth_q16={}",
+            last.wealth_q16
+        );
+        assert!(last.brier_err_bps > 5_000);
+
+        // Overflow resilience over 1,000 extreme steps.
+        let mut ext = ConformalEProcessTracker::new();
+        for _ in 0..1_000 {
+            let out = ext.observe(10_000, false);
+            assert!(out.wealth_q16 <= CONFORMAL_EPROCESS_MAX_WEALTH_Q16);
+        }
+    }
+}

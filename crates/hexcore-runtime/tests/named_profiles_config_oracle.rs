@@ -38,6 +38,7 @@ fn non_destructive_named_profiles_preserve_top_level_defaults_and_resolve_cleanl
         ProfileConfig {
             provider: Some(ProviderPreset::Acumen),
             model: Some(String::from("acumen-edge-4b")),
+            base_model: None,
             base_url: Some(String::from("http://100.64.0.10:8080/v1")),
             service_tier: None,
             spot_fallback: None,
@@ -52,6 +53,7 @@ fn non_destructive_named_profiles_preserve_top_level_defaults_and_resolve_cleanl
         ProfileConfig {
             provider: Some(ProviderPreset::Acumen),
             model: None,
+            base_model: None,
             base_url: Some(String::from("http://10.77.0.2:8080/v1")),
             service_tier: None,
             spot_fallback: None,
@@ -68,6 +70,9 @@ fn non_destructive_named_profiles_preserve_top_level_defaults_and_resolve_cleanl
         model: Some(String::from(
             "accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b",
         )),
+        base_model: Some(String::from(
+            "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+        )),
         base_url: Some(String::from("https://api.fireworks.ai/inference/v1")),
         service_tier: Some(ServiceTier::Spot),
         spot_fallback: Some(SpotFallback::None),
@@ -82,10 +87,20 @@ fn non_destructive_named_profiles_preserve_top_level_defaults_and_resolve_cleanl
     let loaded = load_config(&path).expect("load config with profiles");
     assert_eq!(loaded, cfg);
 
+    // Cross-provider switch clears top-level Fireworks base_model.
+    let eff_g15 = loaded
+        .resolve_effective(Some("g15-minimal"))
+        .expect("resolve g15-minimal");
+    assert_eq!(eff_g15.base_model, None);
+
     // Without --profile and with active_profile == None: top-level Fireworks default preserved.
     let eff_default = loaded.resolve_effective(None).expect("resolve default");
     assert_eq!(eff_default.active_profile, None);
     assert_eq!(eff_default.provider, Some(ProviderPreset::Fireworks));
+    assert_eq!(
+        eff_default.base_model.as_deref(),
+        Some("accounts/fireworks/models/deepseek-v4p1-flash-1214")
+    );
     assert_eq!(
         eff_default.model.as_deref(),
         Some("accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b")
