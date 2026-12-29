@@ -365,3 +365,122 @@ fn conjectured_observed_and_verified_records_survive_wal_reopen_and_consolidatio
 
     fs::remove_dir_all(&dir).expect("cleanup scratch dir");
 }
+
+#[test]
+fn display_errors_and_uppercase_or_malformed_wal_hex_branches_are_enforced() {
+    assert_eq!(
+        MemoryStoreError::UnwarrantedVerifiedWrite.to_string(),
+        "verified memory write requires valid Contract C ExecutionEvidence"
+    );
+    assert_eq!(
+        MemoryStoreError::Io(String::from("disk full")).to_string(),
+        "memory store I/O error: disk full"
+    );
+    assert_eq!(
+        MemoryStoreError::CorruptWalLine {
+            line: 7,
+            detail: String::from("bad json")
+        }
+        .to_string(),
+        "corrupt WAL record at line 7: bad json"
+    );
+
+    // 1. Mixed uppercase 'A'..'F', lowercase 'a'..'f', and '0'..'9' in both hi and lo nibbles.
+    let (dir, wal) = scratch_wal_path("uppercase-hex");
+    let upper_warrant = "0123456789ABCDEFabcdefA0B1C2D3E4F50A1B2C3D4E5F60718293A4B5C6D7E8";
+    let upper_path = "FEDCBA9876543210fedcba9876543210A55A0FF0123456789ABCDEF012345678";
+    let upper_pre = "ABCDEF0123456789abcdef0123456789CAFEBABEDEADBEEF0011223344556677";
+    fs::write(
+        &wal,
+        format!(
+            concat!(
+                r#"{{"kind":"episodic","seq":1,"session_id":"u","epoch":1,"role":"oracle","status":3,"warrant_digest":"{w}","content":"upper verified"}}"#,
+                "\n",
+                r#"{{"kind":"episodic","seq":2,"session_id":"u","epoch":1,"role":"sensor","status":1,"anchor_repo":77,"anchor_path":"{p}","anchor_pre":"{r}","content":"upper observed"}}"#,
+                "\n",
+                r#"{{"kind":"triple","id":1,"subject":"s","predicate":"p","object":"o","valid_from":1,"status":3,"confidence_q16":60000,"source_seq":1,"warrant_digest":"{w}"}}"#,
+                "\n"
+            ),
+            w = upper_warrant,
+            p = upper_path,
+            r = upper_pre,
+        ),
+    )
+    .expect("write uppercase WAL");
+
+    let store = PersistentMemoryStore::open(&wal).expect("open uppercase WAL");
+    assert_eq!(store.episodic_records().len(), 2);
+    let wd = store.episodic_records()[0]
+        .warrant_digest
+        .expect("decoded warrant");
+    assert_eq!(wd[0], 0x01);
+    assert_eq!(wd[5], 0xAB);
+    assert_eq!(wd[6], 0xCD);
+    assert_eq!(wd[7], 0xEF);
+    assert_eq!(wd[8], 0xab);
+    assert_eq!(wd[11], 0xA0);
+    assert_eq!(wd[17], 0x0A);
+    assert_eq!(wd[31], 0xE8);
+
+    let anc = store.episodic_records()[1].anchor.expect("decoded anchor");
+    assert_eq!(anc.repo_hash, 77);
+    assert_eq!(anc.path_hash[0], 0xFE);
+    assert_eq!(anc.pre_image[0], 0xAB);
+
+    // 2. Invalid warrant_digest hex (wrong length, all-zero, invalid hi/lo ASCII boundaries) fails closed.
+    let bad_warrants = [
+        String::from("ABCD"),
+        "0".repeat(64),
+        format!("/{}", "a".repeat(63)),
+        format!("a/{}", "a".repeat(62)),
+        format!(":{}", "a".repeat(63)),
+        format!("a:{}", "a".repeat(62)),
+        format!("@{}", "a".repeat(63)),
+        format!("a@{}", "a".repeat(62)),
+        format!("G{}", "a".repeat(63)),
+        format!("aG{}", "a".repeat(62)),
+        format!("`{}", "a".repeat(63)),
+        format!("a`{}", "a".repeat(62)),
+        format!("g{}", "a".repeat(63)),
+        format!("ag{}", "a".repeat(62)),
+    ];
+    for bad in &bad_warrants {
+        fs::write(
+            &wal,
+            format!(
+                r#"{{"kind":"episodic","seq":1,"session_id":"u","epoch":1,"role":"oracle","status":3,"warrant_digest":"{bad}","content":"bad"}}"#
+            ),
+        )
+        .expect("write bad warrant WAL");
+        assert_eq!(
+            PersistentMemoryStore::open(&wal).unwrap_err(),
+            MemoryStoreError::UnwarrantedVerifiedWrite,
+            "expected UnwarrantedVerifiedWrite for `{bad}`"
+        );
+    }
+
+    // 3. Malformed anchor fields fail closed with CorruptWalLine.
+    let bad_anchors = [
+        format!(
+            r#"{{"kind":"episodic","seq":1,"session_id":"u","epoch":1,"role":"sensor","status":1,"anchor_repo":1,"anchor_pre":"{upper_pre}","content":"missing path"}}"#
+        ),
+        format!(
+            r#"{{"kind":"episodic","seq":1,"session_id":"u","epoch":1,"role":"sensor","status":1,"anchor_repo":1,"anchor_path":"{upper_path}","content":"missing pre"}}"#
+        ),
+        format!(
+            r#"{{"kind":"episodic","seq":1,"session_id":"u","epoch":1,"role":"sensor","status":1,"anchor_repo":1,"anchor_path":"ZZZZ","anchor_pre":"{upper_pre}","content":"bad path"}}"#
+        ),
+        format!(
+            r#"{{"kind":"episodic","seq":1,"session_id":"u","epoch":1,"role":"sensor","status":1,"anchor_repo":1,"anchor_path":"{upper_path}","anchor_pre":"ZZZZ","content":"bad pre"}}"#
+        ),
+    ];
+    for line in &bad_anchors {
+        fs::write(&wal, line).expect("write bad anchor WAL");
+        match PersistentMemoryStore::open(&wal) {
+            Err(MemoryStoreError::CorruptWalLine { line: 1, .. }) => {}
+            other => panic!("expected CorruptWalLine at line 1, got {other:?}"),
+        }
+    }
+
+    fs::remove_dir_all(&dir).expect("cleanup scratch dir");
+}

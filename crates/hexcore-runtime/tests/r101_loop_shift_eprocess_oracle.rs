@@ -4,15 +4,26 @@
 //! wealth-floored `ConformalEProcessTracker` (`W_t >= 20` Ville alarm) wired into `profile_gate.rs`.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 
+use hexcore_kernel::json::Json;
 use hexcore_kernel::retrieval_funnel::{
     CONFORMAL_EPROCESS_ETA_BPS, CONFORMAL_EPROCESS_ETA_PPM, CONFORMAL_EPROCESS_PPM_SCALE,
     CONFORMAL_EPROCESS_VILLE_ALARM_Q16, ConformalEProcessTracker, DEFAULT_LOOP_SHIFT_THRESHOLD_Q16,
     LoopShiftFilter,
 };
+use hexcore_ports::telemetry::NoopTelemetryPort;
+use hexcore_runtime::plane_tools::exec_realms_query_with_bin;
 use hexcore_runtime::profile_gate::{
     GATE0_CONFORMAL_ETA_PPM, Gate0ConformalGuard, Gate0Decision, SideEffectVerificationGate,
+    is_turn_outcome_warranted, should_observe_gate0_turn,
 };
+use hexcore_runtime::{PersistentSession, ProfilePoolRouter, SessionConfig, SystemProfileId};
+use hexcore_sandbox::LinuxOsSandbox;
+use llm_fake::{FakeLlmAdapter, FakeTurnScript};
 
 /// Deterministic integer SplitMix64 PRNG for repeatable stationary calibration sweeps.
 fn splitmix64(state: &mut u64) -> u64 {
@@ -217,4 +228,230 @@ fn profile_gate_triggers_mandatory_one_hop_span_and_arbiter_verification_on_side
         ),
         expected_gate
     );
+}
+
+#[test]
+fn side_effect_trim_delimiters_turn_warrant_truth_table_and_fhs_bin_resolution() {
+    assert_eq!(Gate0ConformalGuard::default(), Gate0ConformalGuard::new());
+
+    let mut guard = Gate0ConformalGuard::default();
+    let mut last_step = guard.observe_loop_shift(32_768, Some(16_384));
+    assert_eq!(guard.last_outcome(), last_step.conformal);
+    while !last_step.conformal.ville_alarm {
+        last_step = guard.observe_loop_shift(32_768, Some(16_384));
+    }
+    assert_eq!(guard.last_outcome(), last_step.conformal);
+
+    let expected_gate = SideEffectVerificationGate::RequireOneHopSpanAndArbiter {
+        wealth_q16: last_step.conformal.wealth_q16,
+        filtered_shift_q16: last_step.filter.filtered_shift_q16,
+        council_jsd_q16: Some(16_384),
+        verification_hops: 1,
+    };
+
+    // Leading/trailing `_` and `-` MUST NOT be stripped into bare side-effect verbs.
+    assert_eq!(
+        guard.evaluate_prompt_side_effect_gate(
+            "inspect _edit and edit_ and --patch and patch-",
+            false
+        ),
+        SideEffectVerificationGate::StandardExecution
+    );
+    // Punctuation wrappers and explicit_side_effect = true MUST trigger mandatory 1-hop gate.
+    assert_eq!(
+        guard.evaluate_prompt_side_effect_gate("please (patch) the file", false),
+        expected_gate
+    );
+    assert_eq!(
+        guard.evaluate_prompt_side_effect_gate("hello", true),
+        expected_gate
+    );
+
+    // Prompt filter for Gate-0 conformal observation (non-empty, non-slash turns only).
+    assert!(should_observe_gate0_turn("hello"));
+    assert!(should_observe_gate0_turn("  inspect src/lib.rs  "));
+    assert!(!should_observe_gate0_turn(""));
+    assert!(!should_observe_gate0_turn("   \t\n  "));
+    assert!(!should_observe_gate0_turn("/help"));
+    assert!(!should_observe_gate0_turn("  /status"));
+
+    // Exhaustive 8-row truth table for `is_turn_outcome_warranted`.
+    assert!(is_turn_outcome_warranted(false, "ok", false));
+    assert!(!is_turn_outcome_warranted(true, "ok", false));
+    assert!(!is_turn_outcome_warranted(false, "error", false));
+    assert!(!is_turn_outcome_warranted(false, "ok", true));
+    assert!(!is_turn_outcome_warranted(true, "error", false));
+    assert!(!is_turn_outcome_warranted(true, "ok", true));
+    assert!(!is_turn_outcome_warranted(false, "error", true));
+    assert!(!is_turn_outcome_warranted(true, "error", true));
+
+    // Exercise live `ProfilePoolRouter::run_user_turn_direct` conformal update on error vs ok turns.
+    let root = if Path::new("/data/tmp").is_dir() {
+        PathBuf::from("/data/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let scratch = root.join(format!("hx-r101-router-mut-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    let repo_dir = scratch.join("repo");
+    let wal_dir = scratch.join("wal");
+    let wal_ok_dir = scratch.join("wal-ok");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    fs::create_dir_all(&wal_dir).expect("mkdir wal");
+    fs::create_dir_all(&wal_ok_dir).expect("mkdir wal-ok");
+
+    let mut repos = BTreeMap::new();
+    repos.insert(
+        String::from("demo"),
+        fs::canonicalize(&repo_dir).expect("canon repo"),
+    );
+    let mut cfg = SessionConfig::new(
+        "r101-router-mut",
+        "Answer concisely.",
+        "",
+        "fake",
+        "fake-runner",
+        4,
+        1024,
+        repos.clone(),
+        false,
+        true,
+    );
+    cfg.wal_dir = Some(wal_dir);
+    cfg.work_item_id = 1;
+    cfg.interactive_confirm = false;
+
+    let mut cfg_ok = cfg.clone();
+    cfg_ok.run_id = String::from("r101-router-mut-ok");
+    cfg_ok.wal_dir = Some(wal_ok_dir);
+
+    // Empty synthesis script queue forces an error turn (`warranted == false` -> wealth increases);
+    // blank and slash inputs must NOT advance conformal wealth, whereas 18 failing `"hello"` turns MUST trip alarm.
+    let runner = FakeLlmAdapter::new(32);
+    let synth = FakeLlmAdapter::new(32);
+    let mut decider = FakeLlmAdapter::new(32);
+    for _ in 0..24 {
+        decider.push_script(FakeTurnScript::text(
+            r#"{"intent":"chat","target_files":[],"target_symbols":[],"questions":[],"needs_clarification":false}"#,
+        ));
+    }
+    let compressor = FakeLlmAdapter::new(32);
+    let mut router = ProfilePoolRouter::single(Box::new(runner), "fake-runner")
+        .with_synthesis_lanes(
+            Box::new(synth),
+            Box::new(decider),
+            Box::new(compressor),
+            "fake-synth",
+        );
+    router
+        .set_active_profile(SystemProfileId::Tandem)
+        .expect("tandem");
+    let mut session =
+        PersistentSession::open(cfg, &router.runner_router(), None).expect("open session");
+    let spent = AtomicU64::new(0);
+    let telemetry = NoopTelemetryPort;
+    let mut sandbox = LinuxOsSandbox::default();
+
+    for ignored_prompt in ["   ", "/help"] {
+        for _ in 0..18 {
+            let _ = router.run_user_turn_direct(
+                &mut session,
+                ignored_prompt,
+                &spent,
+                &telemetry,
+                &mut sandbox,
+            );
+        }
+    }
+    assert!(!router.gate0_conformal_escalated());
+
+    for _ in 0..18 {
+        let (out, _) =
+            router.run_user_turn_direct(&mut session, "hello", &spent, &telemetry, &mut sandbox);
+        assert_ne!(out.status, "ok");
+    }
+    assert!(router.gate0_conformal_escalated());
+
+    // Succeeding `"hello"` turns (`warranted == true`) keep Gate-0 conformal guard unescalated.
+    let runner_ok = FakeLlmAdapter::new(32);
+    let mut synth_ok = FakeLlmAdapter::new(32);
+    let mut decider_ok = FakeLlmAdapter::new(32);
+    for _ in 0..18 {
+        synth_ok.push_script(FakeTurnScript::text("hello warranted response"));
+        decider_ok.push_script(FakeTurnScript::text(
+            r#"{"intent":"chat","target_files":[],"target_symbols":[],"questions":[],"needs_clarification":false}"#,
+        ));
+    }
+    let compressor_ok = FakeLlmAdapter::new(32);
+    let mut router_ok = ProfilePoolRouter::single(Box::new(runner_ok), "fake-runner")
+        .with_synthesis_lanes(
+            Box::new(synth_ok),
+            Box::new(decider_ok),
+            Box::new(compressor_ok),
+            "fake-synth",
+        );
+    router_ok
+        .set_active_profile(SystemProfileId::Tandem)
+        .expect("tandem ok");
+    let mut session_ok =
+        PersistentSession::open(cfg_ok, &router_ok.runner_router(), None).expect("open session ok");
+    for _ in 0..18 {
+        let (out_ok, _) = router_ok.run_user_turn_direct(
+            &mut session_ok,
+            "hello",
+            &spent,
+            &telemetry,
+            &mut sandbox,
+        );
+        assert_eq!(out_ok.status, "ok");
+    }
+    assert!(!router_ok.gate0_conformal_escalated());
+
+    // Exercise `exec_realms_query_with_bin` across `/usr/bin/echo`, non-FHS missing path, and existing script.
+    let empty_repos = BTreeMap::new();
+    let (usr_out, usr_ok, _) = exec_realms_query_with_bin(
+        Some(Path::new("/usr/bin/echo")),
+        r#"{"query":"r101"}"#,
+        &empty_repos,
+    );
+    assert!(usr_ok);
+    assert_eq!(
+        Json::parse(&usr_out)
+            .expect("json")
+            .field("source")
+            .and_then(Json::as_str),
+        Some("realms-cli")
+    );
+
+    let (miss_out, miss_ok, _) = exec_realms_query_with_bin(
+        Some(Path::new("/nonexistent_fhs_dir/echo")),
+        r#"{"query":"r101"}"#,
+        &empty_repos,
+    );
+    assert!(miss_ok);
+    assert_eq!(
+        Json::parse(&miss_out)
+            .expect("json")
+            .field("source")
+            .and_then(Json::as_str),
+        Some("confined-vault")
+    );
+
+    let script_path = scratch.join("echo_realms.sh");
+    fs::write(&script_path, "#!/bin/sh\necho \"$*\"\n").expect("write script");
+    let mut perms = fs::metadata(&script_path).expect("meta").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms).expect("chmod");
+    let (scr_out, scr_ok, _) =
+        exec_realms_query_with_bin(Some(&script_path), r#"{"query":"r101"}"#, &empty_repos);
+    assert!(scr_ok);
+    assert_eq!(
+        Json::parse(&scr_out)
+            .expect("json")
+            .field("source")
+            .and_then(Json::as_str),
+        Some("realms-cli")
+    );
+
+    let _ = fs::remove_dir_all(&scratch);
 }
