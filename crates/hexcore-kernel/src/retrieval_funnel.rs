@@ -276,12 +276,20 @@ pub fn detect_cache_miss_anomaly(
     }
 }
 
-/// Floor mixing weight (`eta = 0.002`) for the unreflected conformal supermartingale (`BH-09`).
+/// Floor mixing weight (`eta = 0.002`) in basis points (`20 / 10,000`) for the unreflected conformal supermartingale (`BH-09`).
 pub const CONFORMAL_EPROCESS_ETA_BPS: u64 = 20;
+/// Floor mixing weight (`eta = 0.002`) in parts-per-million (`2,000 / 1,000,000`) for the wealth-floored supermartingale.
+pub const CONFORMAL_EPROCESS_ETA_PPM: u64 = 2_000;
+/// Parts-per-million denominator (`1,000,000`) paired with [`CONFORMAL_EPROCESS_ETA_PPM`].
+pub const CONFORMAL_EPROCESS_PPM_SCALE: u64 = 1_000_000;
 /// Ville anytime-valid alarm threshold in Q16 fixed-point (`W_t >= 20.0`, `alpha <= 0.05`).
 pub const CONFORMAL_EPROCESS_VILLE_ALARM_Q16: u64 = 20 * 65_536;
 /// Overflow-safe upper clamp for supermartingale wealth (`10,000.0` in Q16).
 pub const CONFORMAL_EPROCESS_MAX_WEALTH_Q16: u64 = 10_000 * 65_536;
+/// Default calibrated Lag-1 loop-shift threshold in Q16 fixed-point (`0.25` = `16,384`).
+pub const DEFAULT_LOOP_SHIFT_THRESHOLD_Q16: u32 = 16_384;
+/// Calibrated nominal stability belief (`95.00%` = `9,500 bps`) pairing `alpha <= 0.05` with Ville `W_t >= 20`.
+pub const LOOP_SHIFT_CALIBRATION_P_HAT_BPS: u16 = 9_500;
 
 /// Output of one [`ConformalEProcessTracker::observe`] update (`O(1)`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -358,8 +366,9 @@ impl ConformalEProcessTracker {
         let e_bps = (10_000i64 + bet_term).clamp(1_000, 20_000) as u64;
 
         let raw_next = (u128::from(self.wealth_q16) * u128::from(e_bps)) / 10_000u128;
-        let eta = u128::from(CONFORMAL_EPROCESS_ETA_BPS);
-        let floored = ((10_000u128 - eta) * raw_next + eta * 65_536u128) / 10_000u128;
+        let eta_ppm = u128::from(CONFORMAL_EPROCESS_ETA_PPM);
+        let scale_ppm = u128::from(CONFORMAL_EPROCESS_PPM_SCALE);
+        let floored = ((scale_ppm - eta_ppm) * raw_next + eta_ppm * 65_536u128) / scale_ppm;
         self.wealth_q16 = floored.min(u128::from(CONFORMAL_EPROCESS_MAX_WEALTH_Q16)) as u64;
 
         let abs_diff = u128::from(diff.unsigned_abs());
@@ -379,6 +388,82 @@ impl ConformalEProcessTracker {
             wealth_q16: self.wealth_q16,
             brier_err_bps: self.brier_err_bps,
             ville_alarm: self.wealth_q16 >= CONFORMAL_EPROCESS_VILLE_ALARM_Q16,
+        }
+    }
+}
+
+/// Output of one Lag-1 [`LoopShiftFilter::observe`] update in `Q16` integer arithmetic (`O(1)`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoopShiftObservation {
+    pub delta_kl_t: u32,
+    pub delta_kl_t_minus_1: u32,
+    pub council_jsd_q16: Option<u32>,
+    pub filtered_shift_q16: u32,
+    pub exceeded_threshold: bool,
+}
+
+/// Pure `#![no_std]` Lag-1 anchored loop-shift filter fusing `delta_kl_t`, `delta_kl_{t-1}`,
+/// and optional cross-family `council_jsd_q16` before feeding [`ConformalEProcessTracker`] (`O(1)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoopShiftFilter {
+    threshold_q16: u32,
+    prev_delta_kl_q16: u32,
+    steps: u64,
+}
+
+impl Default for LoopShiftFilter {
+    fn default() -> Self {
+        Self::new(DEFAULT_LOOP_SHIFT_THRESHOLD_Q16)
+    }
+}
+
+impl LoopShiftFilter {
+    /// Initializes a Lag-1 loop-shift filter with `threshold_q16` (`O(1)`).
+    #[must_use]
+    pub const fn new(threshold_q16: u32) -> Self {
+        Self {
+            threshold_q16,
+            prev_delta_kl_q16: 0,
+            steps: 0,
+        }
+    }
+
+    /// Returns the configured shift alarm threshold in Q16 fixed-point (`O(1)`).
+    #[must_use]
+    pub const fn threshold_q16(&self) -> u32 {
+        self.threshold_q16
+    }
+
+    /// Returns `delta_kl_{t-1}` in Q16 fixed-point (`O(1)`).
+    #[must_use]
+    pub const fn prev_delta_kl_q16(&self) -> u32 {
+        self.prev_delta_kl_q16
+    }
+
+    /// Ingests `(delta_kl_t, council_jsd_q16)`, suppressing isolated 1-step transient spikes
+    /// via Lag-1 floor anchoring while amplifying sustained drift and council JSD disagreement (`O(1)`).
+    pub fn observe(
+        &mut self,
+        delta_kl_t: u32,
+        council_jsd_q16: Option<u32>,
+    ) -> LoopShiftObservation {
+        let lag_prev = self.prev_delta_kl_q16;
+        let min_pair = delta_kl_t.min(lag_prev);
+        let anchored_kl = ((3 * u64::from(min_pair) + u64::from(delta_kl_t)) / 4) as u32;
+        let jsd_boost = match council_jsd_q16 {
+            Some(jsd) => (jsd / 2).saturating_add(jsd / 4),
+            None => 0,
+        };
+        let filtered_shift_q16 = anchored_kl.saturating_add(jsd_boost);
+        let exceeded_threshold = filtered_shift_q16 >= self.threshold_q16;
+        self.prev_delta_kl_q16 = delta_kl_t;
+        self.steps = self.steps.saturating_add(1);
+        LoopShiftObservation {
+            delta_kl_t,
+            delta_kl_t_minus_1: lag_prev,
+            council_jsd_q16,
+            filtered_shift_q16,
+            exceeded_threshold,
         }
     }
 }

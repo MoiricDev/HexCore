@@ -89,7 +89,9 @@ impl SlotGrounding for VerifiedSpanGrounding<'_> {
 
     fn is_optional_grounded(&self, value: &str) -> bool {
         self.spans.iter().any(|ev| ev.verifies_quote(value))
-            || self.optional_facts.is_some_and(|facts| facts.contains(value))
+            || self
+                .optional_facts
+                .is_some_and(|facts| facts.contains(value))
     }
 
     fn enforces_span_proofs(&self) -> bool {

@@ -6,7 +6,9 @@ use std::sync::atomic::AtomicU64;
 
 use hexcore_app::lineage::SystemProfileId;
 use hexcore_kernel::retrieval_funnel::{
-    CONFORMAL_EPROCESS_ETA_BPS, ConformalEProcessTracker, ConformalStepOutcome,
+    CONFORMAL_EPROCESS_ETA_BPS, CONFORMAL_EPROCESS_ETA_PPM, ConformalEProcessTracker,
+    ConformalStepOutcome, DEFAULT_LOOP_SHIFT_THRESHOLD_Q16, LOOP_SHIFT_CALIBRATION_P_HAT_BPS,
+    LoopShiftFilter, LoopShiftObservation,
 };
 use hexcore_kernel::telemetry::TokenBreakdown;
 use hexcore_ports::containment::OsSandboxPort;
@@ -97,8 +99,47 @@ const ACTION_KEYWORDS: &[&str] = &[
     "restart",
 ];
 
+const SIDE_EFFECT_KEYWORDS: &[&str] = &[
+    "edit",
+    "fix",
+    "patch",
+    "write",
+    "refactor",
+    "implement",
+    "commit",
+    "shell",
+    "run",
+    "execute",
+    "deploy",
+    "restart",
+];
+
 /// Locked Gate-0 conformal supermartingale floor mixing weight (`eta = 0.002`, `20 bps`).
 pub const GATE0_CONFORMAL_ETA_BPS: u64 = CONFORMAL_EPROCESS_ETA_BPS;
+/// Locked Gate-0 conformal supermartingale floor mixing weight in parts-per-million (`2,000 / 1,000,000`).
+pub const GATE0_CONFORMAL_ETA_PPM: u64 = CONFORMAL_EPROCESS_ETA_PPM;
+
+/// Combined step telemetry emitted by [`Gate0ConformalGuard::observe_loop_shift`] (`O(1)`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Gate0LoopShiftOutcome {
+    pub filter: LoopShiftObservation,
+    pub conformal: ConformalStepOutcome,
+}
+
+/// Verification gate emitted for side-effecting turns when Ville's conformal alarm is evaluated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideEffectVerificationGate {
+    /// Turn is read-only or conformal supermartingale wealth remains below `W_t >= 20`.
+    StandardExecution,
+    /// Ville alarm (`W_t >= 20`) active on a side-effecting turn: triggers mandatory
+    /// 1-hop byte-span inclusion and cross-family arbiter verification (`verification_hops == 1`).
+    RequireOneHopSpanAndArbiter {
+        wealth_q16: u64,
+        filtered_shift_q16: u32,
+        council_jsd_q16: Option<u32>,
+        verification_hops: u8,
+    },
+}
 
 /// Gate-0 escalation decision combining prompt anchors with the conformal e-process (`eta = 0.002`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,11 +153,20 @@ pub enum Gate0Decision {
     EscalateConformalAlarm { wealth_q16: u64, brier_err_bps: u32 },
 }
 
-/// Stateful Gate-0 escalation guard backed by [`ConformalEProcessTracker`] (`eta = 0.002`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Stateful Gate-0 escalation guard backed by [`LoopShiftFilter`] and [`ConformalEProcessTracker`] (`eta = 0.002`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Gate0ConformalGuard {
     tracker: ConformalEProcessTracker,
+    loop_filter: LoopShiftFilter,
     last_outcome: ConformalStepOutcome,
+    last_filtered_shift_q16: u32,
+    last_council_jsd_q16: Option<u32>,
+}
+
+impl Default for Gate0ConformalGuard {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Gate0ConformalGuard {
@@ -125,11 +175,14 @@ impl Gate0ConformalGuard {
     pub const fn new() -> Self {
         Self {
             tracker: ConformalEProcessTracker::new(),
+            loop_filter: LoopShiftFilter::new(DEFAULT_LOOP_SHIFT_THRESHOLD_Q16),
             last_outcome: ConformalStepOutcome {
                 wealth_q16: 65_536,
                 brier_err_bps: 0,
                 ville_alarm: false,
             },
+            last_filtered_shift_q16: 0,
+            last_council_jsd_q16: None,
         }
     }
 
@@ -144,6 +197,59 @@ impl Gate0ConformalGuard {
         let out = self.tracker.observe(p_hat_bps, warranted);
         self.last_outcome = out;
         out
+    }
+
+    /// Feeds `(delta_kl_t, council_jsd_q16)` through the Lag-1 [`LoopShiftFilter`] into the
+    /// `eta = 0.002` (`2,000 / 1,000,000`) wealth-floored [`ConformalEProcessTracker`] (`O(1)`).
+    pub fn observe_loop_shift(
+        &mut self,
+        delta_kl_t: u32,
+        council_jsd_q16: Option<u32>,
+    ) -> Gate0LoopShiftOutcome {
+        let filter = self.loop_filter.observe(delta_kl_t, council_jsd_q16);
+        let conformal = self
+            .tracker
+            .observe(LOOP_SHIFT_CALIBRATION_P_HAT_BPS, !filter.exceeded_threshold);
+        self.last_outcome = conformal;
+        self.last_filtered_shift_q16 = filter.filtered_shift_q16;
+        self.last_council_jsd_q16 = council_jsd_q16;
+        Gate0LoopShiftOutcome { filter, conformal }
+    }
+
+    /// Evaluates whether a side-effecting turn must trigger mandatory 1-hop span + arbiter verification (`O(1)`).
+    #[must_use]
+    pub const fn evaluate_side_effect_turn(
+        &self,
+        is_side_effecting: bool,
+    ) -> SideEffectVerificationGate {
+        if is_side_effecting && self.tracker.is_ville_alarm() {
+            SideEffectVerificationGate::RequireOneHopSpanAndArbiter {
+                wealth_q16: self.tracker.wealth_q16(),
+                filtered_shift_q16: self.last_filtered_shift_q16,
+                council_jsd_q16: self.last_council_jsd_q16,
+                verification_hops: 1,
+            }
+        } else {
+            SideEffectVerificationGate::StandardExecution
+        }
+    }
+
+    /// Infers side-effect intent from `user_text` (or `explicit_side_effect`) and triggers
+    /// mandatory 1-hop span/arbiter verification whenever Ville's `W_t >= 20` alarm is active (`O(|user_text|)`).
+    #[must_use]
+    pub fn evaluate_prompt_side_effect_gate(
+        &self,
+        user_text: &str,
+        explicit_side_effect: bool,
+    ) -> SideEffectVerificationGate {
+        let has_side_effect = explicit_side_effect
+            || user_text.split_whitespace().any(|tok| {
+                let clean = tok
+                    .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                    .to_ascii_lowercase();
+                SIDE_EFFECT_KEYWORDS.contains(&clean.as_str())
+            });
+        self.evaluate_side_effect_turn(has_side_effect)
     }
 
     /// Returns `true` when Ville's anytime-valid alarm forces Gate-0 escalation (`O(1)`).

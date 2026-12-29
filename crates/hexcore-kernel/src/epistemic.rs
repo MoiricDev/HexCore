@@ -258,6 +258,65 @@ pub fn mint_oracle_warrant(
     })
 }
 
+/// Contract C oracle execution evidence required to persist [`EpistemicStatus::Verified`] records.
+///
+/// Couples an unforgeable [`OracleWarrantProof`] with its bound [`OracleReceiptDigest`],
+/// positive `exit_code == 0`, and non-signal negative falsifiability exit code (`1..=127`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExecutionEvidence {
+    pub warrant: OracleWarrantProof,
+    pub receipt: OracleReceiptDigest,
+    pub exit_code: i32,
+    pub negative_exit_code: i32,
+}
+
+impl ExecutionEvidence {
+    /// Mints [`OracleWarrantProof`] and wraps it in verified [`ExecutionEvidence`] (`O(1)`).
+    pub fn mint(
+        exit_code: i32,
+        negative_exit_code: i32,
+        sandbox_confined: bool,
+        receipt: OracleReceiptDigest,
+    ) -> Result<Self, EpistemicError> {
+        let warrant =
+            mint_oracle_warrant(exit_code, negative_exit_code, sandbox_confined, receipt)?;
+        Ok(Self {
+            warrant,
+            receipt,
+            exit_code,
+            negative_exit_code,
+        })
+    }
+
+    /// Validates all Contract C invariants across `exit_code`, `negative_exit_code`,
+    /// non-zero `receipt`, and cryptographic `warrant` commitment, returning the attested
+    /// 32-byte warrant digest on success (`O(1)`).
+    pub fn validate(&self) -> Result<[u8; 32], EpistemicError> {
+        if is_signal_termination(self.exit_code) {
+            return Err(EpistemicError::SignalTerminated(self.exit_code));
+        }
+        if self.exit_code != 0 {
+            return Err(EpistemicError::PositiveCheckFailed(self.exit_code));
+        }
+        if self.negative_exit_code == 0 {
+            return Err(EpistemicError::VacuousFalsifiabilityCheck);
+        }
+        if is_signal_termination(self.negative_exit_code) {
+            return Err(EpistemicError::SignalTerminated(self.negative_exit_code));
+        }
+        if !self.receipt.is_bound() {
+            return Err(EpistemicError::UnboundReceiptDigest);
+        }
+        let expected_digest = compute_oracle_warrant_digest(self.receipt);
+        if self.warrant.receipt_digest() != self.receipt
+            || self.warrant.attested_digest() != expected_digest
+        {
+            return Err(EpistemicError::UnboundReceiptDigest);
+        }
+        Ok(expected_digest)
+    }
+}
+
 /// Lifecycle state of a tracked obligation inside [`crate::agenda::KernelAgenda`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObligationState {
