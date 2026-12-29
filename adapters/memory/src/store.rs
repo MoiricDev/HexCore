@@ -28,7 +28,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use hexcore_kernel::epistemic::EpistemicStatus;
+use hexcore_kernel::epistemic::{DigestAnchor, EpistemicStatus, ExecutionEvidence};
 use hexcore_kernel::json::{Json, push_json_escaped};
 use hexcore_ports::verification::sha256_bytes;
 
@@ -49,6 +49,8 @@ pub struct EpisodicRecord {
     pub content: String,
     pub content_digest: [u8; 32],
     pub status: EpistemicStatus,
+    pub warrant_digest: Option<[u8; 32]>,
+    pub anchor: Option<DigestAnchor>,
 }
 
 /// Bi-temporal subject-predicate-object fact with epistemic status and provenance.
@@ -63,6 +65,8 @@ pub struct BiTemporalTriple {
     pub status: EpistemicStatus,
     pub confidence_q16: u16,
     pub source_seq: u64,
+    pub warrant_digest: Option<[u8; 32]>,
+    pub anchor: Option<DigestAnchor>,
 }
 
 /// Ranked recall hit returned by [`PersistentMemoryStore::query_hybrid`].
@@ -89,6 +93,7 @@ pub struct ManageConsolidationReport {
 pub enum MemoryStoreError {
     Io(String),
     CorruptWalLine { line: usize, detail: String },
+    UnwarrantedVerifiedWrite,
 }
 
 impl std::fmt::Display for MemoryStoreError {
@@ -97,6 +102,12 @@ impl std::fmt::Display for MemoryStoreError {
             Self::Io(msg) => write!(f, "memory store I/O error: {msg}"),
             Self::CorruptWalLine { line, detail } => {
                 write!(f, "corrupt WAL record at line {line}: {detail}")
+            }
+            Self::UnwarrantedVerifiedWrite => {
+                write!(
+                    f,
+                    "verified memory write requires valid Contract C ExecutionEvidence"
+                )
             }
         }
     }
@@ -307,6 +318,8 @@ impl PersistentMemoryStore {
                     let status = status_from_code(
                         parsed.field("status").and_then(Json::as_u64).unwrap_or(1) as u8,
                     );
+                    let warrant_digest = parse_optional_warrant_digest(&parsed, status)?;
+                    let anchor = parse_optional_anchor(&parsed, line_no)?;
                     let rec = EpisodicRecord {
                         seq,
                         session_id,
@@ -315,6 +328,8 @@ impl PersistentMemoryStore {
                         content_digest: sha256_bytes(content.as_bytes()),
                         content,
                         status,
+                        warrant_digest,
+                        anchor,
                     };
                     store.next_seq = store.next_seq.max(seq.saturating_add(1));
                     if store.episodic.len() >= MAX_EPISODIC_RECORDS
@@ -363,6 +378,8 @@ impl PersistentMemoryStore {
                         .field("source_seq")
                         .and_then(Json::as_u64)
                         .unwrap_or(0);
+                    let warrant_digest = parse_optional_warrant_digest(&parsed, status)?;
+                    let anchor = parse_optional_anchor(&parsed, line_no)?;
                     let triple = BiTemporalTriple {
                         id,
                         subject,
@@ -373,6 +390,8 @@ impl PersistentMemoryStore {
                         status,
                         confidence_q16,
                         source_seq,
+                        warrant_digest,
+                        anchor,
                     };
                     store.next_triple_id = store.next_triple_id.max(id.saturating_add(1));
                     if store.triples.len() >= MAX_TRIPLES
@@ -434,7 +453,10 @@ impl PersistentMemoryStore {
         Ok(())
     }
 
-    /// **Write Loop:** Appends an immutable episodic record to memory and the WAL (`O(|content| * log V)`).
+    /// **Write Loop:** Appends an immutable non-`Verified` episodic record to memory and the WAL (`O(|content| * log V)`).
+    ///
+    /// Fails closed with [`MemoryStoreError::UnwarrantedVerifiedWrite`] if `status == EpistemicStatus::Verified`;
+    /// callers persisting oracle-discharged claims must supply [`ExecutionEvidence`] via [`Self::append_verified_episodic`].
     pub fn append_episodic(
         &mut self,
         session_id: impl Into<String>,
@@ -443,6 +465,63 @@ impl PersistentMemoryStore {
         content: impl Into<String>,
         status: EpistemicStatus,
     ) -> Result<u64, MemoryStoreError> {
+        if status == EpistemicStatus::Verified {
+            return Err(MemoryStoreError::UnwarrantedVerifiedWrite);
+        }
+        self.append_episodic_with_meta(session_id, epoch, role, content, status, (None, None))
+    }
+
+    /// **Write Loop:** Appends a [`DigestAnchor`]-bound [`EpistemicStatus::Observed`] episodic record (`O(|content| * log V)`).
+    pub fn append_observed_episodic(
+        &mut self,
+        session_id: impl Into<String>,
+        epoch: u64,
+        role: impl Into<String>,
+        content: impl Into<String>,
+        anchor: DigestAnchor,
+    ) -> Result<u64, MemoryStoreError> {
+        self.append_episodic_with_meta(
+            session_id,
+            epoch,
+            role,
+            content,
+            EpistemicStatus::Observed,
+            (None, Some(anchor)),
+        )
+    }
+
+    /// **Write Loop:** Appends a Contract C oracle-gated [`EpistemicStatus::Verified`] episodic record (`O(|content| * log V)`).
+    pub fn append_verified_episodic(
+        &mut self,
+        session_id: impl Into<String>,
+        epoch: u64,
+        role: impl Into<String>,
+        content: impl Into<String>,
+        evidence: &ExecutionEvidence,
+    ) -> Result<u64, MemoryStoreError> {
+        let warrant_digest = evidence
+            .validate()
+            .map_err(|_| MemoryStoreError::UnwarrantedVerifiedWrite)?;
+        self.append_episodic_with_meta(
+            session_id,
+            epoch,
+            role,
+            content,
+            EpistemicStatus::Verified,
+            (Some(warrant_digest), None),
+        )
+    }
+
+    fn append_episodic_with_meta(
+        &mut self,
+        session_id: impl Into<String>,
+        epoch: u64,
+        role: impl Into<String>,
+        content: impl Into<String>,
+        status: EpistemicStatus,
+        provenance: (Option<[u8; 32]>, Option<DigestAnchor>),
+    ) -> Result<u64, MemoryStoreError> {
+        let (warrant_digest, anchor) = provenance;
         let content_str = content.into();
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
@@ -454,6 +533,8 @@ impl PersistentMemoryStore {
             content_digest: sha256_bytes(content_str.as_bytes()),
             content: content_str,
             status,
+            warrant_digest,
+            anchor,
         };
         self.append_wal_line(&encode_episodic_json(&rec))?;
         if self.episodic.len() >= MAX_EPISODIC_RECORDS
@@ -468,7 +549,9 @@ impl PersistentMemoryStore {
         Ok(seq)
     }
 
-    /// **Write Loop:** Stages a bi-temporal triple in the WAL (`O((|s|+|p|+|o|) * log V)`).
+    /// **Write Loop:** Stages a non-`Verified` bi-temporal triple in the WAL (`O((|s|+|p|+|o|) * log V)`).
+    ///
+    /// Fails closed with [`MemoryStoreError::UnwarrantedVerifiedWrite`] if `status == EpistemicStatus::Verified`.
     #[allow(clippy::too_many_arguments)]
     pub fn stage_triple(
         &mut self,
@@ -480,18 +563,87 @@ impl PersistentMemoryStore {
         confidence_q16: u16,
         source_seq: u64,
     ) -> Result<u64, MemoryStoreError> {
+        if status == EpistemicStatus::Verified {
+            return Err(MemoryStoreError::UnwarrantedVerifiedWrite);
+        }
+        self.stage_triple_with_meta(
+            (subject.into(), predicate.into(), object.into()),
+            valid_from,
+            status,
+            confidence_q16,
+            source_seq,
+            (None, None),
+        )
+    }
+
+    /// **Write Loop:** Stages a [`DigestAnchor`]-bound [`EpistemicStatus::Observed`] triple (`O((|s|+|p|+|o|) * log V)`).
+    pub fn stage_observed_triple(
+        &mut self,
+        triple_spo: (&str, &str, &str),
+        valid_from: u64,
+        confidence_q16: u16,
+        source_seq: u64,
+        anchor: DigestAnchor,
+    ) -> Result<u64, MemoryStoreError> {
+        let (s, p, o) = triple_spo;
+        self.stage_triple_with_meta(
+            (s.to_owned(), p.to_owned(), o.to_owned()),
+            valid_from,
+            EpistemicStatus::Observed,
+            confidence_q16,
+            source_seq,
+            (None, Some(anchor)),
+        )
+    }
+
+    /// **Write Loop:** Stages a Contract C oracle-gated [`EpistemicStatus::Verified`] triple (`O((|s|+|p|+|o|) * log V)`).
+    pub fn stage_verified_triple(
+        &mut self,
+        triple_spo: (&str, &str, &str),
+        valid_from: u64,
+        confidence_q16: u16,
+        source_seq: u64,
+        evidence: &ExecutionEvidence,
+    ) -> Result<u64, MemoryStoreError> {
+        let warrant_digest = evidence
+            .validate()
+            .map_err(|_| MemoryStoreError::UnwarrantedVerifiedWrite)?;
+        let (s, p, o) = triple_spo;
+        self.stage_triple_with_meta(
+            (s.to_owned(), p.to_owned(), o.to_owned()),
+            valid_from,
+            EpistemicStatus::Verified,
+            confidence_q16,
+            source_seq,
+            (Some(warrant_digest), None),
+        )
+    }
+
+    fn stage_triple_with_meta(
+        &mut self,
+        triple_spo: (String, String, String),
+        valid_from: u64,
+        status: EpistemicStatus,
+        confidence_q16: u16,
+        source_seq: u64,
+        provenance: (Option<[u8; 32]>, Option<DigestAnchor>),
+    ) -> Result<u64, MemoryStoreError> {
+        let (warrant_digest, anchor) = provenance;
+        let (subject, predicate, object) = triple_spo;
         let id = self.next_triple_id;
         self.next_triple_id = self.next_triple_id.saturating_add(1);
         let triple = BiTemporalTriple {
             id,
-            subject: subject.into(),
-            predicate: predicate.into(),
-            object: object.into(),
+            subject,
+            predicate,
+            object,
             valid_from,
             valid_to: None,
             status,
             confidence_q16,
             source_seq,
+            warrant_digest,
+            anchor,
         };
         self.append_wal_line(&encode_triple_json(&triple))?;
         if self.triples.len() >= MAX_TRIPLES
@@ -839,8 +991,116 @@ impl PersistentMemoryStore {
     }
 }
 
+fn hex_encode_32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode_32(raw: &str) -> Option<[u8; 32]> {
+    if raw.len() != 64 {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = [0u8; 32];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let hi = match bytes[idx * 2] {
+            b @ b'0'..=b'9' => b - b'0',
+            b @ b'a'..=b'f' => b - b'a' + 10,
+            b @ b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        let lo = match bytes[idx * 2 + 1] {
+            b @ b'0'..=b'9' => b - b'0',
+            b @ b'a'..=b'f' => b - b'a' + 10,
+            b @ b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn parse_optional_warrant_digest(
+    parsed: &Json,
+    status: EpistemicStatus,
+) -> Result<Option<[u8; 32]>, MemoryStoreError> {
+    match parsed.field("warrant_digest").and_then(Json::as_str) {
+        Some(hex) => {
+            let dig = hex_decode_32(hex).ok_or(MemoryStoreError::UnwarrantedVerifiedWrite)?;
+            if dig == [0u8; 32] {
+                return Err(MemoryStoreError::UnwarrantedVerifiedWrite);
+            }
+            Ok(Some(dig))
+        }
+        None if status == EpistemicStatus::Verified => {
+            Err(MemoryStoreError::UnwarrantedVerifiedWrite)
+        }
+        None => Ok(None),
+    }
+}
+
+fn parse_optional_anchor(
+    parsed: &Json,
+    line_no: usize,
+) -> Result<Option<DigestAnchor>, MemoryStoreError> {
+    let Some(repo_hash) = parsed.field("anchor_repo").and_then(Json::as_u64) else {
+        return Ok(None);
+    };
+    let path_hex = parsed
+        .field("anchor_path")
+        .and_then(Json::as_str)
+        .ok_or_else(|| MemoryStoreError::CorruptWalLine {
+            line: line_no,
+            detail: String::from("missing `anchor_path`"),
+        })?;
+    let pre_hex = parsed
+        .field("anchor_pre")
+        .and_then(Json::as_str)
+        .ok_or_else(|| MemoryStoreError::CorruptWalLine {
+            line: line_no,
+            detail: String::from("missing `anchor_pre`"),
+        })?;
+    let path_hash = hex_decode_32(path_hex).ok_or_else(|| MemoryStoreError::CorruptWalLine {
+        line: line_no,
+        detail: String::from("malformed `anchor_path` hex"),
+    })?;
+    let pre_image = hex_decode_32(pre_hex).ok_or_else(|| MemoryStoreError::CorruptWalLine {
+        line: line_no,
+        detail: String::from("malformed `anchor_pre` hex"),
+    })?;
+    Ok(Some(DigestAnchor {
+        repo_hash,
+        path_hash,
+        pre_image,
+    }))
+}
+
+fn push_optional_provenance_json(
+    out: &mut String,
+    warrant_digest: Option<[u8; 32]>,
+    anchor: Option<DigestAnchor>,
+) {
+    if let Some(wd) = warrant_digest {
+        out.push_str(r#","warrant_digest":"#);
+        push_json_escaped(out, &hex_encode_32(&wd));
+    }
+    if let Some(anc) = anchor {
+        out.push_str(r#","anchor_repo":"#);
+        out.push_str(&anc.repo_hash.to_string());
+        out.push_str(r#","anchor_path":"#);
+        push_json_escaped(out, &hex_encode_32(&anc.path_hash));
+        out.push_str(r#","anchor_pre":"#);
+        push_json_escaped(out, &hex_encode_32(&anc.pre_image));
+    }
+}
+
 fn encode_episodic_json(rec: &EpisodicRecord) -> String {
-    let mut out = String::with_capacity(rec.content.len() + 128);
+    let mut out = String::with_capacity(rec.content.len() + 256);
     out.push_str(r#"{"kind":"episodic","seq":"#);
     out.push_str(&rec.seq.to_string());
     out.push_str(r#","session_id":"#);
@@ -851,6 +1111,7 @@ fn encode_episodic_json(rec: &EpisodicRecord) -> String {
     push_json_escaped(&mut out, &rec.role);
     out.push_str(r#","status":"#);
     out.push_str(&rec.status.code().to_string());
+    push_optional_provenance_json(&mut out, rec.warrant_digest, rec.anchor);
     out.push_str(r#","content":"#);
     push_json_escaped(&mut out, &rec.content);
     out.push('}');
@@ -858,7 +1119,7 @@ fn encode_episodic_json(rec: &EpisodicRecord) -> String {
 }
 
 fn encode_triple_json(t: &BiTemporalTriple) -> String {
-    let mut out = String::with_capacity(t.subject.len() + t.predicate.len() + t.object.len() + 160);
+    let mut out = String::with_capacity(t.subject.len() + t.predicate.len() + t.object.len() + 288);
     out.push_str(r#"{"kind":"triple","id":"#);
     out.push_str(&t.id.to_string());
     out.push_str(r#","subject":"#);
@@ -879,6 +1140,7 @@ fn encode_triple_json(t: &BiTemporalTriple) -> String {
     out.push_str(&t.confidence_q16.to_string());
     out.push_str(r#","source_seq":"#);
     out.push_str(&t.source_seq.to_string());
+    push_optional_provenance_json(&mut out, t.warrant_digest, t.anchor);
     out.push('}');
     out
 }
@@ -916,16 +1178,18 @@ mod tests {
                     s1,
                 )
                 .unwrap();
+            let ev = ExecutionEvidence::mint(
+                0,
+                101,
+                true,
+                hexcore_kernel::epistemic::OracleReceiptDigest::from_command_spec(
+                    sha256_bytes(b"ok"),
+                    "cargo test -p hexcore-memory",
+                ),
+            )
+            .unwrap();
             store
-                .stage_triple(
-                    "qubit",
-                    "uses",
-                    "complex amplitudes",
-                    2,
-                    EpistemicStatus::Verified,
-                    65_000,
-                    s1,
-                )
+                .stage_verified_triple(("qubit", "uses", "complex amplitudes"), 2, 65_000, s1, &ev)
                 .unwrap();
             store
                 .stage_triple(

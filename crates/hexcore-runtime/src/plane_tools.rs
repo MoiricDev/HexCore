@@ -85,7 +85,17 @@ pub fn exec_realms_query_with_bin(
         .and_then(Json::as_u64_lenient)
         .map_or(8usize, |n| (n as usize).clamp(1, 25));
     let local_canon = crate::ops_tools::search_local_realms_canon(repos, query, limit);
-    if let Some(bin) = bin
+    let resolved_bin = bin.map(|b| {
+        if !b.exists()
+            && matches!(b.parent().and_then(Path::to_str), Some("/bin" | "/usr/bin"))
+            && let Some(name) = b.file_name()
+        {
+            Path::new(name)
+        } else {
+            b
+        }
+    });
+    if let Some(bin) = resolved_bin
         && let Some(text) = crate::shell_tools::run_host_cli_bounded(
             bin,
             &["claim", "search", "--query", query],

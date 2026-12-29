@@ -363,9 +363,8 @@ impl ProfilePoolRouter {
         );
         let trimmed = user_text.trim();
         if !trimmed.is_empty() && !trimmed.starts_with('/') {
-            let warranted = outcome.error.is_none()
-                && outcome.status == "ok"
-                && !receipt.council_disagreement;
+            let warranted =
+                outcome.error.is_none() && outcome.status == "ok" && !receipt.council_disagreement;
             let p_hat_bps = if gate0_bypassed { 8_500 } else { 5_000 };
             let _ = self.sticky.gate0_guard.observe(p_hat_bps, warranted);
         }
