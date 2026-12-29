@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use crate::context::ServingCustody;
 use crate::epistemic::{
     DigestAnchor, EpistemicError, FactId, LocusId, ObligationId, ObligationRecord, ObligationState,
-    mint_oracle_warrant,
+    OracleReceiptDigest, mint_oracle_warrant,
 };
 use crate::lease::CuriosityLease;
 use crate::ledger::{EventId, RequestId};
@@ -87,6 +87,7 @@ pub enum KernelEvent {
         negative_exit_code: i32,
         sandbox_confined: bool,
         witness_hash: Option<[u8; 32]>,
+        receipt_digest: Option<OracleReceiptDigest>,
     },
     ExternalSteer {
         request_id: RequestId,
@@ -187,6 +188,7 @@ enum InternalTick {
         negative_exit_code: i32,
         sandbox_confined: bool,
         witness_hash: Option<[u8; 32]>,
+        receipt_digest: Option<OracleReceiptDigest>,
     },
 }
 
@@ -338,6 +340,7 @@ impl KernelAgenda {
                     negative_exit_code,
                     sandbox_confined,
                     witness_hash,
+                    receipt_digest,
                 } => {
                     self.p1_queue.push_back(InternalTick::SettleOracle {
                         obligation_id,
@@ -345,6 +348,7 @@ impl KernelAgenda {
                         negative_exit_code,
                         sandbox_confined,
                         witness_hash,
+                        receipt_digest,
                     });
                 }
                 KernelEvent::ExternalSteer { request_id, text } => {
@@ -485,6 +489,7 @@ impl KernelAgenda {
                     negative_exit_code,
                     sandbox_confined,
                     witness_hash,
+                    receipt_digest,
                 } => {
                     let rec = self
                         .obligations
@@ -496,6 +501,7 @@ impl KernelAgenda {
                         negative_exit_code,
                         sandbox_confined,
                         witness_hash,
+                        receipt_digest,
                     ) {
                         effects.push(AgendaEffect::HaltBudgetExhausted { obligation_id });
                     }
@@ -617,8 +623,10 @@ fn settle_obligation(
     negative_exit_code: i32,
     sandbox_confined: bool,
     witness_hash: Option<[u8; 32]>,
+    receipt_digest: Option<OracleReceiptDigest>,
 ) -> bool {
-    match mint_oracle_warrant(exit_code, negative_exit_code, sandbox_confined) {
+    let digest = receipt_digest.unwrap_or_else(OracleReceiptDigest::zero);
+    match mint_oracle_warrant(exit_code, negative_exit_code, sandbox_confined, digest) {
         Ok(warrant) => {
             rec.last_witness_hash = None;
             rec.discharge(warrant);
@@ -641,7 +649,14 @@ mod kani_proofs {
         let initial_budget: u64 = kani::any();
         kani::assume(initial_budget <= 1_024);
         let mut rec = ObligationRecord::new(ObligationId(1), EventId(1), initial_budget);
-        let exhausted = settle_obligation(&mut rec, exit_code, 0, true, None);
+        let exhausted = settle_obligation(
+            &mut rec,
+            exit_code,
+            0,
+            true,
+            None,
+            Some(OracleReceiptDigest::new([0xAA; 32], [0xBB; 32])),
+        );
         assert!(rec.state != ObligationState::Discharged);
         assert!(rec.remaining_budget <= initial_budget / 2);
         assert_eq!(exhausted, rec.remaining_budget == 0);
@@ -766,6 +781,7 @@ mod tests {
                 negative_exit_code: 0,
                 sandbox_confined: true,
                 witness_hash: Some([0x11; 32]),
+                receipt_digest: Some(OracleReceiptDigest::new([0x22; 32], [0x33; 32])),
             })
             .unwrap();
 
@@ -790,6 +806,7 @@ mod tests {
                 negative_exit_code: 1,
                 sandbox_confined: true,
                 witness_hash: None,
+                receipt_digest: Some(OracleReceiptDigest::new([0x22; 32], [0x33; 32])),
             })
             .unwrap();
         assert_eq!(sealed, alloc::vec![AgendaEffect::SealTurnWithWarrant]);
@@ -826,6 +843,7 @@ mod tests {
                     negative_exit_code: 1,
                     sandbox_confined: true,
                     witness_hash: None,
+                    receipt_digest: None,
                 },
             ])
             .unwrap();
@@ -836,6 +854,7 @@ mod tests {
                 negative_exit_code: 1,
                 sandbox_confined: true,
                 witness_hash: None,
+                receipt_digest: None,
             })
             .unwrap();
         assert_eq!(
@@ -870,6 +889,7 @@ mod tests {
                 negative_exit_code: 1,
                 sandbox_confined: true,
                 witness_hash: None,
+                receipt_digest: None,
             })
             .unwrap();
         assert_eq!(

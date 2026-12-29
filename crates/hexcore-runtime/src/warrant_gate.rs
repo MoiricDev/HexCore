@@ -12,7 +12,8 @@ use std::collections::BTreeSet;
 use hexcore_kernel::json::{Json, push_json_escaped};
 use hexcore_kernel::telemetry::TokenBreakdown;
 use hexcore_kernel::warrant::{
-    SlotRequirement, SlotWarrantClass, ToolArgBinding, ToolSlotSpec, assess_slot_warrants,
+    SlotGrounding, SlotRequirement, SlotWarrantClass, SpanGroundingEvidence, ToolArgBinding,
+    ToolSlotSpec, VerifiedSpanGrounding, assess_slot_warrants,
 };
 use hexcore_ports::model::{
     CanonicalJsonSchema, DynPrefixSlotDecisionPort, ModelPortError, PrefixSlotReceipt,
@@ -197,6 +198,39 @@ pub fn enforce_tool_slot_warrants(
     grounded_facts: &BTreeSet<String>,
     strip_unwarranted_optional: bool,
 ) -> Result<ToolSlotEnforcement, String> {
+    enforce_tool_slot_warrants_with_grounding(
+        specs,
+        raw_args_json,
+        grounded_facts,
+        strip_unwarranted_optional,
+    )
+}
+
+/// Evaluates a tool call's raw JSON arguments enforcing byte-verified [`SpanInclusionProof`]
+/// via `span_evidence` for every [`SlotRequirement::Required`] binding, while allowing
+/// `grounded_facts` for optional/unknown slots.
+pub fn enforce_tool_slot_warrants_with_spans(
+    specs: &[ToolSlotSpec<'_>],
+    raw_args_json: &str,
+    grounded_facts: &BTreeSet<String>,
+    span_evidence: &[SpanGroundingEvidence<'_>],
+    strip_unwarranted_optional: bool,
+) -> Result<ToolSlotEnforcement, String> {
+    let grounding = VerifiedSpanGrounding::new(span_evidence, Some(grounded_facts));
+    enforce_tool_slot_warrants_with_grounding(
+        specs,
+        raw_args_json,
+        &grounding,
+        strip_unwarranted_optional,
+    )
+}
+
+fn enforce_tool_slot_warrants_with_grounding<G: SlotGrounding + ?Sized>(
+    specs: &[ToolSlotSpec<'_>],
+    raw_args_json: &str,
+    grounding: &G,
+    strip_unwarranted_optional: bool,
+) -> Result<ToolSlotEnforcement, String> {
     let parsed = Json::parse(raw_args_json)?;
     let obj = parsed
         .as_object()
@@ -224,7 +258,7 @@ pub fn enforce_tool_slot_warrants(
         })
         .collect();
 
-    let report = assess_slot_warrants(specs, &bindings, grounded_facts);
+    let report = assess_slot_warrants(specs, &bindings, grounding);
     match report.overall {
         SlotWarrantClass::IndeterminatePremise => Ok(ToolSlotEnforcement::AbstainClarify {
             message: format!(

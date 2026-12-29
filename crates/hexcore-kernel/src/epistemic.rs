@@ -92,31 +92,150 @@ pub enum EpistemicError {
     UnconfinedOracle,
     PositiveCheckFailed(i32),
     VacuousFalsifiabilityCheck,
+    SignalTerminated(i32),
+    UnboundReceiptDigest,
     InvalidTransition,
     UnverifiedPlasticitySource,
     AleatoricLocusQuenched,
     ZeroEpistemicGain,
 }
 
-/// Unforgeable zero-sized proof token required to promote a claim or obligation to
+/// Returns `true` when `exit_code` represents POSIX signal termination (`exit_code >= 128`)
+/// or negative raw signal / wait failure (`exit_code < 0`) (`O(1)`).
+#[must_use]
+pub const fn is_signal_termination(exit_code: i32) -> bool {
+    exit_code < 0 || exit_code >= 128
+}
+
+const fn is_zero_digest(digest: &[u8; 32]) -> bool {
+    let mut i = 0usize;
+    while i < 32 {
+        if digest[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Cryptographic attestation inputs binding an [`OracleWarrantProof`] to a concrete
+/// oracle execution (`stdout_sha256` + `command_spec_digest`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OracleReceiptDigest {
+    pub stdout_sha256: [u8; 32],
+    pub command_spec_digest: [u8; 32],
+}
+
+impl OracleReceiptDigest {
+    /// Constructs a receipt digest pair from precomputed SHA-256 digests (`O(1)`).
+    #[must_use]
+    pub const fn new(stdout_sha256: [u8; 32], command_spec_digest: [u8; 32]) -> Self {
+        Self {
+            stdout_sha256,
+            command_spec_digest,
+        }
+    }
+
+    /// Returns an all-zero unbound digest pair that always fails closed (`O(1)`).
+    #[must_use]
+    pub const fn zero() -> Self {
+        Self {
+            stdout_sha256: [0u8; 32],
+            command_spec_digest: [0u8; 32],
+        }
+    }
+
+    /// Constructs a receipt digest pair by hashing `command_spec` via FIPS 180-4 SHA-256.
+    /// Empty or whitespace-only `command_spec` yields `[0u8; 32]` so minting fails closed (`O(|cmd|)`).
+    #[must_use]
+    pub fn from_command_spec(stdout_sha256: [u8; 32], command_spec: &str) -> Self {
+        let command_spec_digest = if command_spec.trim().is_empty() {
+            [0u8; 32]
+        } else {
+            crate::council::sha256_digest(command_spec.as_bytes())
+        };
+        Self {
+            stdout_sha256,
+            command_spec_digest,
+        }
+    }
+
+    /// Returns `true` iff both `stdout_sha256` and `command_spec_digest` are non-zero (`O(1)`).
+    #[must_use]
+    pub const fn is_bound(&self) -> bool {
+        !is_zero_digest(&self.stdout_sha256) && !is_zero_digest(&self.command_spec_digest)
+    }
+}
+
+/// Domain-separated FIPS 180-4 SHA-256 digest binding `stdout_sha256` and `command_spec_digest`
+/// into an unforgeable [`OracleWarrantProof`] commitment (`O(1)`).
+#[must_use]
+pub fn compute_oracle_warrant_digest(receipt: OracleReceiptDigest) -> [u8; 32] {
+    let mut hasher = crate::council::Sha256Hasher::new();
+    hasher.update(b"hexcore.oracle_warrant.v1\0");
+    hasher.update(&receipt.stdout_sha256);
+    hasher.update(&receipt.command_spec_digest);
+    hasher.finalize()
+}
+
+/// Unforgeable digest-bound proof token required to promote a claim or obligation to
 /// [`EpistemicStatus::Verified`].
 ///
 /// Constructible exclusively inside [`mint_oracle_warrant`], preventing tautological
-/// self-tests (`negative_exit_code == 0`) or unconfined checks from minting warrant.
-#[derive(Debug)]
+/// self-tests (`negative_exit_code == 0`), signal deaths (`exit_code >= 128` or `< 0`),
+/// unconfined checks, or digest-unbound executions from minting warrant.
+#[derive(Debug, PartialEq, Eq)]
 pub struct OracleWarrantProof {
+    stdout_sha256: [u8; 32],
+    command_spec_digest: [u8; 32],
+    attested_digest: [u8; 32],
     _private: (),
 }
 
+impl OracleWarrantProof {
+    /// Returns the attested stdout SHA-256 digest bound into this proof (`O(1)`).
+    #[must_use]
+    pub const fn stdout_sha256(&self) -> [u8; 32] {
+        self.stdout_sha256
+    }
+
+    /// Returns the attested command/spec SHA-256 digest bound into this proof (`O(1)`).
+    #[must_use]
+    pub const fn command_spec_digest(&self) -> [u8; 32] {
+        self.command_spec_digest
+    }
+
+    /// Returns the domain-separated composite warrant commitment SHA-256 digest (`O(1)`).
+    #[must_use]
+    pub const fn attested_digest(&self) -> [u8; 32] {
+        self.attested_digest
+    }
+
+    /// Returns the underlying [`OracleReceiptDigest`] bound into this proof (`O(1)`).
+    #[must_use]
+    pub const fn receipt_digest(&self) -> OracleReceiptDigest {
+        OracleReceiptDigest {
+            stdout_sha256: self.stdout_sha256,
+            command_spec_digest: self.command_spec_digest,
+        }
+    }
+}
+
 /// Mints [`OracleWarrantProof`] only when an oracle passes inside OS sandbox confinement
-/// (`exit_code == 0`) and its paired negative/pre-image probe falsifies (`negative_exit_code != 0`).
+/// (`exit_code == 0`), its paired negative/pre-image probe fails with a genuine non-signal
+/// exit code (`1..=127`), neither probe died from a signal (`< 0` or `>= 128`), and the
+/// execution binds cryptographically to non-zero `stdout_sha256` and `command_spec_digest`.
 pub fn mint_oracle_warrant(
     exit_code: i32,
     negative_exit_code: i32,
     sandbox_confined: bool,
+    receipt: OracleReceiptDigest,
 ) -> Result<OracleWarrantProof, EpistemicError> {
     if !sandbox_confined {
         return Err(EpistemicError::UnconfinedOracle);
+    }
+    if is_signal_termination(exit_code) {
+        return Err(EpistemicError::SignalTerminated(exit_code));
     }
     if exit_code != 0 {
         return Err(EpistemicError::PositiveCheckFailed(exit_code));
@@ -124,7 +243,19 @@ pub fn mint_oracle_warrant(
     if negative_exit_code == 0 {
         return Err(EpistemicError::VacuousFalsifiabilityCheck);
     }
-    Ok(OracleWarrantProof { _private: () })
+    if is_signal_termination(negative_exit_code) {
+        return Err(EpistemicError::SignalTerminated(negative_exit_code));
+    }
+    if !receipt.is_bound() {
+        return Err(EpistemicError::UnboundReceiptDigest);
+    }
+    let attested_digest = compute_oracle_warrant_digest(receipt);
+    Ok(OracleWarrantProof {
+        stdout_sha256: receipt.stdout_sha256,
+        command_spec_digest: receipt.command_spec_digest,
+        attested_digest,
+        _private: (),
+    })
 }
 
 /// Lifecycle state of a tracked obligation inside [`crate::agenda::KernelAgenda`].
@@ -562,8 +693,18 @@ mod kani_proofs {
         let exit_code: i32 = kani::any();
         let negative_exit_code: i32 = kani::any();
         let sandbox_confined: bool = kani::any();
-        let expected_ok = sandbox_confined && exit_code == 0 && negative_exit_code != 0;
-        let res = mint_oracle_warrant(exit_code, negative_exit_code, sandbox_confined);
+        let bound_receipt: bool = kani::any();
+        let receipt = if bound_receipt {
+            OracleReceiptDigest::new([0xAA; 32], [0xBB; 32])
+        } else {
+            OracleReceiptDigest::zero()
+        };
+        let expected_ok = sandbox_confined
+            && exit_code == 0
+            && negative_exit_code > 0
+            && negative_exit_code < 128
+            && bound_receipt;
+        let res = mint_oracle_warrant(exit_code, negative_exit_code, sandbox_confined, receipt);
         assert_eq!(res.is_ok(), expected_ok);
     }
 
@@ -752,19 +893,28 @@ mod tests {
 
     #[test]
     fn warrant_rejects_vacuous_unconfined_and_failing_oracles() {
+        let receipt = OracleReceiptDigest::new([0x11; 32], [0x22; 32]);
         assert_eq!(
-            mint_oracle_warrant(0, 0, true).unwrap_err(),
+            mint_oracle_warrant(0, 0, true, receipt).unwrap_err(),
             EpistemicError::VacuousFalsifiabilityCheck
         );
         assert_eq!(
-            mint_oracle_warrant(0, 1, false).unwrap_err(),
+            mint_oracle_warrant(0, 1, false, receipt).unwrap_err(),
             EpistemicError::UnconfinedOracle
         );
         assert_eq!(
-            mint_oracle_warrant(101, 1, true).unwrap_err(),
+            mint_oracle_warrant(101, 1, true, receipt).unwrap_err(),
             EpistemicError::PositiveCheckFailed(101)
         );
-        assert!(mint_oracle_warrant(0, 1, true).is_ok());
+        assert_eq!(
+            mint_oracle_warrant(0, 137, true, receipt).unwrap_err(),
+            EpistemicError::SignalTerminated(137)
+        );
+        assert_eq!(
+            mint_oracle_warrant(0, 1, true, OracleReceiptDigest::zero()).unwrap_err(),
+            EpistemicError::UnboundReceiptDigest
+        );
+        assert!(mint_oracle_warrant(0, 1, true, receipt).is_ok());
     }
 
     #[test]
@@ -782,7 +932,8 @@ mod tests {
     #[test]
     fn discharge_consumes_warrant() {
         let mut rec = ObligationRecord::new(ObligationId(7), EventId(3), 8);
-        let warrant = mint_oracle_warrant(0, 1, true).expect("valid warrant");
+        let receipt = OracleReceiptDigest::new([0x33; 32], [0x44; 32]);
+        let warrant = mint_oracle_warrant(0, 1, true, receipt).expect("valid warrant");
         rec.discharge(warrant);
         assert_eq!(rec.state, ObligationState::Discharged);
     }

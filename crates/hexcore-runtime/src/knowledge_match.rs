@@ -128,7 +128,10 @@ pub(crate) fn pin_triple_to_blackboard(
             anchor,
         )
         .ok()?;
-    if let Ok(warrant) = hexcore_kernel::epistemic::mint_oracle_warrant(0, 1, true)
+    let triple_spec = format!("{subject}\0{predicate}\0{object}");
+    let receipt_digest =
+        hexcore_kernel::epistemic::OracleReceiptDigest::from_command_spec(doc_sha256, &triple_spec);
+    if let Ok(warrant) = hexcore_kernel::epistemic::mint_oracle_warrant(0, 1, true, receipt_digest)
         && let Err(err) = blackboard.promote_verified(fact_id, warrant)
     {
         eprintln!("blackboard promote_verified failed: {err:?}");

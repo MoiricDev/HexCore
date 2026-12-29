@@ -1055,7 +1055,7 @@ fn is_auditable_code_identifier(tok: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hexcore_kernel::epistemic::{ObligationId, mint_oracle_warrant};
+    use hexcore_kernel::epistemic::{ObligationId, OracleReceiptDigest, mint_oracle_warrant};
     use hexcore_ports::blackboard::OracleKind;
 
     fn anchor(path_byte: u8, digest_byte: u8) -> DigestAnchor {
@@ -1142,7 +1142,8 @@ mod tests {
             )
             .unwrap();
 
-        let warrant = mint_oracle_warrant(0, 1, true).unwrap();
+        let receipt = OracleReceiptDigest::new([0x11; 32], [0x22; 32]);
+        let warrant = mint_oracle_warrant(0, 1, true, receipt).unwrap();
         bb.promote_verified(obs, warrant).unwrap();
 
         let slice = bb.project_zone3_slice(1_024);

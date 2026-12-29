@@ -464,7 +464,8 @@ where
     match verify_differential_falsifiability(&pos_receipt, &neg_receipt) {
         Ok(warrant) => Ok((warrant, pos_receipt, neg_receipt)),
         Err(rej) => {
-            let falsifiability_proven = neg_receipt.exit_code != 0;
+            let falsifiability_proven = neg_receipt.exit_code != 0
+                && !hexcore_kernel::epistemic::is_signal_termination(neg_receipt.exit_code);
             let witness = extract_counterexample_witness(
                 oracle_kind,
                 pos_summary.as_bytes(),

@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 
 use hexcore_app::lineage::SystemProfileId;
+use hexcore_kernel::retrieval_funnel::{
+    CONFORMAL_EPROCESS_ETA_BPS, ConformalEProcessTracker, ConformalStepOutcome,
+};
 use hexcore_kernel::telemetry::TokenBreakdown;
 use hexcore_ports::containment::OsSandboxPort;
 use hexcore_ports::model::{ModelBackendPort, ServingCustody};
@@ -94,6 +97,99 @@ const ACTION_KEYWORDS: &[&str] = &[
     "restart",
 ];
 
+/// Locked Gate-0 conformal supermartingale floor mixing weight (`eta = 0.002`, `20 bps`).
+pub const GATE0_CONFORMAL_ETA_BPS: u64 = CONFORMAL_EPROCESS_ETA_BPS;
+
+/// Gate-0 escalation decision combining prompt anchors with the conformal e-process (`eta = 0.002`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate0Decision {
+    /// Safe to bypass `decider_lane` (slash command, calibrated greeting, or calibrated warm chat).
+    BypassDecider,
+    /// Prompt carries code/file/verify anchors or cold context requires `decider_lane`.
+    EscalateAnchored,
+    /// Conformal e-process (`CONFORMAL_EPROCESS_ETA_BPS == 20`) tripped Ville's alarm,
+    /// forcing escalation to `decider_lane` even on otherwise toolless prompts.
+    EscalateConformalAlarm { wealth_q16: u64, brier_err_bps: u32 },
+}
+
+/// Stateful Gate-0 escalation guard backed by [`ConformalEProcessTracker`] (`eta = 0.002`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Gate0ConformalGuard {
+    tracker: ConformalEProcessTracker,
+    last_outcome: ConformalStepOutcome,
+}
+
+impl Gate0ConformalGuard {
+    /// Initializes an unescalated Gate-0 conformal guard (`O(1)`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            tracker: ConformalEProcessTracker::new(),
+            last_outcome: ConformalStepOutcome {
+                wealth_q16: 65_536,
+                brier_err_bps: 0,
+                ville_alarm: false,
+            },
+        }
+    }
+
+    /// Returns the locked floor mixing weight in basis points (`20`, i.e., `eta = 0.002`) (`O(1)`).
+    #[must_use]
+    pub const fn eta_bps(&self) -> u64 {
+        GATE0_CONFORMAL_ETA_BPS
+    }
+
+    /// Records one `(p_hat_bps, warranted)` outcome into the unreflected conformal supermartingale (`O(1)`).
+    pub fn observe(&mut self, p_hat_bps: u16, warranted: bool) -> ConformalStepOutcome {
+        let out = self.tracker.observe(p_hat_bps, warranted);
+        self.last_outcome = out;
+        out
+    }
+
+    /// Returns `true` when Ville's anytime-valid alarm forces Gate-0 escalation (`O(1)`).
+    #[must_use]
+    pub const fn is_escalated(&self) -> bool {
+        self.tracker.is_ville_alarm()
+    }
+
+    /// Returns the most recent conformal supermartingale step outcome (`O(1)`).
+    #[must_use]
+    pub const fn last_outcome(&self) -> ConformalStepOutcome {
+        self.last_outcome
+    }
+
+    /// Evaluates Gate-0 bypass vs. escalation for `user_text`, refusing bypass on non-slash
+    /// prompts whenever Ville's conformal alarm is active (`O(|user_text|)`).
+    #[must_use]
+    pub fn evaluate(
+        &self,
+        user_text: &str,
+        sealed_zone2_bytes: usize,
+        last_primary_lane: Option<&'static str>,
+        repos: &BTreeMap<String, PathBuf>,
+    ) -> Gate0Decision {
+        let trimmed = user_text.trim();
+        if trimmed.is_empty() || trimmed.starts_with('/') {
+            return Gate0Decision::BypassDecider;
+        }
+        if self.tracker.is_ville_alarm() {
+            return Gate0Decision::EscalateConformalAlarm {
+                wealth_q16: self.tracker.wealth_q16(),
+                brier_err_bps: self.tracker.brier_err_bps(),
+            };
+        }
+        if is_short_greeting(trimmed)
+            || (sealed_zone2_bytes > 0
+                && last_primary_lane == Some("synthesis")
+                && !prompt_has_tool_or_code_anchor(trimmed, repos))
+        {
+            Gate0Decision::BypassDecider
+        } else {
+            Gate0Decision::EscalateAnchored
+        }
+    }
+}
+
 /// Persistent sticky-lane and parked-turn metadata held by [`crate::profile_router::ProfilePoolRouter`].
 #[derive(Debug, Default)]
 pub(crate) struct PoolStickyState {
@@ -101,10 +197,18 @@ pub(crate) struct PoolStickyState {
     pub(crate) last_primary_lane: Option<&'static str>,
     parked_user_text: Option<String>,
     parked_intent: Option<TransducerIntent>,
+    pub(crate) gate0_guard: Gate0ConformalGuard,
 }
 
 impl PoolStickyState {
     pub(crate) fn sync_session(&mut self, run_id: &str, sealed_zone2_bytes: usize) {
+        if self
+            .last_session_run_id
+            .as_deref()
+            .is_some_and(|prev| prev != run_id)
+        {
+            self.gate0_guard = Gate0ConformalGuard::new();
+        }
         if self.last_session_run_id.as_deref() != Some(run_id) || sealed_zone2_bytes == 0 {
             self.last_session_run_id = Some(run_id.to_owned());
             self.last_primary_lane = None;
@@ -186,21 +290,20 @@ fn prompt_has_tool_or_code_anchor(user_text: &str, repos: &BTreeMap<String, Path
 }
 
 /// Gate-0 deterministic pre-filter bypassing `decider_lane` on slash commands, short greetings,
-/// and warm toolless synthesis follow-ups without concrete code/file/verify anchors.
+/// and warm toolless synthesis follow-ups without concrete code/file/verify anchors, while
+/// forcing escalation whenever `guard`'s conformal e-process (`eta = 0.002`) trips Ville's alarm.
 #[must_use]
 pub(crate) fn gate0_should_bypass_decider(
     user_text: &str,
     sealed_zone2_bytes: usize,
     last_primary_lane: Option<&'static str>,
     repos: &BTreeMap<String, PathBuf>,
+    guard: &Gate0ConformalGuard,
 ) -> bool {
-    let trimmed = user_text.trim();
-    if trimmed.is_empty() || trimmed.starts_with('/') || is_short_greeting(trimmed) {
-        return true;
-    }
-    sealed_zone2_bytes > 0
-        && last_primary_lane == Some("synthesis")
-        && !prompt_has_tool_or_code_anchor(trimmed, repos)
+    matches!(
+        guard.evaluate(user_text, sealed_zone2_bytes, last_primary_lane, repos),
+        Gate0Decision::BypassDecider
+    )
 }
 
 /// Constructs a zero-cost sidecar bypass outcome routing clean chat to `synthesis_lane`.

@@ -6,7 +6,9 @@
 
 use std::collections::BTreeMap;
 
-use hexcore_kernel::epistemic::{ObligationId, OracleWarrantProof, mint_oracle_warrant};
+use hexcore_kernel::epistemic::{
+    ObligationId, OracleReceiptDigest, OracleWarrantProof, mint_oracle_warrant,
+};
 use hexcore_kernel::json::Json;
 use hexcore_ports::blackboard::{CounterexampleWitness, OracleKind};
 use hexcore_ports::topology::IntegrityMode;
@@ -503,19 +505,29 @@ fn parse_kani_file_line(line: &str) -> Option<(String, u32)> {
 }
 
 /// Enforces differential falsifiability between a `positive` patched run (`exit_code == 0`)
-/// and a `negative` unpatched/mutant run (`exit_code != 0`), minting [`OracleWarrantProof`]
-/// or returning a [`GateStage::Challenger`] rejection on vacuous Gettier tautologies (`O(1)`).
+/// and a `negative` unpatched/mutant run (genuine non-signal exit `1..=127`), minting a
+/// digest-bound [`OracleWarrantProof`] or returning a [`GateStage::Challenger`] rejection on
+/// vacuous Gettier tautologies, signal deaths (`>= 128` or `< 0`), or unbound receipts (`O(1)`).
 pub fn verify_differential_falsifiability(
     positive: &TerminalReceipt,
     negative: &TerminalReceipt,
 ) -> Result<OracleWarrantProof, GateRejection> {
     let confined = positive.sandbox_confined && negative.sandbox_confined;
-    mint_oracle_warrant(positive.exit_code, negative.exit_code, confined).map_err(|err| {
-        GateRejection {
-            stage: GateStage::Challenger,
-            reason: format!("differential falsifiability rejected ({err:?})"),
-            failing_receipts: vec![positive.clone(), negative.clone()],
-        }
+    let receipt_digest = if negative.command.trim().is_empty() {
+        OracleReceiptDigest::zero()
+    } else {
+        OracleReceiptDigest::from_command_spec(positive.stdout_digest, &positive.command)
+    };
+    mint_oracle_warrant(
+        positive.exit_code,
+        negative.exit_code,
+        confined,
+        receipt_digest,
+    )
+    .map_err(|err| GateRejection {
+        stage: GateStage::Challenger,
+        reason: format!("differential falsifiability rejected ({err:?})"),
+        failing_receipts: vec![positive.clone(), negative.clone()],
     })
 }
 
