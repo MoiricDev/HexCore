@@ -162,9 +162,8 @@ fn enforce_and_repair_accepts_verified_span_grounding_and_repairs_optional_once(
     ];
 
     // 1. Valid span-grounded required slot + ungrounded optional -> 1-step CEGIS repair -> Proceed.
-    let mut port = ScriptedPrefixPort::new(
-        r#"{"path":"crates/hexcore-runtime/src/warrant_gate.rs"}"#,
-    );
+    let mut port =
+        ScriptedPrefixPort::new(r#"{"path":"crates/hexcore-runtime/src/warrant_gate.rs"}"#);
     let outcome = enforce_and_repair_tool_slot_warrants(
         &mut port,
         &test_prompt(),

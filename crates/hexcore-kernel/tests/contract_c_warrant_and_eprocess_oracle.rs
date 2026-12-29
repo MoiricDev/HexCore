@@ -106,22 +106,17 @@ fn oracle_warrant_binds_cryptographically_to_stdout_and_command_spec_digest() {
     assert_ne!(proof_a.attested_digest(), [0u8; 32]);
 
     // Mutating either stdout digest or command spec digest changes the attested digest.
-    let proof_diff_stdout = mint_oracle_warrant(
-        0,
-        101,
-        true,
-        OracleReceiptDigest::new(stdout_b, cmd_a),
-    )
-    .expect("valid receipt with different stdout");
-    let proof_diff_cmd = mint_oracle_warrant(
-        0,
-        101,
-        true,
-        OracleReceiptDigest::new(stdout_a, cmd_b),
-    )
-    .expect("valid receipt with different cmd");
+    let proof_diff_stdout =
+        mint_oracle_warrant(0, 101, true, OracleReceiptDigest::new(stdout_b, cmd_a))
+            .expect("valid receipt with different stdout");
+    let proof_diff_cmd =
+        mint_oracle_warrant(0, 101, true, OracleReceiptDigest::new(stdout_a, cmd_b))
+            .expect("valid receipt with different cmd");
 
-    assert_ne!(proof_a.attested_digest(), proof_diff_stdout.attested_digest());
+    assert_ne!(
+        proof_a.attested_digest(),
+        proof_diff_stdout.attested_digest()
+    );
     assert_ne!(proof_a.attested_digest(), proof_diff_cmd.attested_digest());
     assert_ne!(
         proof_diff_stdout.attested_digest(),
@@ -158,7 +153,9 @@ fn agenda_rejects_signal_killed_and_unbound_oracle_settlements() {
             branch_head: EventId(1),
         }]
     );
-    let rec_after_sig = agenda.obligation(ObligationId(7)).expect("obligation exists");
+    let rec_after_sig = agenda
+        .obligation(ObligationId(7))
+        .expect("obligation exists");
     assert_eq!(rec_after_sig.state, ObligationState::Open);
     assert_eq!(rec_after_sig.remaining_budget, 4);
 
@@ -180,7 +177,9 @@ fn agenda_rejects_signal_killed_and_unbound_oracle_settlements() {
             branch_head: EventId(1),
         }]
     );
-    let rec_after_unbound = agenda.obligation(ObligationId(7)).expect("obligation exists");
+    let rec_after_unbound = agenda
+        .obligation(ObligationId(7))
+        .expect("obligation exists");
     assert_eq!(rec_after_unbound.state, ObligationState::Open);
     assert_eq!(rec_after_unbound.remaining_budget, 2);
 
@@ -216,7 +215,10 @@ fn assess_slot_warrants_enforces_span_inclusion_proof_on_required_slots() {
         byte_offset: offset,
         byte_len: quote.len() as u32,
     };
-    assert_eq!(verify_span_inclusion(doc, quote, &valid_proof, doc_sha), true);
+    assert_eq!(
+        verify_span_inclusion(doc, quote, &valid_proof, doc_sha),
+        true
+    );
 
     let specs = [
         ToolSlotSpec {
@@ -246,7 +248,10 @@ fn assess_slot_warrants_enforces_span_inclusion_proof_on_required_slots() {
         &args,
         &VerifiedSpanGrounding::new(&[], Some(&string_facts)),
     );
-    assert_eq!(no_span_report.overall, SlotWarrantClass::IndeterminatePremise);
+    assert_eq!(
+        no_span_report.overall,
+        SlotWarrantClass::IndeterminatePremise
+    );
     assert_eq!(
         no_span_report.indeterminate_slots,
         vec![String::from("path")]
@@ -309,7 +314,10 @@ fn assess_slot_warrants_enforces_span_inclusion_proof_on_required_slots() {
         stripped_opt_report.overall,
         SlotWarrantClass::UnwarrantedOptional
     );
-    assert_eq!(stripped_opt_report.indeterminate_slots, Vec::<String>::new());
+    assert_eq!(
+        stripped_opt_report.indeterminate_slots,
+        Vec::<String>::new()
+    );
     assert_eq!(
         stripped_opt_report.stripped_optional_slots,
         vec![String::from("hint")]
