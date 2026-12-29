@@ -118,6 +118,8 @@ const SIDE_EFFECT_KEYWORDS: &[&str] = &[
 pub const GATE0_CONFORMAL_ETA_BPS: u64 = CONFORMAL_EPROCESS_ETA_BPS;
 /// Locked Gate-0 conformal supermartingale floor mixing weight in parts-per-million (`2,000 / 1,000,000`).
 pub const GATE0_CONFORMAL_ETA_PPM: u64 = CONFORMAL_EPROCESS_ETA_PPM;
+/// Mandatory span + cross-family arbiter verification hop depth required under Ville alarm on side-effecting turns.
+pub const SIDE_EFFECT_ONE_HOP_VERIFICATION_HOPS: u8 = 1;
 
 /// Combined step telemetry emitted by [`Gate0ConformalGuard::observe_loop_shift`] (`O(1)`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -227,7 +229,7 @@ impl Gate0ConformalGuard {
                 wealth_q16: self.tracker.wealth_q16(),
                 filtered_shift_q16: self.last_filtered_shift_q16,
                 council_jsd_q16: self.last_council_jsd_q16,
-                verification_hops: 1,
+                verification_hops: SIDE_EFFECT_ONE_HOP_VERIFICATION_HOPS,
             }
         } else {
             SideEffectVerificationGate::StandardExecution
