@@ -75,12 +75,18 @@ fn decode_wire_error(err_obj: &Json) -> Result<WireError, CodecError> {
 
 fn decode_response_result(doc: &Json) -> Result<ResponseResult, CodecError> {
     if doc.field("client_id").is_some() {
+        let server_caps = req_str_array(doc, "server_caps")?;
+        if server_caps.iter().any(|c| c == "latent_memory_v1") {
+            return Err(CodecError::bad_request(
+                "capability `latent_memory_v1` is forbidden; use `latent_memory`",
+            ));
+        }
         return Ok(ResponseResult::Hello {
             client_id: req_str(doc, "client_id")?,
             server_major: req_u16(doc, "server_major")?,
             server_minor: req_u16(doc, "server_minor")?,
             stream_epoch: req_hex16(doc, "stream_epoch")?,
-            server_caps: req_str_array(doc, "server_caps")?,
+            server_caps,
             active_work_item_id: req_u128_str(doc, "active_work_item_id")?,
             head_seq: decode_head_seq_map(doc, "head_seq")?,
         });

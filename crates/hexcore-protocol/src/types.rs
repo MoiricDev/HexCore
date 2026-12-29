@@ -329,4 +329,11 @@ pub enum ControlCommand {
         value: String,
     },
     UndoTurn,
+    PinLatentPacket {
+        packet_id: String,
+    },
+    EvictLatentPacket {
+        packet_id: String,
+    },
+    ForceColdSearch,
 }

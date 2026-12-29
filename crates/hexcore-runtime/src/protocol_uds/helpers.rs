@@ -174,6 +174,11 @@ pub fn validate_and_convert_control(cmd: &ControlCommand) -> Result<PortControlC
             })
         }
         ControlCommand::UndoTurn => Ok(PortControlCommand::UndoTurn),
+        ControlCommand::PinLatentPacket { .. }
+        | ControlCommand::EvictLatentPacket { .. }
+        | ControlCommand::ForceColdSearch => Err(bad_request(
+            "latent_memory control commands require a latent_memory-capable runtime handler",
+        )),
     }
 }
 

@@ -302,6 +302,30 @@ pub(crate) fn push_sequenced_event(out: &mut String, ev: &SequencedEvent) {
             out.push_str(",\"note\":");
             push_json_str(out, note);
         }
+        EventPayload::LatentMemory {
+            gdn_state_bytes,
+            hola_active_slots,
+            hlpt_shared_kv_bytes,
+            loop_dedup_pruned_tokens,
+            engram_hit_bps,
+            conformal_wealth_q16,
+            ville_alarm,
+        } => {
+            out.push_str(",\"type\":\"latent_memory\",\"gdn_state_bytes\":");
+            push_u64(out, *gdn_state_bytes);
+            out.push_str(",\"hola_active_slots\":");
+            push_u64(out, u64::from(*hola_active_slots));
+            out.push_str(",\"hlpt_shared_kv_bytes\":");
+            push_u64(out, *hlpt_shared_kv_bytes);
+            out.push_str(",\"loop_dedup_pruned_tokens\":");
+            push_u64(out, *loop_dedup_pruned_tokens);
+            out.push_str(",\"engram_hit_bps\":");
+            push_u64(out, u64::from(*engram_hit_bps));
+            out.push_str(",\"conformal_wealth_q16\":");
+            push_u64(out, *conformal_wealth_q16);
+            out.push_str(",\"ville_alarm\":");
+            push_bool(out, *ville_alarm);
+        }
         EventPayload::Gated => {
             out.push_str(",\"type\":\"gated\"");
         }

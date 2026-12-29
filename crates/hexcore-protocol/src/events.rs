@@ -143,5 +143,14 @@ pub enum EventPayload {
         client_id: Option<String>,
         note: String,
     },
+    LatentMemory {
+        gdn_state_bytes: u64,
+        hola_active_slots: u32,
+        hlpt_shared_kv_bytes: u64,
+        loop_dedup_pruned_tokens: u64,
+        engram_hit_bps: u16,
+        conformal_wealth_q16: u64,
+        ville_alarm: bool,
+    },
     Gated,
 }

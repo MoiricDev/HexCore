@@ -1,10 +1,11 @@
 use alloc::format;
 use alloc::vec::Vec;
 
+use crate::MAX_ENGRAM_HIT_BPS;
 use crate::codec_req::decode_control_command;
 use crate::decode_helpers::{
     opt_field, opt_hex32, opt_i32, opt_str, opt_u8, opt_u64, parse_i32_val, req_arr, req_bool,
-    req_hex32, req_obj, req_str, req_str_array, req_u8, req_u32, req_u64, req_u128_str,
+    req_hex32, req_obj, req_str, req_str_array, req_u8, req_u16, req_u32, req_u64, req_u128_str,
 };
 use crate::error::CodecError;
 use crate::event_enums::{
@@ -89,6 +90,7 @@ pub(crate) fn decode_event_obj(doc: &Json) -> Result<SequencedEvent, CodecError>
                 note: req_str(doc, "note")?,
             }
         }
+        "latent_memory" => decode_latent_memory(doc)?,
         "gated" => EventPayload::Gated,
         other => {
             return Err(CodecError::bad_request(format!(
@@ -269,5 +271,23 @@ fn decode_turn_done(doc: &Json) -> Result<EventPayload, CodecError> {
         stop_reason,
         pending_soft_interrupts,
         status,
+    })
+}
+
+fn decode_latent_memory(doc: &Json) -> Result<EventPayload, CodecError> {
+    let engram_hit_bps = req_u16(doc, "engram_hit_bps")?;
+    if engram_hit_bps > MAX_ENGRAM_HIT_BPS {
+        return Err(CodecError::bad_request(format!(
+            "latent_memory.engram_hit_bps must be <= {MAX_ENGRAM_HIT_BPS}, got {engram_hit_bps}"
+        )));
+    }
+    Ok(EventPayload::LatentMemory {
+        gdn_state_bytes: req_u64(doc, "gdn_state_bytes")?,
+        hola_active_slots: req_u32(doc, "hola_active_slots")?,
+        hlpt_shared_kv_bytes: req_u64(doc, "hlpt_shared_kv_bytes")?,
+        loop_dedup_pruned_tokens: req_u64(doc, "loop_dedup_pruned_tokens")?,
+        engram_hit_bps,
+        conformal_wealth_q16: req_u64(doc, "conformal_wealth_q16")?,
+        ville_alarm: req_bool(doc, "ville_alarm")?,
     })
 }
