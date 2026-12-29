@@ -9,9 +9,9 @@
 
 use hexcore_protocol::{
     CAP_LATENT_MEMORY, ControlCommand, ErrorCode, EventPayload, EvidenceAdmission, Lane,
-    MAX_ENGRAM_HIT_BPS, RequestEnvelope, RequestOp, ResponseBody, ResponseEnvelope,
-    ResponseResult, SequencedEvent, Submission, SubmissionKind, decode_event, decode_request,
-    decode_response, encode_event, encode_request, encode_response,
+    MAX_ENGRAM_HIT_BPS, RequestEnvelope, RequestOp, ResponseBody, ResponseEnvelope, ResponseResult,
+    SequencedEvent, Submission, SubmissionKind, decode_event, decode_request, decode_response,
+    encode_event, encode_request, encode_response,
 };
 
 #[test]
@@ -188,7 +188,8 @@ fn latent_memory_control_commands_roundtrip_and_reject_invalid_and_killed_varian
         ErrorCode::BadRequest
     );
 
-    let killed_event = r#"{"seq":50,"work_item_id":"1","type":"off_context_router_verdict","route":"cold"}"#;
+    let killed_event =
+        r#"{"seq":50,"work_item_id":"1","type":"off_context_router_verdict","route":"cold"}"#;
     assert_eq!(
         decode_event(killed_event).unwrap_err().code,
         ErrorCode::BadRequest

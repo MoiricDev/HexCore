@@ -1072,13 +1072,8 @@ fn run_s9_compaction_quarantines_conjectures() -> Result<String, String> {
             },
         )
         .map_err(|e| e.to_string())?;
-    let warrant = mint_oracle_warrant(
-        0,
-        1,
-        true,
-        OracleReceiptDigest::new([0x10; 32], [0x01; 32]),
-    )
-    .map_err(|e| format!("{e:?}"))?;
+    let warrant = mint_oracle_warrant(0, 1, true, OracleReceiptDigest::new([0x10; 32], [0x01; 32]))
+        .map_err(|e| format!("{e:?}"))?;
     bb.promote_verified(obs, warrant)
         .map_err(|e| e.to_string())?;
 

@@ -26,6 +26,7 @@ mod profile;
 mod prove;
 mod ratchet;
 mod release;
+mod trust;
 
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -86,6 +87,7 @@ const REQUIRED_DOCS: &[&str] = &[
 const AVAILABLE_COMMANDS: &[&str] = &[
     "arch",
     "capabilities",
+    "check-trust-boundary",
     "policy",
     "lint-doc",
     "tests",
@@ -103,6 +105,7 @@ const AVAILABLE_COMMANDS: &[&str] = &[
 enum Subcommand {
     Arch,
     Capabilities,
+    CheckTrustBoundary,
     Policy,
     LintDoc,
     Tests,
@@ -121,6 +124,7 @@ impl Subcommand {
         match raw {
             Some("arch") => Some(Self::Arch),
             Some("capabilities") => Some(Self::Capabilities),
+            Some("check-trust-boundary") => Some(Self::CheckTrustBoundary),
             Some("policy") => Some(Self::Policy),
             Some("lint-doc") => Some(Self::LintDoc),
             Some("tests") => Some(Self::Tests),
@@ -150,6 +154,7 @@ fn main() -> ExitCode {
     let result = match Subcommand::parse(raw_cmd.as_deref()) {
         Some(Subcommand::Arch) => run_arch_cmd(&mut args),
         Some(Subcommand::Capabilities) => run_capabilities_cmd(&mut args),
+        Some(Subcommand::CheckTrustBoundary) => run_check_trust_boundary_cmd(&mut args),
         Some(Subcommand::Policy) => run_policy_cmd(),
         Some(Subcommand::LintDoc) => run_lint_doc_cmd(),
         Some(Subcommand::Tests) => run_tests_cmd(),
@@ -196,6 +201,32 @@ fn run_arch_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
         scope,
     }];
     report_results("HexCore Architecture Fitness Receipt", &results)
+}
+
+fn run_check_trust_boundary_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut base = String::from("HEAD");
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--base" => {
+                base = args
+                    .next()
+                    .ok_or_else(|| "--base requires a revision argument".to_string())?;
+            }
+            other => {
+                return Err(format!(
+                    "unexpected argument `{other}` for `xtask check-trust-boundary` (supported: `--base <ref>`)"
+                ));
+            }
+        }
+    }
+    let root = repo_root()?;
+    let scope = trust::run_check_trust_boundary(&root, &base)?;
+    let results = vec![CheckResult {
+        name: "check-trust-boundary",
+        status: Status::Passed,
+        scope,
+    }];
+    report_results("HexCore Trust-Boundary Receipt", &results)
 }
 
 fn run_capabilities_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
@@ -545,13 +576,13 @@ fn run_governance(root: &Path) -> Result<Vec<CheckResult>, String> {
 
     let toolchain = fs::read_to_string(root.join("rust-toolchain.toml"))
         .map_err(|e| format!("failed to read rust-toolchain.toml: {e}"))?;
-    if !toolchain.contains("channel = \"1.100.1\"") {
-        return Err("rust-toolchain.toml must pin channel = \"1.100.1\"".into());
+    if !toolchain.contains("channel = \"1.101.0\"") {
+        return Err("rust-toolchain.toml must pin channel = \"1.101.0\"".into());
     }
     results.push(CheckResult {
         name: "toolchain",
         status: Status::Passed,
-        scope: "rust-toolchain.toml pinned to 1.100.1".into(),
+        scope: "rust-toolchain.toml pinned to 1.101.0".into(),
     });
 
     let cargo_cfg = fs::read_to_string(root.join(".cargo/config.toml"))

@@ -24,9 +24,7 @@ use hexcore_kernel::retrieval_funnel::{
 use hexcore_kernel::warrant::{SlotRequirement, SpanGroundingEvidence, ToolSlotSpec};
 use hexcore_ports::telemetry::NoopTelemetryPort;
 use hexcore_ports::verification::{CheckStatus, GateStage, TerminalReceipt, sha256_bytes};
-use hexcore_runtime::profile_gate::{
-    GATE0_CONFORMAL_ETA_BPS, Gate0ConformalGuard, Gate0Decision,
-};
+use hexcore_runtime::profile_gate::{GATE0_CONFORMAL_ETA_BPS, Gate0ConformalGuard, Gate0Decision};
 use hexcore_runtime::{
     ExecutionReceipt, PersistentSession, ProfilePoolRouter, SessionConfig, SystemProfileId,
     ToolSlotEnforcement, enforce_tool_slot_warrants_with_spans,
@@ -122,9 +120,7 @@ fn execution_receipt_rejects_signal_deaths_and_binds_attested_digest() {
     );
 
     // Valid confined receipt mints a cryptographically bound OracleWarrantProof.
-    let expected_receipt_digest = base
-        .oracle_receipt_digest()
-        .expect("valid receipt digest");
+    let expected_receipt_digest = base.oracle_receipt_digest().expect("valid receipt digest");
     assert_eq!(expected_receipt_digest.stdout_sha256, stdout_dig);
     assert_eq!(
         expected_receipt_digest.command_spec_digest,
@@ -278,7 +274,12 @@ fn gate0_conformal_guard_locks_eta_20_and_forces_escalation_on_ville_alarm() {
 
     // Calibrated warm synthesis follow-up without code anchors bypasses decider_lane.
     assert_eq!(
-        guard.evaluate("tell me more about that idea", 512, Some("synthesis"), &repos),
+        guard.evaluate(
+            "tell me more about that idea",
+            512,
+            Some("synthesis"),
+            &repos
+        ),
         Gate0Decision::BypassDecider
     );
     // Code-anchored prompt always escalates even before any conformal alarm.
@@ -294,7 +295,12 @@ fn gate0_conformal_guard_locks_eta_20_and_forces_escalation_on_ville_alarm() {
     }
     assert_eq!(guard.is_escalated(), false);
     assert_eq!(
-        guard.evaluate("tell me more about that idea", 512, Some("synthesis"), &repos),
+        guard.evaluate(
+            "tell me more about that idea",
+            512,
+            Some("synthesis"),
+            &repos
+        ),
         Gate0Decision::BypassDecider
     );
 
@@ -309,7 +315,12 @@ fn gate0_conformal_guard_locks_eta_20_and_forces_escalation_on_ville_alarm() {
 
     // Once alarmed, warm toolless synthesis follow-ups and greetings MUST escalate.
     assert_eq!(
-        guard.evaluate("tell me more about that idea", 512, Some("synthesis"), &repos),
+        guard.evaluate(
+            "tell me more about that idea",
+            512,
+            Some("synthesis"),
+            &repos
+        ),
         Gate0Decision::EscalateConformalAlarm {
             wealth_q16: last.wealth_q16,
             brier_err_bps: last.brier_err_bps,
