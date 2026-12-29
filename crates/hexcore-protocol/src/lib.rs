@@ -66,6 +66,12 @@ pub const MAX_RESPONSE_LINE_BYTES: usize = 8 * 1_048_576;
 pub const MAX_JSON_SAFE_INT: u64 = (1u64 << 53) - 1;
 /// Pre-parse transport abort line emitted when a request line exceeds [`MAX_REQUEST_LINE_BYTES`].
 pub const LINE_TOO_LONG_WIRE: &str = "{\"ok\":false,\"error\":{\"code\":\"line_too_long\"}}";
+/// Negotiable capability token for soft-interrupt event delivery.
+pub const CAP_SOFT_INTERRUPT: &str = "soft_interrupt";
+/// Negotiable evergreen capability token for integer-only latent memory events and controls.
+pub const CAP_LATENT_MEMORY: &str = "latent_memory";
+/// Maximum valid Engram cache hit rate in basis points (`10_000 = 100.00%`).
+pub const MAX_ENGRAM_HIT_BPS: u16 = 10_000;
 
 /// Decodes a complete v1 request or response JSON line.
 pub fn decode_frame(line: &str) -> Result<WireFrame, CodecError> {

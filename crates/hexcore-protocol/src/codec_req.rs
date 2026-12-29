@@ -163,6 +163,12 @@ pub(crate) fn decode_request_obj(doc: &Json) -> Result<RequestEnvelope, CodecErr
             let minor = req_u16(doc, "minor").map_err(|e| e.with_id(Some(id)))?;
             let client_kind = req_str(doc, "client_kind").map_err(|e| e.with_id(Some(id)))?;
             let caps = req_str_array(doc, "caps").map_err(|e| e.with_id(Some(id)))?;
+            if caps.iter().any(|c| c == "latent_memory_v1") {
+                return Err(CodecError::bad_request(
+                    "capability `latent_memory_v1` is forbidden; use `latent_memory`",
+                )
+                .with_id(Some(id)));
+            }
             RequestOp::Hello {
                 major,
                 minor,
@@ -333,6 +339,25 @@ pub(crate) fn decode_control_command(cmd: &Json) -> Result<ControlCommand, Codec
             value: req_str(cmd, "value")?,
         }),
         "undo_turn" => Ok(ControlCommand::UndoTurn),
+        "pin_latent_packet" => {
+            let packet_id = req_str(cmd, "packet_id")?;
+            if packet_id.trim().is_empty() {
+                return Err(CodecError::bad_request(
+                    "pin_latent_packet.packet_id must be non-empty",
+                ));
+            }
+            Ok(ControlCommand::PinLatentPacket { packet_id })
+        }
+        "evict_latent_packet" => {
+            let packet_id = req_str(cmd, "packet_id")?;
+            if packet_id.trim().is_empty() {
+                return Err(CodecError::bad_request(
+                    "evict_latent_packet.packet_id must be non-empty",
+                ));
+            }
+            Ok(ControlCommand::EvictLatentPacket { packet_id })
+        }
+        "force_cold_search" => Ok(ControlCommand::ForceColdSearch),
         other => Err(CodecError::bad_request(format!(
             "unknown ControlCommand op `{other}`"
         ))),

@@ -72,19 +72,21 @@ pub fn build_tool_slot_repair_schema(
     CanonicalJsonSchema::new("hexcore_tool_slot_repair", json, true)
 }
 
-/// Evaluates `raw_args_json` against `specs` and `grounded_facts`, executing at most `1`
-/// `[COUNTEREXAMPLE]` CEGIS repair pass over `port` while preserving Zones 1 and 2 byte-for-byte
-/// for physical GPU `PrefixSlotTable` KV-slot restoration (`O(T_z3)` prefill).
+/// Evaluates `raw_args_json` against `specs` and `grounding` (any [`SlotGrounding`] such as
+/// [`BTreeSet<String>`] or [`VerifiedSpanGrounding`] backed by `aletheia::SpanInclusionProof`),
+/// executing at most `1` `[COUNTEREXAMPLE]` CEGIS repair pass over `port` while preserving
+/// Zones 1 and 2 byte-for-byte for physical GPU `PrefixSlotTable` KV-slot restoration
+/// (`O(T_z3)` prefill).
 ///
 /// Complexity: `O(B_json + P * (log P + log |F|) + T_z3)` time, `O(B_json + P + |Z3|)` space.
-pub fn enforce_and_repair_tool_slot_warrants(
+pub fn enforce_and_repair_tool_slot_warrants<G: SlotGrounding + ?Sized>(
     port: &mut dyn DynPrefixSlotDecisionPort,
     base_prompt: &StratifiedPrompt,
     specs: &[ToolSlotSpec<'_>],
     raw_args_json: &str,
-    grounded_facts: &BTreeSet<String>,
+    grounding: &G,
 ) -> Result<CegisSlotRepairOutcome, ModelPortError> {
-    let initial = enforce_tool_slot_warrants(specs, raw_args_json, grounded_facts, false)
+    let initial = enforce_tool_slot_warrants_with_grounding(specs, raw_args_json, grounding, false)
         .map_err(ModelPortError::InvalidSchema)?;
     let prior_receipt = port.last_prefix_slot_receipt();
     match initial {
@@ -130,9 +132,13 @@ pub fn enforce_and_repair_tool_slot_warrants(
                 port.decide_dyn(&repair_prompt, &schema, SamplingPolicy::deterministic())?;
             let post_receipt = port.last_prefix_slot_receipt();
 
-            let verified =
-                enforce_tool_slot_warrants(specs, &decision.output.raw_json, grounded_facts, true)
-                    .map_err(ModelPortError::InvalidSchema)?;
+            let verified = enforce_tool_slot_warrants_with_grounding(
+                specs,
+                &decision.output.raw_json,
+                grounding,
+                true,
+            )
+            .map_err(ModelPortError::InvalidSchema)?;
             match verified {
                 ToolSlotEnforcement::Proceed {
                     sanitized_args_json,

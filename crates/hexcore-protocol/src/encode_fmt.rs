@@ -110,6 +110,17 @@ pub(crate) fn push_control_command(out: &mut String, cmd: &ControlCommand) {
         ControlCommand::UndoTurn => {
             out.push_str("\"op\":\"undo_turn\"");
         }
+        ControlCommand::PinLatentPacket { packet_id } => {
+            out.push_str("\"op\":\"pin_latent_packet\",\"packet_id\":");
+            push_json_str(out, packet_id);
+        }
+        ControlCommand::EvictLatentPacket { packet_id } => {
+            out.push_str("\"op\":\"evict_latent_packet\",\"packet_id\":");
+            push_json_str(out, packet_id);
+        }
+        ControlCommand::ForceColdSearch => {
+            out.push_str("\"op\":\"force_cold_search\"");
+        }
     }
     out.push('}');
 }
