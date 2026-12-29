@@ -361,10 +361,12 @@ impl ProfilePoolRouter {
             spent_nusd,
             (&mut on_attempt, &mut outcome, &mut receipt),
         );
-        let trimmed = user_text.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with('/') {
-            let warranted =
-                outcome.error.is_none() && outcome.status == "ok" && !receipt.council_disagreement;
+        if profile_gate::should_observe_gate0_turn(user_text) {
+            let warranted = profile_gate::is_turn_outcome_warranted(
+                outcome.error.is_some(),
+                outcome.status,
+                receipt.council_disagreement,
+            );
             let p_hat_bps = if gate0_bypassed { 8_500 } else { 5_000 };
             let _ = self.sticky.gate0_guard.observe(p_hat_bps, warranted);
         }

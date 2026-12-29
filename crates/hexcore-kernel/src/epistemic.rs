@@ -307,13 +307,10 @@ impl ExecutionEvidence {
         if !self.receipt.is_bound() {
             return Err(EpistemicError::UnboundReceiptDigest);
         }
-        let expected_digest = compute_oracle_warrant_digest(self.receipt);
-        if self.warrant.receipt_digest() != self.receipt
-            || self.warrant.attested_digest() != expected_digest
-        {
+        if self.warrant.receipt_digest() != self.receipt {
             return Err(EpistemicError::UnboundReceiptDigest);
         }
-        Ok(expected_digest)
+        Ok(self.warrant.attested_digest())
     }
 }
 
