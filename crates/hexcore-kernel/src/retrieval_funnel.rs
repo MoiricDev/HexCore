@@ -276,8 +276,8 @@ pub fn detect_cache_miss_anomaly(
     }
 }
 
-/// Floor mixing weight (`eta = 0.01`) for the unreflected conformal supermartingale (`BH-09`).
-pub const CONFORMAL_EPROCESS_ETA_BPS: u64 = 100;
+/// Floor mixing weight (`eta = 0.002`) for the unreflected conformal supermartingale (`BH-09`).
+pub const CONFORMAL_EPROCESS_ETA_BPS: u64 = 20;
 /// Ville anytime-valid alarm threshold in Q16 fixed-point (`W_t >= 20.0`, `alpha <= 0.05`).
 pub const CONFORMAL_EPROCESS_VILLE_ALARM_Q16: u64 = 20 * 65_536;
 /// Overflow-safe upper clamp for supermartingale wealth (`10,000.0` in Q16).
@@ -319,6 +319,30 @@ impl ConformalEProcessTracker {
             bet_lambda_bps: 5_000,
             ewma_alpha_bps: 2_000,
         }
+    }
+
+    /// Returns current supermartingale wealth in Q16 fixed-point (`O(1)`).
+    #[must_use]
+    pub const fn wealth_q16(&self) -> u64 {
+        self.wealth_q16
+    }
+
+    /// Returns current EWMA Brier error in basis points (`O(1)`).
+    #[must_use]
+    pub const fn brier_err_bps(&self) -> u32 {
+        self.brier_err_bps
+    }
+
+    /// Returns total observations ingested so far (`O(1)`).
+    #[must_use]
+    pub const fn observations(&self) -> u64 {
+        self.observations
+    }
+
+    /// Returns `true` iff Ville's anytime-valid alarm threshold is currently tripped (`O(1)`).
+    #[must_use]
+    pub const fn is_ville_alarm(&self) -> bool {
+        self.wealth_q16 >= CONFORMAL_EPROCESS_VILLE_ALARM_Q16
     }
 
     /// Updates the unreflected wealth-floored supermartingale and EWMA Brier error (`O(1)`).
@@ -366,7 +390,7 @@ mod conformal_tests {
     #[test]
     fn unreflected_conformal_eprocess_stays_below_ville_on_calibrated_and_alarms_on_overconfidence()
     {
-        assert_eq!(CONFORMAL_EPROCESS_ETA_BPS, 100);
+        assert_eq!(CONFORMAL_EPROCESS_ETA_BPS, 20);
         assert_eq!(CONFORMAL_EPROCESS_VILLE_ALARM_Q16, 20 * 65_536);
 
         // Calibrated alternating stream: p = 0.50, y = 0, 1, 0, 1... stays well below Ville alarm.

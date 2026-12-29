@@ -291,7 +291,7 @@ impl FactBlackboardPort for NoopBlackboard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hexcore_kernel::epistemic::mint_oracle_warrant;
+    use hexcore_kernel::epistemic::{OracleReceiptDigest, mint_oracle_warrant};
 
     #[test]
     fn witness_clamps_long_messages_on_utf8_boundary() {
@@ -314,7 +314,8 @@ mod tests {
         let mut bb = NoopBlackboard::new();
         let Ok(fid) =
             bb.record_conjecture(String::from("a"), RelationKind::Calls, String::from("b"));
-        let warrant = mint_oracle_warrant(0, 1, true).unwrap();
+        let receipt = OracleReceiptDigest::new([0x11; 32], [0x22; 32]);
+        let warrant = mint_oracle_warrant(0, 1, true, receipt).unwrap();
         let Ok(()) = bb.promote_verified(fid, warrant);
         assert!(bb.project_zone3_slice(512).is_empty());
     }

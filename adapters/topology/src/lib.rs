@@ -118,6 +118,7 @@ impl NeurosymbolicSearchController {
                 negative_exit_code: 1,
                 sandbox_confined: true,
                 witness_hash: None,
+                receipt_digest: None,
             })
             .map_err(|e| format!("agenda settle failed: {e:?}"))
     }

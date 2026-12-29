@@ -29,7 +29,7 @@ pub mod probes;
 mod profile_arbiter;
 mod profile_control;
 pub mod profile_driver;
-pub(crate) mod profile_gate;
+pub mod profile_gate;
 pub(crate) mod profile_park;
 pub mod profile_router;
 mod profile_sidecar;
@@ -127,7 +127,7 @@ pub use visual_tool::{
 pub use warrant_gate::{
     CegisSlotRepairOutcome, MAX_CEGIS_SLOT_REPAIR_STEPS, ToolSlotEnforcement,
     build_tool_slot_repair_schema, enforce_and_repair_tool_slot_warrants,
-    enforce_tool_slot_warrants,
+    enforce_tool_slot_warrants, enforce_tool_slot_warrants_with_spans,
 };
 pub use workspace_tools::{
     ArenaSpillBridge, EngineeringPhase, ToolbeltProfile, build_workspace_policy_gate,

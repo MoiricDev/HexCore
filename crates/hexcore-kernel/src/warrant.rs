@@ -7,6 +7,138 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::aletheia::{SpanInclusionProof, verify_span_inclusion};
+use crate::council::sha256_digest;
+
+/// Byte-exact document slice paired with a cryptographic [`SpanInclusionProof`]
+/// anchoring a tool-slot argument value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpanGroundingEvidence<'a> {
+    pub doc_bytes: &'a [u8],
+    pub proof: SpanInclusionProof,
+}
+
+impl SpanGroundingEvidence<'_> {
+    /// Verifies `value` against `doc_bytes` and `proof` via [`verify_span_inclusion`]
+    /// using a freshly computed SHA-256 digest of `doc_bytes` (`O(|doc_bytes| + |value|)`).
+    #[must_use]
+    pub fn verifies_quote(&self, value: &str) -> bool {
+        let computed = sha256_digest(self.doc_bytes);
+        verify_span_inclusion(self.doc_bytes, value, &self.proof, computed)
+    }
+
+    /// Verifies `value` against `doc_bytes`, `proof`, and caller-provided `computed_sha256`
+    /// via [`verify_span_inclusion`] (`O(|value|)`).
+    #[must_use]
+    pub fn verifies_quote_with_digest(&self, value: &str, computed_sha256: [u8; 32]) -> bool {
+        verify_span_inclusion(self.doc_bytes, value, &self.proof, computed_sha256)
+    }
+}
+
+/// Grounding container enforcing byte-verified [`SpanInclusionProof`] on every
+/// [`SlotRequirement::Required`] slot while optionally allowing string-set grounding
+/// for [`SlotRequirement::Optional`] and unknown slots.
+#[derive(Debug, Clone, Copy)]
+pub struct VerifiedSpanGrounding<'a> {
+    pub spans: &'a [SpanGroundingEvidence<'a>],
+    pub optional_facts: Option<&'a BTreeSet<String>>,
+}
+
+impl<'a> VerifiedSpanGrounding<'a> {
+    /// Constructs a [`VerifiedSpanGrounding`] view (`O(1)`).
+    #[must_use]
+    pub const fn new(
+        spans: &'a [SpanGroundingEvidence<'a>],
+        optional_facts: Option<&'a BTreeSet<String>>,
+    ) -> Self {
+        Self {
+            spans,
+            optional_facts,
+        }
+    }
+}
+
+/// Abstraction for slot grounding evidence supplied to [`assess_slot_warrants`].
+pub trait SlotGrounding {
+    /// Returns `true` iff `value` satisfies grounding requirements for a `Required` slot.
+    fn is_required_grounded(&self, value: &str) -> bool;
+
+    /// Returns `true` iff `value` satisfies grounding requirements for an `Optional` / unknown slot.
+    fn is_optional_grounded(&self, value: &str) -> bool;
+
+    /// Returns `true` when `Required` bindings strictly enforce byte-verified [`SpanInclusionProof`].
+    fn enforces_span_proofs(&self) -> bool {
+        false
+    }
+}
+
+impl SlotGrounding for BTreeSet<String> {
+    fn is_required_grounded(&self, value: &str) -> bool {
+        self.contains(value)
+    }
+
+    fn is_optional_grounded(&self, value: &str) -> bool {
+        self.contains(value)
+    }
+}
+
+impl SlotGrounding for VerifiedSpanGrounding<'_> {
+    fn is_required_grounded(&self, value: &str) -> bool {
+        self.spans.iter().any(|ev| ev.verifies_quote(value))
+    }
+
+    fn is_optional_grounded(&self, value: &str) -> bool {
+        self.spans.iter().any(|ev| ev.verifies_quote(value))
+            || self.optional_facts.is_some_and(|facts| facts.contains(value))
+    }
+
+    fn enforces_span_proofs(&self) -> bool {
+        true
+    }
+}
+
+impl SlotGrounding for [SpanGroundingEvidence<'_>] {
+    fn is_required_grounded(&self, value: &str) -> bool {
+        self.iter().any(|ev| ev.verifies_quote(value))
+    }
+
+    fn is_optional_grounded(&self, value: &str) -> bool {
+        self.iter().any(|ev| ev.verifies_quote(value))
+    }
+
+    fn enforces_span_proofs(&self) -> bool {
+        true
+    }
+}
+
+impl<const N: usize> SlotGrounding for [SpanGroundingEvidence<'_>; N] {
+    fn is_required_grounded(&self, value: &str) -> bool {
+        self.as_slice().is_required_grounded(value)
+    }
+
+    fn is_optional_grounded(&self, value: &str) -> bool {
+        self.as_slice().is_optional_grounded(value)
+    }
+
+    fn enforces_span_proofs(&self) -> bool {
+        true
+    }
+}
+
+impl SlotGrounding for Vec<SpanGroundingEvidence<'_>> {
+    fn is_required_grounded(&self, value: &str) -> bool {
+        self.as_slice().is_required_grounded(value)
+    }
+
+    fn is_optional_grounded(&self, value: &str) -> bool {
+        self.as_slice().is_optional_grounded(value)
+    }
+
+    fn enforces_span_proofs(&self) -> bool {
+        true
+    }
+}
+
 /// Whether a declared tool slot is required or optional.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotRequirement {
@@ -53,12 +185,16 @@ pub struct SlotWarrantReport {
     pub indeterminate_slots: Vec<String>,
 }
 
-/// Assesses tool slot warrants against `grounded_facts`.
-/// Complexity: `O(P * (log P + log |F|))` time (`P = specs + args`, `|F| = facts`); `O(P)` aux space.
-pub fn assess_slot_warrants(
+/// Assesses tool slot warrants against `grounded_facts` (`BTreeSet<String>`,
+/// `[SpanGroundingEvidence]`, or [`VerifiedSpanGrounding`]).
+///
+/// When invoked with [`VerifiedSpanGrounding`] or [`SpanGroundingEvidence`] slices, every
+/// [`SlotRequirement::Required`] binding must pass byte-exact [`verify_span_inclusion`] from
+/// [`crate::aletheia`] rather than an unverified string set alone.
+pub fn assess_slot_warrants<G: SlotGrounding + ?Sized>(
     specs: &[ToolSlotSpec<'_>],
     args: &[ToolArgBinding<'_>],
-    grounded_facts: &BTreeSet<String>,
+    grounded_facts: &G,
 ) -> SlotWarrantReport {
     let mut arg_map: BTreeMap<&str, &str> = BTreeMap::new();
     for arg in args {
@@ -92,15 +228,16 @@ pub fn assess_slot_warrants(
                 );
             }
             (SlotRequirement::Required, Some(val))
-                if val.trim().is_empty() || !grounded_facts.contains(*val) =>
+                if val.trim().is_empty() || !grounded_facts.is_required_grounded(val) =>
             {
                 overall = SlotWarrantClass::IndeterminatePremise;
                 indeterminate_slots.push(spec.name.to_string());
-                push(
-                    spec.name,
-                    SlotWarrantClass::IndeterminatePremise,
-                    "required slot is empty or ungrounded",
-                );
+                let reason = if val.trim().is_empty() || !grounded_facts.enforces_span_proofs() {
+                    "required slot is empty or ungrounded"
+                } else {
+                    "required slot lacks byte-verified SpanInclusionProof"
+                };
+                push(spec.name, SlotWarrantClass::IndeterminatePremise, reason);
             }
             (SlotRequirement::Required, Some(_)) => {
                 push(
@@ -117,7 +254,7 @@ pub fn assess_slot_warrants(
                 );
             }
             (SlotRequirement::Optional, Some(val))
-                if val.trim().is_empty() || !grounded_facts.contains(*val) =>
+                if val.trim().is_empty() || !grounded_facts.is_optional_grounded(val) =>
             {
                 if overall == SlotWarrantClass::Warranted {
                     overall = SlotWarrantClass::UnwarrantedOptional;
@@ -143,7 +280,7 @@ pub fn assess_slot_warrants(
         if spec_names.contains(name) {
             continue;
         }
-        if val.trim().is_empty() || !grounded_facts.contains(val) {
+        if val.trim().is_empty() || !grounded_facts.is_optional_grounded(val) {
             if overall == SlotWarrantClass::Warranted {
                 overall = SlotWarrantClass::UnwarrantedOptional;
             }
@@ -164,6 +301,23 @@ pub fn assess_slot_warrants(
         stripped_optional_slots,
         indeterminate_slots,
     }
+}
+
+/// Convenience wrapper enforcing byte-verified [`SpanInclusionProof`] on all
+/// [`SlotRequirement::Required`] bindings while permitting `grounded_facts` for
+/// optional/unknown slots.
+#[must_use]
+pub fn assess_slot_warrants_with_spans(
+    specs: &[ToolSlotSpec<'_>],
+    args: &[ToolArgBinding<'_>],
+    grounded_facts: &BTreeSet<String>,
+    span_evidence: &[SpanGroundingEvidence<'_>],
+) -> SlotWarrantReport {
+    assess_slot_warrants(
+        specs,
+        args,
+        &VerifiedSpanGrounding::new(span_evidence, Some(grounded_facts)),
+    )
 }
 
 #[cfg(test)]

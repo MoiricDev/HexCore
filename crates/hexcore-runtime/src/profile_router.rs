@@ -2,6 +2,7 @@
 use crate::{arbiter_verdict, profile_gate, profile_park};
 
 use hexcore_app::lineage::SystemProfileId;
+use hexcore_kernel::retrieval_funnel::ConformalStepOutcome;
 use hexcore_ports::containment::OsSandboxPort;
 use hexcore_ports::model::ModelBackendPort;
 use hexcore_ports::provider::ReasoningEffort;
@@ -124,6 +125,22 @@ impl ProfilePoolRouter {
     #[must_use]
     pub fn runner_router(&mut self) -> ModelRouter<'_> {
         ModelRouter::from_backend(self.runner_lane.as_mut())
+    }
+
+    /// Feeds a Gate-0 calibration observation `(p_hat_bps, warranted)` into the router's
+    /// conformal e-process guard (`CONFORMAL_EPROCESS_ETA_BPS == 20`) (`O(1)`).
+    pub fn observe_gate0_conformal(
+        &mut self,
+        p_hat_bps: u16,
+        warranted: bool,
+    ) -> ConformalStepOutcome {
+        self.sticky.gate0_guard.observe(p_hat_bps, warranted)
+    }
+
+    /// Returns `true` when the router's Gate-0 conformal e-process is currently in Ville alarm (`O(1)`).
+    #[must_use]
+    pub const fn gate0_conformal_escalated(&self) -> bool {
+        self.sticky.gate0_guard.is_escalated()
     }
 
     pub fn set_active_profile(&mut self, profile: SystemProfileId) -> Result<(), String> {
@@ -270,12 +287,14 @@ impl ProfilePoolRouter {
             );
         }
 
-        let sidecar = if profile_gate::gate0_should_bypass_decider(
+        let gate0_bypassed = profile_gate::gate0_should_bypass_decider(
             user_text,
             session.sealed_zone2_bytes_len(),
             self.sticky.last_primary_lane,
             &session.config().repos,
-        ) {
+            &self.sticky.gate0_guard,
+        );
+        let sidecar = if gate0_bypassed {
             profile_gate::bypassed_sidecar_outcome()
         } else {
             run_sidecar_query_plan(
@@ -342,6 +361,14 @@ impl ProfilePoolRouter {
             spent_nusd,
             (&mut on_attempt, &mut outcome, &mut receipt),
         );
+        let trimmed = user_text.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('/') {
+            let warranted = outcome.error.is_none()
+                && outcome.status == "ok"
+                && !receipt.council_disagreement;
+            let p_hat_bps = if gate0_bypassed { 8_500 } else { 5_000 };
+            let _ = self.sticky.gate0_guard.observe(p_hat_bps, warranted);
+        }
         (outcome, receipt)
     }
 }
