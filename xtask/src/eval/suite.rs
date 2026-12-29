@@ -16,7 +16,9 @@ use hexcore_kernel::context::{
     ProjectionConfig, RuleOverflowPolicy, ServingCustody, SessionPrefix, VolatileTail,
     project_context_in,
 };
-use hexcore_kernel::epistemic::{DigestAnchor, EpistemicStatus, ObligationId, mint_oracle_warrant};
+use hexcore_kernel::epistemic::{
+    DigestAnchor, EpistemicStatus, ObligationId, OracleReceiptDigest, mint_oracle_warrant,
+};
 use hexcore_kernel::lease::LeaseState;
 use hexcore_kernel::ledger::{
     AttemptId, EventId, EventVisibility, RequestId, SessionEvent, SessionEventRecord,
@@ -1035,6 +1037,7 @@ fn run_s8_gettier_tautology_rejected() -> Result<String, String> {
             negative_exit_code: 0,
             sandbox_confined: true,
             witness_hash: Some([0xAA; 32]),
+            receipt_digest: Some(OracleReceiptDigest::new([0x11; 32], [0x22; 32])),
         })
         .map_err(|e| format!("S8 settle failed: {e:?}"))?;
     if effs.contains(&AgendaEffect::SealTurnWithWarrant) {
@@ -1069,7 +1072,13 @@ fn run_s9_compaction_quarantines_conjectures() -> Result<String, String> {
             },
         )
         .map_err(|e| e.to_string())?;
-    let warrant = mint_oracle_warrant(0, 1, true).map_err(|e| format!("{e:?}"))?;
+    let warrant = mint_oracle_warrant(
+        0,
+        1,
+        true,
+        OracleReceiptDigest::new([0x10; 32], [0x01; 32]),
+    )
+    .map_err(|e| format!("{e:?}"))?;
     bb.promote_verified(obs, warrant)
         .map_err(|e| e.to_string())?;
 
