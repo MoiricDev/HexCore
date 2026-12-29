@@ -18,8 +18,9 @@ use hexcore_kernel::retrieval_funnel::{
 use hexcore_ports::telemetry::NoopTelemetryPort;
 use hexcore_runtime::plane_tools::exec_realms_query_with_bin;
 use hexcore_runtime::profile_gate::{
-    GATE0_CONFORMAL_ETA_PPM, Gate0ConformalGuard, Gate0Decision, SideEffectVerificationGate,
-    is_turn_outcome_warranted, should_observe_gate0_turn,
+    GATE0_CONFORMAL_ETA_PPM, Gate0ConformalGuard, Gate0Decision,
+    SIDE_EFFECT_ONE_HOP_VERIFICATION_HOPS, SideEffectVerificationGate, is_turn_outcome_warranted,
+    should_observe_gate0_turn,
 };
 use hexcore_runtime::{PersistentSession, ProfilePoolRouter, SessionConfig, SystemProfileId};
 use hexcore_sandbox::LinuxOsSandbox;
@@ -237,16 +238,21 @@ fn side_effect_trim_delimiters_turn_warrant_truth_table_and_fhs_bin_resolution()
     let mut guard = Gate0ConformalGuard::default();
     let mut last_step = guard.observe_loop_shift(32_768, Some(16_384));
     assert_eq!(guard.last_outcome(), last_step.conformal);
-    while !last_step.conformal.ville_alarm {
+    assert_eq!(SIDE_EFFECT_ONE_HOP_VERIFICATION_HOPS, 1);
+    for _ in 0..16 {
+        if last_step.conformal.ville_alarm {
+            break;
+        }
         last_step = guard.observe_loop_shift(32_768, Some(16_384));
     }
+    assert!(last_step.conformal.ville_alarm);
     assert_eq!(guard.last_outcome(), last_step.conformal);
 
     let expected_gate = SideEffectVerificationGate::RequireOneHopSpanAndArbiter {
         wealth_q16: last_step.conformal.wealth_q16,
         filtered_shift_q16: last_step.filter.filtered_shift_q16,
         council_jsd_q16: Some(16_384),
-        verification_hops: 1,
+        verification_hops: SIDE_EFFECT_ONE_HOP_VERIFICATION_HOPS,
     };
 
     // Leading/trailing `_` and `-` MUST NOT be stripped into bare side-effect verbs.
