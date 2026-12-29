@@ -1008,19 +1008,9 @@ fn hex_decode_32(raw: &str) -> Option<[u8; 32]> {
     let bytes = raw.as_bytes();
     let mut out = [0u8; 32];
     for (idx, slot) in out.iter_mut().enumerate() {
-        let hi = match bytes[idx * 2] {
-            b @ b'0'..=b'9' => b - b'0',
-            b @ b'a'..=b'f' => b - b'a' + 10,
-            b @ b'A'..=b'F' => b - b'A' + 10,
-            _ => return None,
-        };
-        let lo = match bytes[idx * 2 + 1] {
-            b @ b'0'..=b'9' => b - b'0',
-            b @ b'a'..=b'f' => b - b'a' + 10,
-            b @ b'A'..=b'F' => b - b'A' + 10,
-            _ => return None,
-        };
-        *slot = (hi << 4) | lo;
+        let hi = (bytes[idx * 2] as char).to_digit(16)? as u8;
+        let lo = (bytes[idx * 2 + 1] as char).to_digit(16)? as u8;
+        *slot = hi * 16 + lo;
     }
     Some(out)
 }

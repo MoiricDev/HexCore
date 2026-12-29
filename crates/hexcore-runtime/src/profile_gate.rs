@@ -296,6 +296,23 @@ impl Gate0ConformalGuard {
     }
 }
 
+/// Returns `true` iff `user_text` is a non-empty, non-slash turn eligible for Gate-0 conformal tracking (`O(|user_text|)`).
+#[must_use]
+pub fn should_observe_gate0_turn(user_text: &str) -> bool {
+    let trimmed = user_text.trim();
+    !trimmed.is_empty() && !trimmed.starts_with('/')
+}
+
+/// Returns `true` iff a completed routed turn succeeded cleanly without council disagreement (`O(1)`).
+#[must_use]
+pub fn is_turn_outcome_warranted(
+    has_error: bool,
+    status: &str,
+    council_disagreement: bool,
+) -> bool {
+    !has_error && status == "ok" && !council_disagreement
+}
+
 /// Persistent sticky-lane and parked-turn metadata held by [`crate::profile_router::ProfilePoolRouter`].
 #[derive(Debug, Default)]
 pub(crate) struct PoolStickyState {
