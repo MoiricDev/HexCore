@@ -6,13 +6,15 @@
 //! - (b) `enforce_tool_slot_warrants_with_spans` enforces byte-verified `SpanInclusionProof`
 //!   on `SlotRequirement::Required` slots.
 //! - (c) `CONFORMAL_EPROCESS_ETA_BPS == 20` (`eta = 0.002`) is wired into `profile_gate.rs`
-//!   Gate-0 escalation checks and live `ProfilePoolRouter` decider bypass gating.
+//!   Gate-0 escalation checks and live `SubstrateBackendPool` structured-decision gating.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use hexcore_app::CustodyMode;
+use hexcore_arena::CountingAlloc;
 use hexcore_kernel::aletheia::SpanInclusionProof;
 use hexcore_kernel::council::sha256_digest;
 use hexcore_kernel::epistemic::{
@@ -24,14 +26,23 @@ use hexcore_kernel::retrieval_funnel::{
 use hexcore_kernel::warrant::{SlotRequirement, SpanGroundingEvidence, ToolSlotSpec};
 use hexcore_ports::telemetry::NoopTelemetryPort;
 use hexcore_ports::verification::{CheckStatus, GateStage, TerminalReceipt, sha256_bytes};
-use hexcore_runtime::profile_gate::{GATE0_CONFORMAL_ETA_BPS, Gate0ConformalGuard, Gate0Decision};
+use hexcore_runtime::profile_gate::{
+    GATE0_CONFORMAL_ETA_BPS, Gate0ConformalGuard, Gate0Decision, Gate0Input,
+};
 use hexcore_runtime::{
-    ExecutionReceipt, PersistentSession, ProfilePoolRouter, SessionConfig, SystemProfileId,
-    ToolSlotEnforcement, enforce_tool_slot_warrants_with_spans,
+    DeterministicRelationVerdict, DirectedFactEdge, ExecutionReceipt, PersistentSession,
+    RegisterOp, RegisterTransition, SUBSTRATE_CAP_COMPRESSOR, SUBSTRATE_CAP_DELIBERATIVE,
+    SUBSTRATE_CAP_STRUCTURED_DECISION, SessionConfig, SubstrateBackendPool,
+    SubstrateEndpointMetrics, ToolSlotEnforcement, enforce_tool_slot_warrants_with_spans,
+    project_deterministic_state_delta, query_has_concrete_code_anchors,
+    verify_directed_relation_against_facts,
 };
 use hexcore_sandbox::LinuxOsSandbox;
 use hexcore_verification::verify_differential_falsifiability;
 use llm_fake::{FakeLlmAdapter, FakeTurnScript};
+
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc::new();
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -46,10 +57,11 @@ fn hex_encode_32(bytes: [u8; 32]) -> String {
 }
 
 fn isolated_temp_dir(tag: &str) -> PathBuf {
-    let base = Path::new("/data/tmp")
-        .is_dir()
-        .then(|| PathBuf::from("/data/tmp"))
-        .unwrap_or_else(std::env::temp_dir);
+    let base = if Path::new("/data/tmp").is_dir() {
+        PathBuf::from("/data/tmp")
+    } else {
+        std::env::temp_dir()
+    };
     let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = base.join(format!("hx-contract-c-{tag}-{}-{seq}", std::process::id()));
     if dir.exists() {
@@ -171,7 +183,7 @@ fn differential_falsifiability_rejects_signal_deaths_and_binds_terminal_receipt_
         let rej = verify_differential_falsifiability(&pos, &neg_sig)
             .expect_err("signal-killed negative probe must be rejected");
         assert_eq!(rej.stage, GateStage::Challenger);
-        assert_eq!(rej.reason.contains("SignalTerminated"), true);
+        assert!(rej.reason.contains("SignalTerminated"));
     }
 
     let zero_pos = TerminalReceipt {
@@ -189,7 +201,7 @@ fn differential_falsifiability_rejects_signal_deaths_and_binds_terminal_receipt_
     let zero_rej = verify_differential_falsifiability(&zero_pos, &valid_neg)
         .expect_err("zero stdout_digest must be rejected");
     assert_eq!(zero_rej.stage, GateStage::Challenger);
-    assert_eq!(zero_rej.reason.contains("UnboundReceiptDigest"), true);
+    assert!(zero_rej.reason.contains("UnboundReceiptDigest"));
 
     let warrant = verify_differential_falsifiability(&pos, &valid_neg)
         .expect("confined pass + non-signal failure mints bound warrant");
@@ -263,86 +275,151 @@ fn runtime_warrant_gate_enforces_span_inclusion_proof_on_required_slots() {
 }
 
 #[test]
-fn gate0_conformal_guard_locks_eta_20_and_forces_escalation_on_ville_alarm() {
-    assert_eq!(GATE0_CONFORMAL_ETA_BPS, 20);
-    assert_eq!(GATE0_CONFORMAL_ETA_BPS, CONFORMAL_EPROCESS_ETA_BPS);
+fn zero_alloc_anchor_scanner_and_deterministic_pregrounding_allocate_zero_heap_bytes() {
+    let facts = [DirectedFactEdge {
+        subject: "hexcore-runtime",
+        predicate: "depends_on",
+        object: "hexcore-kernel",
+    }];
+    let transitions = [
+        RegisterTransition {
+            register_id: 7,
+            op: RegisterOp::Set(40),
+        },
+        RegisterTransition {
+            register_id: 7,
+            op: RegisterOp::Add(2),
+        },
+    ];
+    let guard = Gate0ConformalGuard::new();
+    let req_slots = [ToolSlotSpec {
+        name: "rel_path",
+        requirement: SlotRequirement::Required,
+    }];
 
-    let repos = BTreeMap::new();
-    let mut guard = Gate0ConformalGuard::new();
-    assert_eq!(guard.eta_bps(), 20);
-    assert_eq!(guard.is_escalated(), false);
+    let ((), delta) = ALLOC.measure(|| {
+        assert!(query_has_concrete_code_anchors(
+            "fix `crates/hexcore-kernel/src/lib.rs`"
+        ));
+        assert!(query_has_concrete_code_anchors(
+            "panic at substrate_turn.rs:142:9"
+        ));
+        assert!(query_has_concrete_code_anchors(
+            "check flake.nix and Cargo.toml"
+        ));
+        assert!(query_has_concrete_code_anchors(
+            "call hexcore_kernel::substrate::compute_net_voc_q16"
+        ));
+        assert!(query_has_concrete_code_anchors(
+            "rustc emitted E0382 on outcome"
+        ));
+        assert!(!query_has_concrete_code_anchors(
+            "explain how prefix caching works in Edition 2024"
+        ));
+        assert!(!query_has_concrete_code_anchors(
+            "ratio 3:4 at https://example.org and E012 or E01234"
+        ));
 
-    // Calibrated warm synthesis follow-up without code anchors bypasses decider_lane.
+        assert_eq!(
+            guard.evaluate_query("explain prefix caching"),
+            Gate0Decision::FastPathDirect
+        );
+        assert_eq!(
+            guard.evaluate_algorithmic(Gate0Input {
+                user_text: "plain prompt",
+                slot_specs: &req_slots,
+                declared_side_effect: false,
+                delta_risk_q16: 0,
+                lambda_q16: 0,
+                cost_q16: 0,
+            }),
+            Gate0Decision::EscalateAlgorithmic {
+                has_code_anchor: false,
+                required_slots: 1,
+                net_voc_q16: 0,
+            }
+        );
+        assert_eq!(
+            verify_directed_relation_against_facts(
+                DirectedFactEdge {
+                    subject: "hexcore-kernel",
+                    predicate: "depends_on",
+                    object: "hexcore-runtime",
+                },
+                &facts,
+            ),
+            DeterministicRelationVerdict::InvertedPremise
+        );
+        let folded = project_deterministic_state_delta(&transitions).expect("fold");
+        assert_eq!(folded.get(7), Some(42));
+    });
     assert_eq!(
-        guard.evaluate(
-            "tell me more about that idea",
-            512,
-            Some("synthesis"),
-            &repos
-        ),
-        Gate0Decision::BypassDecider
-    );
-    // Code-anchored prompt always escalates even before any conformal alarm.
-    assert_eq!(
-        guard.evaluate("check src/profile_gate.rs", 512, Some("synthesis"), &repos),
-        Gate0Decision::EscalateAnchored
-    );
-
-    // Calibrated observations keep Gate-0 unescalated.
-    for i in 0..20u32 {
-        let out = guard.observe(5_000, i % 2 == 1);
-        assert_eq!(out.ville_alarm, false);
-    }
-    assert_eq!(guard.is_escalated(), false);
-    assert_eq!(
-        guard.evaluate(
-            "tell me more about that idea",
-            512,
-            Some("synthesis"),
-            &repos
-        ),
-        Gate0Decision::BypassDecider
-    );
-
-    // Overconfident miscalibrated observations trip Ville's alarm (W_t >= 20.0).
-    for _ in 0..16 {
-        let _ = guard.observe(9_000, false);
-    }
-    assert_eq!(guard.is_escalated(), true);
-    let last = guard.last_outcome();
-    assert_eq!(last.ville_alarm, true);
-    assert_eq!(last.wealth_q16 >= CONFORMAL_EPROCESS_VILLE_ALARM_Q16, true);
-
-    // Once alarmed, warm toolless synthesis follow-ups and greetings MUST escalate.
-    assert_eq!(
-        guard.evaluate(
-            "tell me more about that idea",
-            512,
-            Some("synthesis"),
-            &repos
-        ),
-        Gate0Decision::EscalateConformalAlarm {
-            wealth_q16: last.wealth_q16,
-            brier_err_bps: last.brier_err_bps,
-        }
-    );
-    assert_eq!(
-        guard.evaluate("hello", 512, Some("synthesis"), &repos),
-        Gate0Decision::EscalateConformalAlarm {
-            wealth_q16: last.wealth_q16,
-            brier_err_bps: last.brier_err_bps,
-        }
-    );
-    // Control slash commands remain bypassed.
-    assert_eq!(
-        guard.evaluate("/profile", 512, Some("synthesis"), &repos),
-        Gate0Decision::BypassDecider
+        (delta.allocs, delta.bytes),
+        (0, 0),
+        "Gate-0 anchor scanner and kernel deterministic pre-grounding must perform 0 heap allocations"
     );
 }
 
 #[test]
-fn profile_pool_router_disables_gate0_bypass_when_conformal_alarm_active() {
-    let dir = isolated_temp_dir("gate0-conformal-router");
+fn gate0_conformal_guard_locks_eta_20_and_forces_escalation_on_ville_alarm() {
+    assert_eq!(GATE0_CONFORMAL_ETA_BPS, 20);
+    assert_eq!(GATE0_CONFORMAL_ETA_BPS, CONFORMAL_EPROCESS_ETA_BPS);
+
+    let mut guard = Gate0ConformalGuard::new();
+    assert_eq!(guard.eta_bps(), 20);
+    assert!(!guard.is_escalated());
+
+    assert_eq!(
+        guard.evaluate_query("tell me more about that idea"),
+        Gate0Decision::FastPathDirect
+    );
+    assert_eq!(
+        guard.evaluate_query("check src/profile_gate.rs"),
+        Gate0Decision::EscalateAlgorithmic {
+            has_code_anchor: true,
+            required_slots: 0,
+            net_voc_q16: 0,
+        }
+    );
+
+    for i in 0..20u32 {
+        let out = guard.observe(5_000, i % 2 == 1);
+        assert!(!out.ville_alarm);
+    }
+    assert!(!guard.is_escalated());
+    assert_eq!(
+        guard.evaluate_query("tell me more about that idea"),
+        Gate0Decision::FastPathDirect
+    );
+
+    for _ in 0..16 {
+        let _ = guard.observe(9_000, false);
+    }
+    assert!(guard.is_escalated());
+    let last = guard.last_outcome();
+    assert!(last.ville_alarm);
+    assert!(last.wealth_q16 >= CONFORMAL_EPROCESS_VILLE_ALARM_Q16);
+
+    assert_eq!(
+        guard.evaluate_query("tell me more about that idea"),
+        Gate0Decision::EscalateConformalAlarm {
+            wealth_q16: last.wealth_q16,
+            brier_err_bps: last.brier_err_bps,
+        }
+    );
+    assert_eq!(
+        guard.evaluate_query("hello"),
+        Gate0Decision::EscalateConformalAlarm {
+            wealth_q16: last.wealth_q16,
+            brier_err_bps: last.brier_err_bps,
+        }
+    );
+    assert_eq!(guard.evaluate_query("/help"), Gate0Decision::FastPathDirect);
+}
+
+#[test]
+fn substrate_backend_pool_disables_gate0_fast_path_when_conformal_alarm_active() {
+    let dir = isolated_temp_dir("gate0-conformal-pool");
     let repo_dir = dir.join("repo");
     let wal_dir = dir.join("wal");
     fs::create_dir_all(&repo_dir).expect("mkdir repo");
@@ -358,7 +435,7 @@ fn profile_pool_router_disables_gate0_bypass_when_conformal_alarm_active() {
         "Answer concisely.",
         "",
         "fake",
-        "fake-runner",
+        "fake-delib",
         4,
         1024,
         repos,
@@ -369,67 +446,88 @@ fn profile_pool_router_disables_gate0_bypass_when_conformal_alarm_active() {
     cfg.work_item_id = 1;
     cfg.interactive_confirm = false;
 
-    let mut runner = FakeLlmAdapter::new(32);
-    runner.push_script(FakeTurnScript::text("runner fallback reply"));
-
-    let mut synth = FakeLlmAdapter::new(32);
-    synth.push_script(FakeTurnScript::text("Hi there!"));
-    synth.push_script(FakeTurnScript::text("Warm follow-up on synthesis."));
-    synth.push_script(FakeTurnScript::text("Post-alarm synthesis after decider."));
+    let mut delib = FakeLlmAdapter::new(32);
+    delib.push_script(FakeTurnScript::text("Hi there!"));
+    delib.push_script(FakeTurnScript::text(
+        "Warm follow-up on deliberative endpoint.",
+    ));
+    delib.push_script(FakeTurnScript::text(
+        "Post-alarm deliberative after structured decision.",
+    ));
 
     let mut decider = FakeLlmAdapter::new(32);
     decider.push_script(FakeTurnScript::text(
         r#"{"intent":"chat","target_files":[],"target_symbols":[],"questions":[],"needs_clarification":false}"#,
     ));
 
-    let compressor = FakeLlmAdapter::new(32);
-
-    let mut router = ProfilePoolRouter::single(Box::new(runner), "fake-runner")
-        .with_synthesis_lanes(
-            Box::new(synth),
+    let mut pool = SubstrateBackendPool::new(CustodyMode::EgressPermitted)
+        .with_endpoint(
+            "ep-delib",
+            "fake-delib",
+            SubstrateEndpointMetrics {
+                capability_bits: SUBSTRATE_CAP_DELIBERATIVE,
+                wealth_q16: 65_536,
+                loop_shift_q16: 0,
+                latency_us: 0,
+                cost_nusd: 0,
+                is_local: false,
+            },
+            Box::new(delib),
+        )
+        .with_endpoint(
+            "ep-decision",
+            "fake-decision",
+            SubstrateEndpointMetrics {
+                capability_bits: SUBSTRATE_CAP_STRUCTURED_DECISION | SUBSTRATE_CAP_COMPRESSOR,
+                wealth_q16: 65_536,
+                loop_shift_q16: 0,
+                latency_us: 0,
+                cost_nusd: 0,
+                is_local: false,
+            },
             Box::new(decider),
-            Box::new(compressor),
-            "fake-synth",
         );
-    router
-        .set_active_profile(SystemProfileId::Tandem)
-        .expect("activate tandem");
 
-    let mut session =
-        PersistentSession::open(cfg, &router.runner_router(), None).expect("open session");
+    let mut session = {
+        let rr = pool.primary_router().expect("primary router");
+        PersistentSession::open(cfg, &rr, None).expect("open session")
+    };
 
     let spent = AtomicU64::new(0);
     let telemetry = NoopTelemetryPort;
     let mut sandbox = LinuxOsSandbox::default();
 
-    // Turn 1: greeting bypasses decider_lane and warms synthesis lane.
+    pool.record_retrieval_timings(180, 75);
     let (out1, rcpt1) =
-        router.run_user_turn_direct(&mut session, "hello", &spent, &telemetry, &mut sandbox);
+        pool.run_user_turn_direct(&mut session, "hello", &spent, &telemetry, &mut sandbox);
     assert_eq!(out1.status, "ok");
-    assert_eq!(rcpt1.primary_lane, "synthesis");
-    assert_eq!(rcpt1.sidecar_summary, None);
+    assert_eq!(rcpt1.selected_endpoint_id, "ep-delib");
+    assert_eq!(rcpt1.decision_endpoint_id, None);
+    assert_eq!(rcpt1.stage_timings_us.hybrid_recall_us, 180);
+    assert_eq!(rcpt1.stage_timings_us.rerank_lru_us, 75);
+    assert_eq!(rcpt1.stage_timings_us.deterministic_shortcircuits, 1);
+    assert!(rcpt1.stage_timings_us.neural_tokens_saved >= 100);
 
-    // Turn 2: calibrated warm toolless follow-up bypasses decider_lane.
-    let (out2, rcpt2) = router.run_user_turn_direct(
+    let (out2, rcpt2) = pool.run_user_turn_direct(
         &mut session,
-        "expand slightly on that thought",
+        "expand slightly on that thought over a noticeably longer conversational query so token savings scale",
         &spent,
         &telemetry,
         &mut sandbox,
     );
     assert_eq!(out2.status, "ok");
-    assert_eq!(rcpt2.primary_lane, "synthesis");
-    assert_eq!(rcpt2.sidecar_summary, None);
-    assert_eq!(router.gate0_conformal_escalated(), false);
+    assert_eq!(rcpt2.decision_endpoint_id, None);
+    assert!(
+        rcpt2.stage_timings_us.neural_tokens_saved > rcpt1.stage_timings_us.neural_tokens_saved
+    );
+    assert!(!pool.gate0_conformal_escalated());
 
-    // Drive conformal e-process into Ville alarm.
     for _ in 0..16 {
-        let _ = router.observe_gate0_conformal(9_000, false);
+        let _ = pool.observe_gate0_conformal(9_000, false);
     }
-    assert_eq!(router.gate0_conformal_escalated(), true);
+    assert!(pool.gate0_conformal_escalated());
 
-    // Turn 3: identical warm toolless follow-up MUST NOT bypass decider_lane once alarmed.
-    let (out3, rcpt3) = router.run_user_turn_direct(
+    let (out3, rcpt3) = pool.run_user_turn_direct(
         &mut session,
         "expand slightly on that thought again",
         &spent,
@@ -437,10 +535,11 @@ fn profile_pool_router_disables_gate0_bypass_when_conformal_alarm_active() {
         &mut sandbox,
     );
     assert_eq!(out3.status, "ok");
-    let sidecar_tag = rcpt3
-        .sidecar_summary
-        .expect("alarmed Gate-0 must invoke decider_lane sidecar");
-    assert_eq!(sidecar_tag.starts_with("plan="), true);
+    assert_eq!(
+        rcpt3.decision_endpoint_id.as_deref(),
+        Some("ep-decision"),
+        "alarmed Gate-0 must invoke structured decision endpoint"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

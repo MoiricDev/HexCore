@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::time::Duration;
 
-use hexcore_app::lineage::SystemProfileId;
+use hexcore_app::CustodyMode;
 use hexcore_kernel::aletheia::{ClaimTriple, SourceTier, SpanInclusionProof, WarrantedFact};
 use hexcore_kernel::epistemic::EpistemicStatus;
 use hexcore_kernel::json::Json;
-use hexcore_kernel::telemetry::TokenBreakdown;
+use hexcore_kernel::telemetry::{HexCoreStageTimingsUs, TokenBreakdown};
 use hexcore_ports::provider::{FIREWORKS_BASE_URL, ProviderPreset, ReasoningEffort, ServiceTier};
 use hexcore_protocol::{EventPayload, EvidenceAdmission};
 use hexcore_runtime::perf_telemetry::{
@@ -19,9 +19,11 @@ use hexcore_runtime::pre_ground::{
     build_multi_source_index, filter_handoff_for_prompt, filter_relevant_facts,
     run_local_pre_ground,
 };
-use hexcore_runtime::protocol_uds::{ResolvedLaneTiers, V1ChannelState};
+use hexcore_runtime::profile_gate::Gate0Decision;
+use hexcore_runtime::protocol_uds::V1ChannelState;
 use hexcore_runtime::{
-    RouteReceipt, SessionConfig, SessionOutcome, ToolExecTrace, TurnTrace, exec_emit_visual,
+    LaneEconomics, SessionConfig, SessionOutcome, SubstrateRouteReceipt, ToolExecTrace, TurnTrace,
+    exec_emit_visual,
 };
 
 fn sample_cfg(tier: ServiceTier) -> SessionConfig {
@@ -294,20 +296,28 @@ fn local_pre_ground_skips_short_chat_and_caps_high_confidence_hits() {
 }
 
 #[test]
-fn perf_json_encodes_token_physics_origin_lanes_and_tool_breakdown() {
+fn perf_json_encodes_token_physics_custody_stage_timings_and_tool_breakdown() {
     let outcome = sample_outcome_with_visual();
     let cfg = sample_cfg(ServiceTier::Flex);
-    let receipt = RouteReceipt {
-        profile: SystemProfileId::Tandem,
-        primary_lane: "runner",
-        primary_model: String::from("accounts/fireworks/models/deepseek-v4p1-flash-1214"),
-        sidecar_summary: Some(String::from("plan=glm-5p3-flash(low, 220 tok)")),
-        arbiter_summary: None,
+    let receipt = SubstrateRouteReceipt {
+        custody_mode: CustodyMode::EgressPermitted,
+        selected_endpoint_id: String::from("ep-primary"),
+        selected_model: String::from("accounts/fireworks/models/deepseek-v4p1-flash-1214"),
+        decision_endpoint_id: Some(String::from("ep-decision")),
+        gate0_decision: Gate0Decision::FastPathDirect,
         kv_hit_pct: 77,
         cached_tokens: 14_100,
-        arbiter_packet_tokens: None,
-        council_disagreement: false,
-        lane_economics: Vec::new(),
+        verification_disagreement: false,
+        stage_timings_us: HexCoreStageTimingsUs {
+            pre_ground_us: 110,
+            anchor_detect_us: 15,
+            hybrid_recall_us: 240,
+            rerank_lru_us: 90,
+            warrant_verify_us: 25,
+            deterministic_shortcircuits: 1,
+            neural_tokens_saved: 132,
+        },
+        endpoint_economics: Vec::new(),
     };
     let pg = PreGroundStats {
         local_hits: 2,
@@ -346,7 +356,24 @@ fn perf_json_encodes_token_physics_origin_lanes_and_tool_breakdown() {
             .and_then(Json::as_u64_lenient),
         Some(2)
     );
-    assert_eq!(j.field("profile").and_then(Json::as_str), Some("tandem"));
+    assert_eq!(
+        j.field("custody_mode").and_then(Json::as_str),
+        Some("egress-permitted")
+    );
+    let st = j.field("stage_timings_us").expect("stage_timings_us block");
+    assert_eq!(
+        st.field("total_overhead_us").and_then(Json::as_u64_lenient),
+        Some(480)
+    );
+    assert_eq!(
+        st.field("within_fast_path_budget").and_then(Json::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        st.field("neural_tokens_saved")
+            .and_then(Json::as_u64_lenient),
+        Some(132)
+    );
     assert_eq!(
         j.field("provider").and_then(Json::as_str),
         Some("fireworks")
@@ -488,28 +515,39 @@ fn relevance_filter_drops_off_topic_wiki_and_multi_source_index_compacts() {
 }
 
 #[test]
-fn perf_json_reports_lane_downgrade_from_resolved_tiers_without_hardcoding() {
+fn perf_json_reports_endpoint_downgrade_from_resolved_tiers_without_hardcoding() {
     let outcome = sample_outcome_with_visual();
     let cfg = sample_cfg(ServiceTier::Flex);
-    let receipt = RouteReceipt {
-        profile: SystemProfileId::Arbiter,
-        primary_lane: "runner",
-        primary_model: String::from("custom-org/custom-model"),
-        sidecar_summary: None,
-        arbiter_summary: Some(String::from("custom-org/custom-arbiter")),
+    let receipt = SubstrateRouteReceipt {
+        custody_mode: CustodyMode::EgressPermitted,
+        selected_endpoint_id: String::from("ep-primary"),
+        selected_model: String::from("custom-org/custom-model"),
+        decision_endpoint_id: Some(String::from("ep-verify")),
+        gate0_decision: Gate0Decision::FastPathDirect,
         kv_hit_pct: 50,
         cached_tokens: 1_000,
-        arbiter_packet_tokens: None,
-        council_disagreement: false,
-        lane_economics: Vec::new(),
+        verification_disagreement: false,
+        stage_timings_us: HexCoreStageTimingsUs::default(),
+        endpoint_economics: vec![
+            LaneEconomics::from_usage(
+                "ep-primary",
+                "custom-org/custom-model",
+                outcome.tokens,
+                outcome.cost_nusd,
+                2_000,
+            ),
+            LaneEconomics::from_usage(
+                "ep-verify",
+                "custom-org/custom-verifier",
+                TokenBreakdown::from_provider_usage(100, 50, 20, 0),
+                10_000,
+                120,
+            ),
+        ],
     };
-    let tiers = ResolvedLaneTiers {
-        runner: ServiceTier::Standard,
-        synthesis: Some(ServiceTier::Flex),
-        arbiter: Some(ServiceTier::Standard),
-        tie_breaker: None,
-        warnings: Vec::new(),
-    };
+    let mut tiers = BTreeMap::new();
+    tiers.insert(String::from("ep-primary"), ServiceTier::Standard);
+    tiers.insert(String::from("ep-verify"), ServiceTier::Standard);
     let json_str = build_turn_perf_json(
         3,
         &cfg,

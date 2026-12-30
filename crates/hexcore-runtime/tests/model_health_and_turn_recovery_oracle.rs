@@ -31,10 +31,12 @@ use hexcore_protocol::{
 };
 use hexcore_runtime::config::{ProfileConfig, UserConfig};
 use hexcore_runtime::{
-    FIREWORKS_GLM_FLASH_MODEL, InteractiveSurfaceDriver, ModelRouter, SessionConfig,
-    SessionSupervisor, SurfaceChannel, configured_model_ids,
+    InteractiveSurfaceDriver, ModelRouter, SessionConfig, SessionSupervisor, SurfaceChannel,
+    configured_model_ids,
 };
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript, FaultSchedule};
+
+const SECONDARY_FLASH_MODEL: &str = "accounts/fireworks/models/glm-5p3-flash";
 
 static ORACLE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -536,7 +538,7 @@ fn list_models_filters_strictly_by_provider_and_live_health_probe() {
         String::from("glm53-flash"),
         ProfileConfig {
             provider: Some(ProviderPreset::Fireworks),
-            model: Some(String::from(FIREWORKS_GLM_FLASH_MODEL)),
+            model: Some(String::from(SECONDARY_FLASH_MODEL)),
             service_tier: Some(ServiceTier::Flex),
             ..ProfileConfig::default()
         },
@@ -552,10 +554,10 @@ fn list_models_filters_strictly_by_provider_and_live_health_probe() {
 
     let fw_cfg_models = configured_model_ids(&user_cfg, Some(ProviderPreset::Fireworks));
     assert!(fw_cfg_models.contains(&String::from(FIREWORKS_DEFAULT_MODEL)));
-    assert!(fw_cfg_models.contains(&String::from(FIREWORKS_GLM_FLASH_MODEL)));
+    assert!(fw_cfg_models.contains(&String::from(SECONDARY_FLASH_MODEL)));
     assert!(
         !fw_cfg_models.contains(&String::from(ACUMEN_DEFAULT_MODEL)),
-        "fireworks config models must never include acumen-sovereign: {fw_cfg_models:?}"
+        "fireworks config models must never include acumen default: {fw_cfg_models:?}"
     );
     assert!(
         !fw_cfg_models.contains(&String::from("acumen-edge-local")),
@@ -565,7 +567,7 @@ fn list_models_filters_strictly_by_provider_and_live_health_probe() {
     let ac_cfg_models = configured_model_ids(&user_cfg, Some(ProviderPreset::Acumen));
     assert!(ac_cfg_models.contains(&String::from("acumen-edge-local")));
     assert!(ac_cfg_models.contains(&String::from(ACUMEN_DEFAULT_MODEL)));
-    assert!(!ac_cfg_models.contains(&String::from(FIREWORKS_GLM_FLASH_MODEL)));
+    assert!(!ac_cfg_models.contains(&String::from(SECONDARY_FLASH_MODEL)));
 
     // 2. Live health-probe filtering, TTL caching, and transient-error fail-safe on Fireworks Flex.
     let base = isolated_temp_dir("health-poll");
@@ -594,7 +596,7 @@ fn list_models_filters_strictly_by_provider_and_live_health_probe() {
             Ok(vec![
                 String::from(FIREWORKS_DEFAULT_MODEL),
                 String::from("accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex"),
-                String::from(FIREWORKS_GLM_FLASH_MODEL),
+                String::from(SECONDARY_FLASH_MODEL),
                 String::from("accounts/fireworks/routers/glm-5p3-flash-flex"),
                 // Nemotron has NO -flex router on Fireworks, so under ServiceTier::Flex it must be excluded.
                 String::from("accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b"),
@@ -626,34 +628,28 @@ fn list_models_filters_strictly_by_provider_and_live_health_probe() {
         else {
             panic!("expected ListModels");
         };
-        assert_eq!(active_model_id, "runner");
-        // Must have used the seeded cache within TTL (no extra HTTP hit).
+        assert_eq!(active_model_id, FIREWORKS_DEFAULT_MODEL);
         assert_eq!(poll_calls.load(Ordering::SeqCst), 1);
 
         let ids: Vec<&str> = models.iter().map(|m| m.model_id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["runner", "tandem"],
-            "Fireworks Flex with runner+synthesis lanes must expose strictly [runner, tandem] (hiding arbiter without flagship): {ids:?}"
+            vec![FIREWORKS_DEFAULT_MODEL, SECONDARY_FLASH_MODEL],
+            "Fireworks Flex must expose healthy Flex-eligible pruned chat models: {ids:?}"
         );
-        let tandem_info = models
-            .iter()
-            .find(|m| m.model_id == "tandem")
-            .expect("tandem ModelInfo");
-        assert_eq!(tandem_info.context_window, 983_040);
 
         for forbidden in [
             ACUMEN_DEFAULT_MODEL,
             "acumen-edge-local",
-            FIREWORKS_DEFAULT_MODEL,
-            FIREWORKS_GLM_FLASH_MODEL,
             "accounts/fireworks/models/retired-dead-model",
             "accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b",
+            "runner",
+            "tandem",
             "arbiter",
         ] {
             assert!(
                 !ids.contains(&forbidden),
-                "raw vendor SKU or unavailable profile `{forbidden}` must not appear in Fireworks Flex list_models: {ids:?}"
+                "unavailable model or persona slug `{forbidden}` must not appear in list_models: {ids:?}"
             );
         }
 
@@ -704,11 +700,10 @@ fn switch_model_rejects_unavailable_model_without_poisoning_router() {
     sup.set_model_health_probe(Arc::new(|| {
         Ok(vec![
             String::from(FIREWORKS_DEFAULT_MODEL),
-            String::from(FIREWORKS_GLM_FLASH_MODEL),
+            String::from(SECONDARY_FLASH_MODEL),
         ])
     }));
 
-    // Attempt to switch to unavailable raw SKU `acumen-sovereign`.
     let rejected = sup.apply_control(
         PortControlCommand::SwitchModel {
             model_id: String::from(ACUMEN_DEFAULT_MODEL),
@@ -717,9 +712,9 @@ fn switch_model_rejects_unavailable_model_without_poisoning_router() {
     );
     match rejected {
         SurfaceEvent::ControlApplied { ok, summary, .. } => {
-            assert!(!ok, "unavailable model/profile switch must return ok=false");
+            assert!(!ok, "unavailable model switch must return ok=false");
             assert!(
-                summary.contains("acumen-sovereign") && summary.contains("unavailable"),
+                summary.contains(ACUMEN_DEFAULT_MODEL) && summary.contains("unavailable"),
                 "unexpected rejection summary: {summary}"
             );
         }
@@ -730,25 +725,22 @@ fn switch_model_rejects_unavailable_model_without_poisoning_router() {
         format!("fake@{FIREWORKS_DEFAULT_MODEL}"),
         "rejected SwitchModel must NEVER mutate router"
     );
-    assert_eq!(sup.active().config().model_label, "runner");
+    assert_eq!(sup.active().config().model_label, FIREWORKS_DEFAULT_MODEL);
 
-    // Attempt to switch to unavailable `arbiter` (no flagship arbiter model in probe).
-    let rejected_arb = sup.apply_control(
+    let rejected_persona = sup.apply_control(
         PortControlCommand::SwitchModel {
-            model_id: String::from("arbiter"),
+            model_id: String::from("tandem"),
         },
         &mut router,
     );
     assert!(matches!(
-        rejected_arb,
+        rejected_persona,
         SurfaceEvent::ControlApplied { ok: false, .. }
     ));
-    assert_eq!(sup.active().config().model_label, "runner");
 
-    // Valid switch to healthy system profile `tandem` succeeds and keeps router healthy.
     let accepted = sup.apply_control(
         PortControlCommand::SwitchModel {
-            model_id: String::from("tandem"),
+            model_id: String::from(SECONDARY_FLASH_MODEL),
         },
         &mut router,
     );
@@ -758,9 +750,9 @@ fn switch_model_rejects_unavailable_model_without_poisoning_router() {
     ));
     assert_eq!(
         router.deliberative().model_fingerprint(),
-        format!("fake@{FIREWORKS_DEFAULT_MODEL}")
+        format!("fake@{SECONDARY_FLASH_MODEL}")
     );
-    assert_eq!(sup.active().config().model_label, "tandem");
+    assert_eq!(sup.active().config().model_label, SECONDARY_FLASH_MODEL);
 
     fs::remove_dir_all(&base).expect("cleanup");
 }
@@ -784,11 +776,10 @@ fn session_switch_syncs_router_and_falls_back_from_unavailable_model() {
     sup.set_model_health_probe(Arc::new(|| {
         Ok(vec![
             String::from(FIREWORKS_DEFAULT_MODEL),
-            String::from(FIREWORKS_GLM_FLASH_MODEL),
+            String::from(SECONDARY_FLASH_MODEL),
         ])
     }));
 
-    // 1. Create `glm-work` and switch its profile to `tandem`.
     let created = sup.apply_control(
         PortControlCommand::SessionNew {
             name: String::from("glm-work"),
@@ -799,19 +790,18 @@ fn session_switch_syncs_router_and_falls_back_from_unavailable_model() {
         created,
         SurfaceEvent::ControlApplied { ok: true, .. }
     ));
-    let sw_tandem = sup.apply_control(
+    let sw_flash = sup.apply_control(
         PortControlCommand::SwitchModel {
-            model_id: String::from("tandem"),
+            model_id: String::from(SECONDARY_FLASH_MODEL),
         },
         &mut router,
     );
     assert!(matches!(
-        sw_tandem,
+        sw_flash,
         SurfaceEvent::ControlApplied { ok: true, .. }
     ));
-    assert_eq!(sup.active().config().model_label, "tandem");
+    assert_eq!(sup.active().config().model_label, SECONDARY_FLASH_MODEL);
 
-    // 2. Switch back to `default` — session MUST sync back to `runner`!
     let sw_default = sup.apply_control(
         PortControlCommand::SessionSwitch {
             name: String::from("default"),
@@ -822,14 +812,13 @@ fn session_switch_syncs_router_and_falls_back_from_unavailable_model() {
         sw_default,
         SurfaceEvent::ControlApplied { ok: true, .. }
     ));
-    assert_eq!(sup.active().config().model_label, "runner");
+    assert_eq!(sup.active().config().model_label, FIREWORKS_DEFAULT_MODEL);
     assert_eq!(
         router.deliberative().model_fingerprint(),
         format!("fake@{FIREWORKS_DEFAULT_MODEL}"),
         "SessionSwitch must sync router back to the target session's healthy backing model"
     );
 
-    // 3. Create `stale-acumen`, poison its stored model to legacy raw `acumen-sovereign`, switch away and back.
     let _ = sup.apply_control(
         PortControlCommand::SessionNew {
             name: String::from("stale-acumen"),
@@ -856,8 +845,8 @@ fn session_switch_syncs_router_and_falls_back_from_unavailable_model() {
     ));
     assert_eq!(
         sup.active().config().model_label,
-        "runner",
-        "SessionSwitch must migrate legacy unavailable stored model to default profile `runner`"
+        FIREWORKS_DEFAULT_MODEL,
+        "SessionSwitch must migrate unavailable stored model to healthy default model"
     );
     assert_ne!(
         router.deliberative().model_fingerprint(),

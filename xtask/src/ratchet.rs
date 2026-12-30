@@ -569,6 +569,11 @@ fn collect_runtime_live_corpus(root: &Path) -> String {
         "crates/hexcore-runtime/src/posture.rs",
         "crates/hexcore-runtime/src/transducer.rs",
         "crates/hexcore-runtime/src/surface_driver.rs",
+        "crates/hexcore-runtime/src/substrate_driver.rs",
+        "crates/hexcore-runtime/src/substrate_pool.rs",
+        "crates/hexcore-runtime/src/substrate_turn.rs",
+        "crates/hexcore-runtime/src/substrate_control.rs",
+        "crates/hexcore-runtime/src/substrate_park.rs",
         "crates/hexcore-runtime/src/workspace_tools.rs",
         "crates/hexcore-cli/src/main.rs",
     ] {

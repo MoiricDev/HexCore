@@ -155,21 +155,23 @@ fn v1_list_models_includes_configured_profile_and_acumen_models() {
     else {
         panic!("expected ok list_models, got {:?}", models_env.body);
     };
-    assert_eq!(active_model_id, "runner");
+    assert_eq!(active_model_id, "llm-fake");
     let model_ids: Vec<&str> = models.iter().map(|m| m.model_id.as_str()).collect();
     assert!(
-        model_ids.contains(&"runner"),
-        "list_models must expose default system profile `runner`; got {model_ids:?}"
+        model_ids.contains(&"llm-fake"),
+        "list_models under --llm-fake must expose active `llm-fake` endpoint; got {model_ids:?}"
     );
-    for forbidden_raw in [
+    for forbidden in [
         "qwen3-4b-instruct-2507-q4k",
-        "accounts/fireworks/models/custom-team-model",
         "acumen-sovereign",
-        "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+        "runner",
+        "tandem",
+        "arbiter",
+        "sovereign",
     ] {
         assert!(
-            !model_ids.contains(&forbidden_raw),
-            "list_models must never leak raw vendor SKU `{forbidden_raw}`; got {model_ids:?}"
+            !model_ids.contains(&forbidden),
+            "list_models must never leak cross-provider model or persona slug `{forbidden}`; got {model_ids:?}"
         );
     }
 }
@@ -198,30 +200,27 @@ fn cli_help_reports_13_core_tools_and_flags_unwired_surfaces() {
 
 #[cfg(feature = "cloud-openai")]
 #[test]
-fn daemon_profile_tandem_boots_active_session_and_pool_in_tandem() {
+fn daemon_custody_mode_flag_boots_clean_substrate_pool_without_persona_profiles() {
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    for (tag, cfg_toml) in [
+    for (tag, custody_flag, cfg_toml) in [
         (
-            "with-table",
+            "egress-with-table",
+            "egress-permitted",
             concat!(
-                "active_profile = \"runner\"\n",
                 "provider = \"fireworks\"\n",
                 "service_tier = \"flex\"\n\n",
-                "[profiles.runner]\n",
-                "provider = \"fireworks\"\n",
-                "model = \"accounts/fireworks/models/deepseek-v4p1-flash-1214\"\n",
-                "service_tier = \"flex\"\n\n",
-                "[profiles.tandem]\n",
+                "[profiles.egress-permitted]\n",
                 "provider = \"fireworks\"\n",
                 "model = \"accounts/fireworks/models/deepseek-v4p1-flash-1214\"\n",
                 "service_tier = \"flex\"\n",
             ),
         ),
         (
-            "minimal-no-table",
+            "egress-no-table",
+            "egress-permitted",
             "provider = \"fireworks\"\nservice_tier = \"flex\"\n",
         ),
     ] {
@@ -237,9 +236,7 @@ fn daemon_profile_tandem_boots_active_session_and_pool_in_tandem() {
             "{\"id\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\"},",
             "{\"id\":\"accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex\"},",
             "{\"id\":\"accounts/fireworks/models/glm-5p3-flash\"},",
-            "{\"id\":\"accounts/fireworks/routers/glm-5p3-flash-flex\"},",
-            "{\"id\":\"accounts/fireworks/models/glm-5p4\"},",
-            "{\"id\":\"accounts/fireworks/models/minimax-m4-1209\"}",
+            "{\"id\":\"accounts/fireworks/routers/glm-5p3-flash-flex\"}",
             "]}"
         );
         let srv = std::thread::spawn(move || {
@@ -265,7 +262,7 @@ fn daemon_profile_tandem_boots_active_session_and_pool_in_tandem() {
             }
         });
 
-        let root = temp_root(&format!("tandem-{tag}"));
+        let root = temp_root(&format!("custody-{tag}"));
         let runtime_dir = root.join("r");
         let state_dir = root.join("s");
         let home_dir = root.join("h");
@@ -284,7 +281,7 @@ fn daemon_profile_tandem_boots_active_session_and_pool_in_tandem() {
             .args([
                 "daemon",
                 "--profile",
-                "tandem",
+                custody_flag,
                 "--provider",
                 "fireworks",
                 "--service-tier",
@@ -386,8 +383,8 @@ fn daemon_profile_tandem_boots_active_session_and_pool_in_tandem() {
             panic!("expected ok list_models ({tag}), got {:?}", models_env.body);
         };
         assert_eq!(
-            active_model_id, "tandem",
-            "case `{tag}`: daemon --profile tandem must publish active_model_id = `tandem`"
+            active_model_id,
+            "accounts/fireworks/models/deepseek-v4p1-flash-1214"
         );
 
         let ResponseBody::Ok(ResponseResult::ListSessions { sessions }) = sessions_env.body else {
@@ -401,9 +398,8 @@ fn daemon_profile_tandem_boots_active_session_and_pool_in_tandem() {
             .find(|s| s.name == "default")
             .expect("default session present");
         assert_eq!(
-            def.model_id, "tandem",
-            "case `{tag}`: default session must boot in `tandem`, got `{}`",
-            def.model_id
+            def.model_id,
+            "accounts/fireworks/models/deepseek-v4p1-flash-1214"
         );
     }
 }

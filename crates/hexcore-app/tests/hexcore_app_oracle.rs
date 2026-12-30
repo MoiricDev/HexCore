@@ -322,3 +322,84 @@ fn app_workflows_cover_warrants_voc_reasoning_tools_council_prefix_and_step() {
     // 9. Exhaustive capability descriptors present
     assert!(CAPABILITY_DESCRIPTORS.len() >= 12);
 }
+
+#[test]
+fn app_custody_mode_lineage_pruning_and_substrate_reexports_verify() {
+    use hexcore_app::{
+        ComputeTopology, CustodyMode, HexCoreStageTimingsUs, SUBSTRATE_CAP_STRUCTURED_DECISION,
+        is_language_chat_model, is_topology_compatible, prune_healthy_chat_models,
+    };
+
+    assert_eq!(CustodyMode::default(), CustodyMode::EgressPermitted);
+    assert_eq!(CustodyMode::LocalOnly.as_str(), "local-only");
+    assert_eq!(CustodyMode::EgressPermitted.as_str(), "egress-permitted");
+    assert!(!CustodyMode::LocalOnly.allows_egress());
+    assert!(CustodyMode::EgressPermitted.allows_egress());
+    assert_eq!(
+        CustodyMode::parse("local-only"),
+        Some(CustodyMode::LocalOnly)
+    );
+    assert_eq!(
+        CustodyMode::parse("local_only"),
+        Some(CustodyMode::LocalOnly)
+    );
+    assert_eq!(
+        CustodyMode::parse("egress-permitted"),
+        Some(CustodyMode::EgressPermitted)
+    );
+    assert_eq!(
+        CustodyMode::parse("egress_permitted"),
+        Some(CustodyMode::EgressPermitted)
+    );
+    assert_eq!(CustodyMode::parse("tandem"), None);
+    assert_eq!(CustodyMode::parse("arbiter"), None);
+    assert_eq!(CustodyMode::parse("runner"), None);
+
+    assert!(!is_topology_compatible(
+        CustodyMode::LocalOnly,
+        ComputeTopology::CloudOnly
+    ));
+    assert!(is_topology_compatible(
+        CustodyMode::LocalOnly,
+        ComputeTopology::SingleNode6G
+    ));
+    assert!(is_topology_compatible(
+        CustodyMode::EgressPermitted,
+        ComputeTopology::CloudOnly
+    ));
+
+    assert!(is_language_chat_model(
+        "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+    ));
+    assert!(!is_language_chat_model(
+        "accounts/fireworks/models/nomic-embed-text-v1.5"
+    ));
+    assert!(!is_language_chat_model(
+        "accounts/fireworks/models/whisper-v3-turbo"
+    ));
+    assert!(!is_language_chat_model(
+        "accounts/fireworks/models/flux-1-schnell-fp8"
+    ));
+
+    let raw = vec![
+        String::from("accounts/fireworks/models/deepseek-v4p1-flash-1017"),
+        String::from("accounts/fireworks/models/deepseek-v4p1-flash-1214"),
+        String::from("accounts/fireworks/models/nomic-embed-text-v1.5"),
+        String::from("accounts/fireworks/models/accounts-router-health-probe"),
+    ];
+    assert_eq!(
+        prune_healthy_chat_models(&raw),
+        vec![String::from(
+            "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+        )]
+    );
+
+    assert_eq!(SUBSTRATE_CAP_STRUCTURED_DECISION, 0x0000_0002);
+    let timings = HexCoreStageTimingsUs {
+        anchor_detect_us: 12,
+        warrant_verify_us: 8,
+        ..HexCoreStageTimingsUs::default()
+    };
+    assert_eq!(timings.total_hexcore_overhead_us(), 20);
+    assert!(timings.within_gate0_fast_path_budget());
+}

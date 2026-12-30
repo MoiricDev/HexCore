@@ -520,6 +520,23 @@ where
     Ok(results)
 }
 
+fn verus_command() -> Command {
+    let mut cmd = Command::new("verus");
+    cmd.env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("LD_LIBRARY_PATH");
+    cmd
+}
+
+fn verus_available() -> bool {
+    verus_command()
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Executes `proptest` suites, `Kani` bounded model-checking harnesses, and `Verus` SMT specs.
 pub(crate) fn run_prove(
     root: &Path,
@@ -532,7 +549,13 @@ pub(crate) fn run_prove(
         &opts,
         in_ci,
         audit_scope,
-        tool_available,
+        |tool| {
+            if tool == "verus" {
+                verus_available()
+            } else {
+                tool_available(tool)
+            }
+        },
         |out| {
             for (name, pkg, target) in [
                 (
@@ -566,7 +589,7 @@ fn run_verus_suite(root: &Path) -> Result<String, String> {
     let mut total_verified = 0usize;
     for file in &files {
         let rel = file.strip_prefix(root).unwrap_or(file);
-        let output = Command::new("verus")
+        let output = verus_command()
             .current_dir(root)
             .args(["--crate-type=lib"])
             .arg(rel)
