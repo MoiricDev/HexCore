@@ -120,6 +120,9 @@ jobs:
         with:
           toolchain: "1.101.0"
 
+      - name: Install Verus host rustc toolchain (1.100.1)
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools
+
       - name: Configure Signet read-only deploy key
         env:
           SIGNET_DEPLOY_KEY: ${{ secrets.SIGNET_DEPLOY_KEY }}

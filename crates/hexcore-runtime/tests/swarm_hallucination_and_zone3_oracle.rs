@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use hexcore_app::CustodyMode;
 use hexcore_kernel::context::{
     CapabilityMask, ConvergencePolicy, DEFAULT_INLINE_TOOL_TOKEN_CAP, ModelDescriptor,
     ModelDialect, ProjectionConfig, ServingCustody, WeightFidelity,
@@ -38,7 +39,8 @@ use hexcore_runtime::workspace_tools::{
 };
 use hexcore_runtime::{
     ExtraToolHandler, ExtraToolOutput, ModelRouter, NeurosymbolicArm, PersistentSession,
-    ProfilePoolRouter, SessionConfig, SessionDriver, SystemProfileId,
+    SUBSTRATE_CAP_COMPRESSOR, SUBSTRATE_CAP_DELIBERATIVE, SUBSTRATE_CAP_STRUCTURED_DECISION,
+    SessionConfig, SessionDriver, SubstrateBackendPool, SubstrateEndpointMetrics,
     detect_output_integrity_fault, lane_session_affinity_key, resolve_model_dialect,
 };
 use hexcore_sandbox::LinuxOsSandbox;
@@ -361,52 +363,60 @@ fn terminal_synthesis_turn_keeps_zone1_tools_attached() {
 }
 
 #[test]
-fn specialist_lanes_emit_distinct_session_affinity_keys_for_same_run_id() {
-    let k_runner = lane_session_affinity_key("run-77", "runner");
-    let k_synth = lane_session_affinity_key("run-77", "synthesis");
-    let k_arb = lane_session_affinity_key("run-77", "arbiter");
-    assert_ne!(k_runner, k_synth);
-    assert_ne!(k_runner, k_arb);
-    assert_ne!(k_synth, k_arb);
+fn distinct_substrate_endpoints_emit_distinct_session_affinity_keys_for_same_run_id() {
+    let k_a = lane_session_affinity_key("run-77", "ep-alpha");
+    let k_b = lane_session_affinity_key("run-77", "ep-beta");
+    let k_c = lane_session_affinity_key("run-77", "ep-gamma");
+    assert_ne!(k_a, k_b);
+    assert_ne!(k_a, k_c);
+    assert_ne!(k_b, k_c);
 
     let tmp = ScratchDir::new("affinity");
     fs::write(tmp.0.join("lib.rs"), "pub fn ping() {}\n").expect("write");
-    let runner_model = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
-    let synth_model = "accounts/fireworks/models/glm-5p3-flash";
+    let model_a = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
+    let model_b = "accounts/fireworks/models/glm-5p3-flash";
 
-    let mut r_fake = lane_adapter(runner_model);
-    r_fake.push_script(FakeTurnScript::text("Inspected the requested module."));
-    let mut s_fake = lane_adapter(synth_model);
-    s_fake.push_script(FakeTurnScript::text("Hello from synthesis lane."));
-    let mut d_fake = lane_adapter(synth_model);
-    // Gate-0 bypasses decider_lane on Turn 1 ("hi"), so only Turn 2 ("inspect lib.rs") invokes d_fake.
-    d_fake.push_script(FakeTurnScript::text(
-        r#"{"intent":"inspect","target_files":["lib.rs"],"target_symbols":[],"questions":["check"],"needs_clarification":false}"#,
-    ));
-    let c_fake = lane_adapter(synth_model);
+    let mut a_fake = lane_adapter(model_a);
+    a_fake.push_script(FakeTurnScript::text("Inspected the requested module."));
+    let mut b_fake = lane_adapter(model_b);
+    b_fake.push_script(FakeTurnScript::text("Hello from endpoint B."));
 
-    let r_seen = Arc::new(Mutex::new(Vec::new()));
-    let s_seen = Arc::new(Mutex::new(Vec::new()));
-    let d_seen = Arc::new(Mutex::new(Vec::new()));
-    let mut pool = ProfilePoolRouter::single(
-        Box::new(ProbeBackend::new(r_fake, Arc::clone(&r_seen))),
-        runner_model,
-    )
-    .with_synthesis_lanes(
-        Box::new(ProbeBackend::new(s_fake, Arc::clone(&s_seen))),
-        Box::new(ProbeBackend::new(d_fake, Arc::clone(&d_seen))),
-        Box::new(ProbeBackend::new(c_fake, Arc::new(Mutex::new(Vec::new())))),
-        synth_model,
-    );
-    pool.set_active_profile(SystemProfileId::Tandem)
-        .expect("set tandem");
+    let a_seen = Arc::new(Mutex::new(Vec::new()));
+    let b_seen = Arc::new(Mutex::new(Vec::new()));
+    let mut pool = SubstrateBackendPool::new(CustodyMode::EgressPermitted)
+        .with_endpoint(
+            "ep-a",
+            model_a,
+            SubstrateEndpointMetrics {
+                capability_bits: SUBSTRATE_CAP_DELIBERATIVE,
+                wealth_q16: 65_536,
+                loop_shift_q16: 0,
+                latency_us: 200,
+                cost_nusd: 500,
+                is_local: false,
+            },
+            Box::new(ProbeBackend::new(a_fake, Arc::clone(&a_seen))),
+        )
+        .with_endpoint(
+            "ep-b",
+            model_b,
+            SubstrateEndpointMetrics {
+                capability_bits: SUBSTRATE_CAP_DELIBERATIVE,
+                wealth_q16: 65_536,
+                loop_shift_q16: 0,
+                latency_us: 100,
+                cost_nusd: 100,
+                is_local: false,
+            },
+            Box::new(ProbeBackend::new(b_fake, Arc::clone(&b_seen))),
+        );
 
     let mut cfg = SessionConfig::new(
         "aff",
         "test",
         "hello",
         "fireworks",
-        runner_model,
+        model_b,
         3,
         256,
         single_repo("app", &tmp.0),
@@ -415,7 +425,7 @@ fn specialist_lanes_emit_distinct_session_affinity_keys_for_same_run_id() {
     );
     cfg.run_id = String::from("run-shared-77");
     let mut session = {
-        let rr = pool.runner_router();
+        let rr = pool.primary_router().expect("primary router");
         PersistentSession::open(cfg, &rr, None).expect("open session")
     };
     let spent = AtomicU64::new(0);
@@ -423,6 +433,7 @@ fn specialist_lanes_emit_distinct_session_affinity_keys_for_same_run_id() {
     let (out1, _) =
         pool.run_user_turn_direct(&mut session, "hi", &spent, &NoopTelemetryPort, &mut sandbox);
     assert!(out1.error.is_none(), "turn 1 err: {:?}", out1.error);
+    pool.pin_endpoint(Some("ep-a")).expect("pin ep-a");
     let (out2, _) = pool.run_user_turn_direct(
         &mut session,
         "inspect lib.rs",
@@ -432,15 +443,15 @@ fn specialist_lanes_emit_distinct_session_affinity_keys_for_same_run_id() {
     );
     assert!(out2.error.is_none(), "turn 2 err: {:?}", out2.error);
 
-    let s_key = s_seen.lock().expect("s")[0].session_affinity_key.clone();
-    let r_key = r_seen.lock().expect("r")[0].session_affinity_key.clone();
+    let b_key = b_seen.lock().expect("b")[0].session_affinity_key.clone();
+    let a_key = a_seen.lock().expect("a")[0].session_affinity_key.clone();
     assert!(
-        s_key.is_some() && r_key.is_some(),
-        "expected specialist affinity keys: synth={s_key:?}, runner={r_key:?}"
+        b_key.is_some() && a_key.is_some(),
+        "expected model-isolated affinity keys: b={b_key:?}, a={a_key:?}"
     );
     assert_ne!(
-        s_key, r_key,
-        "specialist lanes collided on identical session_affinity_key"
+        b_key, a_key,
+        "distinct models collided on identical session_affinity_key"
     );
 }
 
@@ -759,7 +770,7 @@ fn missing_or_null_execution_receipt_exit_code_records_contradicts_not_supports(
         res.contains("[CONTRADICTS]"),
         "null execution_receipt exit_code must emit [CONTRADICTS]: {res}"
     );
-    let bb_slice = session.blackboard_snapshot_for_arbiter(4_096);
+    let bb_slice = session.blackboard_snapshot_bounded(4_096);
     assert!(
         bb_slice.contains(" contradicts ") && !bb_slice.contains("supports cmd=cargo test"),
         "null exit_code must record Contradicts (never Supports) on blackboard: {bb_slice}"
@@ -974,38 +985,51 @@ fn zone3_volatile_pregrounding_generic_canon_filter_and_realms_word_boundaries()
         )
         .expect("write strat canon");
 
-        let runner_model = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
-        let synth_model = "accounts/fireworks/models/glm-5p3-flash";
-        let mut r_fake = lane_adapter(runner_model);
+        let primary_model = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
+        let decision_model = "accounts/fireworks/models/glm-5p3-flash";
+        let mut r_fake = lane_adapter(primary_model);
         r_fake.push_script(FakeTurnScript::text("Answered from Zone-3 pre-grounding."));
-        let s_fake = lane_adapter(synth_model);
-        let mut d_fake = lane_adapter(synth_model);
+        let mut d_fake = lane_adapter(decision_model);
         d_fake.push_script(FakeTurnScript::text(
             r#"{"intent":"inspect","target_files":[],"target_symbols":[],"questions":["cache"],"needs_clarification":false,"web_queries":["HexCore Stratified Cache"]}"#,
         ));
-        let c_fake = lane_adapter(synth_model);
 
         let r_seen = Arc::new(Mutex::new(Vec::new()));
-        let mut pool = ProfilePoolRouter::single(
-            Box::new(ProbeBackend::new(r_fake, Arc::clone(&r_seen))),
-            runner_model,
-        )
-        .with_synthesis_lanes(
-            Box::new(ProbeBackend::new(s_fake, Arc::new(Mutex::new(Vec::new())))),
-            Box::new(ProbeBackend::new(d_fake, Arc::new(Mutex::new(Vec::new())))),
-            Box::new(ProbeBackend::new(c_fake, Arc::new(Mutex::new(Vec::new())))),
-            synth_model,
-        );
-        pool.set_active_profile(SystemProfileId::Tandem)
-            .expect("tandem");
+        let mut pool = SubstrateBackendPool::new(CustodyMode::EgressPermitted)
+            .with_endpoint(
+                "ep-delib",
+                primary_model,
+                SubstrateEndpointMetrics {
+                    capability_bits: SUBSTRATE_CAP_DELIBERATIVE,
+                    wealth_q16: 65_536,
+                    loop_shift_q16: 0,
+                    latency_us: 0,
+                    cost_nusd: 0,
+                    is_local: false,
+                },
+                Box::new(ProbeBackend::new(r_fake, Arc::clone(&r_seen))),
+            )
+            .with_endpoint(
+                "ep-decision",
+                decision_model,
+                SubstrateEndpointMetrics {
+                    capability_bits: SUBSTRATE_CAP_STRUCTURED_DECISION | SUBSTRATE_CAP_COMPRESSOR,
+                    wealth_q16: 65_536,
+                    loop_shift_q16: 0,
+                    latency_us: 0,
+                    cost_nusd: 0,
+                    is_local: false,
+                },
+                Box::new(ProbeBackend::new(d_fake, Arc::new(Mutex::new(Vec::new())))),
+            );
 
-        let raw_prompt = "Explain HexCore stratified volatile cache routing";
+        let raw_prompt = "Explain HexCore::StratifiedCache volatile cache routing";
         let mut cfg = SessionConfig::new(
             "z3-pre",
             "test",
             raw_prompt,
             "fireworks",
-            runner_model,
+            primary_model,
             2,
             256,
             single_repo("app", &z3_dir.0),
@@ -1014,7 +1038,7 @@ fn zone3_volatile_pregrounding_generic_canon_filter_and_realms_word_boundaries()
         );
         cfg.allow_net = allow_net;
         let mut session = {
-            let rr = pool.runner_router();
+            let rr = pool.primary_router().expect("primary router");
             PersistentSession::open(cfg, &rr, None).expect("open")
         };
         let spent = AtomicU64::new(0);

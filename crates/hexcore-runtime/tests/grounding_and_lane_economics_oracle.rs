@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use hexcore_app::lineage::SystemProfileId;
+use hexcore_app::CustodyMode;
 use hexcore_kernel::aletheia::{ClaimTriple, SourceTier, SpanInclusionProof, WarrantedFact};
 use hexcore_kernel::context::{CapabilityMask, ModelDescriptor, ServingCustody, WeightFidelity};
 use hexcore_kernel::epistemic::EpistemicStatus;
@@ -41,10 +41,13 @@ use hexcore_runtime::perf_telemetry::{emit_turn_perf_evidence, emit_v1_resumed_t
 use hexcore_runtime::pre_ground::{filter_relevant_facts, run_local_pre_ground};
 use hexcore_runtime::protocol_uds::V1ChannelState;
 use hexcore_runtime::{
-    FIREWORKS_GLM_FLASH_MODEL, PersistentSession, ProfilePoolRouter, SessionConfig, SessionOutcome,
-    resolve_model_dialect,
+    PersistentSession, SUBSTRATE_CAP_COMPRESSOR, SUBSTRATE_CAP_DELIBERATIVE,
+    SUBSTRATE_CAP_STRUCTURED_DECISION, SessionConfig, SessionOutcome, SubstrateBackendPool,
+    SubstrateEndpointMetrics, resolve_model_dialect,
 };
 use llm_fake::{FakeLlmAdapter, FakeTurnScript};
+
+const DECISION_FLASH_MODEL: &str = "accounts/fireworks/models/glm-5p3-flash";
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -350,55 +353,59 @@ fn latest_perf_json(v1: &V1ChannelState, wi: u128) -> Json {
 }
 
 #[test]
-fn tandem_perf_json_emits_real_models_and_per_lane_economics() {
+fn substrate_perf_json_emits_real_models_and_per_endpoint_economics() {
     let base = temp_dir("lane-econ");
     let cfg = make_session_cfg(&base);
-    let mut runner = FakeLlmAdapter::new(32)
+    let mut delib = FakeLlmAdapter::new(32)
         .with_descriptor(make_desc(FIREWORKS_DEFAULT_MODEL))
         .with_fingerprint(String::from("deepseek-v4p1-flash-1214"));
-    runner.push_script(FakeTurnScript::text("Verified answer."));
+    delib.push_script(FakeTurnScript::text("Verified answer."));
 
-    let synth = FakeLlmAdapter::new(32)
-        .with_descriptor(make_desc(FIREWORKS_GLM_FLASH_MODEL))
-        .with_fingerprint(String::from("glm-5p3-flash"));
     let mut decider = FakeLlmAdapter::new(32)
-        .with_descriptor(make_desc(FIREWORKS_GLM_FLASH_MODEL))
+        .with_descriptor(make_desc(DECISION_FLASH_MODEL))
         .with_fingerprint(String::from("glm-5p3-flash"));
     decider.push_script(FakeTurnScript::text(
         r#"{"intent":"inspect","target_files":["lib.rs"],"target_symbols":[],"questions":[],"needs_clarification":false}"#,
     ));
-    let comp = FakeLlmAdapter::new(32)
-        .with_descriptor(make_desc(FIREWORKS_GLM_FLASH_MODEL))
-        .with_fingerprint(String::from("glm-5p3-flash"));
 
-    let mut pool = ProfilePoolRouter::single(
-        Box::new(BackendWrap {
-            inner: runner,
-            fail_decide: false,
-        }),
-        FIREWORKS_DEFAULT_MODEL,
-    )
-    .with_synthesis_lanes(
-        Box::new(BackendWrap {
-            inner: synth,
-            fail_decide: false,
-        }),
-        Box::new(BackendWrap {
-            inner: decider,
-            fail_decide: false,
-        }),
-        Box::new(BackendWrap {
-            inner: comp,
-            fail_decide: false,
-        }),
-        FIREWORKS_GLM_FLASH_MODEL,
-    );
-    pool.set_active_profile(SystemProfileId::Tandem)
-        .expect("tandem");
+    let mut pool = SubstrateBackendPool::new(CustodyMode::EgressPermitted)
+        .with_endpoint(
+            "ep-delib",
+            FIREWORKS_DEFAULT_MODEL,
+            SubstrateEndpointMetrics {
+                capability_bits: SUBSTRATE_CAP_DELIBERATIVE,
+                wealth_q16: 65_536,
+                loop_shift_q16: 0,
+                latency_us: 0,
+                cost_nusd: 0,
+                is_local: false,
+            },
+            Box::new(BackendWrap {
+                inner: delib,
+                fail_decide: false,
+            }),
+        )
+        .with_endpoint(
+            "ep-decision",
+            DECISION_FLASH_MODEL,
+            SubstrateEndpointMetrics {
+                capability_bits: SUBSTRATE_CAP_STRUCTURED_DECISION | SUBSTRATE_CAP_COMPRESSOR,
+                wealth_q16: 65_536,
+                loop_shift_q16: 0,
+                latency_us: 0,
+                cost_nusd: 0,
+                is_local: false,
+            },
+            Box::new(BackendWrap {
+                inner: decider,
+                fail_decide: false,
+            }),
+        );
 
-    let mut session =
-        PersistentSession::open(cfg.clone(), &pool.runner_router(), None).expect("open");
-    session.apply_profile_selection(SystemProfileId::Tandem, FIREWORKS_DEFAULT_MODEL);
+    let mut session = {
+        let rr = pool.primary_router().expect("primary router");
+        PersistentSession::open(cfg.clone(), &rr, None).expect("open")
+    };
     let spent = AtomicU64::new(0);
     let mut sbx = hexcore_sandbox::LinuxOsSandbox::default();
     let (outcome, receipt) = pool.run_user_turn_direct(
@@ -422,27 +429,31 @@ fn tandem_perf_json_emits_real_models_and_per_lane_economics() {
     );
     let j = latest_perf_json(&v1, cfg.work_item_id);
     let lanes = j.field("lanes").and_then(Json::as_array).expect("lanes");
-    assert_eq!(lanes.len(), 2, "expected runner + sidecar lanes: {j:?}");
-    let runner_ln = &lanes[0];
-    let sidecar_ln = &lanes[1];
     assert_eq!(
-        runner_ln.field("lane").and_then(Json::as_str),
-        Some("runner")
+        lanes.len(),
+        2,
+        "expected deliberative + decision endpoints: {j:?}"
+    );
+    let delib_ln = &lanes[0];
+    let decision_ln = &lanes[1];
+    assert_eq!(
+        delib_ln.field("lane").and_then(Json::as_str),
+        Some("ep-delib")
     );
     assert_eq!(
-        runner_ln.field("model").and_then(Json::as_str),
+        delib_ln.field("model").and_then(Json::as_str),
         Some("deepseek-v4p1-flash-1214")
     );
     assert_eq!(
-        sidecar_ln.field("lane").and_then(Json::as_str),
-        Some("sidecar")
+        decision_ln.field("lane").and_then(Json::as_str),
+        Some("ep-decision")
     );
     assert_eq!(
-        sidecar_ln.field("model").and_then(Json::as_str),
+        decision_ln.field("model").and_then(Json::as_str),
         Some("glm-5p3-flash"),
-        "sidecar model must be clean model slug, never 'plan=...' prose"
+        "decision endpoint model must be clean model slug"
     );
-    for ln in [runner_ln, sidecar_ln] {
+    for ln in [delib_ln, decision_ln] {
         for key in [
             "input",
             "cached_read",
@@ -455,7 +466,7 @@ fn tandem_perf_json_emits_real_models_and_per_lane_economics() {
         ] {
             assert!(
                 ln.field(key).is_some(),
-                "lane missing per-model economics field `{key}`: {ln:?}"
+                "endpoint missing economics field `{key}`: {ln:?}"
             );
         }
     }
@@ -463,63 +474,76 @@ fn tandem_perf_json_emits_real_models_and_per_lane_economics() {
 }
 
 #[test]
-fn tandem_falls_back_cleanly_to_runner_when_sidecar_times_out() {
+fn substrate_pool_falls_back_cleanly_to_deliberative_when_decision_endpoint_times_out() {
     let base = temp_dir("sidecar-timeout");
     let cfg = make_session_cfg(&base);
-    let mut runner = FakeLlmAdapter::new(32)
+    let mut delib = FakeLlmAdapter::new(32)
         .with_descriptor(make_desc(FIREWORKS_DEFAULT_MODEL))
         .with_fingerprint(String::from("deepseek-v4p1-flash-1214"));
-    runner.push_script(FakeTurnScript::text("Completed without sidecar."));
-    let synth = FakeLlmAdapter::new(32).with_descriptor(make_desc(FIREWORKS_GLM_FLASH_MODEL));
-    let decider = FakeLlmAdapter::new(32).with_descriptor(make_desc(FIREWORKS_GLM_FLASH_MODEL));
-    let comp = FakeLlmAdapter::new(32).with_descriptor(make_desc(FIREWORKS_GLM_FLASH_MODEL));
+    delib.push_script(FakeTurnScript::text("Completed without decision endpoint."));
+    let decider = FakeLlmAdapter::new(32).with_descriptor(make_desc(DECISION_FLASH_MODEL));
 
-    let mut pool = ProfilePoolRouter::single(
-        Box::new(BackendWrap {
-            inner: runner,
-            fail_decide: false,
-        }),
-        FIREWORKS_DEFAULT_MODEL,
-    )
-    .with_synthesis_lanes(
-        Box::new(BackendWrap {
-            inner: synth,
-            fail_decide: false,
-        }),
-        Box::new(BackendWrap {
-            inner: decider,
-            fail_decide: true,
-        }),
-        Box::new(BackendWrap {
-            inner: comp,
-            fail_decide: false,
-        }),
-        FIREWORKS_GLM_FLASH_MODEL,
-    );
-    pool.set_active_profile(SystemProfileId::Tandem)
-        .expect("tandem");
+    let mut pool = SubstrateBackendPool::new(CustodyMode::EgressPermitted)
+        .with_endpoint(
+            "ep-delib",
+            FIREWORKS_DEFAULT_MODEL,
+            SubstrateEndpointMetrics {
+                capability_bits: SUBSTRATE_CAP_DELIBERATIVE,
+                wealth_q16: 65_536,
+                loop_shift_q16: 0,
+                latency_us: 0,
+                cost_nusd: 0,
+                is_local: false,
+            },
+            Box::new(BackendWrap {
+                inner: delib,
+                fail_decide: false,
+            }),
+        )
+        .with_endpoint(
+            "ep-decision",
+            DECISION_FLASH_MODEL,
+            SubstrateEndpointMetrics {
+                capability_bits: SUBSTRATE_CAP_STRUCTURED_DECISION,
+                wealth_q16: 65_536,
+                loop_shift_q16: 0,
+                latency_us: 0,
+                cost_nusd: 0,
+                is_local: false,
+            },
+            Box::new(BackendWrap {
+                inner: decider,
+                fail_decide: true,
+            }),
+        );
 
-    let mut session = PersistentSession::open(cfg, &pool.runner_router(), None).expect("open");
+    let mut session = {
+        let rr = pool.primary_router().expect("primary router");
+        PersistentSession::open(cfg, &rr, None).expect("open")
+    };
     let spent = AtomicU64::new(0);
     let mut sbx = hexcore_sandbox::LinuxOsSandbox::default();
     let (outcome, receipt) = pool.run_user_turn_direct(
         &mut session,
-        "Explain status",
+        "Inspect lib.rs",
         &spent,
         &NoopTelemetryPort,
         &mut sbx,
     );
     assert!(outcome.error.is_none());
-    assert_eq!(outcome.final_visible, "Completed without sidecar.");
-    assert!(receipt.sidecar_summary.is_none());
+    assert_eq!(
+        outcome.final_visible,
+        "Completed without decision endpoint."
+    );
+    assert!(receipt.decision_endpoint_id.is_none());
     let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
-fn resumed_turn_never_emits_profile_slug_as_model_name() {
+fn resumed_turn_uses_healthy_live_model_slug_over_unconfigured_session_label() {
     let base = temp_dir("resumed-model");
     let mut cfg = make_session_cfg(&base);
-    cfg.model_label = String::from("tandem");
+    cfg.model_label = String::from("stale-unconfigured-label");
     let wi = cfg.work_item_id;
     let v1 = V1ChannelState::new(wi);
     v1.model_health.set_probe(
@@ -559,10 +583,6 @@ fn resumed_turn_never_emits_profile_slug_as_model_name() {
     let j = latest_perf_json(&v1, wi);
     let lanes = j.field("lanes").and_then(Json::as_array).expect("lanes");
     let model = lanes[0].field("model").and_then(Json::as_str).unwrap_or("");
-    assert_ne!(
-        model, "tandem",
-        "resumed turn must never report profile slug as model: {j:?}"
-    );
     assert_eq!(model, "deepseek-v4p1-flash-1214");
     assert_eq!(
         lanes[0].field("input").and_then(Json::as_u64_lenient),

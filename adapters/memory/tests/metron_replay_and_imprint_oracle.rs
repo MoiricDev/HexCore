@@ -270,16 +270,15 @@ fn imprint_export_emits_only_active_grounded_triples_and_fails_closed_on_canary(
     ws.run_sleep_consolidation(10, 5, &passing_canaries)
         .unwrap();
 
+    let ev = hexcore_kernel::epistemic::ExecutionEvidence::mint(
+        0,
+        11,
+        true,
+        hexcore_kernel::epistemic::OracleReceiptDigest::new([0x11; 32], [0x22; 32]),
+    )
+    .unwrap();
     ws.memory
-        .stage_triple(
-            "oracle",
-            "proof",
-            "verified-fact",
-            11,
-            EpistemicStatus::Verified,
-            65_000,
-            s1,
-        )
+        .stage_verified_triple(("oracle", "proof", "verified-fact"), 11, 65_000, s1, &ev)
         .unwrap();
     ws.memory
         .stage_triple(

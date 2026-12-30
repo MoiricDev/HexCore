@@ -38,7 +38,7 @@ fn oracle_warrant_rejects_signal_deaths_on_positive_and_negative_probes() {
     let receipt = valid_receipt_digest();
 
     for sig_code in [128, 129, 137, 139, 143, 255, -1, -9, -11, -15] {
-        assert_eq!(is_signal_termination(sig_code), true);
+        assert!(is_signal_termination(sig_code));
         assert_eq!(
             mint_oracle_warrant(sig_code, 1, true, receipt),
             Err(EpistemicError::SignalTerminated(sig_code))
@@ -50,7 +50,7 @@ fn oracle_warrant_rejects_signal_deaths_on_positive_and_negative_probes() {
     }
 
     for normal_code in [0, 1, 2, 101, 124, 127] {
-        assert_eq!(is_signal_termination(normal_code), false);
+        assert!(!is_signal_termination(normal_code));
     }
 
     assert_eq!(
@@ -215,10 +215,7 @@ fn assess_slot_warrants_enforces_span_inclusion_proof_on_required_slots() {
         byte_offset: offset,
         byte_len: quote.len() as u32,
     };
-    assert_eq!(
-        verify_span_inclusion(doc, quote, &valid_proof, doc_sha),
-        true
-    );
+    assert!(verify_span_inclusion(doc, quote, &valid_proof, doc_sha));
 
     let specs = [
         ToolSlotSpec {
@@ -358,10 +355,10 @@ fn conformal_eprocess_eta_bps_is_locked_at_20_and_enforces_exact_floor_mixing() 
     let step1 = tracker.observe(9_000, false);
     assert_eq!(step1.wealth_q16, 94_968);
     assert_eq!(step1.brier_err_bps, 8_100);
-    assert_eq!(step1.ville_alarm, false);
+    assert!(!step1.ville_alarm);
     assert_eq!(tracker.wealth_q16(), 94_968);
     assert_eq!(tracker.observations(), 1);
-    assert_eq!(tracker.is_ville_alarm(), false);
+    assert!(!tracker.is_ville_alarm());
 
     // Continued overconfident failures trip Ville alarm and clamp safely.
     let mut alarm_step = None;
@@ -372,9 +369,6 @@ fn conformal_eprocess_eta_bps_is_locked_at_20_and_enforces_exact_floor_mixing() 
         }
     }
     assert_eq!(alarm_step, Some(9));
-    assert_eq!(tracker.is_ville_alarm(), true);
-    assert_eq!(
-        tracker.wealth_q16() <= CONFORMAL_EPROCESS_MAX_WEALTH_Q16,
-        true
-    );
+    assert!(tracker.is_ville_alarm());
+    assert!(tracker.wealth_q16() <= CONFORMAL_EPROCESS_MAX_WEALTH_Q16);
 }

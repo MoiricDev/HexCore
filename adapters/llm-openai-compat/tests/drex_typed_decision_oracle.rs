@@ -43,8 +43,8 @@ fn typed_decision_targets_systemone_and_preserves_zones_1_and_2() {
             id: String::from("route_class"),
             prompt: String::from("Which route?"),
             options: vec![
-                String::from("DirectRunner"),
-                String::from("ArchitectThenRunner"),
+                String::from("DirectDispatch"),
+                String::from("StagedSynthesis"),
             ],
         },
         TypedQuestion::GradedScale {
@@ -64,7 +64,7 @@ fn typed_decision_targets_systemone_and_preserves_zones_1_and_2() {
         "model": "accounts/fireworks/models/drex",
         "answers": {
             "context_sufficient": {"type": "choice", "probabilities": {"false": 0.02, "true": 0.98}},
-            "route_class": {"type": "choice", "probabilities": {"ArchitectThenRunner": 0.01, "DirectRunner": 0.99}},
+            "route_class": {"type": "choice", "probabilities": {"StagedSynthesis": 0.01, "DirectDispatch": 0.99}},
             "blast_radius": {"type": "score", "probabilities": {"0": 0.80, "1": 0.11, "2": 0.09, "3": 0.0, "4": 0.0}}
         },
         "usage": {"input_tokens": 532, "cached_input_tokens": 0, "output_tokens": 0}

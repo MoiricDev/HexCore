@@ -26,9 +26,9 @@ use hexcore_ports::containment::{
 };
 use hexcore_ports::provider::ServiceTier;
 use hexcore_ports::telemetry::NoopTelemetryPort;
+use hexcore_runtime::format_failed_tool_witness;
 use hexcore_runtime::ops_tools::exec_ops_tool;
 use hexcore_runtime::plane_tools::{exec_plane_tool, exec_realms_query_with_bin};
-use hexcore_runtime::profile_router::format_failed_tool_witness;
 use hexcore_runtime::protocol_uds::{LaneTierFallback, filter_new_lane_tier_warnings};
 use hexcore_runtime::workspace_tools::{
     ToolbeltProfile, build_workspace_policy_gate, plane_tool_specs,

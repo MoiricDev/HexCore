@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
-use hexcore_app::composite_profile::ComputeTopology;
-use hexcore_app::lineage::SystemProfileId;
+use hexcore_app::composite_profile::{ComputeTopology, CustodyMode};
 use hexcore_kernel::retrieval_funnel::{
     AstChunkMeta, DrexGateConfig, LocalProposalText, RoutePolicy, ScoredChunk, TypedAnswerDist,
     TypedQuestion,
@@ -156,7 +155,7 @@ fn composite_pipeline_runs_4_stage_funnel_lru_cache_and_gates() {
     files.insert(String::from("src/a.rs"), String::from("pub fn helper() {}"));
 
     let orch = CompositeOrchestrator::new(
-        SystemProfileId::Arbiter,
+        CustodyMode::EgressPermitted,
         ComputeTopology::SingleNode6G,
         DrexGateConfig::default(),
     )
@@ -204,6 +203,25 @@ fn composite_pipeline_runs_4_stage_funnel_lru_cache_and_gates() {
     assert_eq!(reranker.calls, calls_after_t1);
     assert_eq!(r2.appended_delta_files, 0);
     assert_eq!(r2.anchor.encoded_bytes(), r1.anchor.encoded_bytes());
+    assert!(r1.stage_timings_us.within_gate0_fast_path_budget());
+
+    // Turn 3: concrete code-anchored query short-circuits local expander and records saved tokens.
+    let r3 = pipe
+        .run_turn_funnel(
+            "rev1",
+            "fix E0382 in `src/a.rs:1`",
+            &[1.0, 0.0],
+            FunnelServices {
+                index: &mut idx,
+                reranker: &mut reranker,
+                expander: Some(&mut expander),
+                file_texts: &files,
+            },
+        )
+        .expect("turn 3");
+    assert!(!r3.used_expansion);
+    assert_eq!(r3.stage_timings_us.deterministic_shortcircuits, 1);
+    assert!(r3.stage_timings_us.neural_tokens_saved >= 20);
 
     let prompt = StratifiedPrompt {
         zone1_immutable_prefix: b"Z1".to_vec(),
@@ -222,7 +240,7 @@ fn composite_pipeline_runs_4_stage_funnel_lru_cache_and_gates() {
     assert_eq!(
         pipe.evaluate_preflight_gate1(&prompt, Some(&mut dec))
             .expect("gate 1"),
-        RoutePolicy::DirectRunner
+        RoutePolicy::DirectDispatch
     );
     let diags = parse_rustc_json_diagnostics(
         r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0382"},"message":"moved","spans":[{"file_name":"src/a.rs","line_start":1,"line_end":1,"is_primary":true}]}}"#,

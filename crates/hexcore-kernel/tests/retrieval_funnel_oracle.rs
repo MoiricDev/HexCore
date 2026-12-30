@@ -85,11 +85,11 @@ fn drex_gates_and_cache_miss_anomaly_behave_deterministically() {
     );
     assert_eq!(
         evaluate_gate1(&cfg, &ok_ctx, &direct, &low_blast),
-        RoutePolicy::DirectRunner
+        RoutePolicy::DirectDispatch
     );
     assert_eq!(
         evaluate_gate1(&cfg, &ok_ctx, &direct, &high_blast),
-        RoutePolicy::ArchitectThenRunner
+        RoutePolicy::StagedSynthesis
     );
 
     let c0 = TypedAnswerDist {
@@ -108,10 +108,10 @@ fn drex_gates_and_cache_miss_anomaly_behave_deterministically() {
     };
     assert!(evaluate_gate3_deadlock(&cfg, &deadlock_yes));
 
-    assert!(detect_cache_miss_anomaly("runner", 1, 1000, 0, 0.75).is_none());
-    let alert = detect_cache_miss_anomaly("runner", 2, 1000, 400, 0.75).expect("anomaly");
+    assert!(detect_cache_miss_anomaly("ep-primary", 1, 1000, 0, 0.75).is_none());
+    let alert = detect_cache_miss_anomaly("ep-primary", 2, 1000, 400, 0.75).expect("anomaly");
     assert!((alert.observed_ratio - 0.4).abs() < 1e-6);
-    assert!(detect_cache_miss_anomaly("runner", 2, 1000, 800, 0.75).is_none());
+    assert!(detect_cache_miss_anomaly("ep-primary", 2, 1000, 800, 0.75).is_none());
 
     let prop = LocalProposalText::from_raw(String::from("`foo::bar`, baz_qux!"), 4);
     assert_eq!(prop.extract_anchor_terms(4), vec!["foo::bar", "baz_qux"]);

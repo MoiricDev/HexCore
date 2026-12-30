@@ -37,7 +37,7 @@ fn sample_turn_obs() -> TurnObservation {
         work_item_id: String::from("wi-1"),
         provider: String::from("acumen"),
         model: String::from("acumen-local"),
-        service_tier: String::from("sovereign"),
+        service_tier: String::from("standard"),
         turn_index: 0,
         step_phase: String::from("reason"),
         prefix_digest: 0xABCD,
@@ -224,4 +224,73 @@ fn direct_spindle_sink_drops_non_blocking_on_backpressure() {
 
     drop(release_tx);
     drop(sink);
+}
+
+#[test]
+fn turn_stage_timings_encode_flat_fabrico11y_v2_fields_within_64_cap() {
+    use hexcore_kernel::telemetry::HexCoreStageTimingsUs;
+    use telemetry_fabrico11y::{MAX_JSON_LOG_FIELDS, encode_turn_log_with_stage_timings_json};
+
+    let stages = HexCoreStageTimingsUs {
+        pre_ground_us: 120,
+        anchor_detect_us: 14,
+        hybrid_recall_us: 210,
+        rerank_lru_us: 85,
+        warrant_verify_us: 19,
+        deterministic_shortcircuits: 1,
+        neural_tokens_saved: 148,
+    };
+    let encoded =
+        encode_turn_log_with_stage_timings_json(&sample_turn_obs(), &stages).expect("encode turn");
+    let parsed = Json::parse(&encoded).expect("valid turn json_log");
+    assert_eq!(
+        parsed.field("kind").and_then(Json::as_str),
+        Some("json_log")
+    );
+    let fields = parsed
+        .field("fields")
+        .and_then(Json::as_object)
+        .expect("fields object");
+    assert_eq!(fields.len(), 42);
+    assert!(fields.len() <= MAX_JSON_LOG_FIELDS);
+    let f = parsed.field("fields").expect("fields");
+    assert_eq!(
+        f.field("hexcore_pre_ground_us").and_then(Json::as_u64),
+        Some(120)
+    );
+    assert_eq!(
+        f.field("hexcore_anchor_detect_us").and_then(Json::as_u64),
+        Some(14)
+    );
+    assert_eq!(
+        f.field("hexcore_hybrid_recall_us").and_then(Json::as_u64),
+        Some(210)
+    );
+    assert_eq!(
+        f.field("hexcore_rerank_lru_us").and_then(Json::as_u64),
+        Some(85)
+    );
+    assert_eq!(
+        f.field("hexcore_warrant_verify_us").and_then(Json::as_u64),
+        Some(19)
+    );
+    assert_eq!(
+        f.field("hexcore_total_overhead_us").and_then(Json::as_u64),
+        Some(448)
+    );
+    assert_eq!(
+        f.field("hexcore_within_fast_path_budget")
+            .and_then(Json::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        f.field("hexcore_deterministic_shortcircuits")
+            .and_then(Json::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        f.field("hexcore_neural_tokens_saved")
+            .and_then(Json::as_u64),
+        Some(148)
+    );
 }

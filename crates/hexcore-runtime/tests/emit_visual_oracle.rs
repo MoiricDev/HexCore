@@ -12,8 +12,8 @@ use hexcore_runtime::workspace_tools::{
     ToolbeltProfile, build_workspace_policy_gate, workspace_tool_specs_with_profile,
 };
 use hexcore_runtime::{
-    ModelRouter, PersistentSession, ProfilePoolRouter, SessionConfig, SurfaceChannel,
-    exec_emit_visual, extract_visual_evidence, run_profile_pool_loop,
+    ModelRouter, PersistentSession, SessionConfig, SubstrateBackendPool, SurfaceChannel,
+    exec_emit_visual, extract_visual_evidence, run_substrate_pool_loop,
 };
 use hexcore_sandbox::LinuxOsSandbox;
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
@@ -110,7 +110,7 @@ fn emit_visual_turn_publishes_checked_visual_evidence_card() {
         cards[0].1
     );
 
-    // Also verify end-to-end UDS EvidencePublished emission through run_profile_pool_loop.
+    // Also verify end-to-end UDS EvidencePublished emission through run_substrate_pool_loop.
     let mut fake_uds = FakeLlmAdapter::new(8);
     fake_uds.push_script(FakeTurnScript::reasoning_with_tools(
         "Emitting visual pipeline over UDS.",
@@ -141,8 +141,9 @@ fn emit_visual_turn_publishes_checked_visual_evidence_card() {
     let spent_uds = AtomicU64::new(0);
     std::thread::scope(|s| {
         let h = s.spawn(|| {
-            let mut pool = ProfilePoolRouter::single(Box::new(fake_uds), "fake-model");
-            run_profile_pool_loop(
+            let mut pool =
+                SubstrateBackendPool::single("ep-primary", "fake-model", true, Box::new(fake_uds));
+            run_substrate_pool_loop(
                 &channel,
                 &mut pool,
                 &pool_cfg,

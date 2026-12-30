@@ -1,5 +1,4 @@
-use hexcore_app::composite_profile::ComputeTopology;
-use hexcore_app::lineage::SystemProfileId;
+use hexcore_app::composite_profile::{ComputeTopology, CustodyMode};
 use hexcore_kernel::retrieval_funnel::{DrexGateConfig, RoutePolicy, TypedAnswerDist};
 use hexcore_runtime::catalog::default_pricing_for_model;
 use hexcore_runtime::{
@@ -8,22 +7,22 @@ use hexcore_runtime::{
 };
 
 #[test]
-fn sovereign_profile_pricing_affinity_and_rustc_diag_parser_verify() {
+fn custody_mode_pricing_affinity_and_rustc_diag_parser_verify() {
     assert!(
         CompositeOrchestrator::new(
-            SystemProfileId::Sovereign,
+            CustodyMode::LocalOnly,
             ComputeTopology::CloudOnly,
             DrexGateConfig::default(),
         )
         .is_err()
     );
 
-    let sov = CompositeOrchestrator::new(
-        SystemProfileId::Sovereign,
+    let local_only = CompositeOrchestrator::new(
+        CustodyMode::LocalOnly,
         ComputeTopology::SingleNode6G,
         DrexGateConfig::default(),
     )
-    .expect("sovereign single node");
+    .expect("local-only single node");
     let ok = TypedAnswerDist {
         id: String::from("ok"),
         probs: vec![0.1, 0.9],
@@ -37,24 +36,24 @@ fn sovereign_profile_pricing_affinity_and_rustc_diag_parser_verify() {
         probs: vec![1.0, 0.0, 0.0, 0.0, 0.0],
     };
     assert_eq!(
-        sov.route_preflight(&ok, &direct, &low_blast),
+        local_only.route_preflight(&ok, &direct, &low_blast),
         RoutePolicy::LocalOnly
     );
 
-    let tandem = CompositeOrchestrator::new(
-        SystemProfileId::Tandem,
+    let egress = CompositeOrchestrator::new(
+        CustodyMode::EgressPermitted,
         ComputeTopology::SplitLoom6G4G,
         DrexGateConfig::default(),
     )
-    .expect("tandem split");
+    .expect("egress-permitted split");
     assert_eq!(
-        tandem.route_preflight(&ok, &direct, &low_blast),
-        RoutePolicy::DirectRunner
+        egress.route_preflight(&ok, &direct, &low_blast),
+        RoutePolicy::DirectDispatch
     );
 
     let drex_key = lane_session_affinity_key("sess-42", "accounts/fireworks/models/drex");
-    let runner_key = lane_session_affinity_key("sess-42", "deepseek-v4p1-flash-1214");
-    assert_ne!(drex_key, runner_key);
+    let primary_key = lane_session_affinity_key("sess-42", "deepseek-v4p1-flash-1214");
+    assert_ne!(drex_key, primary_key);
 
     let drex_price = default_pricing_for_model("accounts/fireworks/models/drex");
     assert_eq!(
