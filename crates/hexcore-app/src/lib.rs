@@ -23,6 +23,7 @@ pub use catalog::{
     resolve_custody_and_fidelity, resolve_effective_catalog_model, resolve_model_descriptor,
     resolve_model_descriptor_with_base, resolve_model_dialect, resolve_model_dialect_with_base,
 };
+pub use composite_profile::{ComputeTopology, CustodyMode, is_topology_compatible};
 pub use dialect_registry::DialectRegistry;
 pub use hexcore_kernel::context::{
     CapabilityMask, ConvergencePolicy, ModelDescriptor, ModelDialect, ReasoningWireMode,
@@ -63,7 +64,18 @@ pub use hexcore_kernel::step::{
     CoreInput, CoreState, EffectCommand, InterventionVerdict, StepError, StepOutcome, StepPhase,
     StepStatus, TokenBudgetSnapshot,
 };
-pub use hexcore_kernel::telemetry::{EnergyJoules, MICROJOULES_PER_JOULE, TelemetryMetric};
+pub use hexcore_kernel::substrate::{
+    DeterministicRelationVerdict, DeterministicStateTable, DirectedFactEdge,
+    MAX_PREGROUND_REGISTERS, RegisterOp, RegisterSlot, RegisterTransition,
+    SUBSTRATE_CAP_COMPRESSOR, SUBSTRATE_CAP_DELIBERATIVE, SUBSTRATE_CAP_EMBED,
+    SUBSTRATE_CAP_STRUCTURED_DECISION, SUBSTRATE_CAP_VERIFY, StateDeltaError,
+    SubstrateEndpointMetrics, compute_net_voc_q16, project_deterministic_state_delta,
+    select_substrate_endpoint_index, verify_directed_relation_against_facts,
+};
+pub use hexcore_kernel::telemetry::{
+    EnergyJoules, HEXCORE_FAST_PATH_BUDGET_US, HexCoreStageTimingsUs, MICROJOULES_PER_JOULE,
+    TelemetryMetric,
+};
 pub use hexcore_kernel::tool_call::{
     JsonObjectToolCallParser, RawToolArgValue, ToolCallDecision, ToolCallEnvelope,
     ToolCallParseError, ToolCallParser, ToolCallSyntax, ToolGrammar, ToolParamSpec, ToolParamType,
@@ -80,8 +92,8 @@ pub use hexcore_kernel::warrant::{
 };
 pub use hexcore_ports::dialect::ModelDialectAdapterPort;
 pub use lineage::{
-    ModelLineageKey, SpecialistRole, SystemProfileId, is_custom_account_adapter,
-    parse_model_increment, prune_superseded_increments, resolve_latest_for_role,
+    ModelLineageKey, is_custom_account_adapter, is_language_chat_model, parse_model_increment,
+    prune_healthy_chat_models, prune_superseded_increments,
 };
 pub use workflows::{
     OwnedToolArgBinding, OwnedToolSlotSpec, PrefixOpOutcome, PrefixPlanReport, PrefixSlotOperation,

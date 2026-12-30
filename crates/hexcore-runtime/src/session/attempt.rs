@@ -2,14 +2,11 @@ use std::collections::BTreeSet;
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
-use hexcore_app::SystemProfileId;
-use hexcore_kernel::context::{VolatileTail, project_context_in};
 use hexcore_kernel::ledger::{RequestId, SessionEvent};
 use hexcore_memory::EpistemicBlackboard;
 use hexcore_ports::blackboard::{CounterexampleWitness, FactBlackboardPort, OracleKind};
-use hexcore_ports::compaction::to_structured_wire_prompt;
 use hexcore_ports::containment::OsSandboxPort;
-use hexcore_ports::model::{ModelStreamDelta, StratifiedPrompt, ToolChoiceMode};
+use hexcore_ports::model::ModelStreamDelta;
 use hexcore_ports::telemetry::TelemetryPort;
 
 use crate::transducer::QueryPlan;
@@ -102,35 +99,6 @@ impl PersistentSession {
         )
     }
 
-    /// Builds a warm-KV Zone-3 steer repair prompt preserving immutable Zone 1 + Zone 2 bytes.
-    pub(crate) fn build_arbiter_repair_prompt(&self, directive: &str) -> Option<StratifiedPrompt> {
-        let mut tail = VolatileTail::default();
-        tail.steering_feedback.push(String::from(directive));
-        let ctx = project_context_in(
-            &self.state.ledger,
-            &self.z1_prefix,
-            self.state.active_turn,
-            self.state.turn_status,
-            tail,
-            &self.proj_cfg,
-            &self.step_arena,
-        )
-        .ok()?;
-        let mut wp = to_structured_wire_prompt(
-            &ctx,
-            Vec::new(),
-            ToolChoiceMode::None,
-            self.dialect,
-            Some(self.cfg.run_id.clone()),
-            self.cfg.max_output_tokens,
-            self.human_turn_count.saturating_add(1),
-        );
-        wp.cache_breakpoint_id = wp
-            .cache_breakpoint_id
-            .saturating_add(self.branch_rewind_epoch);
-        Some(wp)
-    }
-
     /// Returns conservative sealed Zone-2 byte length since the latest compaction epoch (`0` on fresh epoch).
     #[must_use]
     pub fn sealed_zone2_bytes_len(&self) -> usize {
@@ -170,7 +138,7 @@ impl PersistentSession {
         total
     }
 
-    /// Syncs dialect, context window, and pricing to a lane's backing model without changing `model_label`.
+    /// Syncs dialect, context window, and pricing to an endpoint's backing model without changing `model_label`.
     pub fn sync_lane_model_params(&mut self, backing_model_id: &str) {
         self.cfg.usable_input_tokens =
             crate::catalog::default_usable_input_tokens(backing_model_id);
@@ -191,15 +159,9 @@ impl PersistentSession {
         self.proj_cfg.fold_sealed_reasoning = new_dialect.user_msg_folds_prior_reasoning;
     }
 
-    /// Updates session profile slug while resolving pricing, context window, and dialect from `backing_model_id`.
-    pub fn apply_profile_selection(&mut self, profile: SystemProfileId, backing_model_id: &str) {
-        self.cfg.model_label = String::from(profile.as_str());
-        self.sync_lane_model_params(backing_model_id);
-    }
-
-    /// Projects a strictly byte-bounded [`EpistemicBlackboard`] slice for cross-family arbitration.
+    /// Projects a strictly byte-bounded [`EpistemicBlackboard`] slice for counterfactual verification.
     #[must_use]
-    pub fn blackboard_snapshot_for_arbiter(&self, max_bytes: usize) -> String {
+    pub fn blackboard_snapshot_bounded(&self, max_bytes: usize) -> String {
         let mut out = self.blackboard.project_zone3_slice(max_bytes);
         if !self.verified_read_paths.is_empty() && out.len() < max_bytes {
             let paths: Vec<&str> = self
@@ -222,8 +184,8 @@ impl PersistentSession {
         self.verified_read_paths.clone()
     }
 
-    /// Records a bounded arbiter counterexample witness into the session blackboard.
-    pub fn record_arbiter_counterexample(&mut self, code: &str, detail: &str) {
+    /// Records a bounded verification counterexample witness into the session blackboard.
+    pub fn record_verification_counterexample(&mut self, code: &str, detail: &str) {
         let witness = CounterexampleWitness::bounded(
             OracleKind::SymbolicConstraint,
             String::from(code),
@@ -235,9 +197,9 @@ impl PersistentSession {
         );
         if let Err(err) = self
             .blackboard
-            .record_counterexample(String::from("arbiter_council"), witness)
+            .record_counterexample(String::from("substrate_verifier"), witness)
         {
-            eprintln!("arbiter counterexample record failed: {err:?}");
+            eprintln!("verification counterexample record failed: {err:?}");
         }
     }
 }

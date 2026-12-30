@@ -3,12 +3,14 @@
 //! `ContextPackAnchor`/`ContextDelta`, and `CompositeOrchestrator`.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use hexcore_kernel::context::{AnchoredFile, ContextDelta, ContextPackAnchor};
 use hexcore_kernel::council::sha256_digest;
 use hexcore_kernel::retrieval_funnel::{
     CacheMissAnomaly, DrexGateConfig, RoutePolicy, ScoredChunk, TypedQuestion,
 };
+use hexcore_kernel::telemetry::HexCoreStageTimingsUs;
 use hexcore_ports::composite::{
     CodeIndexPort, ProposalExpansionPort, RerankPort, TypedDecisionPort,
 };
@@ -21,28 +23,7 @@ pub const L1_TOP_K: usize = 12;
 pub const L2_MAX_FILES: usize = 8;
 pub const HYBRID_TOP_K: usize = 96;
 
-/// Returns `true` when `query` already contains concrete Rust file paths or line spans,
-/// allowing the funnel to skip local diffusion query expansion automatically.
-#[must_use]
-pub fn query_has_concrete_code_anchors(query: &str) -> bool {
-    if query.contains(".rs:") {
-        return true;
-    }
-    let mut in_tick = false;
-    let mut seg = String::new();
-    for ch in query.chars() {
-        if ch == '`' {
-            if in_tick && (seg.ends_with(".rs") || seg.contains('/')) {
-                return true;
-            }
-            seg.clear();
-            in_tick = !in_tick;
-        } else if in_tick {
-            seg.push(ch);
-        }
-    }
-    false
-}
+pub use crate::composite_lanes::query_has_concrete_code_anchors;
 
 /// Output receipt of a single turn through [`CompositeRetrievalPipeline::run_turn_funnel`].
 #[derive(Clone, Debug)]
@@ -53,6 +34,7 @@ pub struct RetrievalTurnReceipt {
     pub l2_cache_hits: usize,
     pub anchor: ContextPackAnchor,
     pub appended_delta_files: usize,
+    pub stage_timings_us: HexCoreStageTimingsUs,
 }
 
 /// Stateful per-session retrieval funnel enforcing immutable Zone-2 Turn-1 anchoring
@@ -104,10 +86,15 @@ impl CompositeRetrievalPipeline {
         query_vec_1024: &[f32],
         svc: FunnelServices<'_>,
     ) -> Result<RetrievalTurnReceipt, String> {
-        let (effective_query, used_expansion) = if !query_has_concrete_code_anchors(raw_query)
-            && let Some(exp) = svc.expander
-        {
-            match exp.expand_proposal(raw_query, 2) {
+        let t_anchor = Instant::now();
+        let has_anchors = query_has_concrete_code_anchors(raw_query);
+        let anchor_detect_us = (t_anchor.elapsed().as_micros().min(u128::from(u32::MAX))) as u32;
+        let mut pre_ground_us = 0u32;
+        let mut deterministic_shortcircuits = 0u32;
+        let mut neural_tokens_saved = 0u32;
+        let (effective_query, used_expansion) = if !has_anchors && let Some(exp) = svc.expander {
+            let t_exp = Instant::now();
+            let res = match exp.expand_proposal(raw_query, 2) {
                 Ok(prop) => {
                     let terms = prop.extract_anchor_terms(12);
                     if terms.is_empty() {
@@ -117,17 +104,27 @@ impl CompositeRetrievalPipeline {
                     }
                 }
                 Err(err) => return Err(format!("local expansion failed: {err:?}")),
-            }
+            };
+            pre_ground_us = (t_exp.elapsed().as_micros().min(u128::from(u32::MAX))) as u32;
+            res
         } else {
+            if has_anchors && svc.expander.is_some() {
+                deterministic_shortcircuits = 1;
+                neural_tokens_saved =
+                    (((raw_query.len() as u64) + 96).div_ceil(4)).min(u64::from(u32::MAX)) as u32;
+            }
             (String::from(raw_query), false)
         };
 
+        let t_hybrid = Instant::now();
         let recalled =
             svc.index
                 .recall_hybrid(repo_rev, &effective_query, query_vec_1024, HYBRID_TOP_K)?;
+        let hybrid_recall_us = (t_hybrid.elapsed().as_micros().min(u128::from(u32::MAX))) as u32;
         let hybrid_candidates = recalled.len();
         let query_hash = sha256_digest(effective_query.as_bytes());
 
+        let t_l1 = Instant::now();
         let (mut top_l1, l1_cache_hits) = score_with_lru(
             svc.index,
             svc.reranker,
@@ -146,6 +143,7 @@ impl CompositeRetrievalPipeline {
                 .then_with(|| a.meta.chunk_id.cmp(&b.meta.chunk_id))
         });
         top_l1.truncate(L1_TOP_K);
+        let l1_us = (t_l1.elapsed().as_micros().min(u128::from(u32::MAX))) as u32;
 
         let mut promoted: Vec<ScoredChunk> = Vec::new();
         let mut seen_paths = BTreeMap::new();
@@ -168,6 +166,7 @@ impl CompositeRetrievalPipeline {
             });
         }
 
+        let t_l2 = Instant::now();
         let (mut l2_scored, l2_cache_hits) = score_with_lru(
             svc.index,
             svc.reranker,
@@ -186,6 +185,8 @@ impl CompositeRetrievalPipeline {
                 .then_with(|| a.meta.file_path.cmp(&b.meta.file_path))
         });
         l2_scored.truncate(L2_MAX_FILES);
+        let l2_us = (t_l2.elapsed().as_micros().min(u128::from(u32::MAX))) as u32;
+        let rerank_lru_us = l1_us.saturating_add(l2_us);
 
         let anchored_files: Vec<AnchoredFile> = l2_scored
             .into_iter()
@@ -220,11 +221,20 @@ impl CompositeRetrievalPipeline {
             l2_cache_hits,
             anchor,
             appended_delta_files,
+            stage_timings_us: HexCoreStageTimingsUs {
+                pre_ground_us,
+                anchor_detect_us,
+                hybrid_recall_us,
+                rerank_lru_us,
+                warrant_verify_us: 0,
+                deterministic_shortcircuits,
+                neural_tokens_saved,
+            },
         })
     }
 
     /// Executes Gate 1 pre-flight arbitration through `TypedDecisionPort` (`drex`) when cloud
-    /// egress is allowed, or short-circuits to [`RoutePolicy::LocalOnly`] under `Sovereign`.
+    /// egress is allowed, or short-circuits to [`RoutePolicy::LocalOnly`] under `CustodyMode::LocalOnly`.
     pub fn evaluate_preflight_gate1(
         &self,
         prompt: &StratifiedPrompt,
@@ -244,8 +254,8 @@ impl CompositeRetrievalPipeline {
                 id: String::from("route_class"),
                 prompt: String::from("Select the execution route for this Rust edit."),
                 options: vec![
-                    String::from("DirectRunner"),
-                    String::from("ArchitectThenRunner"),
+                    String::from("DirectDispatch"),
+                    String::from("StagedSynthesis"),
                 ],
             },
             TypedQuestion::GradedScale {

@@ -1,17 +1,14 @@
-//! Pure `#![no_std]` model-dialect fallback catalog for Layer-3 `hexcore-app`.
-//!
-//! Maps provider/model strings to pure kernel [`ModelDialect`], [`ModelDescriptor`],
-//! and conservative usable input token windows without depending on concrete adapters
-//! or vendor-isolated model-family crates.
-//!
-//! Time complexity: `O(|provider| + |model_id|)` per lookup.
-//! Space complexity: `O(|provider| + |model_id|)`.
+//! Pure `#![no_std]` model-dialect fallback catalog for Layer-3 `hexcore-app` (`O(|provider| + |model_id|)`).
 
 use hexcore_kernel::context::{
     CapabilityMask, ConvergencePolicy, ExecutionProfile, ModelDescriptor, ModelDialect,
     ReasoningEffortCodec, ReasoningHistoryMode, ReasoningWireMode, ServingCustody, SignatureDomain,
     ToolCallPrior, WeightFidelity,
 };
+
+fn has_any(haystack: &str, csv: &str) -> bool {
+    csv.split(',').any(|pat| haystack.contains(pat))
+}
 
 /// Resolves serving custody and weight fidelity from provider and model strings (`O(B)`).
 #[must_use]
@@ -22,62 +19,29 @@ pub fn resolve_custody_and_fidelity(
     let prov = provider.to_ascii_lowercase();
     let lower = model_id.to_ascii_lowercase();
 
-    let is_local_engine = prov.contains("local")
-        || prov.contains("acumen")
-        || prov.contains("127.0.0.1")
-        || prov.contains("localhost")
-        || prov.contains("vllm")
-        || prov.contains("ollama")
-        || prov.contains("llama.cpp")
-        || prov.contains("mistral.rs")
-        || prov.contains("mistralrs")
-        || prov.contains("10.77.")
-        || prov.contains("://10.")
-        || prov.contains("://192.168.")
-        || prov.contains("://100.")
-        || prov.contains(".ts.net")
-        || prov.contains("g15");
-
+    let is_local_engine = has_any(
+        &prov,
+        "local,acumen,127.0.0.1,localhost,vllm,ollama,llama.cpp,mistral.rs,mistralrs,10.77.,://10.,://192.168.,://100.,.ts.net,g15",
+    );
     let is_fireworks = prov.contains("fireworks") || lower.contains("fireworks");
-    let is_third_party_cloud = is_fireworks
-        || prov.contains("together")
-        || prov.contains("openrouter")
-        || prov.contains("baseten")
-        || prov.contains("deepinfra")
-        || prov.contains("groq");
-
-    let is_proprietary_first_party = lower.contains("claude")
-        || lower.contains("gemini")
-        || lower.contains("gpt-5")
-        || lower.contains("o1")
-        || lower.contains("o3")
-        || lower.contains("o4");
+    let is_third_party_cloud =
+        is_fireworks || has_any(&prov, "together,openrouter,baseten,deepinfra,groq");
+    let is_proprietary_first_party = has_any(&lower, "claude,gemini,gpt-5,o1,o3,o4");
 
     let custody = if is_local_engine {
         ServingCustody::PinnedEngine {
             non_folding_template: false,
         }
-    } else if is_third_party_cloud {
-        ServingCustody::ManagedOpenWeights
-    } else if is_proprietary_first_party {
+    } else if is_proprietary_first_party && !is_third_party_cloud {
         ServingCustody::OpaqueVendorApi
     } else {
         ServingCustody::ManagedOpenWeights
     };
 
-    let is_compressed = lower.contains("lightning")
-        || lower.contains("fp4")
-        || lower.contains("fp8")
-        || lower.contains("int4")
-        || lower.contains("int8")
-        || lower.contains("gguf")
-        || lower.contains("uqff")
-        || lower.contains("q4_")
-        || lower.contains("q8_")
-        || lower.contains("distill")
-        || lower.contains("-mini")
-        || lower.contains("-flash")
-        || lower.contains("-turbo");
+    let is_compressed = has_any(
+        &lower,
+        "lightning,fp4,fp8,int4,int8,gguf,uqff,q4_,q8_,distill,-mini,-flash,-turbo",
+    );
 
     let fidelity = if is_compressed {
         WeightFidelity::CompressedOrDistilled
@@ -96,12 +60,8 @@ pub fn resolve_model_dialect(provider: &str, model_id: &str) -> ModelDialect {
     let prov = provider.to_ascii_lowercase();
     let lower = model_id.to_ascii_lowercase();
     let is_fireworks = prov.contains("fireworks") || lower.contains("fireworks");
-    let is_third_party_cloud = is_fireworks
-        || prov.contains("together")
-        || prov.contains("openrouter")
-        || prov.contains("baseten")
-        || prov.contains("deepinfra")
-        || prov.contains("groq");
+    let is_third_party_cloud =
+        is_fireworks || has_any(&prov, "together,openrouter,baseten,deepinfra,groq");
     let (custody, fidelity) = resolve_custody_and_fidelity(provider, model_id);
 
     let is_pinned = matches!(custody, ServingCustody::PinnedEngine { .. });
@@ -345,13 +305,17 @@ pub fn resolve_model_descriptor(provider: &str, model_id: &str) -> ModelDescript
 #[must_use]
 pub fn default_usable_input_tokens(model_id: &str) -> u64 {
     let lower = model_id.to_ascii_lowercase();
-    if lower.contains("deepseek-v4")
-        || lower.contains("glm-5")
-        || lower.contains("kimi-k3")
-        || lower.contains("minimax-m4")
-        || lower.contains("minimax-m3p1")
-        || lower.contains("ember-1")
-        || lower.contains("inkling")
+    if [
+        "deepseek-v4",
+        "glm-5",
+        "kimi-k3",
+        "minimax-m4",
+        "minimax-m3p1",
+        "ember-1",
+        "inkling",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
     {
         983_040
     } else if lower.contains("minimax-m3") || lower.contains("hy4") {

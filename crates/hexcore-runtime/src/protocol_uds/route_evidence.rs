@@ -1,45 +1,59 @@
-//! Glass-box UDS `EvidencePublished` receipts for System Profile routing decisions.
+#![forbid(unsafe_code)]
+
+//! Glass-box UDS `EvidencePublished` receipts for substrate endpoint dispatch decisions.
 
 use hexcore_protocol::{EventPayload, EvidenceAdmission};
 
 use super::emit::emit_v1_event;
 use super::state::V1ChannelState;
-use crate::profile_router::RouteReceipt;
+use crate::substrate_pool::SubstrateRouteReceipt;
 
 fn short_model_slug(raw: &str) -> &str {
-    raw.rsplit('/').next().unwrap_or(raw)
+    match raw.rsplit('/').next() {
+        Some(s) => s,
+        None => raw,
+    }
 }
 
-/// Formats `(title, summary)` for a `profile · <slug>` glass-box attribution card.
+/// Formats `(title, summary)` for a `substrate · route` glass-box attribution card.
 #[must_use]
-pub fn format_route_evidence(receipt: &RouteReceipt) -> (String, String) {
-    let title = format!("profile · {}", receipt.profile.as_str());
+pub fn format_route_evidence(receipt: &SubstrateRouteReceipt) -> (String, String) {
+    let title = format!("substrate · {}", receipt.custody_mode.as_str());
     let mut parts = Vec::new();
-    if let Some(ref sidecar) = receipt.sidecar_summary {
-        parts.push(sidecar.clone());
+    let model = short_model_slug(&receipt.selected_model);
+    parts.push(format!("{}={model}", receipt.selected_endpoint_id));
+    if let Some(ref dec_ep) = receipt.decision_endpoint_id {
+        parts.push(format!("decider={dec_ep}"));
     }
-    let model = short_model_slug(&receipt.primary_model);
-    parts.push(format!("{}={model}", receipt.primary_lane));
     if receipt.cached_tokens > 0 || receipt.kv_hit_pct > 0 {
         parts.push(format!("kv_hit={}%", receipt.kv_hit_pct));
     }
-    if let Some(ref arb) = receipt.arbiter_summary {
-        parts.push(arb.clone());
-    }
+    parts.push(format!(
+        "overhead_us={}",
+        receipt.stage_timings_us.total_hexcore_overhead_us()
+    ));
     (title, parts.join(" · "))
 }
 
-/// Records whether the attached [`crate::ProfilePoolRouter`] provides tandem/arbiter lanes.
-pub fn set_v1_pool_capabilities(v1: &V1ChannelState, has_tandem: bool, has_arbiter: bool) {
-    let mut st = v1.inner.lock().unwrap_or_else(|e| e.into_inner());
-    st.pool_capabilities = Some((has_tandem, has_arbiter));
+/// Records eligible models published by an attached [`crate::SubstrateBackendPool`].
+pub fn set_v1_pool_models(v1: &V1ChannelState, models: Vec<(String, u64)>) {
+    let mut st = match v1.inner.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    st.pool_models = (!models.is_empty()).then_some(models);
     v1.cvar.notify_all();
 }
 
-/// Emits a `profile · <slug>` `EvidencePublished` receipt onto the V1 UDS stream.
-pub fn emit_v1_route_evidence(v1: &V1ChannelState, wi: u128, turn_id: u64, receipt: &RouteReceipt) {
+/// Emits a `substrate · <custody>` `EvidencePublished` receipt onto the V1 UDS stream.
+pub fn emit_v1_route_evidence(
+    v1: &V1ChannelState,
+    wi: u128,
+    turn_id: u64,
+    receipt: &SubstrateRouteReceipt,
+) {
     let (title, summary) = format_route_evidence(receipt);
-    let admission = if receipt.council_disagreement {
+    let admission = if receipt.verification_disagreement {
         EvidenceAdmission::Assumed
     } else {
         EvidenceAdmission::Checked

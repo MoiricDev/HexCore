@@ -1,9 +1,6 @@
-//! Deterministic FabricO11y `StoredObservation` v2 JSON encoding (`<= 65,536 B`).
-//!
-//! Time complexity: `O(B)` over emitted UTF-8 JSON bytes.
-//! Space complexity: `O(B)` bounded by `MAX_SPINDLE_FRAME_BYTES` (`65,536 B`).
+//! Deterministic FabricO11y `StoredObservation` v2 JSON encoding (`<= 65,536 B`, `O(B)`).
 
-use hexcore_kernel::telemetry::TokenBreakdown;
+use hexcore_kernel::telemetry::{HexCoreStageTimingsUs, TokenBreakdown};
 use hexcore_ports::json::push_json_escaped;
 use hexcore_ports::telemetry::{SessionObservation, ToolObservation, TurnObservation};
 
@@ -11,13 +8,9 @@ use crate::transport::MAX_SPINDLE_FRAME_BYTES;
 
 /// Maximum flat attribute entries allowed per FabricO11y `json_log` payload.
 pub const MAX_JSON_LOG_FIELDS: usize = 64;
-
 /// Maximum key length enforced by FabricO11y `json_log` validation.
 pub const MAX_JSON_LOG_KEY_BYTES: usize = 256;
-
 /// Wraps a `data` JSON object in a FabricO11y `StoredObservation` v2 envelope (`O(B)`).
-///
-/// Rejects empty/oversized identity fields, `sequence == 0`, or frames exceeding `65,536 B`.
 pub fn encode_stored_observation_v2(
     producer: &str,
     generation: &str,
@@ -213,6 +206,15 @@ pub fn encode_tool_log_json(obs: &ToolObservation) -> Result<String, String> {
 
 /// Encodes a turn observation `json_log` `Data` payload (`O(B)`).
 pub fn encode_turn_log_json(obs: &TurnObservation) -> Result<String, String> {
+    encode_turn_log_with_stage_timings_json(obs, &HexCoreStageTimingsUs::default())
+}
+
+/// Encodes a turn observation `json_log` `Data` payload including microsecond
+/// [`HexCoreStageTimingsUs`] breakdown (`42 <= 64` flat `fabrico11y/2` fields, `O(B)`).
+pub fn encode_turn_log_with_stage_timings_json(
+    obs: &TurnObservation,
+    stages: &HexCoreStageTimingsUs,
+) -> Result<String, String> {
     let mut b = JsonLogBuilder::new();
     let level = if obs.harness_inefficiencies.is_empty() {
         "info"
@@ -255,42 +257,52 @@ pub fn encode_turn_log_json(obs: &TurnObservation) -> Result<String, String> {
     b.u64_field("harness_inefficiency_count", harness_list.len() as u64)?;
     b.str_field("model_inefficiencies", &model_list.join(","))?;
     b.str_field("harness_inefficiencies", &harness_list.join(","))?;
+    b.u64_field("hexcore_pre_ground_us", u64::from(stages.pre_ground_us))?;
+    b.u64_field(
+        "hexcore_anchor_detect_us",
+        u64::from(stages.anchor_detect_us),
+    )?;
+    b.u64_field(
+        "hexcore_hybrid_recall_us",
+        u64::from(stages.hybrid_recall_us),
+    )?;
+    b.u64_field("hexcore_rerank_lru_us", u64::from(stages.rerank_lru_us))?;
+    b.u64_field(
+        "hexcore_warrant_verify_us",
+        u64::from(stages.warrant_verify_us),
+    )?;
+    b.u64_field(
+        "hexcore_total_overhead_us",
+        stages.total_hexcore_overhead_us(),
+    )?;
+    let sc = u64::from(stages.deterministic_shortcircuits);
+    b.u64_field("hexcore_deterministic_shortcircuits", sc)?;
+    b.u64_field(
+        "hexcore_neural_tokens_saved",
+        u64::from(stages.neural_tokens_saved),
+    )?;
+    let within_budget = stages.within_gate0_fast_path_budget();
+    b.bool_field("hexcore_within_fast_path_budget", within_budget)?;
     Ok(b.finish())
 }
 
 /// Encodes per-turn metric `Data` payloads (`O(1)` — fixed 5 metrics).
 pub fn encode_turn_metrics_json(obs: &TurnObservation) -> Vec<String> {
-    let specs = [
-        (
-            "hexcore.tokens.input",
-            "tokens",
-            obs.tokens.billed_input as f64,
-            "counter",
-        ),
-        (
-            "hexcore.tokens.cached_read",
-            "tokens",
-            obs.tokens.cached_read as f64,
-            "counter",
-        ),
-        (
-            "hexcore.tokens.reasoning",
-            "tokens",
-            obs.tokens.reasoning_tokens as f64,
-            "counter",
-        ),
-        (
+    let c = |n: &str, v: u64| encode_metric_json(n, "tokens", v as f64, "counter").ok();
+    let ttft = encode_metric_json("hexcore.turn.ttft_ns", "ns", obs.ttft_ns as f64, "gauge").ok();
+    [
+        c("hexcore.tokens.input", obs.tokens.billed_input),
+        c("hexcore.tokens.cached_read", obs.tokens.cached_read),
+        c("hexcore.tokens.reasoning", obs.tokens.reasoning_tokens),
+        c(
             "hexcore.tokens.visible_output",
-            "tokens",
-            obs.tokens.visible_output_tokens as f64,
-            "counter",
+            obs.tokens.visible_output_tokens,
         ),
-        ("hexcore.turn.ttft_ns", "ns", obs.ttft_ns as f64, "gauge"),
-    ];
-    specs
-        .into_iter()
-        .filter_map(|(n, u, v, t)| encode_metric_json(n, u, v, t).ok())
-        .collect()
+        ttft,
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// Encodes a session aggregate `json_log` `Data` payload (`O(B)`).

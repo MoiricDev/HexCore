@@ -29,8 +29,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use hexcore_kernel::epistemic::{DigestAnchor, EpistemicStatus, ExecutionEvidence};
-use hexcore_kernel::json::{Json, push_json_escaped};
 use hexcore_ports::verification::sha256_bytes;
+
+use crate::store_codec::{
+    DecodedWalRecord, decode_wal_line, encode_episodic_json, encode_triple_json,
+};
 
 /// Fixed quantized embedding dimension (`256 B` per record).
 pub const VECTOR_DIM: usize = 256;
@@ -196,16 +199,6 @@ fn tokenize_terms(text: &str) -> Vec<String> {
     out
 }
 
-fn status_from_code(code: u8) -> EpistemicStatus {
-    match code {
-        0 => EpistemicStatus::Conjectured,
-        1 => EpistemicStatus::Observed,
-        2 => EpistemicStatus::Derived,
-        3 => EpistemicStatus::Verified,
-        _ => EpistemicStatus::Invalidated,
-    }
-}
-
 #[derive(Debug, Clone)]
 #[cfg(feature = "experimental-world-model")]
 pub(crate) struct MemoryInMemorySnapshot {
@@ -283,55 +276,9 @@ impl PersistentMemoryStore {
             if trimmed.is_empty() {
                 continue;
             }
-            let parsed = Json::parse(trimmed).map_err(|e| MemoryStoreError::CorruptWalLine {
-                line: line_no,
-                detail: e,
-            })?;
-            let kind = parsed.field("kind").and_then(Json::as_str).ok_or_else(|| {
-                MemoryStoreError::CorruptWalLine {
-                    line: line_no,
-                    detail: String::from("missing `kind`"),
-                }
-            })?;
-            match kind {
-                "episodic" => {
-                    let seq = parsed
-                        .field("seq")
-                        .and_then(Json::as_u64)
-                        .unwrap_or(store.next_seq);
-                    let session_id = parsed
-                        .field("session_id")
-                        .and_then(Json::as_str)
-                        .unwrap_or("default")
-                        .to_owned();
-                    let epoch = parsed.field("epoch").and_then(Json::as_u64).unwrap_or(0);
-                    let role = parsed
-                        .field("role")
-                        .and_then(Json::as_str)
-                        .unwrap_or("user")
-                        .to_owned();
-                    let content = parsed
-                        .field("content")
-                        .and_then(Json::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let status = status_from_code(
-                        parsed.field("status").and_then(Json::as_u64).unwrap_or(1) as u8,
-                    );
-                    let warrant_digest = parse_optional_warrant_digest(&parsed, status)?;
-                    let anchor = parse_optional_anchor(&parsed, line_no)?;
-                    let rec = EpisodicRecord {
-                        seq,
-                        session_id,
-                        epoch,
-                        role,
-                        content_digest: sha256_bytes(content.as_bytes()),
-                        content,
-                        status,
-                        warrant_digest,
-                        anchor,
-                    };
-                    store.next_seq = store.next_seq.max(seq.saturating_add(1));
+            match decode_wal_line(trimmed, line_no, store.next_seq, store.next_triple_id)? {
+                DecodedWalRecord::Episodic(rec) => {
+                    store.next_seq = store.next_seq.max(rec.seq.saturating_add(1));
                     if store.episodic.len() >= MAX_EPISODIC_RECORDS
                         && let Some(evicted) = store.episodic.pop_front()
                     {
@@ -342,57 +289,8 @@ impl PersistentMemoryStore {
                     }
                     store.episodic.push_back(rec);
                 }
-                "triple" => {
-                    let id = parsed
-                        .field("id")
-                        .and_then(Json::as_u64)
-                        .unwrap_or(store.next_triple_id);
-                    let subject = parsed
-                        .field("subject")
-                        .and_then(Json::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let predicate = parsed
-                        .field("predicate")
-                        .and_then(Json::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let object = parsed
-                        .field("object")
-                        .and_then(Json::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let valid_from = parsed
-                        .field("valid_from")
-                        .and_then(Json::as_u64)
-                        .unwrap_or(0);
-                    let valid_to = parsed.field("valid_to").and_then(Json::as_u64);
-                    let status = status_from_code(
-                        parsed.field("status").and_then(Json::as_u64).unwrap_or(0) as u8,
-                    );
-                    let confidence_q16 = parsed
-                        .field("confidence_q16")
-                        .and_then(Json::as_u64)
-                        .unwrap_or(32_768) as u16;
-                    let source_seq = parsed
-                        .field("source_seq")
-                        .and_then(Json::as_u64)
-                        .unwrap_or(0);
-                    let warrant_digest = parse_optional_warrant_digest(&parsed, status)?;
-                    let anchor = parse_optional_anchor(&parsed, line_no)?;
-                    let triple = BiTemporalTriple {
-                        id,
-                        subject,
-                        predicate,
-                        object,
-                        valid_from,
-                        valid_to,
-                        status,
-                        confidence_q16,
-                        source_seq,
-                        warrant_digest,
-                        anchor,
-                    };
+                DecodedWalRecord::Triple(triple) => {
+                    let id = triple.id;
                     store.next_triple_id = store.next_triple_id.max(id.saturating_add(1));
                     if store.triples.len() >= MAX_TRIPLES
                         && !store.triples.contains_key(&id)
@@ -407,12 +305,6 @@ impl PersistentMemoryStore {
                         store.index_triple(&triple);
                     }
                     store.triples.insert(id, triple);
-                }
-                other => {
-                    return Err(MemoryStoreError::CorruptWalLine {
-                        line: line_no,
-                        detail: format!("unknown record kind `{other}`"),
-                    });
                 }
             }
         }
@@ -989,150 +881,6 @@ impl PersistentMemoryStore {
         self.reopen_wal_writer()?;
         Ok(count)
     }
-}
-
-fn hex_encode_32(bytes: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-fn hex_decode_32(raw: &str) -> Option<[u8; 32]> {
-    if raw.len() != 64 {
-        return None;
-    }
-    let bytes = raw.as_bytes();
-    let mut out = [0u8; 32];
-    for (idx, slot) in out.iter_mut().enumerate() {
-        let hi = (bytes[idx * 2] as char).to_digit(16)? as u8;
-        let lo = (bytes[idx * 2 + 1] as char).to_digit(16)? as u8;
-        *slot = hi * 16 + lo;
-    }
-    Some(out)
-}
-
-fn parse_optional_warrant_digest(
-    parsed: &Json,
-    status: EpistemicStatus,
-) -> Result<Option<[u8; 32]>, MemoryStoreError> {
-    match parsed.field("warrant_digest").and_then(Json::as_str) {
-        Some(hex) => {
-            let dig = hex_decode_32(hex).ok_or(MemoryStoreError::UnwarrantedVerifiedWrite)?;
-            if dig == [0u8; 32] {
-                return Err(MemoryStoreError::UnwarrantedVerifiedWrite);
-            }
-            Ok(Some(dig))
-        }
-        None if status == EpistemicStatus::Verified => {
-            Err(MemoryStoreError::UnwarrantedVerifiedWrite)
-        }
-        None => Ok(None),
-    }
-}
-
-fn parse_optional_anchor(
-    parsed: &Json,
-    line_no: usize,
-) -> Result<Option<DigestAnchor>, MemoryStoreError> {
-    let Some(repo_hash) = parsed.field("anchor_repo").and_then(Json::as_u64) else {
-        return Ok(None);
-    };
-    let path_hex = parsed
-        .field("anchor_path")
-        .and_then(Json::as_str)
-        .ok_or_else(|| MemoryStoreError::CorruptWalLine {
-            line: line_no,
-            detail: String::from("missing `anchor_path`"),
-        })?;
-    let pre_hex = parsed
-        .field("anchor_pre")
-        .and_then(Json::as_str)
-        .ok_or_else(|| MemoryStoreError::CorruptWalLine {
-            line: line_no,
-            detail: String::from("missing `anchor_pre`"),
-        })?;
-    let path_hash = hex_decode_32(path_hex).ok_or_else(|| MemoryStoreError::CorruptWalLine {
-        line: line_no,
-        detail: String::from("malformed `anchor_path` hex"),
-    })?;
-    let pre_image = hex_decode_32(pre_hex).ok_or_else(|| MemoryStoreError::CorruptWalLine {
-        line: line_no,
-        detail: String::from("malformed `anchor_pre` hex"),
-    })?;
-    Ok(Some(DigestAnchor {
-        repo_hash,
-        path_hash,
-        pre_image,
-    }))
-}
-
-fn push_optional_provenance_json(
-    out: &mut String,
-    warrant_digest: Option<[u8; 32]>,
-    anchor: Option<DigestAnchor>,
-) {
-    if let Some(wd) = warrant_digest {
-        out.push_str(r#","warrant_digest":"#);
-        push_json_escaped(out, &hex_encode_32(&wd));
-    }
-    if let Some(anc) = anchor {
-        out.push_str(r#","anchor_repo":"#);
-        out.push_str(&anc.repo_hash.to_string());
-        out.push_str(r#","anchor_path":"#);
-        push_json_escaped(out, &hex_encode_32(&anc.path_hash));
-        out.push_str(r#","anchor_pre":"#);
-        push_json_escaped(out, &hex_encode_32(&anc.pre_image));
-    }
-}
-
-fn encode_episodic_json(rec: &EpisodicRecord) -> String {
-    let mut out = String::with_capacity(rec.content.len() + 256);
-    out.push_str(r#"{"kind":"episodic","seq":"#);
-    out.push_str(&rec.seq.to_string());
-    out.push_str(r#","session_id":"#);
-    push_json_escaped(&mut out, &rec.session_id);
-    out.push_str(r#","epoch":"#);
-    out.push_str(&rec.epoch.to_string());
-    out.push_str(r#","role":"#);
-    push_json_escaped(&mut out, &rec.role);
-    out.push_str(r#","status":"#);
-    out.push_str(&rec.status.code().to_string());
-    push_optional_provenance_json(&mut out, rec.warrant_digest, rec.anchor);
-    out.push_str(r#","content":"#);
-    push_json_escaped(&mut out, &rec.content);
-    out.push('}');
-    out
-}
-
-fn encode_triple_json(t: &BiTemporalTriple) -> String {
-    let mut out = String::with_capacity(t.subject.len() + t.predicate.len() + t.object.len() + 288);
-    out.push_str(r#"{"kind":"triple","id":"#);
-    out.push_str(&t.id.to_string());
-    out.push_str(r#","subject":"#);
-    push_json_escaped(&mut out, &t.subject);
-    out.push_str(r#","predicate":"#);
-    push_json_escaped(&mut out, &t.predicate);
-    out.push_str(r#","object":"#);
-    push_json_escaped(&mut out, &t.object);
-    out.push_str(r#","valid_from":"#);
-    out.push_str(&t.valid_from.to_string());
-    if let Some(vt) = t.valid_to {
-        out.push_str(r#","valid_to":"#);
-        out.push_str(&vt.to_string());
-    }
-    out.push_str(r#","status":"#);
-    out.push_str(&t.status.code().to_string());
-    out.push_str(r#","confidence_q16":"#);
-    out.push_str(&t.confidence_q16.to_string());
-    out.push_str(r#","source_seq":"#);
-    out.push_str(&t.source_seq.to_string());
-    push_optional_provenance_json(&mut out, t.warrant_digest, t.anchor);
-    out.push('}');
-    out
 }
 
 #[cfg(test)]

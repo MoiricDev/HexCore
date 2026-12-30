@@ -1,72 +1,34 @@
-//! Control-plane dispatch and session/pool synchronization for [`crate::profile_router::ProfilePoolRouter`].
+#![forbid(unsafe_code)]
+
+//! Control-plane dispatch, prompt loop, and `ResolvePark` handling for [`crate::substrate_pool::SubstrateBackendPool`].
 
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
-use hexcore_app::lineage::SystemProfileId;
 use hexcore_kernel::ledger::{TurnId, TurnStatus};
 use hexcore_ports::containment::OsSandboxPort;
 use hexcore_ports::provider::ReasoningEffort;
 use hexcore_ports::surface::{ControlCommand, SubmissionKind, SurfaceEvent, WorkflowKind};
 use hexcore_ports::telemetry::TelemetryPort;
-use hexcore_protocol::TurnStopReason;
+use hexcore_protocol::{EventPayload, TurnStopReason};
 
-use crate::profile_router::ProfilePoolRouter;
+use crate::profile_gate::Gate0Input;
 use crate::protocol_uds::helpers::DeltaStageCtx;
 use crate::protocol_uds::{driver_bridge, emit, reconcile};
 use crate::session::PersistentSession;
+pub(crate) use crate::substrate_park::handle_substrate_resolve_park;
+use crate::substrate_pool::SubstrateBackendPool;
 use crate::surface_driver::{
     SessionSupervisor, SurfaceChannel, build_workflow_progress, classify_tool_workflow_stage,
     emit_parked_turn, emit_turn_telemetry_and_evidence_bridge, workflow_stage_labels,
 };
 
-pub(crate) struct PoolTurnDeps<'a, S: OsSandboxPort> {
+pub(crate) struct SubstrateTurnDeps<'a, S: OsSandboxPort> {
     pub channel: &'a SurfaceChannel,
     pub usable_input_tokens: u64,
     pub spent_nusd: &'a AtomicU64,
     pub telemetry: &'a dyn TelemetryPort,
     pub sandbox: &'a mut S,
-}
-
-pub(crate) fn refresh_idle_pool_lanes(
-    supervisor: &SessionSupervisor,
-    pool: &mut ProfilePoolRouter,
-) {
-    if let Some((lanes, tiers)) = supervisor
-        .model_health
-        .resolve_lanes_with_tiers(&supervisor.base_cfg)
-    {
-        crate::protocol_uds::tier_policy::emit_lane_tier_warnings_once(&tiers.warnings);
-        pool.refresh_resolved_targets_with_tiers(&lanes, &tiers);
-    }
-}
-
-pub(crate) fn sync_pool_with_active_session(
-    supervisor: &mut SessionSupervisor,
-    pool: &mut ProfilePoolRouter,
-) {
-    let caps = Some((pool.has_tandem(), pool.has_arbiter()));
-    let active = supervisor
-        .sessions
-        .get_mut(&supervisor.active_name)
-        .expect("active session exists");
-    let migrated =
-        SystemProfileId::normalize_requested_profile_or_legacy(&active.config().model_label);
-    let (profile, backing) = match supervisor.model_health.validate_profile_for_cfg(
-        migrated.as_str(),
-        &supervisor.base_cfg,
-        caps,
-    ) {
-        Ok(ok) => ok,
-        Err(_) => (
-            SystemProfileId::Runner,
-            pool.resolved_models().runner.clone(),
-        ),
-    };
-    if let Err(err) = pool.set_active_profile(profile) {
-        eprintln!("pool sync fallback to runner: {err}");
-    }
-    active.apply_profile_selection(profile, &backing);
 }
 
 fn control_event(
@@ -89,25 +51,47 @@ fn control_event(
     }
 }
 
-pub(crate) fn apply_pool_control(
+pub(crate) fn sync_pool_with_active_session(
+    supervisor: &mut SessionSupervisor,
+    pool: &mut SubstrateBackendPool,
+) {
+    let pool_models = pool.eligible_models_for_uds();
+    let pool_ref = (!pool_models.is_empty()).then_some(pool_models.as_slice());
+    let current = supervisor.active().config().model_label.clone();
+    let effective = match supervisor.model_health.validate_model_for_cfg(
+        &current,
+        &supervisor.base_cfg,
+        pool_ref,
+    ) {
+        Ok(valid) => valid,
+        Err(_) => pool
+            .active_model_id()
+            .map_or_else(|| supervisor.base_cfg.model_label.clone(), str::to_owned),
+    };
+    if let Ok(resolved) = pool.pin_endpoint(Some(&effective)) {
+        supervisor.active_mut().apply_switched_model(&resolved);
+    } else {
+        supervisor.active_mut().apply_switched_model(&effective);
+    }
+}
+
+pub(crate) fn apply_substrate_control(
     supervisor: &mut SessionSupervisor,
     cmd: ControlCommand,
-    pool: &mut ProfilePoolRouter,
+    pool: &mut SubstrateBackendPool,
     spent_nusd: &AtomicU64,
 ) -> SurfaceEvent {
     match cmd {
         ControlCommand::SwitchModel { ref model_id } => {
-            let caps = Some((pool.has_tandem(), pool.has_arbiter()));
+            let pool_models = pool.eligible_models_for_uds();
+            let pool_ref = (!pool_models.is_empty()).then_some(pool_models.as_slice());
             let res = supervisor
                 .model_health
-                .validate_profile_for_cfg(model_id, &supervisor.base_cfg, caps)
-                .and_then(|(profile, backing)| {
-                    pool.set_active_profile(profile)?;
-                    Ok((profile, backing))
-                });
+                .validate_model_for_cfg(model_id, &supervisor.base_cfg, pool_ref)
+                .and_then(|validated| pool.pin_endpoint(Some(&validated)));
             let (ok, summary) = match res {
-                Ok((profile, backing)) => {
-                    supervisor.base_cfg.model_label = String::from(profile.as_str());
+                Ok(backing) => {
+                    supervisor.base_cfg.model_label = backing.clone();
                     supervisor.base_cfg.usable_input_tokens =
                         crate::catalog::default_usable_input_tokens(&backing);
                     supervisor.base_cfg.pricing =
@@ -119,13 +103,8 @@ pub(crate) fn apply_pool_control(
                         &supervisor.base_cfg.provider_label,
                         &backing,
                     );
-                    supervisor
-                        .active_mut()
-                        .apply_profile_selection(profile, &backing);
-                    (
-                        true,
-                        format!("Switched active profile to `{}`", profile.as_str()),
-                    )
+                    supervisor.active_mut().apply_switched_model(&backing);
+                    (true, format!("Switched active model to `{backing}`"))
                 }
                 Err(reason) => (false, reason),
             };
@@ -133,7 +112,7 @@ pub(crate) fn apply_pool_control(
         }
         ControlCommand::CompactZone2 { target_pct } => {
             let (ok, zone2_pct, summary) =
-                match pool.compact_zone2_routed(supervisor.active_mut(), target_pct, spent_nusd) {
+                match pool.compact_zone2(supervisor.active_mut(), target_pct, spent_nusd) {
                     Ok((before, after)) => (
                         true,
                         Some(after),
@@ -165,17 +144,17 @@ pub(crate) fn apply_pool_control(
             };
             control_event(supervisor, cmd, ok, summary, None, reasoning_effort)
         }
-        other => {
-            let mut router = pool.runner_router();
-            supervisor.apply_control_with_budget(other, &mut router, spent_nusd)
-        }
+        other => match pool.primary_router() {
+            Ok(mut router) => supervisor.apply_control_with_budget(other, &mut router, spent_nusd),
+            Err(err) => control_event(supervisor, other, false, err, None, None),
+        },
     }
 }
 
-pub(crate) fn execute_pool_prompt_loop<S: OsSandboxPort>(
-    deps: &mut PoolTurnDeps<'_, S>,
+pub(crate) fn execute_substrate_prompt_loop<S: OsSandboxPort>(
+    deps: &mut SubstrateTurnDeps<'_, S>,
     session: &mut PersistentSession,
-    pool: &mut ProfilePoolRouter,
+    pool: &mut SubstrateBackendPool,
     turn_counter: &mut u64,
     initial_prompt: String,
     workflow: WorkflowKind,
@@ -199,13 +178,11 @@ pub(crate) fn execute_pool_prompt_loop<S: OsSandboxPort>(
         emit::emit_v1_event(
             channel.v1_state(),
             wi,
-            hexcore_protocol::EventPayload::TurnStarted { turn_id: turn_id.0 },
+            EventPayload::TurnStarted { turn_id: turn_id.0 },
         );
 
         let t0 = Instant::now();
-        let mut aborted = false;
-        let mut tool_seq: u64 = 0;
-        let mut active_stage_idx: usize = 0;
+        let (mut aborted, mut tool_seq, mut active_stage_idx) = (false, 0u64, 0usize);
         let stage_count = workflow_stage_labels(workflow).len();
         let delta_ctx = DeltaStageCtx {
             wi,
@@ -215,9 +192,9 @@ pub(crate) fn execute_pool_prompt_loop<S: OsSandboxPort>(
             build_wf: build_workflow_progress,
             classify_stage: classify_tool_workflow_stage,
         };
-        let (outcome, receipt) = pool.run_user_turn_routed(
+        let (outcome, receipt) = pool.run_user_turn_with_attempt(
             session,
-            &current_prompt,
+            Gate0Input::from_query(&current_prompt),
             deps.spent_nusd,
             deps.telemetry,
             Some(&mut |ev| {

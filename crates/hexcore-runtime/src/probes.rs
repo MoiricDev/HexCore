@@ -464,14 +464,14 @@ where
     match verify_differential_falsifiability(&pos_receipt, &neg_receipt) {
         Ok(warrant) => Ok((warrant, pos_receipt, neg_receipt)),
         Err(rej) => {
-            let falsifiability_proven = neg_receipt.exit_code != 0
+            let proven = neg_receipt.exit_code != 0
                 && !hexcore_kernel::epistemic::is_signal_termination(neg_receipt.exit_code);
             let witness = extract_counterexample_witness(
                 oracle_kind,
                 pos_summary.as_bytes(),
                 rej.reason.as_bytes(),
                 obligation_id,
-                falsifiability_proven,
+                proven,
             );
             Err(Box::new((rej, witness)))
         }
@@ -1136,8 +1136,7 @@ fn select_checker_command(
                     let mut args =
                         vec![String::from("kani"), String::from("--output-format=terse")];
                     if let Some(t) = target {
-                        args.push(String::from("--harness"));
-                        args.push(t.to_owned());
+                        args.extend([String::from("--harness"), t.to_owned()]);
                     }
                     Ok((String::from("cargo"), args))
                 }

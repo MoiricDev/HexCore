@@ -33,22 +33,18 @@ enum ModelRouterRepr<'a> {
     Unified(&'a mut dyn ModelBackendPort),
 }
 
-/// Multi-capability model router holding either split ports or a single unified
-/// [`ModelBackendPort`] supplying deliberator + decider + compressor + live `/model` switching (`HX-SPEC-05`).
+/// Multi-capability model router holding split ports or a unified [`ModelBackendPort`] (`HX-SPEC-05`).
 pub struct ModelRouter<'a> {
     repr: ModelRouterRepr<'a>,
 }
 
 impl<'a> ModelRouter<'a> {
-    /// Creates a [`ModelRouter`] from a single unified [`ModelBackendPort`] adapter (`O(1)`).
     #[must_use]
     pub fn from_backend(backend: &'a mut dyn ModelBackendPort) -> Self {
         Self {
             repr: ModelRouterRepr::Unified(backend),
         }
     }
-
-    /// Creates a [`ModelRouter`] with the required deliberative streaming port (`O(1)`).
     #[must_use]
     pub fn new(deliberative: &'a mut dyn DynDeliberativePort) -> Self {
         Self {
@@ -60,8 +56,6 @@ impl<'a> ModelRouter<'a> {
             },
         }
     }
-
-    /// Attaches an optional structured-decision port (`O(1)`).
     #[must_use]
     pub fn with_decider(mut self, decider: &'a mut dyn DynDecisionPort) -> Self {
         if let ModelRouterRepr::Split { decider: slot, .. } = &mut self.repr {
@@ -69,8 +63,6 @@ impl<'a> ModelRouter<'a> {
         }
         self
     }
-
-    /// Attaches an optional span-compression port for Phase 2 compaction (`O(1)`).
     #[must_use]
     pub fn with_compressor(mut self, compressor: &'a mut dyn DynCompressionPort) -> Self {
         if let ModelRouterRepr::Split {
@@ -403,6 +395,12 @@ impl SessionConfig {
         self.dialect = registry.resolve_dialect(&self.provider_label, &self.model_label);
         self.usable_input_tokens = registry.usable_input_tokens(&self.model_label);
         self
+    }
+
+    #[must_use]
+    pub fn llm_fake_or_local(&self) -> bool {
+        let p = self.provider_label.to_ascii_lowercase();
+        p == "fake" || p.contains("local") || p.contains("acumen") || p.contains("127.0.0.1")
     }
 }
 

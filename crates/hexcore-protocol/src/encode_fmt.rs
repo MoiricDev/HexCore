@@ -1,8 +1,9 @@
 use alloc::string::String;
 
+use crate::events::ApprovalPayload;
 use crate::json::push_json_str;
 use crate::records::{SessionInfo, VisibleRecord, VisibleRecordKind};
-use crate::types::ControlCommand;
+use crate::types::{ControlCommand, Submission, SubmissionKind};
 
 pub(crate) fn push_u64(out: &mut String, n: u64) {
     push_u128_raw(out, u128::from(n));
@@ -228,4 +229,97 @@ pub(crate) fn push_visible_record(out: &mut String, rec: &VisibleRecord) {
         }
     }
     out.push('}');
+}
+
+pub(crate) fn push_approval_payload(out: &mut String, ap: &ApprovalPayload) {
+    for (k, v) in [
+        ("{\"tool_name\":", ap.tool_name.as_str()),
+        (",\"rule_id\":", ap.rule_id.as_str()),
+        (",\"canonical_args_json\":", ap.canonical_args_json.as_str()),
+        (",\"confirm_prompt\":", ap.confirm_prompt.as_str()),
+    ] {
+        out.push_str(k);
+        push_json_str(out, v);
+    }
+    for (k, opt) in [
+        (",\"target_path\":", ap.target_path.as_deref()),
+        (",\"unified_diff\":", ap.unified_diff.as_deref()),
+        (",\"command_preview\":", ap.command_preview.as_deref()),
+    ] {
+        if let Some(s) = opt {
+            out.push_str(k);
+            push_json_str(out, s);
+        }
+    }
+    out.push_str(",\"digest\":");
+    push_json_str(out, &ap.digest);
+    out.push('}');
+}
+
+pub(crate) fn push_submission(out: &mut String, sub: &Submission) {
+    out.push_str("{\"request_id\":");
+    push_u128_str(out, sub.request_id);
+    out.push_str(",\"work_item_id\":");
+    push_u128_str(out, sub.work_item_id);
+    out.push_str(",\"kind\":{");
+    match &sub.kind {
+        SubmissionKind::NewTurn { text, workflow } => {
+            out.push_str("\"type\":\"new_turn\",\"text\":");
+            push_json_str(out, text);
+            if let Some(wf) = workflow {
+                out.push_str(",\"workflow\":");
+                push_json_str(out, wf.as_str());
+            }
+        }
+        SubmissionKind::Steer { text } => {
+            out.push_str("\"type\":\"steer\",\"text\":");
+            push_json_str(out, text);
+        }
+        SubmissionKind::Followup { text } => {
+            out.push_str("\"type\":\"followup\",\"text\":");
+            push_json_str(out, text);
+        }
+        SubmissionKind::AbortTurn { turn_id } => {
+            out.push_str("\"type\":\"abort_turn\",\"turn_id\":");
+            push_u64(out, *turn_id);
+        }
+        SubmissionKind::ForkSession { from_event } => {
+            out.push_str("\"type\":\"fork_session\",\"from_event\":");
+            push_u64(out, *from_event);
+        }
+        SubmissionKind::Control { command } => {
+            out.push_str("\"type\":\"control\",\"command\":");
+            push_control_command(out, command);
+        }
+        SubmissionKind::ResolvePark {
+            turn_id,
+            expected_seq,
+            approved,
+            approved_digest,
+            scope,
+            note,
+        } => {
+            out.push_str("\"type\":\"resolve_park\",\"turn_id\":");
+            push_u64(out, *turn_id);
+            out.push_str(",\"expected_seq\":");
+            push_u64(out, *expected_seq);
+            out.push_str(",\"approved\":");
+            push_bool(out, *approved);
+            if *approved {
+                if let Some(d) = approved_digest {
+                    out.push_str(",\"approved_digest\":");
+                    push_json_str(out, d);
+                }
+                if let Some(sc) = scope {
+                    out.push_str(",\"scope\":");
+                    push_json_str(out, sc.as_str());
+                }
+            }
+            if let Some(n) = note {
+                out.push_str(",\"note\":");
+                push_json_str(out, n);
+            }
+        }
+    }
+    out.push_str("}}");
 }

@@ -1,7 +1,4 @@
-//! Non-blocking bounded-channel [`DirectSpindleSink`] (`SyncSender::try_send`, `C = 1,024`).
-//!
-//! Time complexity: `O(1)` caller enqueue via `SyncSender::try_send`; `O(B)` writer frame I/O.
-//! Space complexity: `O(C * B_max)` bounded by `DEFAULT_PIPELINE_CAPACITY`.
+//! Non-blocking bounded-channel [`DirectSpindleSink`] (`SyncSender::try_send`, `C = 1,024`, `O(1)` enqueue).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use hexcore_kernel::telemetry::HexCoreStageTimingsUs;
 use hexcore_ports::telemetry::{
     CustodyReceipt, SessionObservation, TelemetryErrorCode, TelemetryPort, TelemetrySinkError,
     ToolObservation, TurnObservation,
@@ -18,7 +16,7 @@ use hexcore_ports::telemetry::{
 use crate::encode::{
     encode_metric_json, encode_session_log_json, encode_session_trace_json,
     encode_stored_observation_v2, encode_tool_log_json, encode_tool_trace_json,
-    encode_turn_log_json, encode_turn_metrics_json,
+    encode_turn_log_with_stage_timings_json, encode_turn_metrics_json,
 };
 use crate::transport::{SpindleFrameTransport, UnixSpindleTransport, validate_spindle_socket_path};
 
@@ -35,8 +33,7 @@ enum PipelineMsg {
     Shutdown,
 }
 
-/// Non-blocking bounded-channel [`TelemetryPort`] writing binary-framed `StoredObservation` v2
-/// directly to FabricO11y Spindle over `UnixStream` (zero child-process spawning).
+/// Non-blocking bounded-channel [`TelemetryPort`] writing binary-framed `StoredObservation` v2 to Spindle.
 pub struct DirectSpindleSink {
     tx: Option<SyncSender<PipelineMsg>>,
     worker: Option<JoinHandle<()>>,
@@ -47,19 +44,17 @@ pub struct DirectSpindleSink {
 }
 
 impl DirectSpindleSink {
-    /// Connects directly to a local Spindle Unix socket (`O(D)` path check + `O(1)` connect).
     pub fn connect(socket: &Path, producer: &str) -> Result<Self, String> {
         validate_spindle_socket_path(socket)?;
-        let transport = UnixSpindleTransport::connect(socket)?;
+        let t = Box::new(UnixSpindleTransport::connect(socket)?);
         Ok(Self::with_transport(
-            Box::new(transport),
+            t,
             socket.to_path_buf(),
             producer,
             DEFAULT_PIPELINE_CAPACITY,
         ))
     }
 
-    /// Constructs a sink over an explicit [`SpindleFrameTransport`] and bounded channel (`O(C)` space).
     #[must_use]
     pub fn with_transport(
         transport: Box<dyn SpindleFrameTransport>,
@@ -70,10 +65,12 @@ impl DirectSpindleSink {
         let (tx, rx) = mpsc::sync_channel::<PipelineMsg>(capacity.max(1));
         let last_error = Arc::new(Mutex::new(None));
         let err_ref = Arc::clone(&last_error);
-        let producer_owned = producer.to_owned();
-        let generation = format!("hexcore-{}", std::process::id());
+        let (p_owned, generation) = (
+            producer.to_owned(),
+            format!("hexcore-{}", std::process::id()),
+        );
         let worker = thread::spawn(move || {
-            run_writer_loop(transport, rx, err_ref, producer_owned, generation);
+            run_writer_loop(transport, rx, err_ref, p_owned, generation);
         });
         Self {
             tx: Some(tx),
@@ -85,20 +82,17 @@ impl DirectSpindleSink {
         }
     }
 
-    /// Returns the configured Spindle Unix socket path (`O(1)`).
     #[must_use]
     pub fn socket(&self) -> &Path {
         &self.socket
     }
 
-    /// Returns total observations dropped due to bounded-channel backpressure (`O(1)`).
     #[must_use]
     pub fn dropped_backpressure(&self) -> u64 {
         self.dropped_backpressure.load(Ordering::Relaxed)
     }
 
-    /// Enqueues a flat FabricO11y `Data::JsonLog` observation carrying sovereign telemetry fields
-    /// (`acumen.*`, `hexcore.*`) non-blockingly (`O(F)` encoding, `O(1)` caller `try_send`).
+    /// Enqueues a flat `Data::JsonLog` observation non-blockingly (`O(F)` encode, `O(1)` enqueue).
     pub fn record_sovereign_json_log(
         &self,
         str_fields: &[(&str, &str)],
@@ -107,8 +101,23 @@ impl DirectSpindleSink {
         self.record_sovereign_json_log_with_f64(str_fields, u64_fields, &[])
     }
 
-    /// Enqueues a flat FabricO11y `Data::JsonLog` observation with string, `u64`, and finite `f64`
-    /// fields (e.g. `energy.joules_per_token`, `energy.joules_per_warrant`) (`O(F)` encoding, `O(1)` enqueue).
+    /// Enqueues a turn observation plus microsecond [`HexCoreStageTimingsUs`] (`O(1)` enqueue).
+    pub fn record_turn_with_stage_timings(
+        &self,
+        obs: &TurnObservation,
+        stages: &HexCoreStageTimingsUs,
+    ) -> CustodyReceipt {
+        let mut receipt = match encode_turn_log_with_stage_timings_json(obs, stages) {
+            Ok(log_json) => self.enqueue_data(log_json),
+            Err(e) => err_receipt(e),
+        };
+        for metric_json in encode_turn_metrics_json(obs) {
+            receipt = receipt.merge(self.enqueue_data(metric_json));
+        }
+        receipt
+    }
+
+    /// Enqueues a flat `Data::JsonLog` observation with string, `u64`, and finite `f64` fields (`O(F)`).
     pub fn record_sovereign_json_log_with_f64(
         &self,
         str_fields: &[(&str, &str)],
@@ -206,19 +215,9 @@ impl DirectSpindleSink {
 }
 
 impl TelemetryPort for DirectSpindleSink {
-    /// Non-blocking enqueue of turn log + metrics (`O(1)` caller enqueue).
     fn record_turn(&self, obs: &TurnObservation) -> CustodyReceipt {
-        let mut receipt = match encode_turn_log_json(obs) {
-            Ok(log_json) => self.enqueue_data(log_json),
-            Err(e) => err_receipt(e),
-        };
-        for metric_json in encode_turn_metrics_json(obs) {
-            receipt = receipt.merge(self.enqueue_data(metric_json));
-        }
-        receipt
+        self.record_turn_with_stage_timings(obs, &HexCoreStageTimingsUs::default())
     }
-
-    /// Non-blocking enqueue of tool trace + log (`O(1)` caller enqueue).
     fn record_tool(&self, obs: &ToolObservation) -> CustodyReceipt {
         let mut receipt = self.enqueue_data(encode_tool_trace_json(obs));
         match encode_tool_log_json(obs) {
@@ -227,8 +226,6 @@ impl TelemetryPort for DirectSpindleSink {
         }
         receipt
     }
-
-    /// Non-blocking enqueue of session trace, log, and cost metric (`O(1)` caller enqueue).
     fn record_session(&self, obs: &SessionObservation) -> CustodyReceipt {
         let mut receipt = self.enqueue_data(encode_session_trace_json(obs));
         match encode_session_log_json(obs) {

@@ -1,8 +1,6 @@
-//! Pure `#![no_std]` composite routing profiles and hardware placement overlays.
+//! Pure `#![no_std]` physical custody boundaries and hardware placement overlays.
 
-use crate::lineage::SystemProfileId;
-
-/// Orthogonal hardware placement overlay decoupled from [`SystemProfileId`] routing policy.
+/// Orthogonal hardware placement overlay decoupled from physical egress custody.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ComputeTopology {
     /// Single 6 GiB GPU hosting all local models sequentially (~3.78 GiB allocated).
@@ -35,56 +33,45 @@ impl ComputeTopology {
     }
 }
 
-/// Static capability descriptor binding a routing profile to its egress and gating contract.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CompositeProfileSpec {
-    pub profile: SystemProfileId,
-    pub allows_cloud_egress: bool,
-    pub uses_typed_decision_gate: bool,
-    pub uses_local_retrieval_funnel: bool,
-    pub uses_architect_escalation: bool,
+/// Physical data-custody and network-egress boundary enforced by the substrate (`O(1)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum CustodyMode {
+    /// Strict zero-egress local custody: dispatches exclusively to local endpoints.
+    LocalOnly,
+    /// Remote or hybrid egress permitted alongside local retrieval and sandboxing.
+    #[default]
+    EgressPermitted,
 }
 
-/// Resolves the canonical capability specification for `profile` (`O(1)`).
-#[must_use]
-pub const fn profile_spec(profile: SystemProfileId) -> CompositeProfileSpec {
-    match profile {
-        SystemProfileId::Sovereign => CompositeProfileSpec {
-            profile,
-            allows_cloud_egress: false,
-            uses_typed_decision_gate: false,
-            uses_local_retrieval_funnel: true,
-            uses_architect_escalation: false,
-        },
-        SystemProfileId::Runner => CompositeProfileSpec {
-            profile,
-            allows_cloud_egress: true,
-            uses_typed_decision_gate: false,
-            uses_local_retrieval_funnel: true,
-            uses_architect_escalation: false,
-        },
-        SystemProfileId::Tandem => CompositeProfileSpec {
-            profile,
-            allows_cloud_egress: true,
-            uses_typed_decision_gate: true,
-            uses_local_retrieval_funnel: true,
-            uses_architect_escalation: true,
-        },
-        SystemProfileId::Arbiter => CompositeProfileSpec {
-            profile,
-            allows_cloud_egress: true,
-            uses_typed_decision_gate: true,
-            uses_local_retrieval_funnel: true,
-            uses_architect_escalation: true,
-        },
+impl CustodyMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalOnly => "local-only",
+            Self::EgressPermitted => "egress-permitted",
+        }
+    }
+
+    #[must_use]
+    pub const fn allows_egress(self) -> bool {
+        matches!(self, Self::EgressPermitted)
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "local-only" | "local_only" | "local" => Some(Self::LocalOnly),
+            "egress-permitted" | "egress_permitted" | "egress" => Some(Self::EgressPermitted),
+            _ => None,
+        }
     }
 }
 
-/// Returns `true` when `(profile, topology)` can execute without violating egress boundaries (`O(1)`).
+/// Returns `true` when `(custody, topology)` satisfies physical egress boundaries (`O(1)`).
 #[must_use]
-pub const fn is_topology_compatible(profile: SystemProfileId, topology: ComputeTopology) -> bool {
+pub const fn is_topology_compatible(custody: CustodyMode, topology: ComputeTopology) -> bool {
     !matches!(
-        (profile, topology),
-        (SystemProfileId::Sovereign, ComputeTopology::CloudOnly)
+        (custody, topology),
+        (CustodyMode::LocalOnly, ComputeTopology::CloudOnly)
     )
 }

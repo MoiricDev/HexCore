@@ -310,16 +310,16 @@ fn exec_moirai_route(args_json: &str) -> (String, bool, bool) {
 
     let warrant = assess_platonic_handoff(residual_ratio, tau_warrant);
     let indeterminate = warrant.status == PlatonicWarrantStatus::Indeterminate;
-    let (target_species, band) = if indeterminate || score >= tau_high {
-        ("Atropos:deepseek-v4p1-flash-1214", "escalate")
+    let (target_endpoint, band) = if indeterminate || score >= tau_high {
+        ("endpoint:escalated-deliberative", "escalate")
     } else if score < tau_low {
-        ("Clotho:edge-local", "local")
+        ("endpoint:local-edge", "local")
     } else {
-        ("Lachesis:two_band_hysteresis", "draft_and_verify")
+        ("endpoint:two-band-hysteresis", "draft_and_verify")
     };
 
     let mut out = String::from("{\"ok\":true,\"target\":");
-    push_json_escaped(&mut out, target_species);
+    push_json_escaped(&mut out, target_endpoint);
     out.push_str(",\"band\":");
     push_json_escaped(&mut out, band);
     out.push_str(&format!(

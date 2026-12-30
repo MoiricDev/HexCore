@@ -19,15 +19,11 @@ use hexcore_protocol::{RequestOp, ResponseResult, Submission, WireError};
 
 use crate::surface_driver::SurfaceChannel;
 
-pub use model_health::{
-    DEFAULT_MODEL_HEALTH_TTL, FIREWORKS_GLM_ARBITER_MODEL, FIREWORKS_GLM_FLASH_MODEL,
-    FIREWORKS_MINIMAX_MODEL, ModelHealthProbe, ModelHealthRegistry,
-};
+pub use model_health::{DEFAULT_MODEL_HEALTH_TTL, ModelHealthProbe, ModelHealthRegistry};
 pub use queries::configured_model_ids;
 pub use state::V1ChannelState;
 pub use tier_policy::{
-    LaneTierFallback, ResolvedLaneTiers, filter_new_lane_tier_warnings, resolve_all_lane_tiers,
-    resolve_lane_tier_with_fallback,
+    LaneTierFallback, filter_new_lane_tier_warnings, resolve_lane_tier_with_fallback,
 };
 
 impl SurfaceChannel {

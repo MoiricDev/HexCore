@@ -1,11 +1,4 @@
-//! Three-band quiescent Sans-I/O event-loop agenda (`KernelAgenda`).
-//!
-//! Drains Priority 0 (`SymbolicImmediate`) and Priority 1 (`OracleVerify`) internal
-//! ticks to quiescence under a hard [`MAX_INTERNAL_TICKS_PER_INGEST`] fuel bound before
-//! emitting Priority 2 (`NeuralAbduce`) dispatch requests.
-//!
-//! Time complexity: `O(F_fuel * log Q)` worst-case per `ingest` call (`F_fuel <= 1_024`).
-//! Space complexity: `O(Q + O)` for queued ticks `Q` and tracked obligations `O`.
+//! Three-band quiescent Sans-I/O event-loop agenda (`KernelAgenda`, `O(F_fuel * log Q)`).
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
@@ -42,10 +35,7 @@ pub enum BranchPolicy {
 }
 
 impl BranchPolicy {
-    /// Derives branch stickiness from endpoint [`ServingCustody`] (`O(1)`):
-    /// `PinnedEngine` radix caches switch cheaply (`0`), `ManagedOpenWeights`
-    /// applies moderate stickiness (`8`), and `OpaqueVendorApi` avoids uncached
-    /// prefix thrashing (`32`).
+    /// Derives branch stickiness from endpoint [`ServingCustody`] (`O(1)`).
     #[must_use]
     pub const fn for_custody(custody: ServingCustody, max_width: usize) -> Self {
         let switch_penalty = match custody {
@@ -666,32 +656,15 @@ mod kani_proofs {
     fn kani_branch_policy_custody_penalty_monotonic() {
         let non_folding: bool = kani::any();
         let max_width: usize = kani::any();
-        let BranchPolicy::BestFirst {
-            switch_penalty: p_pinned,
-            ..
-        } = BranchPolicy::for_custody(
-            ServingCustody::PinnedEngine {
-                non_folding_template: non_folding,
-            },
-            max_width,
-        )
-        else {
-            unreachable!();
+        let pen = |c| match BranchPolicy::for_custody(c, max_width) {
+            BranchPolicy::BestFirst { switch_penalty, .. } => switch_penalty,
+            BranchPolicy::LinearDfs => unreachable!(),
         };
-        let BranchPolicy::BestFirst {
-            switch_penalty: p_managed,
-            ..
-        } = BranchPolicy::for_custody(ServingCustody::ManagedOpenWeights, max_width)
-        else {
-            unreachable!();
-        };
-        let BranchPolicy::BestFirst {
-            switch_penalty: p_opaque,
-            ..
-        } = BranchPolicy::for_custody(ServingCustody::OpaqueVendorApi, max_width)
-        else {
-            unreachable!();
-        };
+        let p_pinned = pen(ServingCustody::PinnedEngine {
+            non_folding_template: non_folding,
+        });
+        let p_managed = pen(ServingCustody::ManagedOpenWeights);
+        let p_opaque = pen(ServingCustody::OpaqueVendorApi);
         assert!(p_pinned < p_managed && p_managed < p_opaque);
     }
 }

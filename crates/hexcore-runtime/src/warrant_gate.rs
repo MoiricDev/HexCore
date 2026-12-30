@@ -1,11 +1,4 @@
-//! Runtime 3-valued slot-warrant enforcement gate for tool-call arguments.
-//!
-//! Wraps [`hexcore_kernel::warrant::assess_slot_warrants`] over RFC 8259 JSON argument
-//! payloads parsed and canonically re-emitted via `hexcore_kernel::json`.
-//!
-//! Time complexity: `O(B_json + P * (log P + log |F|))` where `B_json` is argument bytes,
-//! `P` is parameter count, and `|F|` is grounded facts cardinality.
-//! Space complexity: `O(B_json + P)`.
+//! Runtime 3-valued slot-warrant enforcement gate for tool-call arguments (`O(B_json + P log |F|)`).
 
 use std::collections::BTreeSet;
 
@@ -72,13 +65,7 @@ pub fn build_tool_slot_repair_schema(
     CanonicalJsonSchema::new("hexcore_tool_slot_repair", json, true)
 }
 
-/// Evaluates `raw_args_json` against `specs` and `grounding` (any [`SlotGrounding`] such as
-/// [`BTreeSet<String>`] or [`VerifiedSpanGrounding`] backed by `aletheia::SpanInclusionProof`),
-/// executing at most `1` `[COUNTEREXAMPLE]` CEGIS repair pass over `port` while preserving
-/// Zones 1 and 2 byte-for-byte for physical GPU `PrefixSlotTable` KV-slot restoration
-/// (`O(T_z3)` prefill).
-///
-/// Complexity: `O(B_json + P * (log P + log |F|) + T_z3)` time, `O(B_json + P + |Z3|)` space.
+/// Evaluates `raw_args_json` against `specs` and `grounding` with at most `1` warm-KV CEGIS repair.
 pub fn enforce_and_repair_tool_slot_warrants<G: SlotGrounding + ?Sized>(
     port: &mut dyn DynPrefixSlotDecisionPort,
     base_prompt: &StratifiedPrompt,
@@ -212,7 +199,7 @@ pub fn enforce_tool_slot_warrants(
     )
 }
 
-/// Evaluates a tool call's raw JSON arguments enforcing byte-verified [`SpanInclusionProof`]
+/// Evaluates a tool call's raw JSON arguments enforcing byte-verified [`hexcore_kernel::aletheia::SpanInclusionProof`]
 /// via `span_evidence` for every [`SlotRequirement::Required`] binding, while allowing
 /// `grounded_facts` for optional/unknown slots.
 pub fn enforce_tool_slot_warrants_with_spans(

@@ -1,64 +1,8 @@
-//! Pure `#![no_std]` System Profile identifiers and latest-increment lineage resolver.
+//! Pure `#![no_std]` persona-free model increment parser and superseded-snapshot pruner.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-
-/// Capability-defined system routing profile exposed over UDS and Milieu surfaces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub enum SystemProfileId {
-    Sovereign,
-    #[default]
-    Runner,
-    Tandem,
-    Arbiter,
-}
-impl SystemProfileId {
-    /// Canonical wire slug carried in `model_id` over `hexcore-protocol` v1.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Sovereign => "sovereign",
-            Self::Runner => "runner",
-            Self::Tandem => "tandem",
-            Self::Arbiter => "arbiter",
-        }
-    }
-    /// Plain-language display label for UI surfaces (never exposes raw vendor SKUs).
-    #[must_use]
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Sovereign => "Sovereign · Local Zero-Egress Funnel",
-            Self::Runner => "Runner · Fast Sticky Execution",
-            Self::Tandem => "Tandem · Pooled Runner + Synthesis",
-            Self::Arbiter => "Arbiter · Cross-Family Verification",
-        }
-    }
-    #[must_use]
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "sovereign" => Some(Self::Sovereign),
-            "runner" => Some(Self::Runner),
-            "tandem" => Some(Self::Tandem),
-            "arbiter" => Some(Self::Arbiter),
-            _ => None,
-        }
-    }
-    /// Normalizes a stored session label, migrating legacy raw vendor IDs to `Runner`.
-    #[must_use]
-    pub fn normalize_requested_profile_or_legacy(raw: &str) -> Self {
-        Self::parse(raw).unwrap_or(Self::Runner)
-    }
-}
-
-/// Specialist execution lane resolved against live provider catalogs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum SpecialistRole {
-    Runner,
-    Synthesis,
-    Arbiter,
-    TieBreaker,
-}
 
 /// Ordered lineage key extracted from a provider model identifier.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -195,7 +139,10 @@ fn is_flagship_tier(tier: &str) -> bool {
     tier.is_empty() || matches!(tier, "pro" | "max" | "ultra")
 }
 
-fn is_language_chat_model(model_id: &str) -> bool {
+/// Returns `true` when `model_id` is a deliberative language/chat endpoint rather than an
+/// embedding, speech, image, rerank, or probe SKU (`O(|model_id|)`).
+#[must_use]
+pub fn is_language_chat_model(model_id: &str) -> bool {
     let l = model_id.to_ascii_lowercase();
     !"embed|bge-|whisper|flux|rerank|tts|health-probe|vision-only"
         .split('|')
@@ -284,96 +231,13 @@ pub fn prune_superseded_increments(live_ids: &[String]) -> Vec<String> {
     kept
 }
 
-fn best_match(
-    entries: &[(ModelLineageKey, String)],
-    pred: impl Fn(&ModelLineageKey, &str) -> bool,
-) -> Option<String> {
-    entries
-        .iter()
-        .filter(|(k, id)| pred(k, id))
-        .max_by(|(a, _), (b, _)| (a.version, a.snapshot_date).cmp(&(b.version, b.snapshot_date)))
-        .map(|(_, id)| id.clone())
-}
-
-fn best_flagship(
-    entries: &[(ModelLineageKey, String)],
-    stems: &[&str],
-    excl: &[(Option<&str>, Option<&str>)],
-) -> Option<String> {
-    stems.iter().find_map(|stem| {
-        best_match(entries, |k, id| {
-            k.family_stem.starts_with(stem)
-                && is_flagship_tier(&k.tier_tag)
-                && !excl
-                    .iter()
-                    .any(|(eid, est)| *eid == Some(id) || *est == Some(k.family_stem.as_str()))
-        })
-    })
-}
-
-/// Resolves the latest healthy model identifier for `role` on `provider`.
+/// Prunes superseded model snapshots and filters to active language/chat endpoints (`O(N log N)`).
 #[must_use]
-pub fn resolve_latest_for_role(
-    live_ids: &[String],
-    role: SpecialistRole,
-    _provider: &str,
-) -> Option<String> {
-    let pruned: Vec<(ModelLineageKey, String)> = prune_superseded_increments(live_ids)
+pub fn prune_healthy_chat_models(live_ids: &[String]) -> Vec<String> {
+    prune_superseded_increments(live_ids)
         .into_iter()
         .filter(|id| is_language_chat_model(id))
-        .map(|id| (parse_model_increment(&id), id))
-        .collect();
-    let runner = best_match(&pruned, |k, _| {
-        k.family_stem == "deepseek" && k.tier_tag == "flash"
-    })
-    .or_else(|| {
-        best_match(&pruned, |k, _| {
-            k.family_stem == "deepseek" && !k.tier_tag.contains("r1")
-        })
-    })
-    .or_else(|| {
-        best_match(&pruned, |k, _| {
-            k.family_stem.starts_with("qwen") && k.tier_tag.contains("coder")
-        })
-    })
-    .or_else(|| pruned.first().map(|(_, id)| id.clone()));
-    let r_stem = runner
-        .as_deref()
-        .map(|id| parse_model_increment(id).family_stem);
-    let r_ex = (runner.as_deref(), r_stem.as_deref());
-    let not_runner = |k: &ModelLineageKey, id: &str| {
-        r_ex.0 != Some(id) && r_ex.1 != Some(k.family_stem.as_str())
-    };
-    match role {
-        SpecialistRole::Runner => runner,
-        SpecialistRole::Synthesis => best_match(&pruned, |k, id| {
-            not_runner(k, id) && k.family_stem == "glm" && k.tier_tag == "flash"
-        })
-        .or_else(|| {
-            best_match(&pruned, |k, id| {
-                not_runner(k, id)
-                    && k.family_stem.starts_with("kimi")
-                    && k.tier_tag.contains("flash")
-            })
-        })
-        .or_else(|| {
-            best_match(&pruned, |k, id| {
-                not_runner(k, id)
-                    && ["flash", "mini", "fast"]
-                        .iter()
-                        .any(|t| k.tier_tag.contains(t))
-            })
-        }),
-        SpecialistRole::Arbiter => best_flagship(&pruned, &["glm", "kimi", "minimax"], &[r_ex]),
-        SpecialistRole::TieBreaker => {
-            let arb = best_flagship(&pruned, &["glm", "kimi", "minimax"], &[r_ex]);
-            let a_stem = arb
-                .as_deref()
-                .map(|id| parse_model_increment(id).family_stem);
-            let a_ex = (arb.as_deref(), a_stem.as_deref());
-            best_flagship(&pruned, &["minimax", "kimi", "glm"], &[r_ex, a_ex])
-        }
-    }
+        .collect()
 }
 
 #[cfg(test)]

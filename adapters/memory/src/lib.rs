@@ -29,6 +29,7 @@ pub mod ledger_wal;
 #[cfg(feature = "experimental-world-model")]
 pub mod noisy_do;
 pub mod store;
+mod store_codec;
 #[cfg(feature = "experimental-world-model")]
 pub mod transition_store;
 #[cfg(feature = "experimental-world-model")]
@@ -74,10 +75,8 @@ use hexcore_ports::blackboard::{
 
 /// Hard cap on stored blackboard entries preventing unbounded per-session memory growth.
 pub const MAX_BLACKBOARD_FACTS: usize = 16_384;
-
 /// Hard cap on tracked observed code identifiers (`[A-Za-z_][A-Za-z0-9_]*`).
 pub const MAX_OBSERVED_IDENTIFIERS: usize = 32_768;
-
 /// Result of auditing backticked symbol claims in a model report against observed code.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SymbolAuditReport {

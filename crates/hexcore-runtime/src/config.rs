@@ -1,15 +1,4 @@
-//! Persistent user defaults and non-destructive named profiles (`config.toml`)
-//! shared across `hexcore-cli` and `xtask`.
-//!
-//! Stores non-secret top-level defaults (`active_profile`, `provider`, `model`,
-//! `base_url`, `service_tier`, `spot_fallback`, `max_tokens`, `max_retries`,
-//! `show_reasoning`) alongside `[profiles.<name>]` sections. Secret keys
-//! (`api_key`, `bearer_token`, `token`, `secret`, `*_api_key`) are rejected
-//! fail-closed and remain isolated in owner-only (`0600`) `credentials.env`.
-//!
-//! Time complexity: `O(B_cfg + P log P)` to parse or serialize `config.toml`
-//! with `P` named profiles (`B_cfg <= 256 KiB`).
-//! Space complexity: `O(B_cfg)`.
+//! Persistent user defaults and non-destructive named profiles (`config.toml`, `O(B_cfg)`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -120,47 +109,34 @@ impl UserConfig {
             return Err(format!("unknown profile `{name}` in config.toml"));
         };
         let same_provider = profile.provider.is_none() || profile.provider == self.provider;
+        let inh_str = |p: &Option<String>, top: &Option<String>| {
+            p.clone()
+                .or_else(|| same_provider.then(|| top.clone()).flatten())
+        };
+        let inh_val = |same: bool| same;
         Ok(ResolvedUserConfig {
             active_profile: Some(name.to_owned()),
             provider: profile.provider.or(self.provider),
-            model: profile.model.clone().or_else(|| {
-                if same_provider {
-                    self.model.clone()
-                } else {
-                    None
-                }
+            model: inh_str(&profile.model, &self.model),
+            base_model: inh_str(&profile.base_model, &self.base_model),
+            base_url: inh_str(&profile.base_url, &self.base_url),
+            service_tier: profile.service_tier.or_else(|| {
+                inh_val(same_provider)
+                    .then_some(self.service_tier)
+                    .flatten()
             }),
-            base_model: profile.base_model.clone().or_else(|| {
-                if same_provider {
-                    self.base_model.clone()
-                } else {
-                    None
-                }
-            }),
-            base_url: profile.base_url.clone().or_else(|| {
-                if same_provider {
-                    self.base_url.clone()
-                } else {
-                    None
-                }
-            }),
-            service_tier: profile.service_tier.or(if same_provider {
-                self.service_tier
-            } else {
-                None
-            }),
-            spot_fallback: profile.spot_fallback.or(if same_provider {
-                self.spot_fallback
-            } else {
-                None
+            spot_fallback: profile.spot_fallback.or_else(|| {
+                inh_val(same_provider)
+                    .then_some(self.spot_fallback)
+                    .flatten()
             }),
             max_tokens: profile.max_tokens.or(self.max_tokens),
             max_retries: profile.max_retries.or(self.max_retries),
             show_reasoning: profile.show_reasoning.or(self.show_reasoning),
-            reasoning_effort: profile.reasoning_effort.or(if same_provider {
-                self.reasoning_effort
-            } else {
-                None
+            reasoning_effort: profile.reasoning_effort.or_else(|| {
+                inh_val(same_provider)
+                    .then_some(self.reasoning_effort)
+                    .flatten()
             }),
         })
     }
@@ -446,7 +422,7 @@ pub fn load_config(path: &Path) -> Result<UserConfig, String> {
         if let Some(ref prof_name) = current_profile {
             let seen = profile_keys
                 .get_mut(prof_name)
-                .expect("profile key tracker initialized");
+                .ok_or_else(|| format!("missing key tracker for `{prof_name}`"))?;
             if !seen.insert(key.to_owned()) {
                 return Err(format!(
                     "duplicate key `{key}` in `[profiles.{prof_name}]` of {}",
@@ -456,130 +432,42 @@ pub fn load_config(path: &Path) -> Result<UserConfig, String> {
             let profile = cfg
                 .profiles
                 .get_mut(prof_name)
-                .expect("profile initialized");
-            match key {
-                "provider" => {
-                    let s = parse_toml_string(v_raw, key, path)?;
-                    profile.provider = Some(ProviderPreset::parse(&s)?);
-                }
-                "model" => {
-                    let s = parse_toml_string(v_raw, key, path)?;
-                    if s.is_empty() {
-                        return Err(format!("empty `model` in `[profiles.{prof_name}]`"));
-                    }
-                    profile.model = Some(s);
-                }
-                "base_model" => {
-                    let s = parse_toml_string(v_raw, key, path)?;
-                    if s.is_empty() {
-                        return Err(format!("empty `base_model` in `[profiles.{prof_name}]`"));
-                    }
-                    profile.base_model = Some(s);
-                }
-                "base_url" => {
-                    let s = parse_toml_string(v_raw, key, path)?;
-                    if s.is_empty() {
-                        return Err(format!("empty `base_url` in `[profiles.{prof_name}]`"));
-                    }
-                    profile.base_url = Some(s);
-                }
-                "service_tier" => {
-                    let s = parse_toml_string(v_raw, key, path)?;
-                    profile.service_tier = Some(ServiceTier::parse(&s)?);
-                }
-                "spot_fallback" => {
-                    let s = parse_toml_string(v_raw, key, path)?;
-                    profile.spot_fallback = Some(SpotFallback::parse(&s)?);
-                }
-                "max_tokens" => {
-                    let n = parse_canonical_u32_toml(v_raw, key, path)?;
-                    if n == 0 {
-                        return Err(format!(
-                            "`max_tokens` must be >= 1 in `[profiles.{prof_name}]`"
-                        ));
-                    }
-                    profile.max_tokens = Some(n);
-                }
-                "max_retries" => {
-                    profile.max_retries = Some(parse_canonical_u32_toml(v_raw, key, path)?);
-                }
-                "show_reasoning" => {
-                    profile.show_reasoning = Some(parse_bool_toml(v_raw, key, path)?);
-                }
-                "reasoning_effort" | "reasoning" => {
-                    let s = parse_toml_string(v_raw, key, path)?;
-                    profile.reasoning_effort = Some(ReasoningEffort::parse(&s)?);
-                }
-                other => {
-                    return Err(format!(
-                        "unknown key `{other}` in `[profiles.{prof_name}]` of {}",
-                        path.display()
-                    ));
-                }
-            }
+                .ok_or_else(|| format!("missing profile `{prof_name}`"))?;
+            let scope = format!("`[profiles.{prof_name}]` of {}", path.display());
+            apply_profile_kv(profile, key, v_raw, &scope, path)?;
         } else {
             if !top_keys.insert(key.to_owned()) {
                 return Err(format!("duplicate key `{key}` in {}", path.display()));
             }
-            match key {
-                "active_profile" => {
-                    let s = parse_toml_string(v_raw, key, path)?;
-                    validate_profile_name(&s)?;
-                    cfg.active_profile = Some(s);
-                }
-                "provider" => {
-                    let s = parse_toml_string(v_raw, key, path)?;
-                    cfg.provider = Some(ProviderPreset::parse(&s)?);
-                }
-                "model" => {
-                    let s = parse_toml_string(v_raw, key, path)?;
-                    if s.is_empty() {
-                        return Err(format!("empty `model` in {}", path.display()));
-                    }
-                    cfg.model = Some(s);
-                }
-                "base_model" => {
-                    let s = parse_toml_string(v_raw, key, path)?;
-                    if s.is_empty() {
-                        return Err(format!("empty `base_model` in {}", path.display()));
-                    }
-                    cfg.base_model = Some(s);
-                }
-                "base_url" => {
-                    let s = parse_toml_string(v_raw, key, path)?;
-                    if s.is_empty() {
-                        return Err(format!("empty `base_url` in {}", path.display()));
-                    }
-                    cfg.base_url = Some(s);
-                }
-                "service_tier" => {
-                    let s = parse_toml_string(v_raw, key, path)?;
-                    cfg.service_tier = Some(ServiceTier::parse(&s)?);
-                }
-                "spot_fallback" => {
-                    let s = parse_toml_string(v_raw, key, path)?;
-                    cfg.spot_fallback = Some(SpotFallback::parse(&s)?);
-                }
-                "max_tokens" => {
-                    let n = parse_canonical_u32_toml(v_raw, key, path)?;
-                    if n == 0 {
-                        return Err(format!("`max_tokens` must be >= 1 in {}", path.display()));
-                    }
-                    cfg.max_tokens = Some(n);
-                }
-                "max_retries" => {
-                    cfg.max_retries = Some(parse_canonical_u32_toml(v_raw, key, path)?);
-                }
-                "show_reasoning" => {
-                    cfg.show_reasoning = Some(parse_bool_toml(v_raw, key, path)?);
-                }
-                "reasoning_effort" | "reasoning" => {
-                    let s = parse_toml_string(v_raw, key, path)?;
-                    cfg.reasoning_effort = Some(ReasoningEffort::parse(&s)?);
-                }
-                other => {
-                    return Err(format!("unknown key `{other}` in {}", path.display()));
-                }
+            if key == "active_profile" {
+                let s = parse_toml_string(v_raw, key, path)?;
+                validate_profile_name(&s)?;
+                cfg.active_profile = Some(s);
+            } else {
+                let mut top_prof = ProfileConfig {
+                    provider: cfg.provider,
+                    model: cfg.model.take(),
+                    base_model: cfg.base_model.take(),
+                    base_url: cfg.base_url.take(),
+                    service_tier: cfg.service_tier,
+                    spot_fallback: cfg.spot_fallback,
+                    max_tokens: cfg.max_tokens,
+                    max_retries: cfg.max_retries,
+                    show_reasoning: cfg.show_reasoning,
+                    reasoning_effort: cfg.reasoning_effort,
+                };
+                let scope = path.display().to_string();
+                apply_profile_kv(&mut top_prof, key, v_raw, &scope, path)?;
+                cfg.provider = top_prof.provider;
+                cfg.model = top_prof.model;
+                cfg.base_model = top_prof.base_model;
+                cfg.base_url = top_prof.base_url;
+                cfg.service_tier = top_prof.service_tier;
+                cfg.spot_fallback = top_prof.spot_fallback;
+                cfg.max_tokens = top_prof.max_tokens;
+                cfg.max_retries = top_prof.max_retries;
+                cfg.show_reasoning = top_prof.show_reasoning;
+                cfg.reasoning_effort = top_prof.reasoning_effort;
             }
         }
     }
@@ -594,6 +482,55 @@ pub fn load_config(path: &Path) -> Result<UserConfig, String> {
     }
 
     Ok(cfg)
+}
+
+fn apply_profile_kv(
+    dst: &mut ProfileConfig,
+    key: &str,
+    v_raw: &str,
+    scope: &str,
+    path: &Path,
+) -> Result<(), String> {
+    match key {
+        "provider" => {
+            dst.provider = Some(ProviderPreset::parse(&parse_toml_string(
+                v_raw, key, path,
+            )?)?)
+        }
+        "model" | "base_model" | "base_url" => {
+            let s = parse_toml_string(v_raw, key, path)?;
+            if s.is_empty() {
+                return Err(format!("empty `{key}` in {scope}"));
+            }
+            match key {
+                "model" => dst.model = Some(s),
+                "base_model" => dst.base_model = Some(s),
+                _ => dst.base_url = Some(s),
+            }
+        }
+        "service_tier" => {
+            dst.service_tier = Some(ServiceTier::parse(&parse_toml_string(v_raw, key, path)?)?)
+        }
+        "spot_fallback" => {
+            dst.spot_fallback = Some(SpotFallback::parse(&parse_toml_string(v_raw, key, path)?)?)
+        }
+        "max_tokens" => {
+            let n = parse_canonical_u32_toml(v_raw, key, path)?;
+            if n == 0 {
+                return Err(format!("`max_tokens` must be >= 1 in {scope}"));
+            }
+            dst.max_tokens = Some(n);
+        }
+        "max_retries" => dst.max_retries = Some(parse_canonical_u32_toml(v_raw, key, path)?),
+        "show_reasoning" => dst.show_reasoning = Some(parse_bool_toml(v_raw, key, path)?),
+        "reasoning_effort" | "reasoning" => {
+            dst.reasoning_effort = Some(ReasoningEffort::parse(&parse_toml_string(
+                v_raw, key, path,
+            )?)?);
+        }
+        other => return Err(format!("unknown key `{other}` in {scope}")),
+    }
+    Ok(())
 }
 
 /// Writes `cfg` to `path` as clean TOML, preserving top-level defaults and `[profiles.<name>]` sections.
@@ -617,76 +554,60 @@ pub fn save_config(path: &Path, cfg: &UserConfig) -> Result<(), String> {
     if let Some(ref active) = cfg.active_profile {
         out.push_str(&format!("active_profile = \"{}\"\n", escape_toml(active)));
     }
-    if let Some(p) = cfg.provider {
-        out.push_str(&format!("provider = \"{}\"\n", p.as_str()));
+    let top_prof = ProfileConfig {
+        provider: cfg.provider,
+        model: cfg.model.clone(),
+        base_model: cfg.base_model.clone(),
+        base_url: cfg.base_url.clone(),
+        service_tier: cfg.service_tier,
+        spot_fallback: cfg.spot_fallback,
+        max_tokens: cfg.max_tokens,
+        max_retries: cfg.max_retries,
+        show_reasoning: cfg.show_reasoning,
+        reasoning_effort: cfg.reasoning_effort,
+    };
+    push_toml_fields(&mut out, &top_prof);
+    for (name, prof) in &cfg.profiles {
+        out.push_str(&format!("\n[profiles.{name}]\n"));
+        push_toml_fields(&mut out, prof);
     }
-    if let Some(m) = &cfg.model {
-        out.push_str(&format!("model = \"{}\"\n", escape_toml(m)));
+    fs::write(path, out).map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+fn push_toml_fields(out: &mut String, p: &ProfileConfig) {
+    if let Some(prov) = p.provider {
+        out.push_str(&format!("provider = \"{}\"\n", prov.as_str()));
     }
-    if let Some(bm) = &cfg.base_model {
-        out.push_str(&format!("base_model = \"{}\"\n", escape_toml(bm)));
+    for (k, v) in [
+        ("model", p.model.as_deref()),
+        ("base_model", p.base_model.as_deref()),
+        ("base_url", p.base_url.as_deref()),
+    ] {
+        if let Some(s) = v {
+            out.push_str(&format!("{k} = \"{}\"\n", escape_toml(s)));
+        }
     }
-    if let Some(u) = &cfg.base_url {
-        out.push_str(&format!("base_url = \"{}\"\n", escape_toml(u)));
-    }
-    if let Some(t) = cfg.service_tier {
+    if let Some(t) = p.service_tier {
         out.push_str(&format!("service_tier = \"{}\"\n", t.as_str()));
     }
-    if let Some(f) = cfg.spot_fallback {
+    if let Some(f) = p.spot_fallback {
         out.push_str(&format!("spot_fallback = \"{}\"\n", f.as_str()));
     }
-    if let Some(n) = cfg.max_tokens {
+    if let Some(n) = p.max_tokens {
         out.push_str(&format!("max_tokens = {n}\n"));
     }
-    if let Some(n) = cfg.max_retries {
+    if let Some(n) = p.max_retries {
         out.push_str(&format!("max_retries = {n}\n"));
     }
-    if let Some(b) = cfg.show_reasoning {
+    if let Some(b) = p.show_reasoning {
         out.push_str(&format!("show_reasoning = {b}\n"));
     }
-    if let Some(r) = cfg.reasoning_effort {
+    if let Some(r) = p.reasoning_effort {
         out.push_str(&format!(
             "reasoning_effort = \"{}\"\n",
             r.as_config_string()
         ));
     }
-    for (name, prof) in &cfg.profiles {
-        out.push_str(&format!("\n[profiles.{name}]\n"));
-        if let Some(p) = prof.provider {
-            out.push_str(&format!("provider = \"{}\"\n", p.as_str()));
-        }
-        if let Some(m) = &prof.model {
-            out.push_str(&format!("model = \"{}\"\n", escape_toml(m)));
-        }
-        if let Some(bm) = &prof.base_model {
-            out.push_str(&format!("base_model = \"{}\"\n", escape_toml(bm)));
-        }
-        if let Some(u) = &prof.base_url {
-            out.push_str(&format!("base_url = \"{}\"\n", escape_toml(u)));
-        }
-        if let Some(t) = prof.service_tier {
-            out.push_str(&format!("service_tier = \"{}\"\n", t.as_str()));
-        }
-        if let Some(f) = prof.spot_fallback {
-            out.push_str(&format!("spot_fallback = \"{}\"\n", f.as_str()));
-        }
-        if let Some(n) = prof.max_tokens {
-            out.push_str(&format!("max_tokens = {n}\n"));
-        }
-        if let Some(n) = prof.max_retries {
-            out.push_str(&format!("max_retries = {n}\n"));
-        }
-        if let Some(b) = prof.show_reasoning {
-            out.push_str(&format!("show_reasoning = {b}\n"));
-        }
-        if let Some(r) = prof.reasoning_effort {
-            out.push_str(&format!(
-                "reasoning_effort = \"{}\"\n",
-                r.as_config_string()
-            ));
-        }
-    }
-    fs::write(path, out).map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
 fn escape_toml(s: &str) -> String {
