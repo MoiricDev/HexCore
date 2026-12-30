@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use crate::cmd_composite_drex::run_optional_drex;
-use hexcore_app::{SystemProfileId, push_json_escaped};
+use hexcore_app::{CustodyMode, push_json_escaped};
 use hexcore_ports::composite::CodeIndexPort as _;
 use hexcore_ports::containment::SecretLeaseMaterial;
 use hexcore_runtime::{
@@ -247,13 +247,13 @@ fn cmd_query(args: &[String]) -> Result<String, (u8, String)> {
 
     let mut rerank_client = make_client(&flags)?.1;
     let mut expand_client = make_client(&flags)?.1;
-    let profile = if do_drex {
-        SystemProfileId::Tandem
+    let custody = if do_drex {
+        CustodyMode::EgressPermitted
     } else {
-        SystemProfileId::Sovereign
+        CustodyMode::LocalOnly
     };
     let orch = CompositeOrchestrator::new(
-        profile,
+        custody,
         ComputeTopology::SingleNode6G,
         DrexGateConfig::default(),
     )

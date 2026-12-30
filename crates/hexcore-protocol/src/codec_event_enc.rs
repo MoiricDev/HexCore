@@ -1,10 +1,11 @@
 use alloc::string::String;
 
 use crate::encode_fmt::{
-    push_bool, push_control_command, push_i32, push_str_array, push_u64, push_u128_str,
+    push_approval_payload, push_bool, push_control_command, push_i32, push_str_array, push_u64,
+    push_u128_str,
 };
 use crate::event_enums::EvidenceExit;
-use crate::events::{ApprovalPayload, EventPayload, SequencedEvent};
+use crate::events::{EventPayload, SequencedEvent};
 use crate::json::push_json_str;
 
 pub(crate) fn push_sequenced_event(out: &mut String, ev: &SequencedEvent) {
@@ -17,14 +18,14 @@ pub(crate) fn push_sequenced_event(out: &mut String, ev: &SequencedEvent) {
             out.push_str(",\"type\":\"turn_started\",\"turn_id\":");
             push_u64(out, *turn_id);
         }
-        EventPayload::ReasoningDelta { turn_id, delta } => {
-            out.push_str(",\"type\":\"reasoning_delta\",\"turn_id\":");
-            push_u64(out, *turn_id);
-            out.push_str(",\"delta\":");
-            push_json_str(out, delta);
-        }
-        EventPayload::TextDelta { turn_id, delta } => {
-            out.push_str(",\"type\":\"text_delta\",\"turn_id\":");
+        EventPayload::ReasoningDelta { turn_id, delta }
+        | EventPayload::TextDelta { turn_id, delta } => {
+            let tag = if matches!(&ev.payload, EventPayload::ReasoningDelta { .. }) {
+                ",\"type\":\"reasoning_delta\",\"turn_id\":"
+            } else {
+                ",\"type\":\"text_delta\",\"turn_id\":"
+            };
+            out.push_str(tag);
             push_u64(out, *turn_id);
             out.push_str(",\"delta\":");
             push_json_str(out, delta);
@@ -55,12 +56,14 @@ pub(crate) fn push_sequenced_event(out: &mut String, ev: &SequencedEvent) {
             push_u64(out, *turn_id);
             out.push_str(",\"running\":");
             push_bool(out, *running);
-            out.push_str(",\"call_id\":");
-            push_json_str(out, call_id);
-            out.push_str(",\"tool_name\":");
-            push_json_str(out, tool_name);
-            out.push_str(",\"args_preview\":");
-            push_json_str(out, args_preview);
+            for (k, v) in [
+                (",\"call_id\":", call_id.as_str()),
+                (",\"tool_name\":", tool_name.as_str()),
+                (",\"args_preview\":", args_preview.as_str()),
+            ] {
+                out.push_str(k);
+                push_json_str(out, v);
+            }
             if let Some(code) = exit_code {
                 out.push_str(",\"exit_code\":");
                 push_i32(out, *code);
@@ -69,13 +72,14 @@ pub(crate) fn push_sequenced_event(out: &mut String, ev: &SequencedEvent) {
                 out.push_str(",\"duration_ms\":");
                 push_u64(out, *ms);
             }
-            if let Some(sha) = stdout_sha256 {
-                out.push_str(",\"stdout_sha256\":");
-                push_json_str(out, sha);
-            }
-            if let Some(diff) = diff_preview {
-                out.push_str(",\"diff_preview\":");
-                push_json_str(out, diff);
+            for (k, opt) in [
+                (",\"stdout_sha256\":", stdout_sha256.as_deref()),
+                (",\"diff_preview\":", diff_preview.as_deref()),
+            ] {
+                if let Some(s) = opt {
+                    out.push_str(k);
+                    push_json_str(out, s);
+                }
             }
             out.push_str(",\"output_preview\":");
             push_json_str(out, output_preview);
@@ -167,28 +171,23 @@ pub(crate) fn push_sequenced_event(out: &mut String, ev: &SequencedEvent) {
             zone2_ctx_pct,
             turn_cost_uusd,
         } => {
-            out.push_str(",\"type\":\"runtime_telemetry\",\"turn_id\":");
-            push_u64(out, *turn_id);
-            out.push_str(",\"total_tokens\":");
-            push_u64(out, *total_tokens);
-            out.push_str(",\"input_tokens\":");
-            push_u64(out, *input_tokens);
-            out.push_str(",\"cached_tokens\":");
-            push_u64(out, *cached_tokens);
-            out.push_str(",\"output_tokens\":");
-            push_u64(out, *output_tokens);
-            out.push_str(",\"tokens_per_sec\":");
-            push_u64(out, *tokens_per_sec);
-            out.push_str(",\"kv_z1_pct\":");
-            push_u64(out, u64::from(*kv_z1_pct));
-            out.push_str(",\"kv_z2_pct\":");
-            push_u64(out, u64::from(*kv_z2_pct));
-            out.push_str(",\"kv_z3_pct\":");
-            push_u64(out, u64::from(*kv_z3_pct));
-            out.push_str(",\"kv_total_pct\":");
-            push_u64(out, u64::from(*kv_total_pct));
-            out.push_str(",\"zone2_ctx_pct\":");
-            push_u64(out, u64::from(*zone2_ctx_pct));
+            out.push_str(",\"type\":\"runtime_telemetry\"");
+            for (k, v) in [
+                (",\"turn_id\":", *turn_id),
+                (",\"total_tokens\":", *total_tokens),
+                (",\"input_tokens\":", *input_tokens),
+                (",\"cached_tokens\":", *cached_tokens),
+                (",\"output_tokens\":", *output_tokens),
+                (",\"tokens_per_sec\":", *tokens_per_sec),
+                (",\"kv_z1_pct\":", u64::from(*kv_z1_pct)),
+                (",\"kv_z2_pct\":", u64::from(*kv_z2_pct)),
+                (",\"kv_z3_pct\":", u64::from(*kv_z3_pct)),
+                (",\"kv_total_pct\":", u64::from(*kv_total_pct)),
+                (",\"zone2_ctx_pct\":", u64::from(*zone2_ctx_pct)),
+            ] {
+                out.push_str(k);
+                push_u64(out, v);
+            }
             if let Some(cost) = turn_cost_uusd {
                 out.push_str(",\"turn_cost_uusd\":");
                 push_u64(out, *cost);
@@ -311,50 +310,22 @@ pub(crate) fn push_sequenced_event(out: &mut String, ev: &SequencedEvent) {
             conformal_wealth_q16,
             ville_alarm,
         } => {
-            out.push_str(",\"type\":\"latent_memory\",\"gdn_state_bytes\":");
-            push_u64(out, *gdn_state_bytes);
-            out.push_str(",\"hola_active_slots\":");
-            push_u64(out, u64::from(*hola_active_slots));
-            out.push_str(",\"hlpt_shared_kv_bytes\":");
-            push_u64(out, *hlpt_shared_kv_bytes);
-            out.push_str(",\"loop_dedup_pruned_tokens\":");
-            push_u64(out, *loop_dedup_pruned_tokens);
-            out.push_str(",\"engram_hit_bps\":");
-            push_u64(out, u64::from(*engram_hit_bps));
-            out.push_str(",\"conformal_wealth_q16\":");
-            push_u64(out, *conformal_wealth_q16);
+            out.push_str(",\"type\":\"latent_memory\"");
+            for (k, v) in [
+                (",\"gdn_state_bytes\":", *gdn_state_bytes),
+                (",\"hola_active_slots\":", u64::from(*hola_active_slots)),
+                (",\"hlpt_shared_kv_bytes\":", *hlpt_shared_kv_bytes),
+                (",\"loop_dedup_pruned_tokens\":", *loop_dedup_pruned_tokens),
+                (",\"engram_hit_bps\":", u64::from(*engram_hit_bps)),
+                (",\"conformal_wealth_q16\":", *conformal_wealth_q16),
+            ] {
+                out.push_str(k);
+                push_u64(out, v);
+            }
             out.push_str(",\"ville_alarm\":");
             push_bool(out, *ville_alarm);
         }
-        EventPayload::Gated => {
-            out.push_str(",\"type\":\"gated\"");
-        }
+        EventPayload::Gated => out.push_str(",\"type\":\"gated\""),
     }
-    out.push('}');
-}
-
-fn push_approval_payload(out: &mut String, ap: &ApprovalPayload) {
-    out.push_str("{\"tool_name\":");
-    push_json_str(out, &ap.tool_name);
-    out.push_str(",\"rule_id\":");
-    push_json_str(out, &ap.rule_id);
-    out.push_str(",\"canonical_args_json\":");
-    push_json_str(out, &ap.canonical_args_json);
-    out.push_str(",\"confirm_prompt\":");
-    push_json_str(out, &ap.confirm_prompt);
-    if let Some(tp) = &ap.target_path {
-        out.push_str(",\"target_path\":");
-        push_json_str(out, tp);
-    }
-    if let Some(diff) = &ap.unified_diff {
-        out.push_str(",\"unified_diff\":");
-        push_json_str(out, diff);
-    }
-    if let Some(cmd) = &ap.command_preview {
-        out.push_str(",\"command_preview\":");
-        push_json_str(out, cmd);
-    }
-    out.push_str(",\"digest\":");
-    push_json_str(out, &ap.digest);
     out.push('}');
 }

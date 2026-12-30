@@ -467,6 +467,8 @@ mod tests {
 
     #[test]
     fn sleep_consolidation_distills_only_grounded_triples_and_emits_lora_jsonl() {
+        use hexcore_kernel::epistemic::{ExecutionEvidence, OracleReceiptDigest};
+
         let mut ws = WakeSleepWorldModel::in_memory();
         let s1 = ws
             .memory
@@ -478,15 +480,16 @@ mod tests {
                 EpistemicStatus::Observed,
             )
             .unwrap();
+        let ev =
+            ExecutionEvidence::mint(0, 1, true, OracleReceiptDigest::new([0x11; 32], [0x22; 32]))
+                .unwrap();
         ws.memory
-            .stage_triple(
-                "interference",
-                "cancels",
-                "wrong-answer amplitudes",
+            .stage_verified_triple(
+                ("interference", "cancels", "wrong-answer amplitudes"),
                 1,
-                EpistemicStatus::Verified,
                 65_000,
                 s1,
+                &ev,
             )
             .unwrap();
         ws.memory

@@ -1,8 +1,4 @@
-//! Offline adversarial verification gates (Critic, Challenger, Anti-Mocking
-//! Auditor, Success Auditor) and Goal-Mode `floor(log2(b))` stop-hook runner.
-//!
-//! Zero live LLM spend (`$0`): operates solely on captured pipe receipts and
-//! deterministic `adapters/llm-fake` test artifacts.
+//! Offline adversarial verification gates and Goal-Mode `floor(log2(b))` stop-hook runner.
 
 use std::collections::BTreeMap;
 
@@ -18,15 +14,13 @@ use hexcore_ports::verification::{
     seal_verification,
 };
 
-/// Borrowed raw pipe output paired with a [`TerminalReceipt`] for linear-time
-/// anti-mocking inspection.
+/// Borrowed raw pipe output paired with a [`TerminalReceipt`].
 #[derive(Debug, Clone, Copy)]
 pub struct CapturedOutput<'a> {
     pub receipt: &'a TerminalReceipt,
     pub stdout: &'a [u8],
     pub stderr: &'a [u8],
 }
-
 /// Static design and adversarial-probe preconditions audited by Critic and Challenger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditPreconditions {
@@ -36,17 +30,13 @@ pub struct AuditPreconditions {
     pub negative_probes_passed: bool,
     pub required_commands: Vec<String>,
 }
-
-/// Deterministic verification adapter implementing [`VerificationGatePort`] with
-/// infallible local evaluation (`Err = !`).
+/// Deterministic verification adapter implementing [`VerificationGatePort`].
 #[derive(Debug, Clone)]
 pub struct HexVerificationAdapter {
     preconditions: AuditPreconditions,
     captured_streams: Vec<(String, Vec<u8>, Vec<u8>)>,
 }
-
 impl HexVerificationAdapter {
-    /// Creates a verification adapter bound to `preconditions`.
     #[must_use]
     pub fn new(preconditions: AuditPreconditions) -> Self {
         Self {
@@ -54,8 +44,6 @@ impl HexVerificationAdapter {
             captured_streams: Vec::new(),
         }
     }
-
-    /// Attaches captured anonymous-pipe stdout/stderr bytes for a receipt command.
     pub fn attach_captured_stream(
         &mut self,
         command: impl Into<String>,
@@ -64,7 +52,6 @@ impl HexVerificationAdapter {
     ) {
         self.captured_streams.push((command.into(), stdout, stderr));
     }
-
     fn find_streams(&self, command: &str) -> Option<(&[u8], &[u8])> {
         self.captured_streams
             .iter()
@@ -73,12 +60,7 @@ impl HexVerificationAdapter {
             .map(|(_, out, err)| (out.as_slice(), err.as_slice()))
     }
 }
-
-/// Inspects a captured receipt and its raw stdout/stderr bytes in `O(L)` time
-/// without regex backtracking.
-///
-/// Permits `adapters/llm-fake` offline LLM wire fakes while rejecting empty test
-/// suites, ignored tests in strict mode, unconfined runs, and SUT mock markers.
+/// Inspects a captured receipt and its raw stdout/stderr bytes in `O(L)` time.
 pub fn audit_captured_output(
     mode: IntegrityMode,
     captured: CapturedOutput<'_>,

@@ -9,8 +9,8 @@ use hexcore_ports::provider::{ACUMEN_DEFAULT_MODEL, ProviderPreset};
 use hexcore_ports::telemetry::TelemetryPort;
 use hexcore_runtime::config::UserConfig;
 use hexcore_runtime::{
-    AcumenClient, AcumenConfig, AcumenTransportMode, ModelHealthProbe, ProfilePoolRouter,
-    SessionConfig, configured_model_ids,
+    AcumenClient, AcumenConfig, AcumenTransportMode, ModelHealthProbe, SessionConfig,
+    SubstrateBackendPool, configured_model_ids,
 };
 #[cfg(feature = "cloud-openai")]
 use llm_openai_compat::{OpenAiCompatAdapter, OpenAiCompatConfig};
@@ -27,8 +27,14 @@ pub(crate) fn run_resident_daemon<M: hexcore_ports::model::ModelBackendPort + Se
     model_port: M,
     health_probe: Option<ModelHealthProbe>,
 ) -> Result<(), String> {
-    let mut pool = ProfilePoolRouter::single(Box::new(model_port), session_cfg.model_label.clone());
-    crate::profile_daemon::run_pool_resident_daemon(
+    let is_local = session_cfg.llm_fake_or_local();
+    let mut pool = SubstrateBackendPool::single(
+        "ep-primary",
+        session_cfg.model_label.clone(),
+        is_local,
+        Box::new(model_port),
+    );
+    crate::substrate_daemon::run_pool_resident_daemon(
         sock_path,
         session_cfg,
         spent_nusd,

@@ -71,6 +71,7 @@ use crate::workspace_tools::{
 };
 
 pub use self::driver::SessionDriver;
+pub(crate) use self::driver::failed_outcome;
 use self::effects::{
     append_tool_result_notice, append_turn_budget_telemetry, build_final_turn_notice,
     compress_handoff_summary, drive_pre_inference_phases, flush_ledger_events, format_stop_reason,

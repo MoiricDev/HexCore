@@ -127,12 +127,12 @@ pub fn extract_visual_evidence(outcome: &SessionOutcome) -> Vec<(String, String)
     out
 }
 
-/// Emits `route · *` and any validated `visual · <kind>` `EvidencePublished` cards for a turn.
+/// Emits `substrate · *` and any validated `visual · <kind>` `EvidencePublished` cards for a turn.
 pub(crate) fn emit_v1_post_turn_cards(
     v1: &V1ChannelState,
     wi: u128,
     turn_id: u64,
-    receipt: &crate::profile_router::RouteReceipt,
+    receipt: &crate::substrate_pool::SubstrateRouteReceipt,
     outcome: &SessionOutcome,
 ) {
     crate::protocol_uds::route_evidence::emit_v1_route_evidence(v1, wi, turn_id, receipt);

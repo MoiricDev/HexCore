@@ -447,7 +447,7 @@ impl SessionSupervisor {
     /// when `base_cfg.wal_dir` is set.
     pub fn open(mut base_cfg: SessionConfig, router: &ModelRouter<'_>) -> Result<Self, String> {
         base_cfg.interactive_confirm = true;
-        crate::protocol_uds::model_health::normalize_profile_label(&mut base_cfg.model_label);
+        base_cfg.model_label = base_cfg.model_label.trim().to_owned();
         base_cfg.work_item_id = base_cfg.work_item_id.max(1);
         let default_id = base_cfg.work_item_id;
         let def = Self::open_named_session(&base_cfg, "default", default_id, router)?;

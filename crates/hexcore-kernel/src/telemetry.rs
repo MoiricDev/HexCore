@@ -17,6 +17,39 @@ pub const DEFAULT_LONG_REASONING_THRESHOLD: u64 = 1_500;
 /// `ChannelBackpressure` on non-blocking bounded telemetry channels.
 pub const DEFAULT_CHANNEL_BACKPRESSURE_NS: u64 = 1_000_000;
 
+/// Gate-0 fast-path deterministic harness overhead ceiling in microseconds (`1,000 us = 1 ms`).
+pub const HEXCORE_FAST_PATH_BUDGET_US: u64 = 1_000;
+
+/// Microsecond stage breakdown of deterministic HexCore harness work per turn (`O(1)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HexCoreStageTimingsUs {
+    pub pre_ground_us: u32,
+    pub anchor_detect_us: u32,
+    pub hybrid_recall_us: u32,
+    pub rerank_lru_us: u32,
+    pub warrant_verify_us: u32,
+    pub deterministic_shortcircuits: u32,
+    pub neural_tokens_saved: u32,
+}
+
+impl HexCoreStageTimingsUs {
+    /// Total deterministic HexCore substrate overhead in microseconds (`O(1)`).
+    #[must_use]
+    pub const fn total_hexcore_overhead_us(&self) -> u64 {
+        (self.pre_ground_us as u64)
+            + (self.anchor_detect_us as u64)
+            + (self.hybrid_recall_us as u64)
+            + (self.rerank_lru_us as u64)
+            + (self.warrant_verify_us as u64)
+    }
+
+    /// Returns `true` iff total substrate overhead stays strictly below `1,000 us` (`O(1)`).
+    #[must_use]
+    pub const fn within_gate0_fast_path_budget(&self) -> bool {
+        self.total_hexcore_overhead_us() < HEXCORE_FAST_PATH_BUDGET_US
+    }
+}
+
 /// Token breakdown enforcing additive conservation laws across input and
 /// output streams (`O(1)` time and space).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

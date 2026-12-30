@@ -6,7 +6,7 @@ use crate::decode_helpers::{
     opt_str, opt_u64, req_bool, req_hex16, req_hex32, req_obj, req_str, req_str_array, req_u8,
     req_u16, req_u32, req_u64, req_u128_str,
 };
-use crate::encode_fmt::{push_bool, push_control_command, push_str_array, push_u64, push_u128_str};
+use crate::encode_fmt::{push_str_array, push_submission, push_u64, push_u128_str};
 use crate::error::CodecError;
 use crate::json::{Json, push_json_str};
 use crate::types::{
@@ -78,74 +78,6 @@ pub(crate) fn encode_request_into(out: &mut String, req: &RequestEnvelope) {
         }
     }
     out.push('}');
-}
-
-fn push_submission(out: &mut String, sub: &Submission) {
-    out.push_str("{\"request_id\":");
-    push_u128_str(out, sub.request_id);
-    out.push_str(",\"work_item_id\":");
-    push_u128_str(out, sub.work_item_id);
-    out.push_str(",\"kind\":{");
-    match &sub.kind {
-        SubmissionKind::NewTurn { text, workflow } => {
-            out.push_str("\"type\":\"new_turn\",\"text\":");
-            push_json_str(out, text);
-            if let Some(wf) = workflow {
-                out.push_str(",\"workflow\":");
-                push_json_str(out, wf.as_str());
-            }
-        }
-        SubmissionKind::Steer { text } => {
-            out.push_str("\"type\":\"steer\",\"text\":");
-            push_json_str(out, text);
-        }
-        SubmissionKind::Followup { text } => {
-            out.push_str("\"type\":\"followup\",\"text\":");
-            push_json_str(out, text);
-        }
-        SubmissionKind::AbortTurn { turn_id } => {
-            out.push_str("\"type\":\"abort_turn\",\"turn_id\":");
-            push_u64(out, *turn_id);
-        }
-        SubmissionKind::ForkSession { from_event } => {
-            out.push_str("\"type\":\"fork_session\",\"from_event\":");
-            push_u64(out, *from_event);
-        }
-        SubmissionKind::Control { command } => {
-            out.push_str("\"type\":\"control\",\"command\":");
-            push_control_command(out, command);
-        }
-        SubmissionKind::ResolvePark {
-            turn_id,
-            expected_seq,
-            approved,
-            approved_digest,
-            scope,
-            note,
-        } => {
-            out.push_str("\"type\":\"resolve_park\",\"turn_id\":");
-            push_u64(out, *turn_id);
-            out.push_str(",\"expected_seq\":");
-            push_u64(out, *expected_seq);
-            out.push_str(",\"approved\":");
-            push_bool(out, *approved);
-            if *approved {
-                if let Some(d) = approved_digest {
-                    out.push_str(",\"approved_digest\":");
-                    push_json_str(out, d);
-                }
-                if let Some(sc) = scope {
-                    out.push_str(",\"scope\":");
-                    push_json_str(out, sc.as_str());
-                }
-            }
-            if let Some(n) = note {
-                out.push_str(",\"note\":");
-                push_json_str(out, n);
-            }
-        }
-    }
-    out.push_str("}}");
 }
 
 pub(crate) fn decode_request_obj(doc: &Json) -> Result<RequestEnvelope, CodecError> {
@@ -284,6 +216,19 @@ fn decode_resolve_park(kind_obj: &Json) -> Result<SubmissionKind, CodecError> {
     })
 }
 
+fn req_nonempty(
+    cmd: &Json,
+    key: &str,
+    trim: bool,
+    msg: &'static str,
+) -> Result<String, CodecError> {
+    let val = req_str(cmd, key)?;
+    if (trim && val.trim().is_empty()) || val.is_empty() {
+        return Err(CodecError::bad_request(msg));
+    }
+    Ok(val)
+}
+
 pub(crate) fn decode_control_command(cmd: &Json) -> Result<ControlCommand, CodecError> {
     let op = req_str(cmd, "op")?;
     match op.as_str() {
@@ -306,15 +251,14 @@ pub(crate) fn decode_control_command(cmd: &Json) -> Result<ControlCommand, Codec
             }
             Ok(ControlCommand::CompactZone2 { target_pct })
         }
-        "switch_model" => {
-            let model_id = req_str(cmd, "model_id")?;
-            if model_id.is_empty() {
-                return Err(CodecError::bad_request(
-                    "switch_model.model_id must be non-empty",
-                ));
-            }
-            Ok(ControlCommand::SwitchModel { model_id })
-        }
+        "switch_model" => Ok(ControlCommand::SwitchModel {
+            model_id: req_nonempty(
+                cmd,
+                "model_id",
+                false,
+                "switch_model.model_id must be non-empty",
+            )?,
+        }),
         "set_reasoning" => Ok(ControlCommand::SetReasoning {
             effort: req_str(cmd, "effort")?,
         }),
@@ -325,10 +269,9 @@ pub(crate) fn decode_control_command(cmd: &Json) -> Result<ControlCommand, Codec
                     "non-canonical set_posture.posture `{posture_raw}`"
                 ))
             })?;
-            let confirmed_nobars = req_bool(cmd, "confirmed_nobars")?;
             Ok(ControlCommand::SetPosture {
                 posture,
-                confirmed_nobars,
+                confirmed_nobars: req_bool(cmd, "confirmed_nobars")?,
             })
         }
         "set_phase" => Ok(ControlCommand::SetPhase {
@@ -339,24 +282,22 @@ pub(crate) fn decode_control_command(cmd: &Json) -> Result<ControlCommand, Codec
             value: req_str(cmd, "value")?,
         }),
         "undo_turn" => Ok(ControlCommand::UndoTurn),
-        "pin_latent_packet" => {
-            let packet_id = req_str(cmd, "packet_id")?;
-            if packet_id.trim().is_empty() {
-                return Err(CodecError::bad_request(
-                    "pin_latent_packet.packet_id must be non-empty",
-                ));
-            }
-            Ok(ControlCommand::PinLatentPacket { packet_id })
-        }
-        "evict_latent_packet" => {
-            let packet_id = req_str(cmd, "packet_id")?;
-            if packet_id.trim().is_empty() {
-                return Err(CodecError::bad_request(
-                    "evict_latent_packet.packet_id must be non-empty",
-                ));
-            }
-            Ok(ControlCommand::EvictLatentPacket { packet_id })
-        }
+        "pin_latent_packet" => Ok(ControlCommand::PinLatentPacket {
+            packet_id: req_nonempty(
+                cmd,
+                "packet_id",
+                true,
+                "pin_latent_packet.packet_id must be non-empty",
+            )?,
+        }),
+        "evict_latent_packet" => Ok(ControlCommand::EvictLatentPacket {
+            packet_id: req_nonempty(
+                cmd,
+                "packet_id",
+                true,
+                "evict_latent_packet.packet_id must be non-empty",
+            )?,
+        }),
         "force_cold_search" => Ok(ControlCommand::ForceColdSearch),
         other => Err(CodecError::bad_request(format!(
             "unknown ControlCommand op `{other}`"

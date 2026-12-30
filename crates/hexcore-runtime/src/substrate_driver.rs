@@ -1,4 +1,6 @@
-//! Multi-lane [`ProfilePoolRouter`] resident surface loop and glass-box route telemetry.
+#![forbid(unsafe_code)]
+
+//! Resident UDS surface loop backed by a persona-free [`crate::substrate_pool::SubstrateBackendPool`].
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -11,27 +13,27 @@ use hexcore_ports::surface::{ControlCommand, SubmissionKind, SurfaceEvent, Workf
 use hexcore_ports::telemetry::TelemetryPort;
 use hexcore_sandbox::LinuxOsSandbox;
 
-use crate::profile_control::{
-    PoolTurnDeps, apply_pool_control, execute_pool_prompt_loop, refresh_idle_pool_lanes,
-    sync_pool_with_active_session,
-};
-use crate::profile_router::ProfilePoolRouter;
 use crate::protocol_uds::helpers::ParkAction;
 use crate::protocol_uds::{driver_bridge, emit, reconcile};
 use crate::session::SessionConfig;
+use crate::substrate_control::{
+    SubstrateTurnDeps, apply_substrate_control, execute_substrate_prompt_loop,
+    handle_substrate_resolve_park, sync_pool_with_active_session,
+};
+use crate::substrate_pool::SubstrateBackendPool;
 use crate::surface_driver::{InteractiveSurfaceDriver, SessionSupervisor, SurfaceChannel};
 
 impl InteractiveSurfaceDriver {
-    /// Runs the blocking interactive UDS loop backed by a multi-lane [`ProfilePoolRouter`].
-    pub fn run_pool_loop(
+    /// Runs the blocking interactive UDS loop backed by a [`SubstrateBackendPool`].
+    pub fn run_substrate_loop(
         channel: &SurfaceChannel,
-        pool: &mut ProfilePoolRouter,
+        pool: &mut SubstrateBackendPool,
         base_cfg: &SessionConfig,
         spent_nusd: &AtomicU64,
         telemetry: &dyn TelemetryPort,
     ) {
         let mut sandbox = LinuxOsSandbox::default();
-        run_profile_pool_loop_with_sandbox(
+        run_substrate_pool_loop_with_sandbox(
             channel,
             pool,
             base_cfg,
@@ -42,28 +44,41 @@ impl InteractiveSurfaceDriver {
     }
 }
 
-/// Runs the blocking interactive UDS loop backed by a multi-lane [`ProfilePoolRouter`].
-pub fn run_profile_pool_loop(
+/// Runs the blocking interactive UDS loop backed by a [`SubstrateBackendPool`].
+pub fn run_substrate_pool_loop(
     channel: &SurfaceChannel,
-    pool: &mut ProfilePoolRouter,
+    pool: &mut SubstrateBackendPool,
     base_cfg: &SessionConfig,
     spent_nusd: &AtomicU64,
     telemetry: &dyn TelemetryPort,
 ) {
-    InteractiveSurfaceDriver::run_pool_loop(channel, pool, base_cfg, spent_nusd, telemetry);
+    InteractiveSurfaceDriver::run_substrate_loop(channel, pool, base_cfg, spent_nusd, telemetry);
 }
 
-/// Runs the blocking interactive UDS loop backed by [`ProfilePoolRouter`] with an explicit sandbox.
-pub fn run_profile_pool_loop_with_sandbox<S: OsSandboxPort>(
+/// Runs the blocking interactive UDS loop backed by [`SubstrateBackendPool`] with an explicit sandbox.
+pub fn run_substrate_pool_loop_with_sandbox<S: OsSandboxPort>(
     channel: &SurfaceChannel,
-    pool: &mut ProfilePoolRouter,
+    pool: &mut SubstrateBackendPool,
     base_cfg: &SessionConfig,
     spent_nusd: &AtomicU64,
     telemetry: &dyn TelemetryPort,
     sandbox: &mut S,
 ) {
     let mut supervisor = {
-        let router = pool.runner_router();
+        let router = match pool.primary_router() {
+            Ok(r) => r,
+            Err(err) => {
+                reconcile::append_tui_diagnostic_log(
+                    TurnId(0),
+                    &format!("failed to resolve primary substrate endpoint: {err}"),
+                );
+                channel.push_event(SurfaceEvent::TextDelta {
+                    turn_id: TurnId(0),
+                    delta: format!("[error] failed to resolve substrate endpoint: {err}"),
+                });
+                return;
+            }
+        };
         match SessionSupervisor::open(base_cfg.clone(), &router) {
             Ok(s) => s,
             Err(err) => {
@@ -80,17 +95,16 @@ pub fn run_profile_pool_loop_with_sandbox<S: OsSandboxPort>(
         }
     };
     supervisor.attach_model_health(Arc::clone(&channel.v1_state().model_health));
-    crate::protocol_uds::route_evidence::set_v1_pool_capabilities(
+    crate::protocol_uds::route_evidence::set_v1_pool_models(
         channel.v1_state(),
-        pool.has_tandem(),
-        pool.has_arbiter(),
+        pool.eligible_models_for_uds(),
     );
     sync_pool_with_active_session(&mut supervisor, pool);
 
     if base_cfg.reasoning_effort != ReasoningEffort::Auto
         && let Err(err) = pool.set_reasoning_effort(base_cfg.reasoning_effort)
     {
-        eprintln!("initial pool reasoning effort skipped: {err}");
+        eprintln!("initial substrate reasoning effort skipped: {err}");
     }
 
     let startup_status = supervisor.active().core_state().turn_status;
@@ -121,21 +135,23 @@ pub fn run_profile_pool_loop_with_sandbox<S: OsSandboxPort>(
             continue;
         };
         driver_bridge::handle_idle_v1_ticks(channel, &mut supervisor);
-        refresh_idle_pool_lanes(&supervisor, pool);
         let req_id = sub.request_id.0;
 
         match sub.kind {
             SubmissionKind::NewTurn { text, workflow } => {
-                active_workflow = workflow.unwrap_or(WorkflowKind::Generalist);
+                active_workflow = match workflow {
+                    Some(wf) => wf,
+                    None => WorkflowKind::Generalist,
+                };
                 let usable_in = supervisor.usable_input_tokens();
-                let mut deps = PoolTurnDeps {
+                let mut deps = SubstrateTurnDeps {
                     channel,
                     usable_input_tokens: usable_in,
                     spent_nusd,
                     telemetry,
                     sandbox,
                 };
-                last_aborted_turn = execute_pool_prompt_loop(
+                last_aborted_turn = execute_substrate_prompt_loop(
                     &mut deps,
                     supervisor.active_mut(),
                     pool,
@@ -147,14 +163,14 @@ pub fn run_profile_pool_loop_with_sandbox<S: OsSandboxPort>(
             }
             SubmissionKind::FollowUp { text } => {
                 let usable_in = supervisor.usable_input_tokens();
-                let mut deps = PoolTurnDeps {
+                let mut deps = SubstrateTurnDeps {
                     channel,
                     usable_input_tokens: usable_in,
                     spent_nusd,
                     telemetry,
                     sandbox,
                 };
-                last_aborted_turn = execute_pool_prompt_loop(
+                last_aborted_turn = execute_substrate_prompt_loop(
                     &mut deps,
                     supervisor.active_mut(),
                     pool,
@@ -188,14 +204,14 @@ pub fn run_profile_pool_loop_with_sandbox<S: OsSandboxPort>(
                 note,
             } => {
                 let usable_in = supervisor.usable_input_tokens();
-                let mut deps = PoolTurnDeps {
+                let mut deps = SubstrateTurnDeps {
                     channel,
                     usable_input_tokens: usable_in,
                     spent_nusd,
                     telemetry,
                     sandbox,
                 };
-                let next_steer = crate::profile_park::handle_pool_resolve_park(
+                let next_steer = handle_substrate_resolve_park(
                     &mut deps,
                     &mut supervisor,
                     pool,
@@ -209,7 +225,7 @@ pub fn run_profile_pool_loop_with_sandbox<S: OsSandboxPort>(
                 );
                 if let Some((steer_text, wf)) = next_steer {
                     active_workflow = wf;
-                    last_aborted_turn = execute_pool_prompt_loop(
+                    last_aborted_turn = execute_substrate_prompt_loop(
                         &mut deps,
                         supervisor.active_mut(),
                         pool,
@@ -225,7 +241,7 @@ pub fn run_profile_pool_loop_with_sandbox<S: OsSandboxPort>(
                     name: format!("fork-{}", supervisor.session_names().len() + 1),
                     from_event: Some(from_event),
                 };
-                let event = apply_pool_control(&mut supervisor, cmd, pool, spent_nusd);
+                let event = apply_substrate_control(&mut supervisor, cmd, pool, spent_nusd);
                 finish_control_event(
                     channel,
                     &supervisor,
@@ -240,7 +256,7 @@ pub fn run_profile_pool_loop_with_sandbox<S: OsSandboxPort>(
                     cmd,
                     ControlCommand::SessionSwitch { .. } | ControlCommand::SessionNew { .. }
                 );
-                let event = apply_pool_control(&mut supervisor, cmd, pool, spent_nusd);
+                let event = apply_substrate_control(&mut supervisor, cmd, pool, spent_nusd);
                 if is_switch {
                     sync_pool_with_active_session(&mut supervisor, pool);
                 }

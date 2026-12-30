@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Mode-aware grounded system prompts and Platonic Reasoning (`arXiv:2611.41696`)
-//! orthogonal-residual warrant abstention for `Clotho` <-> `Lachesis` <-> `Atropos`.
+//! orthogonal-residual warrant abstention across substrate endpoints.
 //!
 //! Strictly model-agnostic (`xtask arch` rule compliant).
 //! Time complexity: `O(1)` for prompt construction and warrant gating.
@@ -122,7 +122,7 @@ pub fn mode_system_prompt_for_profile(
             format!(
                 concat!(
                     "You are HexCore in Research Mode, applying Platonic Reasoning (`arXiv:2611.41696`, Balestriero & LeCun) over a confined Sovereign workspace. ",
-                    "Separate invariant formal constraints, empirical metrics, falsifiers, and cryptographic `ExecutionReceipt`s (the Platonic task core) from surface model dialect so `Clotho` (edge), `Lachesis` (router), and `Atropos` (frontier verifier) share lossless handoffs. ",
+                    "Separate invariant formal constraints, empirical metrics, falsifiers, and cryptographic `ExecutionReceipt`s (the Platonic task core) from surface model dialect so local-edge, structured-decision, and escalated deliberative endpoints share lossless handoffs. ",
                     "Use {research_tools} to ground empirical claims; if the research scope, timeframe, or target source is ambiguous, prompt the user briefly before burning search hops. ",
                     "Enforce the Orthogonal-Residual Warrant Abstention Gate: whenever an empirical claim lies outside verified evidence (`residual_ratio > tau_warrant`), mark it `Indeterminate` or `Contested` clearly rather than confabulating.",
                 ),

@@ -8,6 +8,8 @@ use std::path::Path;
 pub mod bind_mounts;
 pub mod confined_fs;
 mod os_sandbox;
+#[cfg(target_os = "linux")]
+mod pipe_poll;
 pub use bind_mounts::validate_extra_rw_bind;
 pub use confined_fs::LinuxConfinedFs;
 pub use os_sandbox::{LinuxOsSandbox, configure_isolated_process_group};
@@ -31,7 +33,7 @@ mod imp {
     use std::env;
     use std::ffi::CString;
     use std::fs::{self, File};
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
@@ -185,7 +187,7 @@ mod imp {
         filter: *const SockFilter,
     }
 
-    const SIGKILL_NUM: c_int = 9;
+    use crate::pipe_poll::{SIGKILL_NUM, wait_child_ppoll_pidfd};
 
     unsafe extern "C" {
         fn syscall(number: c_long, ...) -> c_long;
@@ -421,7 +423,15 @@ mod imp {
         // SAFETY: `ruleset_raw >= 0` is a valid Landlock ruleset descriptor.
         let ruleset = unsafe { OwnedFd::from_raw_fd(ruleset_raw as RawFd) };
 
-        for sys_path in ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache"] {
+        for sys_path in [
+            "/usr",
+            "/bin",
+            "/lib",
+            "/lib64",
+            "/etc/ld.so.cache",
+            "/nix/store",
+            "/run/current-system/sw",
+        ] {
             let p = Path::new(sys_path);
             if !p.exists() {
                 continue;
@@ -709,7 +719,13 @@ mod imp {
         let mut cmd = Command::new(bwrap_path);
         cmd.args(["--unshare-all", "--die-with-parent", "--clearenv"]);
         cmd.args(["--ro-bind", "/usr", "/usr"]);
-        for sys_link in ["/bin", "/lib", "/lib64"] {
+        for sys_link in [
+            "/bin",
+            "/lib",
+            "/lib64",
+            "/nix/store",
+            "/run/current-system/sw",
+        ] {
             append_root_mount(&mut cmd, sys_link);
         }
         attach_bwrap_seccomp_fd(&mut cmd, &seccomp_rx, 0, 0);
@@ -738,48 +754,6 @@ mod imp {
             core_dumps_disabled: true,
             env_secrets_scrubbed: true,
         })
-    }
-
-    fn read_capped<R: Read + Send>(
-        mut reader: R,
-        cap: usize,
-        drain_overflow_to_eof: bool,
-        overflow_signal: &std::sync::atomic::AtomicBool,
-    ) -> std::io::Result<(Vec<u8>, bool)> {
-        if !drain_overflow_to_eof {
-            let mut buf = Vec::with_capacity(cap.min(8192));
-            let mut handle = reader.by_ref().take((cap as u64).saturating_add(1));
-            handle.read_to_end(&mut buf)?;
-            let exceeded = buf.len() > cap;
-            if exceeded {
-                overflow_signal.store(true, std::sync::atomic::Ordering::Release);
-                buf.truncate(cap);
-            }
-            return Ok((buf, exceeded));
-        }
-        let mut buf = Vec::with_capacity(cap.min(8192));
-        let mut exceeded = false;
-        let mut scratch = [0u8; 8192];
-        loop {
-            match reader.read(&mut scratch) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let rem = cap.saturating_sub(buf.len());
-                    if rem > 0 {
-                        let copy_n = n.min(rem);
-                        buf.extend_from_slice(&scratch[..copy_n]);
-                        if n > copy_n {
-                            exceeded = true;
-                        }
-                    } else {
-                        exceeded = true;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Ok((buf, exceeded))
     }
 
     fn is_safe_shell_rel(rel: &str) -> bool {
@@ -888,7 +862,13 @@ mod imp {
             "/usr",
             "/usr",
         ]);
-        for sys_link in ["/bin", "/lib", "/lib64"] {
+        for sys_link in [
+            "/bin",
+            "/lib",
+            "/lib64",
+            "/nix/store",
+            "/run/current-system/sw",
+        ] {
             append_root_mount(&mut cmd, sys_link);
         }
         let canon_str = canon_ws.to_string_lossy();
@@ -999,57 +979,20 @@ mod imp {
         };
         let deadline = std::time::Instant::now()
             + std::time::Duration::from_millis(effective_timeout_ms.clamp(25, 600_000));
-        let drain_overflow = !fail_on_overflow;
-        let overflow_signal = std::sync::atomic::AtomicBool::new(false);
-
-        let (out_res, err_res, wait_res, timed_out) = std::thread::scope(|s| {
-            let h_out =
-                s.spawn(|| read_capped(stdout, max_output_bytes, drain_overflow, &overflow_signal));
-            let h_err =
-                s.spawn(|| read_capped(stderr, max_output_bytes, drain_overflow, &overflow_signal));
-            let mut did_timeout = false;
-            let status_res = loop {
-                match child.try_wait() {
-                    Ok(Some(st)) => break Ok(Some(st)),
-                    Ok(None) => {
-                        if fail_on_overflow
-                            && overflow_signal.load(std::sync::atomic::Ordering::Acquire)
-                        {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break Ok(None);
-                        }
-                        if std::time::Instant::now() >= deadline {
-                            did_timeout = true;
-                            // `bwrap --die-with-parent` kills the entire unshared PID namespace on SIGKILL.
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break Ok(None);
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    Err(e) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break Err(e);
-                    }
-                }
-            };
-            let o = h_out
-                .join()
-                .map_err(|_| std::io::Error::other("stdout reader panicked"));
-            let e = h_err
-                .join()
-                .map_err(|_| std::io::Error::other("stderr reader panicked"));
-            (o, e, status_res, did_timeout)
-        });
-
-        let (stdout_bytes, out_exceeded) = out_res
-            .and_then(|r| r)
-            .map_err(|e| SandboxError::SpawnFailed(format!("stdout pipe read failed: {e}")))?;
-        let (mut stderr_bytes, err_exceeded) = err_res
-            .and_then(|r| r)
-            .map_err(|e| SandboxError::SpawnFailed(format!("stderr pipe read failed: {e}")))?;
+        let crate::pipe_poll::PipePollResult {
+            stdout: (stdout_bytes, out_exceeded),
+            stderr: (mut stderr_bytes, err_exceeded),
+            exit_status: maybe_status,
+            did_timeout: timed_out,
+        } = wait_child_ppoll_pidfd(
+            &mut child,
+            stdout,
+            stderr,
+            max_output_bytes,
+            deadline,
+            fail_on_overflow,
+        )
+        .map_err(|e| SandboxError::SpawnFailed(format!("ppoll/pidfd wait failed: {e}")))?;
 
         if fail_on_overflow && (out_exceeded || err_exceeded) {
             return Err(SandboxError::OutputLimitExceeded {
@@ -1058,8 +1001,6 @@ mod imp {
             });
         }
 
-        let maybe_status =
-            wait_res.map_err(|e| SandboxError::SpawnFailed(format!("child wait failed: {e}")))?;
         let exit_code = if timed_out {
             let note =
                 format!("\n[timeout] confined shell_exec exceeded {effective_timeout_ms} ms");

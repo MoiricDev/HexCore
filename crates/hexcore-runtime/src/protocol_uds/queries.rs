@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use hexcore_app::lineage::SystemProfileId;
 use hexcore_kernel::ledger::{SessionEvent, SessionLedger, WorkItemId};
 use hexcore_ports::provider::{ACUMEN_DEFAULT_MODEL, ProviderPreset};
 use hexcore_protocol::{
@@ -211,14 +210,21 @@ pub fn configured_model_ids(
     ids
 }
 
+fn short_display_slug(model_id: &str) -> String {
+    match model_id.rsplit('/').next() {
+        Some(s) if !s.is_empty() => String::from(s),
+        _ => String::from(model_id),
+    }
+}
+
 pub fn list_models(v1: &V1ChannelState) -> ResponseResult {
-    let (raw_active, clock_cfg, pool_caps) = {
+    let (raw_active, clock_cfg, pool_models) = {
         let st = v1.inner.lock().unwrap_or_else(|e| e.into_inner());
         let active = st
             .sessions
             .get(&st.active_work_item_id)
             .map_or_else(|| String::from("unconfigured"), |s| s.model_id.clone());
-        (active, st.clock_cfg.clone(), st.pool_capabilities)
+        (active, st.clock_cfg.clone(), st.pool_models.clone())
     };
     if raw_active == "unconfigured" && clock_cfg.is_none() {
         return ResponseResult::ListModels {
@@ -226,24 +232,27 @@ pub fn list_models(v1: &V1ChannelState) -> ResponseResult {
             active_model_id: raw_active,
         };
     }
-    let active_profile = SystemProfileId::normalize_requested_profile_or_legacy(&raw_active);
-    let active_model_id = String::from(active_profile.as_str());
     let fallback_ctx = clock_cfg
         .as_ref()
         .map_or(229_376, |c| c.usable_input_tokens.max(1));
 
-    let profiles = match v1
+    let entries = match v1
         .model_health
-        .available_profiles(clock_cfg.as_ref(), pool_caps)
+        .healthy_models(clock_cfg.as_ref(), pool_models.as_deref())
     {
-        Ok(list) if !list.is_empty() => list,
-        _ => vec![(active_profile, fallback_ctx)],
+        Some(list) if !list.is_empty() => list,
+        _ => vec![(raw_active.clone(), fallback_ctx)],
     };
-    let models = profiles
+    let active_model_id = if entries.iter().any(|(m, _)| m == &raw_active) {
+        raw_active
+    } else {
+        entries[0].0.clone()
+    };
+    let models = entries
         .into_iter()
-        .map(|(profile, ctx)| ModelInfo {
-            model_id: String::from(profile.as_str()),
-            display_name: String::from(profile.display_name()),
+        .map(|(model_id, ctx)| ModelInfo {
+            display_name: short_display_slug(&model_id),
+            model_id,
             context_window: ctx,
         })
         .collect();

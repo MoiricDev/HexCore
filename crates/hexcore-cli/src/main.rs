@@ -9,7 +9,7 @@ mod cmd_home;
 mod config;
 mod credentials;
 mod model_health;
-mod profile_daemon;
+mod substrate_daemon;
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt::Write as _;
@@ -150,9 +150,7 @@ fn detect_enclosing_vcs_root(start: &Path) -> Option<(String, std::path::PathBuf
     None
 }
 
-/// Enforces 4-tier workspace root precedence (`HX-SPEC-05`):
-/// `(1) explicit --repo` > `(2) --confined-home or HEXCORE_AGENT_HOME` >
-/// `(3) enclosing .jj/.git root iff != $HOME and != /` > `(4) confined hexagent home`.
+/// Enforces 4-tier workspace root precedence (`HX-SPEC-05`).
 fn resolve_repos_or_detect_vcs(
     explicit_repos: &[(String, String)],
     confined_home: bool,
@@ -1372,7 +1370,7 @@ fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(
     let wal_dir = default_sessions_wal_dir();
     emit_edit_posture_warning(edit_posture);
     let saved = load_user_config_fail_closed(opts.profile.is_some())?;
-    let effective = profile_daemon::resolve_daemon_effective(&saved, opts.profile.as_deref())?;
+    let effective = substrate_daemon::resolve_daemon_effective(&saved, opts.profile.as_deref())?;
     let spindle_app = "hexcore-daemon";
     let telemetry: Arc<dyn TelemetryPort> = if opts.no_fabric {
         Arc::new(NoopTelemetryPort)
@@ -1613,14 +1611,16 @@ fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(
         };
         let provider_url = cfg.base_url.clone();
         let probe = model_health::openai_health_probe(&cfg);
-        let mut pool = profile_daemon::build_cloud_profile_pool(&cfg, preset, probe.as_ref())?;
-        let runner_backing = pool.resolved_models().runner.clone();
+        let mut pool = substrate_daemon::build_cloud_substrate_pool(&cfg, preset, probe.as_ref())?;
+        let primary_backing = pool
+            .active_model_id()
+            .map_or_else(|| cfg.model.clone(), str::to_owned);
         let mut session_cfg = build_session_config(
             spindle_app,
             &system,
             "",
             &provider_url,
-            &runner_backing,
+            &primary_backing,
             opts.max_turns,
             max_tokens,
             repos,
@@ -1631,8 +1631,8 @@ fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(
         apply_interactive_extras(&mut session_cfg, extras);
         session_cfg.provider_preset = Some(preset);
         let active_prof = effective.active_profile.as_deref();
-        profile_daemon::apply_initial_system_profile(&mut pool, &mut session_cfg, active_prof)?;
-        let res = profile_daemon::run_pool_resident_daemon(
+        substrate_daemon::apply_initial_custody_mode(&mut pool, active_prof);
+        let res = substrate_daemon::run_pool_resident_daemon(
             &sock_path,
             &session_cfg,
             &spent_nusd,

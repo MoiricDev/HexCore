@@ -1,7 +1,6 @@
 //! Composition-root library wiring adapters, ports, and `hexcore-kernel`.
 
 pub mod agent_home;
-pub(crate) mod arbiter_verdict;
 pub mod catalog;
 pub mod cloud_tools;
 mod composite_lanes;
@@ -26,17 +25,17 @@ mod posture;
 pub mod pre_ground;
 pub mod pricing;
 pub mod probes;
-mod profile_arbiter;
-mod profile_control;
-pub mod profile_driver;
 pub mod profile_gate;
-pub(crate) mod profile_park;
-pub mod profile_router;
-mod profile_sidecar;
 pub mod protocol_uds;
 mod rustc_diag;
 pub mod session;
+mod shell_receipt;
 pub mod shell_tools;
+mod substrate_control;
+pub mod substrate_driver;
+mod substrate_park;
+pub mod substrate_pool;
+mod substrate_turn;
 pub mod surface_driver;
 pub mod toolbelt_profile;
 pub mod transducer;
@@ -52,14 +51,11 @@ pub use agent_home::{
     render_declarative_bootstrap_spec, resolve_or_bootstrap_agent_home,
 };
 pub use composite_lanes::{
-    AstChunkMeta, CodeIndexPort, CompositeOrchestrator, ComputeTopology, DrexGateConfig,
-    MIN_TURN2_CACHE_HIT_RATIO, PureCodeIndex, RoutePolicy, chunk_rust_source,
-    lane_session_affinity_key,
+    AstChunkMeta, CodeIndexPort, CompositeOrchestrator, ComputeTopology, CustodyMode,
+    DrexGateConfig, MIN_TURN2_CACHE_HIT_RATIO, PureCodeIndex, RoutePolicy, chunk_rust_source,
+    is_topology_compatible, lane_session_affinity_key, query_has_concrete_code_anchors,
 };
-pub use composite_pipeline::{
-    CompositeRetrievalPipeline, FunnelServices, RetrievalTurnReceipt,
-    query_has_concrete_code_anchors,
-};
+pub use composite_pipeline::{CompositeRetrievalPipeline, FunnelServices, RetrievalTurnReceipt};
 pub use config::{
     ProfileConfig, ResolvedUserConfig, UserConfig, default_config_path, load_config, save_config,
     validate_profile_name,
@@ -73,11 +69,17 @@ pub use dialect_registry::{
 };
 pub use github_tools::{exec_github_tool_gated, exec_github_tool_with_port, github_tool_specs};
 pub use hexcore_app::{
-    CAPABILITY_DESCRIPTORS, CapabilityDescriptor, ModelLineageKey, SpecialistRole, SystemProfileId,
-    assess_warrants, assess_warrants_owned, evaluate_voc, grade_council_disagreement,
+    CAPABILITY_DESCRIPTORS, CapabilityDescriptor, DeterministicRelationVerdict,
+    DeterministicStateTable, DirectedFactEdge, HEXCORE_FAST_PATH_BUDGET_US, HexCoreStageTimingsUs,
+    MAX_PREGROUND_REGISTERS, ModelLineageKey, RegisterOp, RegisterSlot, RegisterTransition,
+    SUBSTRATE_CAP_COMPRESSOR, SUBSTRATE_CAP_DELIBERATIVE, SUBSTRATE_CAP_EMBED,
+    SUBSTRATE_CAP_STRUCTURED_DECISION, SUBSTRATE_CAP_VERIFY, StateDeltaError,
+    SubstrateEndpointMetrics, assess_warrants, assess_warrants_owned, compute_net_voc_q16,
+    evaluate_voc, grade_council_disagreement, is_custom_account_adapter, is_language_chat_model,
     parse_json_document, parse_model_increment, parse_tool_envelope, plan_prefix_slots,
-    prune_superseded_increments, resolve_latest_for_role, resolve_model_dialect,
-    step_kernel_session, step_reasoning_budget,
+    project_deterministic_state_delta, prune_healthy_chat_models, prune_superseded_increments,
+    resolve_model_dialect, select_substrate_endpoint_index, step_kernel_session,
+    step_reasoning_budget, verify_directed_relation_against_facts,
 };
 pub use hexcore_kernel::context::{ConvergencePolicy, ModelDialect};
 pub use hexcore_memory::WalLedgerStore;
@@ -99,15 +101,9 @@ pub use platonic::{
 };
 pub use pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nusd};
 pub use probes::{profile_probe_tool_spec, verify_probe_tool_spec};
-pub use profile_driver::{run_profile_pool_loop, run_profile_pool_loop_with_sandbox};
-pub use profile_router::{
-    MAX_ARBITER_BLACKBOARD_BYTES, MAX_ARBITER_BLACKBOARD_TOKENS, ProfilePoolRouter,
-    ResolvedLaneModels, RouteReceipt, turn_is_clean_synthesis_seam,
-};
 pub use protocol_uds::{
-    FIREWORKS_GLM_ARBITER_MODEL, FIREWORKS_GLM_FLASH_MODEL, FIREWORKS_MINIMAX_MODEL,
-    LaneTierFallback, ModelHealthProbe, ModelHealthRegistry, ResolvedLaneTiers,
-    configured_model_ids, resolve_all_lane_tiers, resolve_lane_tier_with_fallback,
+    LaneTierFallback, ModelHealthProbe, ModelHealthRegistry, configured_model_ids,
+    filter_new_lane_tier_warnings, resolve_lane_tier_with_fallback,
 };
 pub use rustc_diag::{RustcDiagnosticSpan, has_error_diagnostics, parse_rustc_json_diagnostics};
 pub use session::{
@@ -115,6 +111,10 @@ pub use session::{
     SessionConfig, SessionDriver, SessionOutcome, ToolExecTrace, TurnTrace,
 };
 pub use shell_tools::{ExecutionReceipt, PersistentShellState};
+pub use substrate_driver::{run_substrate_pool_loop, run_substrate_pool_loop_with_sandbox};
+pub use substrate_pool::{
+    RegisteredEndpoint, SubstrateBackendPool, SubstrateRouteReceipt, format_failed_tool_witness,
+};
 pub use surface_driver::{InteractiveSurfaceDriver, SessionSupervisor, SurfaceChannel};
 pub use transducer::{
     CegisReportOutcome, ClaimEpistemicStatus, GroundedClaim, GroundedReport,
