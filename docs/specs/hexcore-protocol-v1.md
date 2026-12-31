@@ -310,6 +310,7 @@ Because the checks and the state change happen atomically under one lock, two cl
 | `turn_stopped` | `turn_id`, `reason` ∈ `aborted \| error \| budget \| shutdown \| park_expired` | Emitted immediately before `turn_done` **if and only if** `stop_reason` ∈ `aborted \| error \| budget \| shutdown \| park_expired`, with `reason` equal to `stop_reason`. It is not emitted for `completed` or `park_rejected`. |
 | `turn_done` | `turn_id`, `success`, `stop_reason` ∈ `completed \| aborted \| error \| budget \| shutdown \| park_rejected \| park_expired`, `pending_soft_interrupts` (u32), `status` ∈ `sealed \| interrupted` | Exactly once per `turn_started`. `success == true` iff `stop_reason == completed`. `status` is `sealed` for `completed \| park_rejected` and `interrupted` for `aborted \| error \| budget \| shutdown \| park_expired`. `pending_soft_interrupts` counts steers that arrived after the turn's cutoff and will apply to the next turn. |
 | `soft_interrupt` | `source` ∈ `user_steer \| file_activity \| budget`, `client_id?`, `note` | Capability `soft_interrupt` |
+| `latent_memory` | `gdn_state_bytes` (u64), `hola_active_slots` (u32), `hlpt_shared_kv_bytes` (u64), `loop_dedup_pruned_tokens` (u64), `engram_hit_bps` (u16 `<= 10000`), `conformal_wealth_q16` (u64), `ville_alarm` (bool), `loop_kl_shift_q16?` (`u32 \| null`), `council_jsd_q16?` (`u32 \| null`) | Integer-only latent memory and Gate-0 conformal / Lag-1 loop-shift telemetry (`CAP_LATENT_MEMORY = "latent_memory"`). |
 
 ### 8.3 Capability gating
 
