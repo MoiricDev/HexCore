@@ -372,6 +372,7 @@ dependencies = [
  "hexcore-arena",
  "hexcore-cloud-compute",
  "hexcore-code-index",
+ "hexcore-dialect-pool",
  "hexcore-kernel",
  "hexcore-memory",
  "hexcore-ports",

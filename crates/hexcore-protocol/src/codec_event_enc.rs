@@ -309,6 +309,8 @@ pub(crate) fn push_sequenced_event(out: &mut String, ev: &SequencedEvent) {
             engram_hit_bps,
             conformal_wealth_q16,
             ville_alarm,
+            loop_kl_shift_q16,
+            council_jsd_q16,
         } => {
             out.push_str(",\"type\":\"latent_memory\"");
             for (k, v) in [
@@ -324,6 +326,14 @@ pub(crate) fn push_sequenced_event(out: &mut String, ev: &SequencedEvent) {
             }
             out.push_str(",\"ville_alarm\":");
             push_bool(out, *ville_alarm);
+            if let Some(shift) = loop_kl_shift_q16 {
+                out.push_str(",\"loop_kl_shift_q16\":");
+                push_u64(out, u64::from(*shift));
+            }
+            if let Some(jsd) = council_jsd_q16 {
+                out.push_str(",\"council_jsd_q16\":");
+                push_u64(out, u64::from(*jsd));
+            }
         }
         EventPayload::Gated => out.push_str(",\"type\":\"gated\""),
     }

@@ -17,6 +17,7 @@ hexcore-app.workspace = true
 hexcore-arena.workspace = true
 hexcore-cloud-compute.workspace = true
 hexcore-code-index.workspace = true
+hexcore-dialect-pool.workspace = true
 hexcore-kernel.workspace = true
 hexcore-memory.workspace = true
 hexcore-ports.workspace = true

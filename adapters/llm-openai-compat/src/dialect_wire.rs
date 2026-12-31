@@ -31,6 +31,22 @@ pub(crate) fn infer_openai_descriptor(
     desc
 }
 
+fn fallback_codec_for_wire_model(model: &str) -> ReasoningEffortCodec {
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("deepseek-v4p1")
+        || lower.contains("deepseek-v4.1")
+        || lower.contains("deepseek-v4-1")
+    {
+        ReasoningEffortCodec::ContinuousScale100
+    } else if lower.contains("glm-5p4") || lower.contains("glm-5.4") {
+        ReasoningEffortCodec::TriLevelLowHighMax
+    } else if lower.contains("glm-5p3") || lower.contains("glm-5.3") {
+        ReasoningEffortCodec::StandardLevelsNoNone
+    } else {
+        ReasoningEffortCodec::StandardLevels
+    }
+}
+
 /// Serializes `service_tier`, codec-governed `reasoning_effort`, `reasoning_history`,
 /// and `prompt_cache_key` strictly from the resolved [`ModelDialect`].
 pub(crate) fn push_dialect_wire_fields(
@@ -48,7 +64,7 @@ pub(crate) fn push_dialect_wire_fields(
     let resolved = if dialect.family_id == "generic"
         && dialect.execution.effort_codec == ReasoningEffortCodec::StandardLevels
     {
-        effort.wire_value_for_model(wire_model)
+        effort.wire_value_for_codec(fallback_codec_for_wire_model(wire_model))
     } else {
         effort.wire_value_for_codec(dialect.execution.effort_codec)
     };

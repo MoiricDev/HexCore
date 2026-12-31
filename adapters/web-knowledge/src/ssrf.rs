@@ -3,7 +3,7 @@
 //! Strict SSRF IP guard and HTTPS-only URL validator (`HX1-H1`).
 //!
 //! Blocks loopback (`127.0.0.0/8`, `::1`), RFC1918 private ranges, link-local and
-//! cloud metadata (`169.254.0.0/16`, `fe80::/10`), CGNAT/Tailscale (`100.64.0.0/10`),
+//! cloud metadata (`169.254.0.0/16`, `fe80::/10`), RFC 6598 CGNAT (`100.64.0.0/10`),
 //! IPv6 ULA (`fc00::/7`), IPv4-mapped IPv6 bypasses, non-HTTPS schemes, userinfo
 //! credentials, and private-IP redirects.
 //!
@@ -26,7 +26,7 @@ pub struct ParsedHttpsUrl {
 
 /// Returns `true` iff `ip` is a globally routable public IP address (`O(1)`).
 ///
-/// Explicitly rejects loopback, RFC1918, CGNAT/Tailscale (`100.64.0.0/10`),
+/// Explicitly rejects loopback, RFC1918, RFC 6598 CGNAT (`100.64.0.0/10`),
 /// link-local / cloud metadata (`169.254.0.0/16`), IPv6 ULA (`fc00::/7`),
 /// IPv6 link-local (`fe80::/10`), multicast, unspecified, documentation,
 /// benchmarking, and IPv4-mapped/NAT64-embedded private addresses.
@@ -49,7 +49,7 @@ fn is_public_routable_ipv4(v4: Ipv4Addr) -> bool {
     if a == 10 {
         return false;
     }
-    // 100.64.0.0/10 (RFC6598 CGNAT / Tailscale)
+    // 100.64.0.0/10 (RFC 6598 CGNAT)
     if a == 100 && (64..=127).contains(&b) {
         return false;
     }
@@ -425,7 +425,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blocks_loopback_rfc1918_metadata_tailscale_and_ula() {
+    fn blocks_loopback_rfc1918_metadata_cgnat_and_ula() {
         let blocked = [
             "127.0.0.1",
             "127.255.255.254",

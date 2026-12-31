@@ -161,9 +161,6 @@ pub(crate) fn prepare_private_uds_listener(
         .map_err(|e| format!("failed to bind Unix socket `{}`: {e}", sock_path.display()))?;
     fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("failed to chmod 0600 `{}`: {e}", sock_path.display()))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("failed to set UDS nonblocking: {e}"))?;
     Ok((listener, lock_file))
 }
 

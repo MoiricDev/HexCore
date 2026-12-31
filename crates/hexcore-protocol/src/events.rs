@@ -151,6 +151,8 @@ pub enum EventPayload {
         engram_hit_bps: u16,
         conformal_wealth_q16: u64,
         ville_alarm: bool,
+        loop_kl_shift_q16: Option<u32>,
+        council_jsd_q16: Option<u32>,
     },
     Gated,
 }

@@ -39,7 +39,7 @@ impl ArchitectureRegime {
 /// Wire encoding contract for `"reasoning_effort"` supported by a model endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ReasoningEffortCodec {
-    /// Standard OpenAI/Fireworks levels (`none`, `low`, `medium`, `high`, `xhigh`, `max`) plus token budgets.
+    /// Named discrete levels (`none`, `low`, `medium`, `high`, `xhigh`, `max`) plus token budgets.
     #[default]
     StandardLevels,
     /// Thinking-only standard transformer rejecting `"none"` (clamps `None -> "low"`).
@@ -293,29 +293,11 @@ pub fn parse_effort_spec(raw: &str) -> Result<(u8, u8, u32), String> {
             1..=100 => Ok((7, num as u8, 0)),
             1_024..=u32::MAX => Ok((8, 0, num)),
             _ => Err(format!(
-                "ambiguous numeric reasoning effort `{num}`; use `1..=100` for DeepSeek V4.1 prompt scale or `>= 1024` for a thinking-token cap"
+                "ambiguous numeric reasoning effort `{num}`; use `1..=100` for a continuous effort scale or `>= 1024` for a thinking-token cap"
             )),
         };
     }
     Err(format!(
         "unsupported reasoning effort `{raw}`; expected `auto`, `none`, `low`, `medium`, `high`, `xhigh`, `max`, `1..=100`, or `>=1024`"
     ))
-}
-
-/// Fallback codec resolution when a caller supplies an unresolved generic dialect.
-#[must_use]
-pub fn fallback_codec_for_model(model: &str) -> ReasoningEffortCodec {
-    let lower = model.to_ascii_lowercase();
-    if lower.contains("deepseek-v4p1")
-        || lower.contains("deepseek-v4.1")
-        || lower.contains("deepseek-v4-1")
-    {
-        ReasoningEffortCodec::ContinuousScale100
-    } else if lower.contains("glm-5p4") || lower.contains("glm-5.4") {
-        ReasoningEffortCodec::TriLevelLowHighMax
-    } else if lower.contains("glm-5p3") || lower.contains("glm-5.3") {
-        ReasoningEffortCodec::StandardLevelsNoNone
-    } else {
-        ReasoningEffortCodec::StandardLevels
-    }
 }

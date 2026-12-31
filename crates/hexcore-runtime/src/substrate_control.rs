@@ -229,6 +229,27 @@ pub(crate) fn execute_substrate_prompt_loop<S: OsSandboxPort>(
             &outcome,
             (deps.usable_input_tokens, t0.elapsed()),
         );
+        let engram_hit_bps = outcome
+            .tokens
+            .cached_read
+            .saturating_mul(10_000)
+            .checked_div(outcome.tokens.billed_input)
+            .map_or(0u16, |bps| bps.min(10_000) as u16);
+        emit::emit_v1_event(
+            channel.v1_state(),
+            wi,
+            EventPayload::LatentMemory {
+                gdn_state_bytes: 0,
+                hola_active_slots: u32::try_from(pool.endpoint_count()).unwrap_or(1),
+                hlpt_shared_kv_bytes: receipt.cached_tokens.saturating_mul(128),
+                loop_dedup_pruned_tokens: u64::from(receipt.stage_timings_us.neural_tokens_saved),
+                engram_hit_bps,
+                conformal_wealth_q16: pool.gate0_guard.wealth_q16(),
+                ville_alarm: pool.gate0_guard.is_escalated(),
+                loop_kl_shift_q16: Some(pool.gate0_guard.last_filtered_shift_q16()),
+                council_jsd_q16: pool.gate0_guard.last_council_jsd_q16(),
+            },
+        );
 
         if session.parked_checkpoint().is_some() || outcome.status == "parked" {
             crate::lane_economics::record_parked_turn_context(wi, &receipt);

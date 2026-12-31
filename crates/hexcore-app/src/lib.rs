@@ -92,8 +92,10 @@ pub use hexcore_kernel::warrant::{
 };
 pub use hexcore_ports::dialect::ModelDialectAdapterPort;
 pub use lineage::{
-    ModelLineageKey, is_custom_account_adapter, is_language_chat_model, parse_model_increment,
-    prune_healthy_chat_models, prune_superseded_increments,
+    ModelLineageKey, is_custom_account_adapter, is_custom_account_adapter_with_catalog,
+    is_language_chat_model, parse_model_increment, prune_healthy_chat_models,
+    prune_healthy_chat_models_with_catalog, prune_superseded_increments,
+    prune_superseded_increments_with_catalog,
 };
 pub use workflows::{
     OwnedToolArgBinding, OwnedToolSlotSpec, PrefixOpOutcome, PrefixPlanReport, PrefixSlotOperation,
