@@ -6,11 +6,15 @@
 use std::path::Path;
 
 pub mod bind_mounts;
+mod bwrap_paths;
 pub mod confined_fs;
 mod os_sandbox;
 #[cfg(target_os = "linux")]
 mod pipe_poll;
 pub use bind_mounts::validate_extra_rw_bind;
+pub use bwrap_paths::{
+    SANDBOX_DEFAULT_PATH, resolve_bwrap_with, resolve_default_bwrap, resolve_probe_true_with,
+};
 pub use confined_fs::LinuxConfinedFs;
 pub use os_sandbox::{LinuxOsSandbox, configure_isolated_process_group};
 
@@ -693,8 +697,7 @@ mod imp {
             Ok(meta) if meta.file_type().is_symlink() => {
                 if let Ok(target) = fs::read_link(p) {
                     let target_str = target.to_string_lossy();
-                    let rel_target = target_str.strip_prefix('/').unwrap_or(&target_str);
-                    cmd.args(["--symlink", rel_target, path]);
+                    cmd.args(["--symlink", target_str.as_ref(), path]);
                 }
             }
             Ok(meta) if meta.is_dir() => {
@@ -729,7 +732,10 @@ mod imp {
             append_root_mount(&mut cmd, sys_link);
         }
         attach_bwrap_seccomp_fd(&mut cmd, &seccomp_rx, 0, 0);
-        cmd.args(["--proc", "/proc", "--dev", "/dev", "--", "/usr/bin/true"]);
+        let (probe_bin, probe_args) = crate::bwrap_paths::resolve_probe_true();
+        cmd.args(["--proc", "/proc", "--dev", "/dev", "--"])
+            .arg(&probe_bin)
+            .args(probe_args);
         let out = cmd.stdin(Stdio::null()).output().map_err(|e| {
             SandboxError::ConfinementUnavailable(format!(
                 "failed to launch bwrap probe {}: {e}",
@@ -851,7 +857,7 @@ mod imp {
             "--clearenv",
             "--setenv",
             "PATH",
-            "/usr/bin:/bin:/opt/cargo/bin:/opt/verus",
+            crate::bwrap_paths::SANDBOX_DEFAULT_PATH,
             "--setenv",
             "HOME",
             "/tmp",
@@ -1019,13 +1025,7 @@ mod imp {
     }
 
     pub fn resolve_default_bwrap() -> PathBuf {
-        for candidate in ["/usr/bin/bwrap", "/bin/bwrap"] {
-            let p = PathBuf::from(candidate);
-            if p.is_file() {
-                return p;
-            }
-        }
-        PathBuf::from("/usr/bin/bwrap")
+        crate::bwrap_paths::resolve_default_bwrap()
     }
 }
 
@@ -1417,8 +1417,9 @@ mod tests {
         };
         let overflow = capped.spawn_confined(
             ConfinedCommand {
-                program: String::from("/usr/bin/head"),
+                program: String::from("/usr/bin/env"),
                 args: vec![
+                    String::from("head"),
                     String::from("-c"),
                     String::from("4096"),
                     String::from("/dev/zero"),
@@ -1453,8 +1454,11 @@ mod tests {
         let masked_out = sbx
             .spawn_confined(
                 ConfinedCommand {
-                    program: String::from("/usr/bin/cat"),
-                    args: vec![String::from("/workspace/secrets/api_token.txt")],
+                    program: String::from("/usr/bin/env"),
+                    args: vec![
+                        String::from("cat"),
+                        String::from("/workspace/secrets/api_token.txt"),
+                    ],
                     workspace_root: dir.path.to_string_lossy().into_owned(),
                     is_mcp_server: false,
                     masked_rel_paths: vec![String::from("secrets")],
