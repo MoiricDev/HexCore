@@ -85,12 +85,73 @@ fn latent_memory_event_roundtrips_integer_only_and_rejects_invalid_fields() {
             engram_hit_bps: 8_750,
             conformal_wealth_q16: 131_072,
             ville_alarm: true,
+            loop_kl_shift_q16: None,
+            council_jsd_q16: None,
         },
     };
     let wire = encode_event(&ev);
     let expected = r#"{"seq":42,"work_item_id":"9","type":"latent_memory","gdn_state_bytes":16777216,"hola_active_slots":6,"hlpt_shared_kv_bytes":67108864,"loop_dedup_pruned_tokens":128,"engram_hit_bps":8750,"conformal_wealth_q16":131072,"ville_alarm":true}"#;
     assert_eq!(wire, expected);
     assert_eq!(decode_event(&wire).expect("decode latent_memory"), ev);
+
+    // Optional loop_kl_shift_q16 and council_jsd_q16 roundtrip cleanly and accept explicit null.
+    let ev_with_shifts = SequencedEvent {
+        seq: 43,
+        work_item_id: 9,
+        payload: EventPayload::LatentMemory {
+            gdn_state_bytes: 16 * 1024 * 1024,
+            hola_active_slots: 6,
+            hlpt_shared_kv_bytes: 64 * 1024 * 1024,
+            loop_dedup_pruned_tokens: 128,
+            engram_hit_bps: 8_750,
+            conformal_wealth_q16: 131_072,
+            ville_alarm: false,
+            loop_kl_shift_q16: Some(16_384),
+            council_jsd_q16: Some(24_000),
+        },
+    };
+    let wire_shifts = encode_event(&ev_with_shifts);
+    assert!(wire_shifts.contains("\"loop_kl_shift_q16\":16384"));
+    assert!(wire_shifts.contains("\"council_jsd_q16\":24000"));
+    assert_eq!(
+        decode_event(&wire_shifts).expect("decode latent_memory with shifts"),
+        ev_with_shifts
+    );
+
+    let wire_null_jsd = r#"{"seq":44,"work_item_id":"9","type":"latent_memory","gdn_state_bytes":16,"hola_active_slots":2,"hlpt_shared_kv_bytes":32,"loop_dedup_pruned_tokens":4,"engram_hit_bps":9000,"conformal_wealth_q16":65536,"ville_alarm":false,"loop_kl_shift_q16":4096,"council_jsd_q16":null}"#;
+    assert_eq!(
+        decode_event(wire_null_jsd).expect("decode null council_jsd_q16"),
+        SequencedEvent {
+            seq: 44,
+            work_item_id: 9,
+            payload: EventPayload::LatentMemory {
+                gdn_state_bytes: 16,
+                hola_active_slots: 2,
+                hlpt_shared_kv_bytes: 32,
+                loop_dedup_pruned_tokens: 4,
+                engram_hit_bps: 9_000,
+                conformal_wealth_q16: 65_536,
+                ville_alarm: false,
+                loop_kl_shift_q16: Some(4_096),
+                council_jsd_q16: None,
+            },
+        }
+    );
+
+    for bad_opt in [
+        r#"{"seq":45,"work_item_id":"9","type":"latent_memory","gdn_state_bytes":1,"hola_active_slots":1,"hlpt_shared_kv_bytes":1,"loop_dedup_pruned_tokens":0,"engram_hit_bps":1000,"conformal_wealth_q16":65536,"ville_alarm":false,"loop_kl_shift_q16":-1}"#,
+        r#"{"seq":45,"work_item_id":"9","type":"latent_memory","gdn_state_bytes":1,"hola_active_slots":1,"hlpt_shared_kv_bytes":1,"loop_dedup_pruned_tokens":0,"engram_hit_bps":1000,"conformal_wealth_q16":65536,"ville_alarm":false,"loop_kl_shift_q16":0.25}"#,
+        r#"{"seq":45,"work_item_id":"9","type":"latent_memory","gdn_state_bytes":1,"hola_active_slots":1,"hlpt_shared_kv_bytes":1,"loop_dedup_pruned_tokens":0,"engram_hit_bps":1000,"conformal_wealth_q16":65536,"ville_alarm":false,"loop_kl_shift_q16":"16384"}"#,
+        r#"{"seq":45,"work_item_id":"9","type":"latent_memory","gdn_state_bytes":1,"hola_active_slots":1,"hlpt_shared_kv_bytes":1,"loop_dedup_pruned_tokens":0,"engram_hit_bps":1000,"conformal_wealth_q16":65536,"ville_alarm":false,"loop_kl_shift_q16":4294967296}"#,
+        r#"{"seq":45,"work_item_id":"9","type":"latent_memory","gdn_state_bytes":1,"hola_active_slots":1,"hlpt_shared_kv_bytes":1,"loop_dedup_pruned_tokens":0,"engram_hit_bps":1000,"conformal_wealth_q16":65536,"ville_alarm":false,"council_jsd_q16":-8}"#,
+        r#"{"seq":45,"work_item_id":"9","type":"latent_memory","gdn_state_bytes":1,"hola_active_slots":1,"hlpt_shared_kv_bytes":1,"loop_dedup_pruned_tokens":0,"engram_hit_bps":1000,"conformal_wealth_q16":65536,"ville_alarm":false,"council_jsd_q16":true}"#,
+        r#"{"seq":45,"work_item_id":"9","type":"latent_memory","gdn_state_bytes":1,"hola_active_slots":1,"hlpt_shared_kv_bytes":1,"loop_dedup_pruned_tokens":0,"engram_hit_bps":1000,"conformal_wealth_q16":65536,"ville_alarm":false,"council_jsd_q16":4294967296}"#,
+    ] {
+        assert_eq!(
+            decode_event(bad_opt).unwrap_err().code,
+            ErrorCode::BadRequest
+        );
+    }
 
     // Reject float fields (integer-only invariant).
     let float_wealth = r#"{"seq":42,"work_item_id":"9","type":"latent_memory","gdn_state_bytes":16,"hola_active_slots":1,"hlpt_shared_kv_bytes":32,"loop_dedup_pruned_tokens":0,"engram_hit_bps":5000,"conformal_wealth_q16":1.5,"ville_alarm":false}"#;

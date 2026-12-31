@@ -17,9 +17,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hexcore_app::CustodyMode;
-use hexcore_app::catalog::{
-    default_usable_input_tokens, resolve_model_dialect as app_resolve_model_dialect,
-};
 use hexcore_kernel::context::{
     CapabilityMask, DerivedTurnEntry, ModelDescriptor, ModelDialect, ProjectionConfig,
     RuleOverflowPolicy, ServingCustody, SessionPrefix, ToolOutputView, VolatileTail,
@@ -47,6 +44,7 @@ use hexcore_protocol::{
     ApprovalScope, EventPayload, EvidenceAdmission, ResponseResult, SequencedEvent,
     Submission as V1Submission, SubmissionKind, TurnDoneStatus,
 };
+use hexcore_runtime::catalog::default_usable_input_tokens;
 use hexcore_runtime::knowledge_tools::{
     RealmsCanonRecord, confined_realms_backend, exec_web_verify_fact_with_port,
 };
@@ -1137,11 +1135,9 @@ fn catalog_resolves_minimax_model_dialect_with_distinct_family_id() {
         "accounts/fireworks/models/minimax-m4",
         "minimax/minimax-m2.7",
     ] {
-        let app_d = app_resolve_model_dialect(FIREWORKS_BASE_URL, slug);
         let rt_d = resolve_model_dialect(FIREWORKS_BASE_URL, slug);
-        assert_eq!(app_d, rt_d);
-        assert_eq!(app_d.family_id, "minimax");
-        assert_eq!(app_d.custody, ServingCustody::ManagedOpenWeights);
+        assert_eq!(rt_d.family_id, "minimax");
+        assert_eq!(rt_d.custody, ServingCustody::ManagedOpenWeights);
     }
     assert_eq!(
         default_usable_input_tokens("accounts/fireworks/models/minimax-m4-1209"),
