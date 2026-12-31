@@ -1311,6 +1311,13 @@ fn verify_negative_ambient_fixture(root: &Path) -> Result<(), String> {
         probe_dir.join("clippy.toml"),
     )
     .map_err(|e| format!("failed to copy clippy.toml into negative probe: {e}"))?;
+    if root.join("rust-toolchain.toml").is_file() {
+        fs::copy(
+            root.join("rust-toolchain.toml"),
+            probe_dir.join("rust-toolchain.toml"),
+        )
+        .map_err(|e| format!("failed to copy rust-toolchain.toml into negative probe: {e}"))?;
+    }
 
     fs::write(
         probe_dir.join("Cargo.toml"),

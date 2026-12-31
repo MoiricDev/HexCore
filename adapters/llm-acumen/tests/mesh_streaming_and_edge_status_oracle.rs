@@ -56,16 +56,14 @@ fn provider_preset_acumen_contract_and_endpoint_allowlist_fail_closed() {
     assert_eq!(ProviderPreset::parse("acumen"), Ok(ProviderPreset::Acumen));
     assert_eq!(ProviderPreset::parse("ACUMEN"), Ok(ProviderPreset::Acumen));
 
-    // Loopback + encrypted private mesh IPs allowed
+    // Loopback + wg-nomos encrypted private mesh IPs allowed (fc00::/7 ULA and 10.77.0.0/24)
     for allowed_ip in [
         IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
         IpAddr::V6(Ipv6Addr::LOCALHOST),
-        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
-        IpAddr::V4(Ipv4Addr::new(100, 127, 255, 254)),
         IpAddr::V4(Ipv4Addr::new(10, 77, 0, 1)),
         IpAddr::V4(Ipv4Addr::new(10, 77, 0, 254)),
         IpAddr::V6("fc00::1".parse().unwrap()),
-        IpAddr::V6("fd7a:115c:a1e0::1".parse().unwrap()),
+        IpAddr::V6("fd4e:6f6d:6f73:1::2".parse().unwrap()),
     ] {
         assert!(
             is_allowed_mesh_or_loopback_ip(allowed_ip),
@@ -73,17 +71,20 @@ fn provider_preset_acumen_contract_and_endpoint_allowlist_fail_closed() {
         );
     }
 
-    // Mesh-only IP check for *.ts.net excludes loopback & LAN/public
-    assert!(is_allowed_mesh_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 5, 9))));
+    // Mesh-only IP check for *.nomos.internal / *.mesh.mosoti.dev excludes loopback, CGNAT, & LAN/public
+    assert!(is_allowed_mesh_ip(IpAddr::V4(Ipv4Addr::new(10, 77, 0, 9))));
     assert!(is_allowed_mesh_ip(IpAddr::V6(
-        "fd7a:115c:a1e0::42".parse().unwrap()
+        "fd4e:6f6d:6f73:1::42".parse().unwrap()
     )));
+    assert!(!is_allowed_mesh_ip(IpAddr::V4(Ipv4Addr::new(
+        100, 64, 5, 9
+    ))));
     assert!(!is_allowed_mesh_ip(IpAddr::V4(Ipv4Addr::new(
         192, 168, 1, 10
     ))));
     assert!(!is_allowed_mesh_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
 
-    // Wildcards, RFC 1918 LAN (192.168.0.0/16, 10.0.0.1, 10.77.1.1), public internet,
+    // Wildcards, RFC 1918 LAN, RFC 6598 CGNAT (100.64.0.0/10), public internet,
     // and IPv4-mapped IPv6 bypass attempts MUST be rejected fail-closed.
     for forbidden_ip in [
         IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -93,9 +94,12 @@ fn provider_preset_acumen_contract_and_endpoint_allowlist_fail_closed() {
         IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
         IpAddr::V4(Ipv4Addr::new(10, 77, 1, 1)),
         IpAddr::V4(Ipv4Addr::new(100, 63, 255, 255)),
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(100, 127, 255, 254)),
         IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1)),
         IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
         IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+        IpAddr::V6("::ffff:100.64.0.1".parse().unwrap()),
         IpAddr::V6("::ffff:192.168.1.5".parse().unwrap()),
         IpAddr::V6("::ffff:8.8.8.8".parse().unwrap()),
         IpAddr::V6("::ffff:0.0.0.0".parse().unwrap()),
@@ -106,15 +110,15 @@ fn provider_preset_acumen_contract_and_endpoint_allowlist_fail_closed() {
         );
     }
 
-    // Valid endpoints
+    // Valid endpoints (loopback + wg-nomos ULA / 10.77.0.0/24 / *.nomos.internal / *.mesh.mosoti.dev)
     for valid in [
         "http://127.0.0.1:8080/v1",
         "http://[::1]:8080/v1",
         "http://localhost:8080/v1",
-        "http://100.64.10.20:8080/v1",
-        "http://[fd7a:115c:a1e0::1]:8080/v1",
+        "http://[fd4e:6f6d:6f73:1::2]:8080/v1",
         "http://10.77.0.7:8080/v1",
-        "http://g15-01.tail1234.ts.net:8080/v1",
+        "http://g15-01.nomos.internal:8080/v1",
+        "http://blade.mesh.mosoti.dev:8080/v1",
     ] {
         assert!(
             validate_mesh_http_endpoint(valid).is_ok(),
@@ -122,19 +126,22 @@ fn provider_preset_acumen_contract_and_endpoint_allowlist_fail_closed() {
         );
     }
 
-    // Forbidden endpoints
+    // Forbidden endpoints (including retired Tailscale *.ts.net and 100.64.0.0/10 CGNAT)
     for invalid in [
         "",
         "http://0.0.0.0:8080/v1",
         "http://[::]:8080/v1",
         "http://192.168.1.50:8080/v1",
+        "http://100.64.10.20:8080/v1",
         "http://10.0.0.2:8080/v1",
         "http://10.77.1.2:8080/v1",
         "http://8.8.8.8:8080/v1",
         "http://example.com:8080/v1",
-        "http://g15-01.ts.net.evil.com:8080/v1",
-        "http://.ts.net:8080/v1",
-        "https://100.64.0.1:8080/v1",
+        "http://g15-01.tail1234.ts.net:8080/v1",
+        "http://g15-01.nomos.internal.evil.com:8080/v1",
+        "http://.nomos.internal:8080/v1",
+        "http://.mesh.mosoti.dev:8080/v1",
+        "https://[fd4e:6f6d:6f73:1::2]:8080/v1",
         "http://user:pass@127.0.0.1:8080/v1",
         "http://127.0.0.1:0/v1",
         "http://127.0.0.1:08080/v1",
