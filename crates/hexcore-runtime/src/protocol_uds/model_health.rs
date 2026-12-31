@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hexcore_app::prune_healthy_chat_models;
+use crate::catalog::prune_healthy_chat_models;
 use hexcore_ports::provider::{
     ACUMEN_DEFAULT_MODEL, FIREWORKS_DEFAULT_MODEL, ProviderPreset, ServiceTier,
     is_fireworks_endpoint, resolve_provider_wire_target,

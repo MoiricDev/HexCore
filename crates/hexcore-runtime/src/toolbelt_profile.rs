@@ -16,6 +16,7 @@ use crate::workspace_tools::{plane_tool_specs, workspace_tool_specs};
 /// byte-immutable across mid-session `/mode` transitions (preserving KV prefix caches).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ToolbeltProfile {
+    pub disable_core_tools: bool,
     pub enable_forge: bool,
     pub enable_cloud: bool,
     pub enable_planes: bool,
@@ -26,10 +27,26 @@ pub struct ToolbeltProfile {
 }
 
 impl ToolbeltProfile {
+    /// Zero-tool profile omitting all core and optional tools for pure completion calls.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            disable_core_tools: true,
+            enable_forge: false,
+            enable_cloud: false,
+            enable_planes: false,
+            enable_profiling: false,
+            enable_visual: false,
+            enable_realms: false,
+            enable_ops: false,
+        }
+    }
+
     /// Coding pack: 13 canonical core tools plus `emit_visual` and `realms_query` (15 tools).
     #[must_use]
     pub const fn coding() -> Self {
         Self {
+            disable_core_tools: false,
             enable_forge: false,
             enable_cloud: false,
             enable_planes: false,
@@ -44,6 +61,7 @@ impl ToolbeltProfile {
     #[must_use]
     pub const fn ops() -> Self {
         Self {
+            disable_core_tools: false,
             enable_forge: false,
             enable_cloud: true,
             enable_planes: true,
@@ -58,6 +76,7 @@ impl ToolbeltProfile {
     #[must_use]
     pub const fn full() -> Self {
         Self {
+            disable_core_tools: false,
             enable_forge: true,
             enable_cloud: true,
             enable_planes: true,
@@ -76,6 +95,9 @@ pub fn workspace_tool_specs_with_profile(
     allow_write: bool,
     profile: ToolbeltProfile,
 ) -> Vec<ToolSpec> {
+    if profile.disable_core_tools {
+        return Vec::new();
+    }
     let mut specs = workspace_tool_specs(allow_write);
     if profile.enable_forge {
         specs.extend(github_tool_specs());

@@ -1,16 +1,34 @@
-//! Outer runtime model catalog: re-exports pure dialect and usable-input token
-//! resolution from Layer-3 `hexcore-app::catalog` and owns [`PricingSchedule`]
+//! Outer runtime model catalog: re-exports dialect, custody, and usable-input token
+//! resolution from Layer-4 `hexcore-dialect-pool::catalog` and owns [`PricingSchedule`]
 //! lookup defaults.
 //!
 //! Time complexity: `O(|provider| + |model_id|)` per lookup. Space complexity: `O(|provider| + |model_id|)`.
 
-pub use hexcore_app::catalog::{
-    default_usable_input_tokens, default_usable_input_tokens_with_base,
+pub use hexcore_dialect_pool::catalog::{
+    PUBLIC_CATALOG_ACCOUNTS, default_usable_input_tokens, default_usable_input_tokens_with_base,
     resolve_custody_and_fidelity, resolve_effective_catalog_model, resolve_model_descriptor,
     resolve_model_descriptor_with_base, resolve_model_dialect, resolve_model_dialect_with_base,
 };
 
 use crate::pricing::PricingSchedule;
+
+/// Returns `true` for user-owned custom API adapters outside [`PUBLIC_CATALOG_ACCOUNTS`].
+#[must_use]
+pub fn is_custom_account_adapter(model_id: &str) -> bool {
+    hexcore_app::is_custom_account_adapter_with_catalog(model_id, PUBLIC_CATALOG_ACCOUNTS)
+}
+
+/// Prunes superseded model snapshots while preserving custom account adapters outside [`PUBLIC_CATALOG_ACCOUNTS`].
+#[must_use]
+pub fn prune_superseded_increments(live_ids: &[String]) -> Vec<String> {
+    hexcore_app::prune_superseded_increments_with_catalog(live_ids, PUBLIC_CATALOG_ACCOUNTS)
+}
+
+/// Prunes superseded model snapshots against [`PUBLIC_CATALOG_ACCOUNTS`] and filters to chat models.
+#[must_use]
+pub fn prune_healthy_chat_models(live_ids: &[String]) -> Vec<String> {
+    hexcore_app::prune_healthy_chat_models_with_catalog(live_ids, PUBLIC_CATALOG_ACCOUNTS)
+}
 
 /// Returns the nano-USD pricing schedule for `(model_id, tier)` resolving optional backing
 /// `base_model` overrides (or inline `@base=...`) so serverless LoRA adapters inherit exact
@@ -266,7 +284,8 @@ mod tests {
         assert_eq!(barb.reasoning_wire_mode, ReasoningWireMode::None);
         assert!(!barb.user_msg_folds_prior_reasoning);
 
-        let thinking = resolve_model_dialect("http://100.64.0.5:8080/v1", "Qwen/Qwen3-32B-AWQ");
+        let thinking =
+            resolve_model_dialect("http://[fd4e:6f6d:6f73:1::5]:8080/v1", "Qwen/Qwen3-32B-AWQ");
         assert_eq!(
             thinking.custody,
             ServingCustody::PinnedEngine {

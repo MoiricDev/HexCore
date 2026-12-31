@@ -1119,40 +1119,32 @@ impl Iterator for OpenAiSseStream {
     }
 }
 
-/// Returns `true` when `host` is a loopback address, a `.local`/`.ts.net` or
-/// known direct-link host (`g15`, `g15-01`, `g15-01-wired`), an RFC1918 IPv4
-/// address (`10.*`, `192.168.*`, `172.16..=31.*`), or a Tailscale CGNAT IPv4
-/// address (`100.64..=127.*`) (`O(|host|)`).
+/// Returns `true` when `host` is a loopback address, a `.local` or `wg-nomos`
+/// domain (`*.nomos.internal`, `*.mesh.mosoti.dev`), a known direct-link host
+/// (`g15`, `g15-01`, `g15-01-wired`), an IPv6 ULA (`fc00::/7`), or an RFC 1918
+/// IPv4 address (`10.*`, `192.168.*`, `172.16..=31.*`) (`O(|host|)`).
 #[must_use]
 pub fn is_private_or_local_host(host: &str) -> bool {
-    let lower = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
+    let lower = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
     if matches!(
         lower.as_str(),
         "127.0.0.1" | "localhost" | "::1" | "g15" | "g15-01" | "g15-01-wired"
     ) || lower.ends_with(".local")
-        || lower.ends_with(".ts.net")
+        || lower.ends_with(".nomos.internal")
+        || lower.ends_with(".mesh.mosoti.dev")
     {
         return true;
     }
-
-    let mut octets = lower.split('.');
-    let (Some(a), Some(b), Some(_c), Some(_d), None) = (
-        octets.next().and_then(|s| s.parse::<u8>().ok()),
-        octets.next().and_then(|s| s.parse::<u8>().ok()),
-        octets.next().and_then(|s| s.parse::<u8>().ok()),
-        octets.next().and_then(|s| s.parse::<u8>().ok()),
-        octets.next(),
-    ) else {
-        return false;
-    };
-    a == 10
-        || (a == 192 && b == 168)
-        || (a == 172 && (16..=31).contains(&b))
-        || (a == 100 && (64..=127).contains(&b))
+    match lower.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            let [a, b, _, _] = v4.octets();
+            a == 10 || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b))
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.to_ipv4_mapped().is_none() && (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+        Err(_) => false,
+    }
 }
 
 fn validate_endpoint_parts(
@@ -2506,7 +2498,10 @@ mod tests {
             "localhost",
             "::1",
             "box.local",
-            "g15-01.tail123.ts.net",
+            "g15-01.nomos.internal",
+            "acumen.mesh.mosoti.dev",
+            "fd4e:6f6d:6f73:1::2",
+            "[fd4e:6f6d:6f73:1::2]",
             "g15",
             "g15-01",
             "g15-01-wired",
@@ -2514,8 +2509,6 @@ mod tests {
             "192.168.1.42",
             "172.16.0.1",
             "172.31.255.254",
-            "100.64.0.1",
-            "100.127.255.254",
         ] {
             assert!(
                 is_private_or_local_host(host),
@@ -2524,10 +2517,14 @@ mod tests {
         }
         for host in [
             "api.fireworks.ai",
+            "g15-01.tail123.ts.net",
             "172.15.0.1",
             "172.32.0.1",
             "100.63.0.1",
+            "100.64.0.1",
+            "100.127.255.254",
             "100.128.0.1",
+            "::ffff:100.64.0.1",
             "10.0.0",
             "10.0.0.1.2",
         ] {

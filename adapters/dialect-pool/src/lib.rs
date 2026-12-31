@@ -7,6 +7,7 @@
 //! [`ModelMechanismBinding`] entries registered at the composition root.
 
 pub mod bindings;
+pub mod catalog;
 pub mod regime;
 
 pub use bindings::{

@@ -4,8 +4,9 @@ use alloc::vec::Vec;
 use crate::MAX_ENGRAM_HIT_BPS;
 use crate::codec_req::decode_control_command;
 use crate::decode_helpers::{
-    opt_field, opt_hex32, opt_i32, opt_str, opt_u8, opt_u64, parse_i32_val, req_arr, req_bool,
-    req_hex32, req_obj, req_str, req_str_array, req_u8, req_u16, req_u32, req_u64, req_u128_str,
+    opt_field, opt_hex32, opt_i32, opt_nullable_u32, opt_str, opt_u8, opt_u64, parse_i32_val,
+    req_arr, req_bool, req_hex32, req_obj, req_str, req_str_array, req_u8, req_u16, req_u32,
+    req_u64, req_u128_str,
 };
 use crate::error::CodecError;
 use crate::event_enums::{
@@ -289,5 +290,7 @@ fn decode_latent_memory(doc: &Json) -> Result<EventPayload, CodecError> {
         engram_hit_bps,
         conformal_wealth_q16: req_u64(doc, "conformal_wealth_q16")?,
         ville_alarm: req_bool(doc, "ville_alarm")?,
+        loop_kl_shift_q16: opt_nullable_u32(doc, "loop_kl_shift_q16")?,
+        council_jsd_q16: opt_nullable_u32(doc, "council_jsd_q16")?,
     })
 }

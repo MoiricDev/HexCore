@@ -18,19 +18,22 @@ pub enum ToolbeltCliPreset {
     Full,
     /// Force the 13-tool `<= 12 KiB` core (`--minimal-tools`).
     Minimal,
+    /// Disable all core and optional tools (`--toolbelt none` / `--no-tools`).
+    None,
 }
 
 impl ToolbeltCliPreset {
-    /// Parses `--toolbelt <auto|minimal|coding|ops|full>`.
+    /// Parses `--toolbelt <auto|none|minimal|coding|ops|full>`.
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
+            "none" => Ok(Self::None),
             "minimal" => Ok(Self::Minimal),
             "coding" => Ok(Self::Coding),
             "ops" => Ok(Self::Ops),
             "full" => Ok(Self::Full),
             other => Err(format!(
-                "invalid --toolbelt preset `{other}`; expected `auto`, `minimal`, `coding`, `ops`, or `full`"
+                "invalid --toolbelt preset `{other}`; expected `auto`, `none`, `minimal`, `coding`, `ops`, or `full`"
             )),
         }
     }
@@ -70,13 +73,14 @@ pub(crate) fn try_parse_toolbelt_flag<I: Iterator<Item = String>>(
         };
     match flag {
         "--toolbelt" => {
-            let raw = iter
-                .next()
-                .ok_or_else(|| String::from("--toolbelt requires auto|minimal|coding|ops|full"))?;
+            let raw = iter.next().ok_or_else(|| {
+                String::from("--toolbelt requires auto|none|minimal|coding|ops|full")
+            })?;
             set_preset(toolbelt, ToolbeltCliPreset::parse(&raw)?)?;
         }
         "--full-tools" => set_preset(toolbelt, ToolbeltCliPreset::Full)?,
         "--minimal-tools" => set_preset(toolbelt, ToolbeltCliPreset::Minimal)?,
+        "--no-tools" => set_preset(toolbelt, ToolbeltCliPreset::None)?,
         "--enable-ops" => set_once(&mut toolbelt.enable_ops, "--enable-ops")?,
         "--no-ops" => set_once(&mut toolbelt.no_ops, "--no-ops")?,
         "--no-forge" => set_once(&mut toolbelt.no_forge, "--no-forge")?,
@@ -131,6 +135,7 @@ pub(crate) fn is_shorthand_session_flag(flag: &str) -> bool {
             | "--toolbelt"
             | "--full-tools"
             | "--minimal-tools"
+            | "--no-tools"
             | "--no-forge"
             | "--no-cloud"
             | "--no-planes"
@@ -204,8 +209,8 @@ pub const fn usage_text() -> &'static str {
         "      --phase <open|spec-lock|synthesize> Engineer two-phase spec/impl capability lock\n",
         "      --budget-usd <usd>                Per-session spend ceiling (default: 1.00)\n",
         "      --show-reasoning | --no-reasoning Toggle visible thinking traces\n",
-        "      --toolbelt <preset>               Capability pack: auto | minimal | coding | ops | full\n",
-        "      --full-tools | --minimal-tools    Force full 30-tool profile or lean 13-tool core (or --enable-ops/--no-forge/...)\n\n",
+        "      --toolbelt <preset>               Capability pack: auto | none | minimal | coding | ops | full\n",
+        "      --full-tools | --minimal-tools | --no-tools  Force full 30-tool, lean 13-tool core, or zero-tool mode\n\n",
         "Safety & Approval Defaults (AskEdits active unless overridden):\n",
         "      --ask                             Prompt [y] allow / [a] session / [n] deny on writes, shell & HTTPS (default)\n",
         "      --read-only                       Hard-deny all file mutations, writable shell, Forge writes, and network fetches\n",
@@ -263,6 +268,7 @@ pub(crate) fn resolve_effective_toolbelt_profile(
         OperatingPosture::Chat
     });
     let base = match toolbelt.preset {
+        ToolbeltCliPreset::None => return ToolbeltProfile::none(),
         ToolbeltCliPreset::Full => ToolbeltProfile::full(),
         ToolbeltCliPreset::Ops => ToolbeltProfile::ops(),
         ToolbeltCliPreset::Coding => ToolbeltProfile::coding(),
@@ -290,6 +296,7 @@ pub(crate) fn resolve_effective_toolbelt_profile(
             || (toolbelt.preset != ToolbeltCliPreset::Minimal
                 && effective_posture == OperatingPosture::Research));
     ToolbeltProfile {
+        disable_core_tools: false,
         enable_forge: !toolbelt.no_forge
             && (base.enable_forge || enable_forge || allow_forge_write),
         enable_cloud: !toolbelt.no_cloud && (base.enable_cloud || enable_cloud),

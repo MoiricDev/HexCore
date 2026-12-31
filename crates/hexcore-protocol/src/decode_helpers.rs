@@ -89,6 +89,18 @@ pub(crate) fn req_u32(obj: &Json, key: &str) -> Result<u32, CodecError> {
         .map_err(|_| CodecError::bad_request(format!("field `{key}` value {n} overflows u32")))
 }
 
+pub(crate) fn opt_nullable_u32(obj: &Json, key: &str) -> Result<Option<u32>, CodecError> {
+    match opt_field(obj, key) {
+        None => Ok(None),
+        Some(v) => {
+            let n = parse_safe_u64(v, key)?;
+            u32::try_from(n).map(Some).map_err(|_| {
+                CodecError::bad_request(format!("field `{key}` value {n} overflows u32"))
+            })
+        }
+    }
+}
+
 pub(crate) fn req_u16(obj: &Json, key: &str) -> Result<u16, CodecError> {
     let n = req_u64(obj, key)?;
     u16::try_from(n)

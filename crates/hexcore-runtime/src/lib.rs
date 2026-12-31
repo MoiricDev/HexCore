@@ -50,6 +50,10 @@ pub use agent_home::{
     AgentHomeInfo, CANONICAL_AGENT_HOME, collect_confined_files, is_forbidden_operator_path,
     render_declarative_bootstrap_spec, resolve_or_bootstrap_agent_home,
 };
+pub use catalog::{
+    is_custom_account_adapter, prune_healthy_chat_models, prune_superseded_increments,
+    resolve_model_dialect,
+};
 pub use composite_lanes::{
     AstChunkMeta, CodeIndexPort, CompositeOrchestrator, ComputeTopology, CustodyMode,
     DrexGateConfig, MIN_TURN2_CACHE_HIT_RATIO, PureCodeIndex, RoutePolicy, chunk_rust_source,
@@ -75,10 +79,9 @@ pub use hexcore_app::{
     SUBSTRATE_CAP_COMPRESSOR, SUBSTRATE_CAP_DELIBERATIVE, SUBSTRATE_CAP_EMBED,
     SUBSTRATE_CAP_STRUCTURED_DECISION, SUBSTRATE_CAP_VERIFY, StateDeltaError,
     SubstrateEndpointMetrics, assess_warrants, assess_warrants_owned, compute_net_voc_q16,
-    evaluate_voc, grade_council_disagreement, is_custom_account_adapter, is_language_chat_model,
-    parse_json_document, parse_model_increment, parse_tool_envelope, plan_prefix_slots,
-    project_deterministic_state_delta, prune_healthy_chat_models, prune_superseded_increments,
-    resolve_model_dialect, select_substrate_endpoint_index, step_kernel_session,
+    evaluate_voc, grade_council_disagreement, is_language_chat_model, parse_json_document,
+    parse_model_increment, parse_tool_envelope, plan_prefix_slots,
+    project_deterministic_state_delta, select_substrate_endpoint_index, step_kernel_session,
     step_reasoning_budget, verify_directed_relation_against_facts,
 };
 pub use hexcore_kernel::context::{ConvergencePolicy, ModelDialect};

@@ -1,7 +1,8 @@
 //! Zero-dependency stdlib `TcpStream` HTTP/1.1 client for loopback dev-serve
-//! and authenticated private-mesh (`100.64.0.0/10`, `fc00::/7`, `10.77.0.0/24`,
-//! `*.ts.net`) streaming with `TCP_NODELAY`, true line-by-line incremental SSE
-//! decoding, `X-Acumen-*` edge telemetry, and `/health` + `/v1/edge/status` checks.
+//! and authenticated `wg-nomos` private-mesh (`fc00::/7`, `10.77.0.0/24`,
+//! `*.nomos.internal`, `*.mesh.mosoti.dev`) streaming with `TCP_NODELAY`, true
+//! line-by-line incremental SSE decoding, `X-Acumen-*` edge telemetry, and
+//! `/health` + `/v1/edge/status` checks.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -31,7 +32,7 @@ const MIN_SERVING_DRAFT_TAU_MICRO: u64 = 1_000_000;
 pub enum MeshHostKind {
     LiteralIp(IpAddr),
     Localhost,
-    TailscaleHostname,
+    NomosMeshHostname,
 }
 
 /// Validated, normalized HTTP endpoint for [`crate::AcumenTransportMode::AuthenticatedMeshHttp`].
@@ -109,29 +110,23 @@ pub struct AcumenEdgeStatusReport {
     pub verified: bool,
 }
 
-/// Returns `true` strictly for private encrypted mesh IP ranges:
-/// `100.64.0.0/10` (Tailscale CGNAT), `fc00::/7` (IPv6 ULA), and `10.77.0.0/24`.
-///
-/// Rejects wildcards, `192.168.0.0/16`, other RFC 1918 subnets, loopback,
-/// public internet IPs, and IPv4-mapped IPv6 bypasses (`O(1)`).
+/// Returns `true` strictly for `wg-nomos` private encrypted mesh IP ranges:
+/// `fc00::/7` (IPv6 ULA, including `fd4e:6f6d:6f73::/48`) and `10.77.0.0/24`.
+/// Rejects wildcards, RFC 6598 CGNAT (`100.64.0.0/10`), LAN, loopback, and public IPs (`O(1)`).
 #[must_use]
 pub fn is_allowed_mesh_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            if v4.is_unspecified() || v4.is_loopback() {
-                return false;
-            }
-            let [a, b, c, _] = v4.octets();
-            (a == 100 && (64..=127).contains(&b)) || (a == 10 && b == 77 && c == 0)
+            !v4.is_unspecified() && !v4.is_loopback() && matches!(v4.octets(), [10, 77, 0, _])
         }
         IpAddr::V6(v6) => {
-            if v6.is_unspecified() || v6.is_loopback() {
-                return false;
-            }
-            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                return is_allowed_mesh_ip(IpAddr::V4(mapped_v4));
-            }
-            (v6.segments()[0] & 0xfe00) == 0xfc00
+            !v6.is_unspecified()
+                && !v6.is_loopback()
+                && v6
+                    .to_ipv4_mapped()
+                    .map_or((v6.segments()[0] & 0xfe00) == 0xfc00, |m| {
+                        is_allowed_mesh_ip(IpAddr::V4(m))
+                    })
         }
     }
 }
@@ -160,9 +155,12 @@ pub fn is_allowed_mesh_or_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn is_valid_ts_net_hostname(host: &str) -> bool {
+fn is_valid_nomos_mesh_hostname(host: &str) -> bool {
     let lower = host.to_ascii_lowercase();
-    let Some(prefix) = lower.strip_suffix(".ts.net") else {
+    let Some(prefix) = lower
+        .strip_suffix(".nomos.internal")
+        .or_else(|| lower.strip_suffix(".mesh.mosoti.dev"))
+    else {
         return false;
     };
     if prefix.is_empty() || prefix.starts_with('.') || prefix.ends_with('.') {
@@ -302,11 +300,11 @@ pub fn validate_mesh_http_endpoint(endpoint: &str) -> Result<ParsedMeshEndpoint,
         )));
     } else if host.eq_ignore_ascii_case("localhost") {
         MeshHostKind::Localhost
-    } else if is_valid_ts_net_hostname(&host) {
-        MeshHostKind::TailscaleHostname
+    } else if is_valid_nomos_mesh_hostname(&host) {
+        MeshHostKind::NomosMeshHostname
     } else {
         return Err(ModelPortError::MalformedProtocolFrame(format!(
-            "refusing unencrypted HTTP host `{host}`; permitted: loopback, 100.64.0.0/10, fc00::/7, 10.77.0.0/24, or *.ts.net"
+            "refusing unencrypted HTTP host `{host}`; permitted: loopback, fc00::/7, 10.77.0.0/24, *.nomos.internal, or *.mesh.mosoti.dev"
         )));
     };
 
@@ -416,7 +414,7 @@ fn connect_validated(
             }
             addrs
         }
-        MeshHostKind::TailscaleHostname => {
+        MeshHostKind::NomosMeshHostname => {
             let addrs: Vec<SocketAddr> = (parsed.host.as_str(), parsed.port)
                 .to_socket_addrs()
                 .map_err(|e| ModelPortError::ProviderFault {

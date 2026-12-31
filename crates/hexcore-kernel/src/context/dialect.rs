@@ -41,7 +41,7 @@ pub enum WeightFidelity {
     ReferencePrecision,
     /// Quantized or speculative/distilled checkpoint (`fp8`, `nvfp4`, `int4`, `awq`, `gptq`, `qat`, `qad`).
     CompressedOrDistilled,
-    /// Vendor SFT/RL function-calling or tool-specialized checkpoint (`firefunction`, `tool-tuned`).
+    /// SFT/RL function-calling or tool-specialized checkpoint (`tool-tuned`, `function-sft`).
     ToolSpecializedSft,
     /// Opaque proprietary or undisclosed third-party weight stack.
     UndisclosedVendorStack,

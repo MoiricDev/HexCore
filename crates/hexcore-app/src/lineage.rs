@@ -1,4 +1,4 @@
-//! Pure `#![no_std]` persona-free model increment parser and superseded-snapshot pruner.
+//! Pure `#![no_std]` persona- and vendor-free model increment parser and superseded-snapshot pruner.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -149,10 +149,7 @@ pub fn is_language_chat_model(model_id: &str) -> bool {
         .any(|needle| l.contains(needle))
 }
 
-/// Returns `true` for user-owned custom API adapters (`accounts/<acct>/models/<slug>` where
-/// `<acct>` is non-empty and not `"fireworks"`, case-insensitive).
-#[must_use]
-pub fn is_custom_account_adapter(model_id: &str) -> bool {
+fn extract_account_model_namespace(model_id: &str) -> Option<&str> {
     let trimmed = model_id.trim();
     let mut parts = trimmed.split('/');
     let (Some(p0), Some(acct), Some(p2), Some(slug), None) = (
@@ -162,33 +159,57 @@ pub fn is_custom_account_adapter(model_id: &str) -> bool {
         parts.next(),
         parts.next(),
     ) else {
-        return false;
+        return None;
     };
-    p0.eq_ignore_ascii_case("accounts")
+    (p0.eq_ignore_ascii_case("accounts")
         && p2.eq_ignore_ascii_case("models")
         && !acct.is_empty()
-        && !slug.is_empty()
-        && !acct.eq_ignore_ascii_case("fireworks")
+        && !slug.is_empty())
+    .then_some(acct)
 }
 
-/// Prunes superseded model snapshots and router duplicates, keeping only latest increments.
-/// Preserves user-owned custom account adapters in isolated buckets so they are never pruned
-/// against upstream catalog models.
+/// Returns `true` for user-owned custom API adapters (`accounts/<acct>/models/<slug>` where
+/// `<acct>` is non-empty and not in `public_accounts`, case-insensitive).
 #[must_use]
-pub fn prune_superseded_increments(live_ids: &[String]) -> Vec<String> {
+pub fn is_custom_account_adapter_with_catalog(model_id: &str, public_accounts: &[&str]) -> bool {
+    extract_account_model_namespace(model_id)
+        .is_some_and(|acct| !public_accounts.iter().any(|p| acct.eq_ignore_ascii_case(p)))
+}
+
+/// Vendor-neutral structural check returning `true` for `accounts/<acct>/models/<slug>`.
+#[must_use]
+pub fn is_custom_account_adapter(model_id: &str) -> bool {
+    is_custom_account_adapter_with_catalog(model_id, &[])
+}
+
+/// Prunes superseded model snapshots and router duplicates, preserving custom account adapters
+/// outside `public_accounts` in isolated buckets (`O(N log N)`).
+#[must_use]
+pub fn prune_superseded_increments_with_catalog(
+    live_ids: &[String],
+    public_accounts: &[&str],
+) -> Vec<String> {
     let mut best: BTreeMap<(String, String), (ModelLineageKey, bool, String)> = BTreeMap::new();
     for raw in live_ids {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let key = parse_model_increment(trimmed);
+        let mut key = parse_model_increment(trimmed);
         let canonical = !is_router_alias(trimmed);
-        let bucket = if is_custom_account_adapter(trimmed) {
+        let bucket = if !public_accounts.is_empty()
+            && is_custom_account_adapter_with_catalog(trimmed, public_accounts)
+        {
             (
                 alloc::format!("adapter:{}", trimmed.to_ascii_lowercase()),
                 String::new(),
             )
+        } else if public_accounts.is_empty()
+            && let Some(acct) = extract_account_model_namespace(trimmed)
+        {
+            key.family_stem =
+                alloc::format!("acct:{}:{}", acct.to_ascii_lowercase(), key.family_stem);
+            (key.family_stem.clone(), key.tier_tag.clone())
         } else {
             (key.family_stem.clone(), key.tier_tag.clone())
         };
@@ -231,13 +252,28 @@ pub fn prune_superseded_increments(live_ids: &[String]) -> Vec<String> {
     kept
 }
 
-/// Prunes superseded model snapshots and filters to active language/chat endpoints (`O(N log N)`).
+/// Prunes superseded model snapshots using structural account namespace isolation (`O(N log N)`).
 #[must_use]
-pub fn prune_healthy_chat_models(live_ids: &[String]) -> Vec<String> {
-    prune_superseded_increments(live_ids)
+pub fn prune_superseded_increments(live_ids: &[String]) -> Vec<String> {
+    prune_superseded_increments_with_catalog(live_ids, &[])
+}
+
+/// Prunes superseded model snapshots against `public_accounts` and filters to active chat models.
+#[must_use]
+pub fn prune_healthy_chat_models_with_catalog(
+    live_ids: &[String],
+    public_accounts: &[&str],
+) -> Vec<String> {
+    prune_superseded_increments_with_catalog(live_ids, public_accounts)
         .into_iter()
         .filter(|id| is_language_chat_model(id))
         .collect()
+}
+
+/// Prunes superseded model snapshots and filters to active language/chat endpoints (`O(N log N)`).
+#[must_use]
+pub fn prune_healthy_chat_models(live_ids: &[String]) -> Vec<String> {
+    prune_healthy_chat_models_with_catalog(live_ids, &[])
 }
 
 #[cfg(test)]
@@ -246,23 +282,29 @@ mod adapter_tests {
 
     #[test]
     fn preserves_custom_account_adapters_alongside_upstream_models() {
-        assert!(is_custom_account_adapter(
-            "accounts/moiric/models/atropos-rust-lora"
+        let public = ["catalog-host"];
+        assert!(is_custom_account_adapter_with_catalog(
+            "accounts/moiric/models/atropos-rust-lora",
+            &public
         ));
-        assert!(!is_custom_account_adapter(
-            "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+        assert!(!is_custom_account_adapter_with_catalog(
+            "accounts/catalog-host/models/alpha-v4p1-flash-1214",
+            &public
         ));
-        assert!(!is_custom_account_adapter("local-qwen3-4b"));
+        assert!(!is_custom_account_adapter_with_catalog(
+            "local-clotho-4b",
+            &public
+        ));
 
         let live = alloc::vec![
-            String::from("accounts/fireworks/models/deepseek-v4p1-flash-1017"),
-            String::from("accounts/fireworks/models/deepseek-v4p1-flash-1214"),
+            String::from("accounts/catalog-host/models/alpha-v4p1-flash-1017"),
+            String::from("accounts/catalog-host/models/alpha-v4p1-flash-1214"),
             String::from("accounts/moiric/models/atropos-rust-lora"),
             String::from("accounts/moiric/models/moiric-zone2-compact"),
         ];
-        let kept = prune_superseded_increments(&live);
+        let kept = prune_superseded_increments_with_catalog(&live, &public);
         assert!(kept.contains(&String::from(
-            "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+            "accounts/catalog-host/models/alpha-v4p1-flash-1214"
         )));
         assert!(kept.contains(&String::from("accounts/moiric/models/atropos-rust-lora")));
         assert!(kept.contains(&String::from("accounts/moiric/models/moiric-zone2-compact")));

@@ -140,6 +140,12 @@ impl Gate0ConformalGuard {
         self.last_filtered_shift_q16
     }
 
+    /// Most recent council JSD disagreement metric in Q16.16, if observed (`O(1)`).
+    #[must_use]
+    pub const fn last_council_jsd_q16(&self) -> Option<u32> {
+        self.last_council_jsd_q16
+    }
+
     /// Records one `(p_hat_bps, warranted)` outcome into the unreflected conformal supermartingale (`O(1)`).
     pub fn observe(&mut self, p_hat_bps: u16, warranted: bool) -> ConformalStepOutcome {
         let out = self.tracker.observe(p_hat_bps, warranted);

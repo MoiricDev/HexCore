@@ -4,7 +4,7 @@
 //! with `0700` parent directory checks, `daemon.lock` `flock`, and `SO_PEERCRED` peer verification.
 
 use std::fs::{self, File};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,6 +70,9 @@ impl SurfaceDaemonHandle {
     /// Signals the accept loop to stop and cleans up the Unix socket file.
     pub fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        if self.endpoints.unix_socket.exists() {
+            let _wake_connected = UnixStream::connect(&self.endpoints.unix_socket).is_ok();
+        }
         for handle in self.threads.drain(..) {
             if let Err(err) = handle.join() {
                 eprintln!("hexcore daemon thread panic: {err:?}");
@@ -101,6 +104,9 @@ fn run_unix_accept_loop(
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
                 if verify_same_euid(&stream).is_err() {
                     continue;
                 }
@@ -110,10 +116,11 @@ fn run_unix_accept_loop(
                     log_io_err("UDS", res);
                 });
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(15));
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) if !shutdown.load(Ordering::SeqCst) => {
+                thread::sleep(Duration::from_millis(25));
             }
-            Err(_) => thread::sleep(Duration::from_millis(25)),
+            Err(_) => break,
         }
     }
 }

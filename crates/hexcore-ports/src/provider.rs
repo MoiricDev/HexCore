@@ -6,9 +6,7 @@
 use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
-use hexcore_kernel::context::regime::{
-    ReasoningEffortCodec, fallback_codec_for_model, parse_effort_spec,
-};
+use hexcore_kernel::context::regime::{ReasoningEffortCodec, parse_effort_spec};
 
 use crate::containment::SecretLeaseMaterial;
 
@@ -115,16 +113,6 @@ pub fn is_fireworks_endpoint(base_url: &str) -> bool {
         || host.eq_ignore_ascii_case("fireworks.ai")
         || (host.len() > ".fireworks.ai".len()
             && host[host.len() - ".fireworks.ai".len()..].eq_ignore_ascii_case(".fireworks.ai"))
-}
-
-/// Returns `true` when `model` identifies the DeepSeek V4.1 family supporting the continuous
-/// `1..=100` numeric reasoning prompt scale (`O(|model|)`).
-#[must_use]
-pub fn is_deepseek_v4p1_model(model: &str) -> bool {
-    let lower = model.to_ascii_lowercase();
-    lower.contains("deepseek-v4p1")
-        || lower.contains("deepseek-v4.1")
-        || lower.contains("deepseek-v4-1")
 }
 
 fn strip_fireworks_slug(model: &str) -> Option<&str> {
@@ -265,12 +253,6 @@ impl ReasoningEffort {
             (None, Some(n)) => ReasoningWireValue::Int(n),
             (None, None) => ReasoningWireValue::Omit,
         }
-    }
-
-    /// Fallback model-name effort resolution when caller supplies a generic unresolved dialect.
-    #[must_use]
-    pub fn wire_value_for_model(self, model: &str) -> ReasoningWireValue {
-        self.wire_value_for_codec(fallback_codec_for_model(model))
     }
 
     /// Parses a reasoning strength specifier (`auto`, `none`/`off`, `low`, `medium`, `high`,
@@ -517,15 +499,17 @@ mod tests {
         assert!(ReasoningEffort::parse("512").is_err());
 
         assert_eq!(
-            ReasoningEffort::Max.wire_value_for_model(FIREWORKS_DEFAULT_MODEL),
+            ReasoningEffort::Max.wire_value_for_codec(ReasoningEffortCodec::ContinuousScale100),
             ReasoningWireValue::Str("max")
         );
         assert_eq!(
-            ReasoningEffort::Scale(90).wire_value_for_model(FIREWORKS_DEFAULT_MODEL),
+            ReasoningEffort::Scale(90)
+                .wire_value_for_codec(ReasoningEffortCodec::ContinuousScale100),
             ReasoningWireValue::Int(90)
         );
         assert_eq!(
-            ReasoningEffort::Scale(90).wire_value_for_model("accounts/fireworks/models/glm-5p3"),
+            ReasoningEffort::Scale(90)
+                .wire_value_for_codec(ReasoningEffortCodec::StandardLevelsNoNone),
             ReasoningWireValue::Str("max")
         );
     }

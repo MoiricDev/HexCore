@@ -4,8 +4,8 @@ use std::path::Path;
 use hexcore_kernel::ledger::{SessionEvent, SessionLedger, WorkItemId};
 use hexcore_ports::provider::{ACUMEN_DEFAULT_MODEL, ProviderPreset};
 use hexcore_protocol::{
-    ModelInfo, ResponseResult, SessionInfo, VisibleRecord, VisibleRecordKind, WireError,
-    WireErrorKind,
+    CAP_LATENT_MEMORY, CAP_SOFT_INTERRUPT, ModelInfo, ResponseResult, SessionInfo, VisibleRecord,
+    VisibleRecordKind, WireError, WireErrorKind,
 };
 
 use super::helpers::wire_err;
@@ -122,7 +122,10 @@ pub fn hello(v1: &V1ChannelState, caps: &[String]) -> ResponseResult {
         server_major: 1,
         server_minor: 0,
         stream_epoch: st.stream_epoch.clone(),
-        server_caps: vec![String::from("soft_interrupt")],
+        server_caps: vec![
+            String::from(CAP_SOFT_INTERRUPT),
+            String::from(CAP_LATENT_MEMORY),
+        ],
         active_work_item_id: st.active_work_item_id,
         head_seq,
     }
