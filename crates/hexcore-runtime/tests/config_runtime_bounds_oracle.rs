@@ -11,9 +11,7 @@ use hexcore_ports::provider::ProviderPreset;
 use hexcore_runtime::{load_config, save_config};
 
 fn scratch_cfg(label: &str) -> PathBuf {
-    let base = env::var_os("TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/data/tmp"));
+    let base = env::temp_dir();
     let dir = base.join(format!("hexcore-h1-cfg-{label}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("mkdir");
@@ -85,6 +83,10 @@ fn config_fails_closed_on_invalid_runtime_bounds_and_compression() {
         ("zero-embed-dims", "embedding_dimensions = 0\n"),
         ("huge-embed-dims", "embedding_dimensions = 65536\n"),
         ("bad-compression", "request_compression = \"brotli\"\n"),
+        ("whitespace-model", "model = \"   \"\n"),
+        ("whitespace-url", "base_url = \"   \"\n"),
+        ("control-char-model", "model = \"foo\\nbar\"\n"),
+        ("unescaped-quote-model", "model = \"foo\" \"bar\"\n"),
     ] {
         let path = scratch_cfg(label);
         fs::write(&path, body).expect("write");
@@ -92,4 +94,37 @@ fn config_fails_closed_on_invalid_runtime_bounds_and_compression() {
         assert!(res.is_err(), "case `{label}` must fail closed, got {res:?}");
         let _ = fs::remove_dir_all(path.parent().expect("parent"));
     }
+
+    // Cross-profile backoff inversion and single-field inversion against RetryPolicy defaults.
+    let merge_path = scratch_cfg("merge-invert");
+    fs::write(
+        &merge_path,
+        "base_backoff_ms = 2000\nmax_backoff_ms = 8000\n[profiles.fast]\nmax_backoff_ms = 500\n",
+    )
+    .expect("write");
+    let loaded = load_config(&merge_path).expect("individual sections valid");
+    assert!(
+        loaded.resolve_effective(Some("fast")).is_err(),
+        "merged profile backoff inversion must fail closed"
+    );
+    let _ = fs::remove_dir_all(merge_path.parent().expect("parent"));
+
+    let single_path = scratch_cfg("single-invert");
+    fs::write(&single_path, "max_backoff_ms = 100\n[profiles.p]\n").expect("write");
+    let loaded_single = load_config(&single_path).expect("load");
+    assert!(
+        loaded_single.resolve_effective(Some("p")).is_err(),
+        "max_backoff_ms below default base_backoff_ms must fail closed"
+    );
+    let _ = fs::remove_dir_all(single_path.parent().expect("parent"));
+
+    let mut invalid_cfg = loaded_single;
+    invalid_cfg.base_backoff_ms = Some(5_000);
+    invalid_cfg.max_backoff_ms = Some(1_000);
+    let bad_save = scratch_cfg("bad-save");
+    assert!(
+        save_config(&bad_save, &invalid_cfg).is_err(),
+        "save_config must reject inverted runtime bounds"
+    );
+    let _ = fs::remove_dir_all(bad_save.parent().expect("parent"));
 }
