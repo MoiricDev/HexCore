@@ -19,6 +19,7 @@ pub mod dialect;
 pub mod egress_policy;
 pub mod escalation;
 pub mod github_forge;
+pub mod inference_probe;
 pub mod intervention;
 pub mod knowledge;
 pub mod ledger_store;

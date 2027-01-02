@@ -24,6 +24,15 @@ use hexcore_ports::model::{ModelDialect, ModelPortError};
 use hexcore_ports::provider::ReasoningEffort;
 
 impl crate::OpenAiCompatAdapter {
+    /// Overrides the [`ModelDescriptor`] advertised by this adapter.
+    #[must_use]
+    pub fn with_descriptor(mut self, descriptor: hexcore_ports::model::ModelDescriptor) -> Self {
+        self.descriptor = descriptor;
+        let d = self.descriptor.dialect;
+        self.ensure_agent_timeout(&d);
+        self
+    }
+
     /// Selects the isolated egress pool (`ControlPlane`, `InteractiveStream`, `BulkAndCompaction`).
     #[must_use]
     pub fn with_traffic_class(mut self, class: EgressTrafficClass) -> Self {

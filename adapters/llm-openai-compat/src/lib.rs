@@ -21,6 +21,7 @@ mod dialect_timeout;
 pub mod dialect_wire;
 pub mod egress_pool;
 pub mod embeddings;
+pub mod fireworks_probe;
 pub mod typed_decision;
 pub mod wire_errors;
 pub use dialect_wire::{RunawayThinkingGuard, effective_timeout_secs, step_down_effort_for_codec};
@@ -163,15 +164,6 @@ impl OpenAiCompatAdapter {
             self.egress_pool
                 .rebuild(t, r, dialect, self.is_private_or_local);
         }
-    }
-
-    /// Overrides the [`ModelDescriptor`] advertised by this adapter.
-    #[must_use]
-    pub fn with_descriptor(mut self, descriptor: ModelDescriptor) -> Self {
-        self.descriptor = descriptor;
-        let d = self.descriptor.dialect;
-        self.ensure_agent_timeout(&d);
-        self
     }
 
     fn resolve_sticky_affinity<'a>(
