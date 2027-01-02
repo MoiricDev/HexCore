@@ -337,4 +337,5 @@ Default zero-dependency sovereign builds of `hexcore` connect directly to local 
   - Bounds `OpenAiSseStream` `BufReader` (`64 KiB`) and pending delta queue (`<= 256 KiB`) to push L4 receive-window backpressure upstream rather than buffering unbounded reasoning traces in proxy RAM.
   - Keeps runtime timeouts, retry backoff bounds, Drex/embedding model slugs, and optional `gzip` request compression (`flate2`, disabled by default until verified live) strictly in validated `config.toml` fields with zero hardcoded magic literals.
   - Tags unverified vendor endpoints explicitly with `UNVERIFIED_CONTRACT` (`FW-RESPONSES-01`, `FW-DEPLOYMENT-02`, `UC-FW-05`) behind the pure `#![no_std]` `InferenceProbePort`.
+  - Streams `POST /embeddings` responses through a two-pass atomic validator directly into caller-allocated `&mut [f32]` slabs indexed by strict integer `data[i].index` (`0` intermediate `Vec<Vec<f32>>` allocations), failing closed on slab length mismatches, non-finite values, or bad/duplicate/missing indices while leaving `out_slab` untouched on error.
 
