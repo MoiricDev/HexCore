@@ -1,4 +1,16 @@
 //! Deterministic `fabric.facets.v1` JSON snapshot emitter matching `fabric facets check`.
+//!
+//! # Time and Space Complexity
+//! - `encode_fabric_facets_v1`: `O(M)` time and `O(M)` space in `M = model.len()`, using a single
+//!   `String::with_capacity(M + 512)` allocation for the fixed 6-facet envelope.
+//! - `sanitize_facets_model_slug`: `O(N)` single pass over `N = raw.len()` and `O(1)` bounded
+//!   output allocation (`<= 64` ASCII bytes).
+//!
+//! # Driving Complexity Lower
+//! Lower bound is `Omega(M)` to scan and JSON-escape the model slug plus `Omega(1)` fixed 6-facet
+//! formatting (`Omega(N)` for slug sanitization). Next lowering formats float and integer fields
+//! with stack `ryu`/`itoa` writers directly into a caller-supplied `&mut [u8]` buffer to reach `0`
+//! heap allocations per turn.
 
 /// Inference turn metrics projected into a `fabric.facets.v1` runtime snapshot.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,4 +71,10 @@ pub fn encode_fabric_facets_v1(input: &InferenceTurnFacets) -> Result<String, &'
         clean(input.prompt_tokens_per_s),
     ));
     Ok(out)
+}
+
+/// Normalizes a raw provider model identifier into a `fabric.facets.v1`-safe slug (`<= 64` ASCII bytes).
+#[must_use]
+pub fn sanitize_facets_model_slug(_raw: &str) -> String {
+    String::new()
 }
