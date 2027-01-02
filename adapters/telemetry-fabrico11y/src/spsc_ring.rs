@@ -75,37 +75,69 @@ impl SpscTelemetryRing {
         })
     }
 
-    /// Non-blocking producer enqueue; increments `dropped_facts_count` on full ring.
+    /// Non-blocking enqueue (safe for concurrent `&self` callers); increments drop counter on full.
     pub fn try_push(&self, fact: SpscTelemetryFact) -> bool {
-        let pos = self.head.0.load(Ordering::Relaxed);
-        let slot = &self.slots[(pos as usize) & self.mask];
-        if slot.seq.load(Ordering::Acquire) != pos {
-            self.dropped.0.fetch_add(1, Ordering::Relaxed);
-            return false;
+        let mut pos = self.head.0.load(Ordering::Relaxed);
+        loop {
+            let slot = &self.slots[(pos as usize) & self.mask];
+            let seq = slot.seq.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos);
+            if diff == 0 {
+                match self.head.0.compare_exchange_weak(
+                    pos,
+                    pos.wrapping_add(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        slot.kind_and_seq
+                            .store(fact.kind_and_seq, Ordering::Relaxed);
+                        slot.value_ns.store(fact.value_ns, Ordering::Relaxed);
+                        slot.seq.store(pos.wrapping_add(1), Ordering::Release);
+                        return true;
+                    }
+                    Err(next) => pos = next,
+                }
+            } else if diff > (u64::MAX / 2) {
+                self.dropped.0.fetch_add(1, Ordering::Relaxed);
+                return false;
+            } else {
+                pos = self.head.0.load(Ordering::Relaxed);
+            }
         }
-        slot.kind_and_seq
-            .store(fact.kind_and_seq, Ordering::Relaxed);
-        slot.value_ns.store(fact.value_ns, Ordering::Relaxed);
-        slot.seq.store(pos.wrapping_add(1), Ordering::Release);
-        self.head.0.store(pos.wrapping_add(1), Ordering::Relaxed);
-        true
     }
 
-    /// Non-blocking consumer dequeue; returns `None` when empty.
+    /// Non-blocking dequeue (safe for concurrent `&self` callers); returns `None` when empty.
     pub fn try_pop(&self) -> Option<SpscTelemetryFact> {
-        let pos = self.tail.0.load(Ordering::Relaxed);
-        let slot = &self.slots[(pos as usize) & self.mask];
-        if slot.seq.load(Ordering::Acquire) != pos.wrapping_add(1) {
-            return None;
+        let mut pos = self.tail.0.load(Ordering::Relaxed);
+        loop {
+            let slot = &self.slots[(pos as usize) & self.mask];
+            let seq = slot.seq.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos.wrapping_add(1));
+            if diff == 0 {
+                match self.tail.0.compare_exchange_weak(
+                    pos,
+                    pos.wrapping_add(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        let fact = SpscTelemetryFact {
+                            kind_and_seq: slot.kind_and_seq.load(Ordering::Relaxed),
+                            value_ns: slot.value_ns.load(Ordering::Relaxed),
+                        };
+                        slot.seq
+                            .store(pos.wrapping_add(self.slots.len() as u64), Ordering::Release);
+                        return Some(fact);
+                    }
+                    Err(next) => pos = next,
+                }
+            } else if diff > (u64::MAX / 2) {
+                return None;
+            } else {
+                pos = self.tail.0.load(Ordering::Relaxed);
+            }
         }
-        let fact = SpscTelemetryFact {
-            kind_and_seq: slot.kind_and_seq.load(Ordering::Relaxed),
-            value_ns: slot.value_ns.load(Ordering::Relaxed),
-        };
-        slot.seq
-            .store(pos.wrapping_add(self.slots.len() as u64), Ordering::Release);
-        self.tail.0.store(pos.wrapping_add(1), Ordering::Relaxed);
-        Some(fact)
     }
 
     /// Number of facts dropped due to full-ring backpressure.

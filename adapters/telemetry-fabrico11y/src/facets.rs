@@ -41,8 +41,9 @@ pub fn encode_fabric_facets_v1(input: &InferenceTurnFacets) -> Result<String, &'
         return Err("fabric.facets.v1 kv_cache_pct must be <= 100.0");
     }
 
+    let clean = |v: f64| if v == 0.0 { 0.0 } else { v };
     let running = f64::from(input.requests_running);
-    let ttft_s = input.ttft_ms / 1000.0;
+    let ttft_s = clean(input.ttft_ms / 1000.0);
 
     let mut out = String::with_capacity(input.model.len() + 512);
     out.push_str("{\"schema\":\"fabric.facets.v1\",\"model\":");
@@ -50,12 +51,12 @@ pub fn encode_fabric_facets_v1(input: &InferenceTurnFacets) -> Result<String, &'
     out.push_str(&format!(
         ",\"at_ms\":{},\"facets\":[{{\"id\":\"tokens\",\"label\":\"writing\",\"value\":{},\"unit\":\"tok/s\",\"worse\":\"low\",\"state\":\"ok\",\"hero\":true}},{{\"id\":\"running\",\"label\":\"requests running\",\"value\":{},\"unit\":\"\",\"state\":\"ok\"}},{{\"id\":\"first\",\"label\":\"first token\",\"value\":{},\"unit\":\"s\",\"state\":\"ok\"}},{{\"id\":\"between\",\"label\":\"between tokens\",\"value\":{},\"unit\":\"ms\",\"state\":\"ok\"}},{{\"id\":\"cache\",\"label\":\"kv cache\",\"value\":{},\"unit\":\"%\",\"worse\":\"high\",\"state\":\"ok\"}},{{\"id\":\"prompt\",\"label\":\"reading prompts\",\"value\":{},\"unit\":\"tok/s\",\"state\":\"ok\"}}]}}",
         input.at_ms,
-        input.output_tokens_per_s,
+        clean(input.output_tokens_per_s),
         running,
         ttft_s,
-        input.inter_token_ms,
-        input.kv_cache_pct,
-        input.prompt_tokens_per_s,
+        clean(input.inter_token_ms),
+        clean(input.kv_cache_pct),
+        clean(input.prompt_tokens_per_s),
     ));
     Ok(out)
 }
