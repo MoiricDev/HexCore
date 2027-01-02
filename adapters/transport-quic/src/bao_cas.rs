@@ -115,6 +115,7 @@ pub fn verify_bao_chunk(
         (total_len - 1) % chunk_size + 1
     };
     if chunk.total_len != total_len
+        || chunk_count > u64::from(u32::MAX)
         || idx >= chunk_count
         || chunk.payload.len() as u64 != expected_len
     {
@@ -123,17 +124,27 @@ pub fn verify_bao_chunk(
     let corrupted = QuicMeshError::BaoChunkCorrupted {
         chunk_index: chunk.chunk_index,
     };
-    let max_depth = (u64::BITS - (chunk_count - 1).leading_zeros()) as usize;
-    if chunk.siblings.len() > max_depth {
-        return Err(corrupted);
-    }
     let mut cur = domain_hash(0x00, &chunk.chunk_index.to_le_bytes(), &chunk.payload);
-    for (sib_is_left, sib) in &chunk.siblings {
-        cur = if *sib_is_left {
-            domain_hash(0x01, sib, &cur)
-        } else {
-            domain_hash(0x01, &cur, sib)
-        };
+    let mut pos = chunk.chunk_index as usize;
+    let mut level_len = chunk_count as usize;
+    let mut sib_iter = chunk.siblings.iter();
+    while level_len > 1 {
+        if (pos ^ 1) < level_len {
+            let (sib_is_left, sib) = sib_iter.next().ok_or_else(|| corrupted.clone())?;
+            if *sib_is_left != (pos & 1 == 1) {
+                return Err(corrupted);
+            }
+            cur = if *sib_is_left {
+                domain_hash(0x01, sib, &cur)
+            } else {
+                domain_hash(0x01, &cur, sib)
+            };
+        }
+        pos >>= 1;
+        level_len = level_len.div_ceil(2);
+    }
+    if sib_iter.next().is_some() {
+        return Err(corrupted);
     }
     let computed = domain_hash(0x02, &total_len.to_le_bytes(), &cur);
     if blake3::Hash::from_bytes(computed) == blake3::Hash::from_bytes(*expected_root) {
