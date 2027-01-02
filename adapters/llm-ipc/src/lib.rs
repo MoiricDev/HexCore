@@ -1,0 +1,60 @@
+//! Host-local `HXIP` frame codec and sealed `memfd` (`SCM_RIGHTS`) blob primitives.
+//!
+//! # Time and Space Complexity
+//! - Header encode/decode: `O(1)` time, `O(1)` stack space (`[u8; 16]`).
+//! - Sealed `memfd` create/receive: `O(L)` write or `8 KiB`-buffered streaming digest,
+//!   and `O(1)` seal check (`fcntl_get_seals`).
+//! - `Zone1BlobCache::get_or_create`: `O(L + log K)` (`FNV-1a` + `SHA-256` + `BTreeMap`
+//!   over `K <= max_entries`), reusing the exact immutable FD on hit.
+//!
+//! # Driving Complexity Lower
+//! Lower bound is `Omega(L)` for initially materializing and hashing an unseen blob.
+//! The next lowering writes canonical prompt bytes directly into a pre-allocated
+//! `memfd` mapping before sealing, avoiding the initial `write_all` copy.
+
+#![forbid(unsafe_code)]
+
+pub mod frame_codec;
+pub mod sealed_blob;
+
+use core::fmt;
+
+pub use frame_codec::*;
+pub use sealed_blob::*;
+
+/// Explicit error type for host-local `HXIP` framing and sealed `memfd` primitives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcError {
+    /// Skeleton placeholder returned prior to Stage 4 implementation.
+    Unimplemented(&'static str),
+    /// Frame magic did not equal `b"HXIP"`.
+    InvalidMagic,
+    /// Frame version byte is unsupported.
+    UnsupportedVersion(u8),
+    /// Frame kind discriminant is unknown.
+    InvalidFrameKind(u8),
+    /// Reserved header byte was non-zero.
+    NonZeroReserved(u8),
+    /// Unknown flag bit set in header flags byte.
+    InvalidFlags(u8),
+    /// Payload exceeded the configured frame or sealed-blob ceiling.
+    PayloadTooLarge { len: usize, max: usize },
+    /// Kernel reported `MSG_TRUNC`, indicating a truncated packet.
+    FrameTruncated,
+    /// Cache capacity must be greater than zero.
+    InvalidCapacity,
+    /// Received `SCM_RIGHTS` file descriptor lacked required immutability seals.
+    UnsealedFd,
+    /// Sealed `memfd` length did not equal `header.payload_len`.
+    SealedFdLengthMismatch { expected: u64, actual: u64 },
+    /// Underlying OS syscall error.
+    Io(String),
+}
+
+impl fmt::Display for IpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+impl std::error::Error for IpcError {}
