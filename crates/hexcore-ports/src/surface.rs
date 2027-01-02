@@ -881,12 +881,13 @@ pub mod wire {
         field_opt_u64(obj, key).unwrap_or(default)
     }
 
+    fn field_bool_or(obj: &Json, key: &str, default: bool) -> bool {
+        obj.field(key).and_then(Json::as_bool).unwrap_or(default)
+    }
+
     pub fn decode_control_command(obj: &Json) -> Result<ControlCommand, String> {
-        let op = obj
-            .field("op")
-            .and_then(Json::as_str)
-            .ok_or_else(|| String::from("missing `op` in ControlCommand"))?;
-        match op {
+        let op = field_req_str(obj, "op", "ControlCommand")?;
+        match op.as_str() {
             "session_new" => Ok(ControlCommand::SessionNew {
                 name: field_str_or(obj, "name", "new"),
             }),
@@ -898,7 +899,7 @@ pub mod wire {
                 from_event: field_opt_u64(obj, "from_event").map(EventId),
             }),
             "compact_zone2" => Ok(ControlCommand::CompactZone2 {
-                target_pct: field_opt_u64(obj, "target_pct").unwrap_or(80) as u8,
+                target_pct: field_u64_or(obj, "target_pct", 80) as u8,
             }),
             "switch_model" => Ok(ControlCommand::SwitchModel {
                 model_id: field_str_or(obj, "model_id", ""),
@@ -908,10 +909,7 @@ pub mod wire {
             }),
             "set_posture" => Ok(ControlCommand::SetPosture {
                 posture: field_str_or(obj, "posture", "ask-edits"),
-                confirmed_nobars: obj
-                    .field("confirmed_nobars")
-                    .and_then(Json::as_bool)
-                    .unwrap_or(false),
+                confirmed_nobars: field_bool_or(obj, "confirmed_nobars", false),
             }),
             "set_phase" => Ok(ControlCommand::SetPhase {
                 phase: field_str_or(obj, "phase", "open"),
@@ -930,10 +928,8 @@ pub mod wire {
         let doc = Json::parse(raw)?;
         let request_id = RequestId(decode_u128_field(&doc, "request_id")?);
         let work_item_id = WorkItemId(decode_u128_field(&doc, "work_item_id")?);
-        let kind_tag = doc
-            .field("kind")
-            .and_then(Json::as_str)
-            .ok_or_else(|| String::from("missing `kind` in Submission"))?;
+        let kind_tag = field_req_str(&doc, "kind", "Submission")?;
+        let kind_tag = kind_tag.as_str();
         let kind = match kind_tag {
             "new_turn" => {
                 let text = field_req_str(&doc, "text", "new_turn")?;
@@ -953,43 +949,38 @@ pub mod wire {
             },
             "resolve_park" => {
                 let turn_id = TurnId(
-                    field_opt_u64(&doc, "turn_id")
-                        .ok_or_else(|| String::from("missing `turn_id` in resolve_park"))?,
+                    field_opt_u64(&doc, "turn_id").ok_or("missing `turn_id` in resolve_park")?,
                 );
                 let approved = doc
                     .field("approved")
                     .and_then(Json::as_bool)
-                    .ok_or_else(|| String::from("missing `approved` in resolve_park"))?;
+                    .ok_or("missing `approved` in resolve_park")?;
                 let approved_digest = match doc.field("approved_digest").and_then(Json::as_str) {
                     Some(h) if !h.is_empty() => Some(decode_hex_32(h)?),
                     _ => None,
                 };
-                let note = field_opt_str(&doc, "note");
                 SubmissionKind::ResolvePark {
                     turn_id,
                     approved,
                     approved_digest,
-                    note,
+                    note: field_opt_str(&doc, "note"),
                 }
             }
             "abort_turn" => SubmissionKind::AbortTurn {
                 turn_id: TurnId(
-                    field_opt_u64(&doc, "turn_id")
-                        .ok_or_else(|| String::from("missing `turn_id` in abort_turn"))?,
+                    field_opt_u64(&doc, "turn_id").ok_or("missing `turn_id` in abort_turn")?,
                 ),
             },
             "fork_session" => SubmissionKind::ForkSession {
                 from_event: EventId(
                     field_opt_u64(&doc, "from_event")
-                        .ok_or_else(|| String::from("missing `from_event` in fork_session"))?,
+                        .ok_or("missing `from_event` in fork_session")?,
                 ),
             },
-            "control" => {
-                let cmd_obj = doc
-                    .field("command")
-                    .ok_or_else(|| String::from("missing `command` in control Submission"))?;
-                SubmissionKind::Control(decode_control_command(cmd_obj)?)
-            }
+            "control" => SubmissionKind::Control(decode_control_command(
+                doc.field("command")
+                    .ok_or("missing `command` in control Submission")?,
+            )?),
             other => return Err(format!("unknown Submission kind `{other}`")),
         };
         Ok(Submission {
@@ -1347,10 +1338,7 @@ pub mod wire {
                 call_id: field_str_or(doc, "call_id", ""),
                 tool_name: field_str_or(doc, "tool_name", ""),
                 args_preview: field_str_or(doc, "args_preview", ""),
-                running: doc
-                    .field("running")
-                    .and_then(Json::as_bool)
-                    .unwrap_or(false),
+                running: field_bool_or(doc, "running", false),
                 exit_code: doc.field("exit_code").and_then(|v| match v {
                     Json::Int(i) => Some(*i as i32),
                     Json::Uint(u) => Some(*u as i32),
@@ -1362,11 +1350,8 @@ pub mod wire {
                 output_preview: field_str_or(doc, "output_preview", ""),
             },
             "workflow_progress" => {
-                let wf_raw = doc
-                    .field("workflow")
-                    .and_then(Json::as_str)
-                    .unwrap_or("generalist");
-                let wf = WorkflowKind::parse(wf_raw)
+                let wf_raw = field_str_or(doc, "workflow", "generalist");
+                let wf = WorkflowKind::parse(&wf_raw)
                     .ok_or_else(|| format!("unknown workflow `{wf_raw}`"))?;
                 let steps = doc
                     .field("steps")
@@ -1375,11 +1360,8 @@ pub mod wire {
                         let mut out = Vec::with_capacity(arr.len());
                         for item in arr {
                             let label = field_str_or(item, "label", "");
-                            let state = WorkflowStepState::parse(
-                                item.field("state")
-                                    .and_then(Json::as_str)
-                                    .unwrap_or("queued"),
-                            )?;
+                            let state =
+                                WorkflowStepState::parse(&field_str_or(item, "state", "queued"))?;
                             out.push(WorkflowStepSnapshot { label, state });
                         }
                         Ok::<Vec<WorkflowStepSnapshot>, String>(out)
@@ -1689,10 +1671,7 @@ pub mod wire {
                 .and_then(Json::as_str)
                 .unwrap_or("idle"),
         )?;
-        let active_head = doc
-            .field("active_head")
-            .and_then(Json::as_u64_lenient)
-            .map(EventId);
+        let active_head = field_opt_u64(&doc, "active_head").map(EventId);
         let mut visible_records = Vec::new();
         if let Some(arr) = doc.field("visible_records").and_then(Json::as_array) {
             for item in arr {
@@ -1708,51 +1687,39 @@ pub mod wire {
         })
     }
 
-    fn decode_surface_record(item: &Json) -> Result<SessionEventRecord, String> {
-        let id = EventId(
-            field_opt_u64(item, "id")
-                .ok_or_else(|| String::from("missing `id` in surface record"))?,
-        );
-        let seq = field_u64_or(item, "seq", 0);
-        let parent_id = field_opt_u64(item, "parent_id").map(EventId);
-        let turn_id = field_opt_u64(item, "turn_id").map(TurnId);
-        let kind_tag = item
-            .field("kind")
-            .and_then(Json::as_str)
-            .ok_or_else(|| String::from("missing `kind` in surface record"))?;
-        let kind = match kind_tag {
+    fn decode_surface_record(it: &Json) -> Result<SessionEventRecord, String> {
+        let id = EventId(field_opt_u64(it, "id").ok_or("missing `id` in surface record")?);
+        let seq = field_u64_or(it, "seq", 0);
+        let parent_id = field_opt_u64(it, "parent_id").map(EventId);
+        let turn_id = field_opt_u64(it, "turn_id").map(TurnId);
+        let kind_tag = field_req_str(it, "kind", "surface record")?;
+        let kind = match kind_tag.as_str() {
             "user_message" => SessionEvent::UserMessage {
-                content: field_str_or(item, "content", ""),
+                content: field_str_or(it, "content", ""),
             },
             "steer_injected" => SessionEvent::SteerInjected {
-                request_id: RequestId(decode_u128_field(item, "request_id")?),
-                content: field_str_or(item, "content", ""),
+                request_id: RequestId(decode_u128_field(it, "request_id")?),
+                content: field_str_or(it, "content", ""),
             },
             "assistant_message" => SessionEvent::AssistantMessage {
-                visible_text: field_str_or(item, "visible_text", ""),
-                reasoning_content: field_opt_str(item, "reasoning_content"),
-                interrupted: item
-                    .field("interrupted")
-                    .and_then(Json::as_bool)
-                    .unwrap_or(false),
+                visible_text: field_str_or(it, "visible_text", ""),
+                reasoning_content: field_opt_str(it, "reasoning_content"),
+                interrupted: field_bool_or(it, "interrupted", false),
             },
             "tool_call_proposed" => SessionEvent::ToolCallProposed {
-                tool_call_id: ToolCallId(field_u64_or(item, "tool_call_id", 0)),
-                tool_name: field_str_or(item, "tool_name", ""),
-                concrete_args_json: field_str_or(item, "concrete_args_json", "{}"),
+                tool_call_id: ToolCallId(field_u64_or(it, "tool_call_id", 0)),
+                tool_name: field_str_or(it, "tool_name", ""),
+                concrete_args_json: field_str_or(it, "concrete_args_json", "{}"),
             },
             "tool_call_settled" => SessionEvent::ToolCallSettled {
-                tool_call_id: ToolCallId(field_u64_or(item, "tool_call_id", 0)),
-                inline_preview: field_str_or(item, "inline_preview", ""),
-                handle_ref: field_opt_str(item, "handle_ref"),
-                is_error: item
-                    .field("is_error")
-                    .and_then(Json::as_bool)
-                    .unwrap_or(false),
+                tool_call_id: ToolCallId(field_u64_or(it, "tool_call_id", 0)),
+                inline_preview: field_str_or(it, "inline_preview", ""),
+                handle_ref: field_opt_str(it, "handle_ref"),
+                is_error: field_bool_or(it, "is_error", false),
             },
             "compaction_summary" => SessionEvent::CompactionSummary {
-                summary_text: field_str_or(item, "summary_text", ""),
-                covered_through_event: EventId(field_u64_or(item, "covered_through_event", 0)),
+                summary_text: field_str_or(it, "summary_text", ""),
+                covered_through_event: EventId(field_u64_or(it, "covered_through_event", 0)),
             },
             other => return Err(format!("unknown surface record kind `{other}`")),
         };

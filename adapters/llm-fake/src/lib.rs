@@ -2,6 +2,8 @@
 
 //! Stateful, zero-quota protocol fake LLM adapter (`#29`).
 
+pub mod probe_fake;
+use probe_fake::fill_deterministic_embeddings;
 mod script;
 
 use std::collections::VecDeque;
@@ -936,28 +938,6 @@ fn build_compaction_node(
         covered_through_seq: req.covered_through_seq,
         summary_utf8,
         summary_tokens_estimate,
-    }
-}
-
-fn fill_deterministic_embeddings(inputs: &[&str], dims: usize, out_slab: &mut [f32]) {
-    for (row, text) in inputs.iter().enumerate() {
-        let base = row.saturating_mul(dims);
-        if base.saturating_add(dims) > out_slab.len() {
-            break;
-        }
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for &b in text.as_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-        for col in 0..dims {
-            h ^= h >> 12;
-            h ^= h << 25;
-            h ^= h >> 27;
-            let mixed = h.wrapping_mul(0x2545_f491_4f6c_dd1d);
-            let unit = ((mixed & 0xFFFF) as f32) / 32_768.0 - 1.0;
-            out_slab[base + col] = unit;
-        }
     }
 }
 
