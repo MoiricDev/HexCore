@@ -24,7 +24,7 @@ pub mod typed_decision;
 pub mod wire_errors;
 pub use dialect_wire::{RunawayThinkingGuard, effective_timeout_secs, step_down_effort_for_codec};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufReader, Read};
 use std::time::{Duration, Instant};
 
 use hexcore_ports::compaction::{
@@ -478,45 +478,23 @@ impl OpenAiCompatAdapter {
                 active_tier.is_spot_family(),
             ) {
                 Ok((resp, instant)) => return Ok((resp, instant, attempt)),
-                Err(wire_errors::RetryDisposition::RetryAfter {
-                    status,
-                    retry_after_ms,
-                }) => {
-                    let bounded_hint = retry_after_ms.min(policy.max_backoff_ms);
-                    if attempt < policy.max_capacity_retries {
-                        let seed = attempt_seed
-                            .wrapping_add(u64::from(attempt))
-                            .wrapping_add(u64::from(std::process::id()));
-                        let delay_ms = policy
-                            .compute_backoff_ms(attempt, bounded_hint, seed)
-                            .min(policy.max_backoff_ms);
-                        std::thread::sleep(Duration::from_millis(delay_ms));
+                Err(disp) => match wire_errors::advance_retry_state(
+                    disp,
+                    policy,
+                    active_tier.is_spot_family(),
+                    attempt,
+                    attempt_seed,
+                ) {
+                    wire_errors::RetryStep::SleepAndRetry(delay) => {
+                        std::thread::sleep(delay);
                         attempt += 1;
-                        continue;
                     }
-                    if active_tier.is_spot_family()
-                        && policy.spot_fallback == SpotFallback::Standard
-                    {
+                    wire_errors::RetryStep::FallbackToStandard => {
                         active_tier = active_tier.without_spot();
                         attempt = 0;
-                        continue;
                     }
-                    if status == 429 {
-                        return Err(ModelPortError::RateLimited { retry_after_ms });
-                    }
-                    return Err(ModelPortError::ProviderFault {
-                        status,
-                        message: format!(
-                            "upstream HTTP {status} persisted after {attempt} retries"
-                        ),
-                    });
-                }
-                Err(wire_errors::RetryDisposition::SpotFallback403) => {
-                    active_tier = active_tier.without_spot();
-                    attempt = 0;
-                    continue;
-                }
-                Err(wire_errors::RetryDisposition::Terminal(other)) => return Err(other),
+                    wire_errors::RetryStep::Fail(err) => return Err(err),
+                },
             }
         }
     }
@@ -1172,12 +1150,13 @@ impl Iterator for OpenAiSseStream {
                 return None;
             }
             self.line_buf.clear();
-            match egress_pool::read_bounded_sse_line(&mut self.reader, &mut self.line_buf) {
+            let pv = self.partial_visible_bytes;
+            match egress_pool::read_bounded_sse_line(&mut self.reader, &mut self.line_buf, pv) {
                 Ok(0) => {
                     self.stream_ns = self.elapsed_ns();
                     self.finished = true;
                     return Some(Err(ModelStreamError::StreamDisconnected {
-                        partial_visible_bytes: self.partial_visible_bytes,
+                        partial_visible_bytes: pv,
                     }));
                 }
                 Ok(_) => {
@@ -1196,13 +1175,6 @@ impl Iterator for OpenAiSseStream {
                         self.finished = true;
                         return Some(Err(err));
                     }
-                }
-                Err(ModelPortError::StreamDisconnected { .. }) => {
-                    self.stream_ns = self.elapsed_ns();
-                    self.finished = true;
-                    return Some(Err(ModelStreamError::StreamDisconnected {
-                        partial_visible_bytes: self.partial_visible_bytes,
-                    }));
                 }
                 Err(err) => {
                     self.stream_ns = self.elapsed_ns();
