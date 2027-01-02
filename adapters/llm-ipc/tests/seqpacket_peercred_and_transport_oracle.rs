@@ -45,7 +45,8 @@ fn validate_socket_path_rejects_aliases_symlinks_nul_and_overflow() {
 
     #[cfg(target_os = "linux")]
     {
-        let base = std::path::PathBuf::from(format!("/data/tmp/h3b-link-{}", std::process::id()));
+        let base = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("h3b-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).expect("create test dir");
         let link_dir = base.join("to-tmp");
