@@ -8,7 +8,9 @@
 //! Space complexity: `O(C * B_max)` bounded by channel capacity `C = 1,024`.
 
 pub mod encode;
+pub mod facets;
 pub mod spindle;
+pub mod spsc_ring;
 pub mod transport;
 
 use std::env;
@@ -26,8 +28,10 @@ pub use encode::{
     MAX_JSON_LOG_FIELDS, MAX_JSON_LOG_KEY_BYTES, encode_stored_observation_v2,
     encode_turn_log_with_stage_timings_json,
 };
+pub use facets::{InferenceTurnFacets, encode_fabric_facets_v1};
 pub use hexcore_kernel::telemetry::{HEXCORE_FAST_PATH_BUDGET_US, HexCoreStageTimingsUs};
 pub use spindle::{DEFAULT_PIPELINE_CAPACITY, DirectSpindleSink};
+pub use spsc_ring::{CacheAlignedAtomicU64, SpscTelemetryFact, SpscTelemetryRing};
 pub use transport::{
     MAX_SPINDLE_FRAME_BYTES, MAX_SPINDLE_REPLY_BYTES, SpindleFrameTransport,
     validate_spindle_socket_path,
