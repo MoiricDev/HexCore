@@ -30,8 +30,6 @@ pub use seqpacket::*;
 /// Explicit error type for host-local `SOCK_SEQPACKET` and sealed `memfd` IPC.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcError {
-    /// Skeleton placeholder returned prior to Stage 4 implementation.
-    Unimplemented(&'static str),
     /// Frame magic did not equal `b"HXIP"`.
     InvalidMagic,
     /// Frame version byte is unsupported.
