@@ -24,7 +24,7 @@ use hexcore_ports::model::{ModelDialect, ModelPortError};
 use hexcore_ports::provider::ReasoningEffort;
 
 impl crate::OpenAiCompatAdapter {
-    /// Overrides the [`ModelDescriptor`] advertised by this adapter.
+    /// Overrides the [`hexcore_ports::model::ModelDescriptor`] advertised by this adapter.
     #[must_use]
     pub fn with_descriptor(mut self, descriptor: hexcore_ports::model::ModelDescriptor) -> Self {
         self.descriptor = descriptor;
