@@ -74,37 +74,14 @@ pub fn validate_socket_path(path: &Path) -> Result<(), E> {
         path_allowed(path),
         E::InvalidSocketPath("tmp/shm/proc prefix"),
     )?;
-    if let Some(anc) = path
-        .ancestors()
-        .find(|a| !a.as_os_str().is_empty() && std::fs::symlink_metadata(a).is_ok())
-    {
-        if let Ok(canon) = std::fs::canonicalize(anc) {
+    for anc in path.ancestors() {
+        if !anc.as_os_str().is_empty() && std::fs::symlink_metadata(anc).is_ok() {
+            let canon =
+                std::fs::canonicalize(anc).map_err(|_| E::InvalidSocketPath("unresolvable"))?;
             check(
                 path_allowed(&canon),
                 E::InvalidSocketPath("symlink into tmp/shm/proc"),
             )?;
-        } else if let Ok(target) = std::fs::read_link(anc) {
-            let resolved = if target.is_absolute() {
-                target
-            } else if let Some(parent) = anc.parent() {
-                parent.join(target)
-            } else {
-                target
-            };
-            check(
-                path_allowed(&resolved),
-                E::InvalidSocketPath("symlink into tmp/shm/proc"),
-            )?;
-            if let Some(canon) = resolved
-                .ancestors()
-                .filter(|a| !a.as_os_str().is_empty())
-                .find_map(|a| std::fs::canonicalize(a).ok())
-            {
-                check(
-                    path_allowed(&canon),
-                    E::InvalidSocketPath("symlink into tmp/shm/proc"),
-                )?;
-            }
         }
     }
     Ok(())
@@ -134,7 +111,13 @@ fn retry_recv(
 ) -> Result<(RecvMsg, Vec<OwnedFd>), E> {
     loop {
         let mut cbuf = [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(2))];
-        let mut ctl = RecvAncillaryBuffer::new(&mut cbuf);
+        let mut empty = [];
+        let cslice = if flags.contains(RecvFlags::PEEK) {
+            &mut empty[..]
+        } else {
+            &mut cbuf[..]
+        };
+        let mut ctl = RecvAncillaryBuffer::new(cslice);
         let mut iov = [IoSliceMut::new(buf)];
         match net::recvmsg(fd, &mut iov, &mut ctl, flags) {
             Ok(msg) => {
