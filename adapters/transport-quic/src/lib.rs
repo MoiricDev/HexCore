@@ -31,15 +31,13 @@ pub use zero_rtt_guard::*;
 /// Explicit error type for the Sans-I/O QUIC mesh transport adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuicMeshError {
-    /// Skeleton placeholder returned prior to Stage 4 implementation.
-    Unimplemented(&'static str),
     /// Non-idempotent state-mutating frame rejected prior to `HandshakeConfirmed`.
     ZeroRttMutationForbidden(MeshFrameKind),
     /// Incremental Bao/BLAKE3 verification failed on the indicated 1 KiB chunk.
     BaoChunkCorrupted { chunk_index: u32 },
     /// Chunk metadata length or index did not match the declared total blob length.
     BaoLengthMismatch,
-    /// Scheduler urgency class outside `0..=4`.
+    /// Scheduler urgency class outside `{0, 1, 2, 4}`.
     InvalidUrgency(u8),
     /// Scheduler bucket reached configured capacity bound.
     QueueFull,

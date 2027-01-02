@@ -31,21 +31,114 @@ pub struct BaoManifest {
     pub chunks: Vec<BaoChunkProof>,
 }
 
+fn domain_hash(tag: u8, a: &[u8], b: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(&[tag]);
+    h.update(a);
+    h.update(b);
+    *h.finalize().as_bytes()
+}
+
 /// Splits `data` into 1 KiB chunks and builds a domain-separated BLAKE3 Merkle manifest.
-pub fn build_bao_manifest(_data: &[u8]) -> BaoManifest {
+pub fn build_bao_manifest(data: &[u8]) -> BaoManifest {
+    let slices: Vec<&[u8]> = if data.is_empty() {
+        vec![&[]]
+    } else {
+        data.chunks(BAO_CHUNK_BYTES).collect()
+    };
+    let leaves: Vec<[u8; 32]> = (0u32..)
+        .zip(&slices)
+        .map(|(idx, payload)| domain_hash(0x00, &idx.to_le_bytes(), payload))
+        .collect();
+    let mut levels = vec![leaves];
+    while let Some(prev) = levels.last() {
+        if prev.len() <= 1 {
+            break;
+        }
+        let mut next = Vec::with_capacity(prev.len().div_ceil(2));
+        for pair in prev.chunks(2) {
+            if let [l, r] = pair {
+                next.push(domain_hash(0x01, l, r));
+            } else if let [sole] = pair {
+                next.push(*sole);
+            }
+        }
+        levels.push(next);
+    }
+    let total_len = data.len() as u64;
+    let merkle_root = match levels.last().and_then(|top| top.first()) {
+        Some(hash) => *hash,
+        None => domain_hash(0x00, &0u32.to_le_bytes(), &[]),
+    };
+    let proof_levels = &levels[..levels.len().saturating_sub(1)];
+    let chunks = (0u32..)
+        .zip(slices)
+        .map(|(chunk_index, slice)| {
+            let mut siblings = Vec::with_capacity(proof_levels.len());
+            let mut pos = chunk_index as usize;
+            for level in proof_levels {
+                if (pos ^ 1) < level.len() {
+                    siblings.push((pos & 1 == 1, level[pos ^ 1]));
+                }
+                pos >>= 1;
+            }
+            BaoChunkProof {
+                chunk_index,
+                total_len,
+                payload: slice.to_vec(),
+                siblings,
+            }
+        })
+        .collect();
     BaoManifest {
-        root: [0u8; 32],
-        total_len: 0,
-        chunk_count: 0,
-        chunks: Vec::new(),
+        root: domain_hash(0x02, &total_len.to_le_bytes(), &merkle_root),
+        total_len,
+        chunk_count: levels[0].len() as u32,
+        chunks,
     }
 }
 
 /// Verifies one received 1 KiB chunk immediately on arrival against `(expected_root, total_len)`.
 pub fn verify_bao_chunk(
-    _expected_root: &[u8; 32],
-    _total_len: u64,
-    _chunk: &BaoChunkProof,
+    expected_root: &[u8; 32],
+    total_len: u64,
+    chunk: &BaoChunkProof,
 ) -> Result<(), QuicMeshError> {
-    Err(QuicMeshError::Unimplemented("verify_bao_chunk"))
+    let chunk_size = BAO_CHUNK_BYTES as u64;
+    let chunk_count = total_len.max(1).div_ceil(chunk_size);
+    let idx = u64::from(chunk.chunk_index);
+    let expected_len = if total_len == 0 {
+        0
+    } else if idx + 1 < chunk_count {
+        chunk_size
+    } else {
+        (total_len - 1) % chunk_size + 1
+    };
+    if chunk.total_len != total_len
+        || idx >= chunk_count
+        || chunk.payload.len() as u64 != expected_len
+    {
+        return Err(QuicMeshError::BaoLengthMismatch);
+    }
+    let corrupted = QuicMeshError::BaoChunkCorrupted {
+        chunk_index: chunk.chunk_index,
+    };
+    let max_depth = (u64::BITS - (chunk_count - 1).leading_zeros()) as usize;
+    if chunk.siblings.len() > max_depth {
+        return Err(corrupted);
+    }
+    let mut cur = domain_hash(0x00, &chunk.chunk_index.to_le_bytes(), &chunk.payload);
+    for (sib_is_left, sib) in &chunk.siblings {
+        cur = if *sib_is_left {
+            domain_hash(0x01, sib, &cur)
+        } else {
+            domain_hash(0x01, &cur, sib)
+        };
+    }
+    let computed = domain_hash(0x02, &total_len.to_le_bytes(), &cur);
+    if blake3::Hash::from_bytes(computed) == blake3::Hash::from_bytes(*expected_root) {
+        Ok(())
+    } else {
+        Err(corrupted)
+    }
 }
