@@ -134,12 +134,13 @@ pub fn encode_request_body(
 pub(crate) fn read_bounded_sse_line<R: BufRead>(
     reader: &mut R,
     line_buf: &mut String,
+    partial_visible_bytes: usize,
 ) -> Result<usize, ModelPortError> {
     let n = reader
         .take((SSE_MAX_PENDING_BYTES + 1) as u64)
         .read_line(line_buf)
         .map_err(|_| ModelPortError::StreamDisconnected {
-            partial_visible_bytes: 0,
+            partial_visible_bytes,
         })?;
     if n > SSE_MAX_PENDING_BYTES {
         return Err(ModelPortError::MalformedProtocolFrame(format!(

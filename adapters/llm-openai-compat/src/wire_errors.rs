@@ -128,6 +128,63 @@ pub fn classify_http_error(
     })
 }
 
+/// Action returned by [`advance_retry_state`] after a failed HTTP attempt.
+pub(crate) enum RetryStep {
+    SleepAndRetry(std::time::Duration),
+    FallbackToStandard,
+    Fail(ModelPortError),
+}
+
+/// Computes the next bounded backoff step, Spot fallback, or terminal error for a failed attempt.
+#[must_use]
+pub(crate) fn advance_retry_state(
+    disp: RetryDisposition,
+    policy: RetryPolicy,
+    active_is_spot: bool,
+    attempt: u32,
+    attempt_seed: u64,
+) -> RetryStep {
+    match disp {
+        RetryDisposition::RetryAfter {
+            status,
+            retry_after_ms,
+        } => {
+            if attempt < policy.max_capacity_retries {
+                let seed = attempt_seed
+                    .wrapping_add(u64::from(attempt))
+                    .wrapping_add(u64::from(std::process::id()));
+                let hint = retry_after_ms.min(policy.max_backoff_ms);
+                let delay_ms = policy
+                    .compute_backoff_ms(attempt, hint, seed)
+                    .min(policy.max_backoff_ms);
+                RetryStep::SleepAndRetry(std::time::Duration::from_millis(delay_ms))
+            } else if active_is_spot && policy.spot_fallback == SpotFallback::Standard {
+                RetryStep::FallbackToStandard
+            } else {
+                RetryStep::Fail(exhausted_retry_error(status, retry_after_ms, attempt))
+            }
+        }
+        RetryDisposition::SpotFallback403 => RetryStep::FallbackToStandard,
+        RetryDisposition::Terminal(err) => RetryStep::Fail(err),
+    }
+}
+
+/// Maps an exhausted retryable HTTP fault into `RateLimited` (`429`) or `ProviderFault` (`5xx`).
+#[must_use]
+pub(crate) fn exhausted_retry_error(
+    status: u16,
+    retry_after_ms: u64,
+    attempt: u32,
+) -> ModelPortError {
+    if status == 429 {
+        return ModelPortError::RateLimited { retry_after_ms };
+    }
+    ModelPortError::ProviderFault {
+        status,
+        message: format!("upstream HTTP {status} persisted after {attempt} retries"),
+    }
+}
+
 /// Validates a received HTTP response, returning `Ok(response)` for 2xx or a classified
 /// [`RetryDisposition`] without blocking to read retryable or spot-fallback error bodies.
 pub(crate) fn classify_response(
