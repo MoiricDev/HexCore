@@ -8,10 +8,8 @@ use std::path::{Path, PathBuf};
 use hexcore_ports::egress_policy::RequestCompressionPolicy;
 use hexcore_ports::provider::{ProviderPreset, ReasoningEffort, ServiceTier, SpotFallback};
 
-#[path = "config_codec.rs"]
-pub(crate) mod config_codec;
-use self::config_codec::{
-    escape_toml, parse_bool_toml, parse_canonical_u32_toml, parse_toml_string,
+use crate::config_codec::{
+    self, escape_toml, parse_bool_toml, parse_canonical_u32_toml, parse_toml_string,
     read_bounded_utf8_file, strip_toml_comment,
 };
 
@@ -416,6 +414,25 @@ pub fn load_config(path: &Path) -> Result<UserConfig, String> {
         ));
     }
 
+    let top_scope = path.display().to_string();
+    config_codec::validate_profile_runtime_bounds(
+        cfg.timeout_secs,
+        cfg.base_backoff_ms,
+        cfg.max_backoff_ms,
+        cfg.embedding_dimensions,
+        &top_scope,
+    )?;
+    for (name, prof) in &cfg.profiles {
+        let scope = format!("`[profiles.{name}]` of {}", path.display());
+        config_codec::validate_profile_runtime_bounds(
+            prof.timeout_secs,
+            prof.base_backoff_ms,
+            prof.max_backoff_ms,
+            prof.embedding_dimensions,
+            &scope,
+        )?;
+    }
+
     Ok(cfg)
 }
 
@@ -465,13 +482,6 @@ fn apply_profile_kv(
         }
         "timeout_secs" | "base_backoff_ms" | "max_backoff_ms" | "embedding_dimensions" => {
             let n = parse_canonical_u32_toml(v_raw, key, path)?;
-            config_codec::validate_profile_runtime_bounds(
-                (key == "timeout_secs").then_some(n),
-                (key == "base_backoff_ms").then_some(n),
-                (key == "max_backoff_ms").then_some(n),
-                (key == "embedding_dimensions").then_some(n),
-                scope,
-            )?;
             match key {
                 "timeout_secs" => dst.timeout_secs = Some(n),
                 "base_backoff_ms" => dst.base_backoff_ms = Some(n),

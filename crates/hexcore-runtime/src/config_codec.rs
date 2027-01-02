@@ -145,20 +145,37 @@ pub(crate) fn escape_toml(s: &str) -> String {
 
 /// Parses a validated `RequestCompressionPolicy` TOML string literal (`O(|raw|)`).
 pub(crate) fn parse_request_compression_toml(
-    _raw: &str,
-    _key: &str,
-    _path: &Path,
+    raw: &str,
+    key: &str,
+    path: &Path,
 ) -> Result<RequestCompressionPolicy, String> {
-    Err(String::from("Unimplemented"))
+    RequestCompressionPolicy::parse(&parse_toml_string(raw, key, path)?)
 }
 
 /// Validates optional backoff/dimension/timeout bounds on a loaded profile section (`O(1)`).
 pub(crate) fn validate_profile_runtime_bounds(
-    _timeout_secs: Option<u32>,
-    _base_backoff_ms: Option<u32>,
-    _max_backoff_ms: Option<u32>,
-    _embedding_dimensions: Option<u32>,
-    _scope: &str,
+    timeout_secs: Option<u32>,
+    base_backoff_ms: Option<u32>,
+    max_backoff_ms: Option<u32>,
+    embedding_dimensions: Option<u32>,
+    scope: &str,
 ) -> Result<(), String> {
-    Err(String::from("Unimplemented"))
+    if timeout_secs == Some(0) {
+        return Err(format!("timeout_secs must be >= 1 in {scope}"));
+    }
+    if let Some(d) = embedding_dimensions
+        && !(1..=16_384).contains(&d)
+    {
+        return Err(format!(
+            "embedding_dimensions must be in 1..=16384 in {scope}"
+        ));
+    }
+    if let (Some(base), Some(max)) = (base_backoff_ms, max_backoff_ms)
+        && max < base
+    {
+        return Err(format!(
+            "max_backoff_ms must be >= base_backoff_ms in {scope}"
+        ));
+    }
+    Ok(())
 }

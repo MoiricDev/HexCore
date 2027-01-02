@@ -31,6 +31,7 @@ use hexcore_ports::compaction::{
     CompactionNode, CompactionRequest, DerivedTurnEntry, SpanCompressionPort,
 };
 use hexcore_ports::containment::SecretLeaseMaterial;
+use hexcore_ports::egress_policy::{EgressTrafficClass, RequestCompressionPolicy};
 use hexcore_ports::model::{
     CanonicalJsonSchema, CapabilityMask, DecisionOutcome, DeliberativeStreamPort, DispatchTiming,
     ModelDescriptor, ModelDialect, ModelPortError, ModelStreamDelta, ModelStreamError,
@@ -93,14 +94,16 @@ pub struct OpenAiCompatAdapter {
     config: OpenAiCompatConfig,
     descriptor: ModelDescriptor,
     fingerprint: Box<str>,
-    agent: ureq::Agent,
-    agent_timeout_secs: u64,
+    egress_pool: egress_pool::SplitEgressPool,
+    traffic_class: EgressTrafficClass,
+    request_compression: RequestCompressionPolicy,
     is_private_or_local: bool,
     committed_session: Option<String>,
     committed_epoch: u64,
     committed_turn_id: Option<u64>,
     committed_sealed_len: usize,
     committed_zone1: Option<Vec<u8>>,
+    committed_zone1_affinity: Option<String>,
     committed_zone2: Vec<u8>,
 }
 
@@ -108,6 +111,14 @@ impl OpenAiCompatAdapter {
     /// Creates a new adapter after validating the configured egress URL and
     /// credential transport policy.
     pub fn new(config: OpenAiCompatConfig) -> Result<Self, ModelStreamError> {
+        hexcore_ports::egress_policy::validate_endpoint_runtime_bounds(
+            &config.base_url,
+            &config.model,
+            config.timeout_secs,
+            config.retry_policy.base_backoff_ms,
+            config.retry_policy.max_backoff_ms,
+        )
+        .map_err(ModelPortError::InvalidSchema)?;
         let (_endpoint, is_loopback, host) =
             validate_endpoint_parts(&config.base_url, config.api_key.is_some())?;
         let is_private_or_local = is_loopback || is_private_or_local_host(host);
@@ -118,8 +129,7 @@ impl OpenAiCompatAdapter {
             dialect_timeout::resolve_openai_descriptor(&d.base_url, &d.model, is_pinned_local);
         let fingerprint = format!("{}@{}", d.model, d.base_url).into_boxed_str();
         let dia = &descriptor.dialect;
-        let agent_timeout_secs = effective_timeout_secs(d.timeout_secs, d.reasoning_effort, dia);
-        let agent = dialect_timeout::build_ureq_agent(
+        let egress_pool = egress_pool::SplitEgressPool::new(
             d.timeout_secs,
             d.reasoning_effort,
             dia,
@@ -129,14 +139,16 @@ impl OpenAiCompatAdapter {
             config,
             descriptor,
             fingerprint,
-            agent,
-            agent_timeout_secs,
+            egress_pool,
+            traffic_class: EgressTrafficClass::default(),
+            request_compression: RequestCompressionPolicy::default(),
             is_private_or_local,
             committed_session: None,
             committed_epoch: 0,
             committed_turn_id: None,
             committed_sealed_len: 0,
             committed_zone1: None,
+            committed_zone1_affinity: None,
             committed_zone2: Vec::new(),
         })
     }
@@ -144,9 +156,9 @@ impl OpenAiCompatAdapter {
     fn ensure_agent_timeout(&mut self, dialect: &ModelDialect) {
         let (t, r) = (self.config.timeout_secs, self.config.reasoning_effort);
         let eff_secs = effective_timeout_secs(t, r, dialect);
-        if eff_secs != self.agent_timeout_secs {
-            self.agent = dialect_timeout::build_ureq_agent(t, r, dialect, self.is_private_or_local);
-            self.agent_timeout_secs = eff_secs;
+        if eff_secs != self.egress_pool.timeout_secs() {
+            self.egress_pool
+                .rebuild(t, r, dialect, self.is_private_or_local);
         }
     }
 
@@ -161,20 +173,31 @@ impl OpenAiCompatAdapter {
 
     /// Selects the isolated egress pool (`ControlPlane`, `InteractiveStream`, `BulkAndCompaction`).
     #[must_use]
-    pub fn with_traffic_class(
-        self,
-        _class: hexcore_ports::egress_policy::EgressTrafficClass,
-    ) -> Self {
+    pub fn with_traffic_class(mut self, class: EgressTrafficClass) -> Self {
+        self.traffic_class = class;
         self
     }
 
     /// Configures opt-in request body compression (`None` by default until `UC-FW-05` verifies live).
     #[must_use]
-    pub fn with_request_compression(
-        self,
-        _policy: hexcore_ports::egress_policy::RequestCompressionPolicy,
-    ) -> Self {
+    pub fn with_request_compression(mut self, policy: RequestCompressionPolicy) -> Self {
+        self.request_compression = policy;
         self
+    }
+
+    fn resolve_sticky_affinity<'a>(
+        &'a self,
+        prompt: &'a StratifiedPrompt,
+        dialect: &ModelDialect,
+    ) -> Option<&'a str> {
+        if !dialect.require_sticky_session_affinity {
+            return None;
+        }
+        prompt
+            .session_affinity_key
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(self.committed_zone1_affinity.as_deref())
     }
 
     fn enforce_prefix_immutability(
@@ -184,6 +207,7 @@ impl OpenAiCompatAdapter {
         // Multi-task adapter reuse: reset prefix baselines when session affinity switches.
         if self.committed_zone1.is_some() && prompt.session_affinity_key != self.committed_session {
             self.committed_zone1 = None;
+            self.committed_zone1_affinity = None;
             self.committed_zone2.clear();
             self.committed_epoch = prompt.cache_breakpoint_id;
             self.committed_turn_id = prompt.active_turn_id;
@@ -205,6 +229,11 @@ impl OpenAiCompatAdapter {
             self.committed_epoch = prompt.cache_breakpoint_id;
             self.committed_turn_id = prompt.active_turn_id;
             self.committed_sealed_len = prompt.sealed_zone2_bytes_len;
+            self.committed_zone1_affinity = egress_pool::derive_sticky_affinity_key(
+                None,
+                &prompt.zone1_immutable_prefix,
+                prompt.cache_breakpoint_id,
+            );
             self.committed_zone1 = Some(prompt.zone1_immutable_prefix.clone());
         }
 
@@ -220,6 +249,10 @@ impl OpenAiCompatAdapter {
             self.committed_epoch = prompt.cache_breakpoint_id;
             self.committed_turn_id = prompt.active_turn_id;
             self.committed_sealed_len = prompt.sealed_zone2_bytes_len;
+            if let Some(z1) = &self.committed_zone1 {
+                self.committed_zone1_affinity =
+                    egress_pool::derive_sticky_affinity_key(None, z1, self.committed_epoch);
+            }
             self.committed_zone2.clear();
             self.committed_zone2
                 .extend_from_slice(&prompt.zone2_event_surface);
@@ -264,7 +297,8 @@ impl OpenAiCompatAdapter {
         let (models_url, _) =
             normalize_models_endpoint(&self.config.base_url, self.config.api_key.is_some())?;
         let mut req = self
-            .agent
+            .egress_pool
+            .agent_for(EgressTrafficClass::ControlPlane)
             .get(&models_url)
             .header("Accept", "application/json");
         if let Some(secret) = &self.config.api_key {
@@ -323,31 +357,42 @@ impl OpenAiCompatAdapter {
 
     fn send_http_once(
         &self,
+        class: EgressTrafficClass,
         endpoint: &str,
         accept: &str,
         payload: &str,
         session_affinity: Option<&str>,
-    ) -> Result<(ureq::http::Response<ureq::Body>, Instant), ModelPortError> {
+        active_is_spot: bool,
+    ) -> Result<(ureq::http::Response<ureq::Body>, Instant), wire_errors::RetryDisposition> {
+        let (wire_body, is_gzip) =
+            egress_pool::encode_request_body(payload.as_bytes(), self.request_compression)
+                .map_err(wire_errors::RetryDisposition::Terminal)?;
         let mut attempt = 0u8;
         let (response, dispatch_instant) = loop {
             let mut req = self
-                .agent
+                .egress_pool
+                .agent_for(class)
                 .post(endpoint)
                 .header("Content-Type", "application/json")
                 .header("Accept", accept);
+            if is_gzip {
+                req = req.header("Content-Encoding", "gzip");
+            }
             if let Some(affinity) = session_affinity {
                 req = req.header("x-session-affinity", affinity);
             }
             if let Some(secret) = &self.config.api_key {
                 let header_val = std::str::from_utf8(&secret.raw_value).map_err(|_| {
-                    ModelPortError::CredentialBoundaryViolation(String::from(
-                        "stored credential is not valid UTF-8",
-                    ))
+                    wire_errors::RetryDisposition::Terminal(
+                        ModelPortError::CredentialBoundaryViolation(String::from(
+                            "stored credential is not valid UTF-8",
+                        )),
+                    )
                 })?;
                 req = req.header(&secret.header_name, header_val);
             }
             let dispatch_instant = Instant::now();
-            match req.send(payload.as_bytes()) {
+            match req.send(wire_body.as_slice()) {
                 Ok(resp) => break (resp, dispatch_instant),
                 Err(err) => {
                     let msg = format!("HTTP transport error: {err}");
@@ -356,41 +401,59 @@ impl OpenAiCompatAdapter {
                         std::thread::sleep(Duration::from_millis(500));
                         continue;
                     }
-                    return Err(ModelPortError::ProviderFault {
-                        status: 0,
-                        message: msg,
-                    });
+                    return Err(wire_errors::RetryDisposition::Terminal(
+                        ModelPortError::ProviderFault {
+                            status: 0,
+                            message: msg,
+                        },
+                    ));
                 }
             }
         };
 
-        let status = response.status().as_u16();
-        if status == 429 || status == 503 {
-            let retry_after_ms = response
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .map_or(1_000, |secs| secs.saturating_mul(1_000));
-            return Err(ModelPortError::RateLimited { retry_after_ms });
-        }
-        if !(200..300).contains(&status) {
-            let body = response
-                .into_body()
-                .read_to_string()
-                .unwrap_or_else(|_| String::from("<unreadable error body>"));
-            let trimmed: String = body.chars().take(512).collect();
-            return Err(ModelPortError::ProviderFault {
-                status,
-                message: trimmed,
-            });
-        }
-
+        let response =
+            wire_errors::classify_response(response, active_is_spot, self.config.retry_policy)?;
         Ok((response, dispatch_instant))
+    }
+
+    fn wire_target_and_cache_key<'a>(
+        &self,
+        tier: ServiceTier,
+        affinity: Option<&'a str>,
+    ) -> (String, Option<&'static str>, Option<&'a str>) {
+        let (wire_model, wire_tier) =
+            resolve_provider_wire_target(&self.config.base_url, &self.config.model, tier);
+        let cache_key = (is_fireworks_endpoint(&self.config.base_url)
+            || self.config.model.trim().starts_with("accounts/fireworks/"))
+        .then_some(affinity)
+        .flatten();
+        (wire_model, wire_tier, cache_key)
     }
 
     fn send_http_with_retry<F>(
         &self,
+        endpoint: &str,
+        accept: &str,
+        attempt_seed: u64,
+        session_affinity: Option<&str>,
+        build_payload: F,
+    ) -> Result<(ureq::http::Response<ureq::Body>, Instant, u32), ModelPortError>
+    where
+        F: Fn(ServiceTier) -> String,
+    {
+        self.send_http_with_retry_for_class(
+            self.traffic_class,
+            endpoint,
+            accept,
+            attempt_seed,
+            session_affinity,
+            build_payload,
+        )
+    }
+
+    fn send_http_with_retry_for_class<F>(
+        &self,
+        class: EgressTrafficClass,
         endpoint: &str,
         accept: &str,
         attempt_seed: u64,
@@ -406,9 +469,16 @@ impl OpenAiCompatAdapter {
 
         loop {
             let payload = build_payload(active_tier);
-            match self.send_http_once(endpoint, accept, &payload, session_affinity) {
+            match self.send_http_once(
+                class,
+                endpoint,
+                accept,
+                &payload,
+                session_affinity,
+                active_tier.is_spot_family(),
+            ) {
                 Ok((resp, instant)) => return Ok((resp, instant, attempt)),
-                Err(ModelPortError::RateLimited { retry_after_ms }) => {
+                Err(wire_errors::RetryDisposition::RetryAfter { retry_after_ms }) => {
                     if attempt < policy.max_capacity_retries {
                         let seed = attempt_seed
                             .wrapping_add(u64::from(attempt))
@@ -427,15 +497,12 @@ impl OpenAiCompatAdapter {
                     }
                     return Err(ModelPortError::RateLimited { retry_after_ms });
                 }
-                Err(ModelPortError::ProviderFault { status: 403, .. })
-                    if active_tier.is_spot_family()
-                        && policy.spot_fallback == SpotFallback::Standard =>
-                {
+                Err(wire_errors::RetryDisposition::SpotFallback403) => {
                     active_tier = active_tier.without_spot();
                     attempt = 0;
                     continue;
                 }
-                Err(other) => return Err(other),
+                Err(wire_errors::RetryDisposition::Terminal(other)) => return Err(other),
             }
         }
     }
@@ -473,6 +540,7 @@ impl OpenAiCompatAdapter {
 
     fn send_json_completion<F>(
         &self,
+        class: EgressTrafficClass,
         endpoint: &str,
         attempt_seed: u64,
         session_affinity: Option<&str>,
@@ -481,7 +549,8 @@ impl OpenAiCompatAdapter {
     where
         F: Fn(ServiceTier) -> String,
     {
-        let (response, dispatch_instant, capacity_retries) = self.send_http_with_retry(
+        let (response, dispatch_instant, capacity_retries) = self.send_http_with_retry_for_class(
+            class,
             endpoint,
             "application/json",
             attempt_seed,
@@ -566,11 +635,7 @@ impl DeliberativeStreamPort for OpenAiCompatAdapter {
         let eff_dialect =
             *dialect_timeout::effective_prompt_dialect(&prompt.dialect, &self.descriptor.dialect);
         self.ensure_agent_timeout(&eff_dialect);
-        let affinity = if eff_dialect.require_sticky_session_affinity {
-            prompt.session_affinity_key.as_deref()
-        } else {
-            None
-        };
+        let affinity = self.resolve_sticky_affinity(prompt, &eff_dialect);
         let supports_logit_subset = self.descriptor.supports_logit_tool_subset;
         let mut stream = self.send_stream_with_retry(
             &endpoint,
@@ -579,12 +644,8 @@ impl DeliberativeStreamPort for OpenAiCompatAdapter {
             true,
             cache_hit_bytes,
             |tier| {
-                let (wire_model, wire_tier) =
-                    resolve_provider_wire_target(&self.config.base_url, &self.config.model, tier);
-                let cache_key = (is_fireworks_endpoint(&self.config.base_url)
-                    || self.config.model.trim().starts_with("accounts/fireworks/"))
-                .then_some(affinity)
-                .flatten();
+                let (wire_model, wire_tier, cache_key) =
+                    self.wire_target_and_cache_key(tier, affinity);
                 if let Some(view) = &prompt.structured {
                     build_structured_payload_with_wire(
                         &wire_model,
@@ -645,19 +706,15 @@ impl StructuredDecisionPort for OpenAiCompatAdapter {
         let eff_dialect =
             *dialect_timeout::effective_prompt_dialect(&prompt.dialect, &self.descriptor.dialect);
         self.ensure_agent_timeout(&eff_dialect);
-        let affinity = if eff_dialect.require_sticky_session_affinity {
-            prompt.session_affinity_key.as_deref()
-        } else {
-            None
-        };
-        let (raw_json, usage, timing) =
-            self.send_json_completion(&endpoint, prompt.attempt_id, affinity, |tier| {
-                let (wire_model, wire_tier) =
-                    resolve_provider_wire_target(&self.config.base_url, &self.config.model, tier);
-                let cache_key = (is_fireworks_endpoint(&self.config.base_url)
-                    || self.config.model.trim().starts_with("accounts/fireworks/"))
-                .then_some(affinity)
-                .flatten();
+        let affinity = self.resolve_sticky_affinity(prompt, &eff_dialect);
+        let (raw_json, usage, timing) = self.send_json_completion(
+            self.traffic_class,
+            &endpoint,
+            prompt.attempt_id,
+            affinity,
+            |tier| {
+                let (wire_model, wire_tier, cache_key) =
+                    self.wire_target_and_cache_key(tier, affinity);
                 build_decision_payload_with_wire(
                     &wire_model,
                     wire_tier,
@@ -668,7 +725,8 @@ impl StructuredDecisionPort for OpenAiCompatAdapter {
                     schema,
                     sampling,
                 )
-            })?;
+            },
+        )?;
         Json::parse(&raw_json).map_err(ModelPortError::InvalidSchema)?;
         Ok(StochasticReceipt {
             output: DecisionOutcome {
@@ -698,8 +756,12 @@ impl SpanCompressionPort for OpenAiCompatAdapter {
         }
         let (endpoint, _) =
             normalize_and_validate_endpoint(&self.config.base_url, self.config.api_key.is_some())?;
-        let (summary_utf8, usage, timing) =
-            self.send_json_completion(&endpoint, req.epoch, None, |tier| {
+        let (summary_utf8, usage, timing) = self.send_json_completion(
+            EgressTrafficClass::BulkAndCompaction,
+            &endpoint,
+            req.epoch,
+            None,
+            |tier| {
                 let (wire_model, wire_tier) =
                     resolve_provider_wire_target(&self.config.base_url, &self.config.model, tier);
                 build_compression_payload_with_wire(
@@ -708,7 +770,8 @@ impl SpanCompressionPort for OpenAiCompatAdapter {
                     &self.descriptor.dialect,
                     req,
                 )
-            })?;
+            },
+        )?;
         let summary_tokens_estimate = if usage.visible_output_tokens > 0 {
             usage.visible_output_tokens
         } else {
@@ -767,6 +830,7 @@ impl hexcore_ports::model::ModelBackendPort for OpenAiCompatAdapter {
         self.fingerprint =
             format!("{}@{}", self.config.model, self.config.base_url).into_boxed_str();
         self.committed_zone1 = None;
+        self.committed_zone1_affinity = None;
         self.committed_zone2.clear();
         let d = self.descriptor.dialect;
         self.ensure_agent_timeout(&d);
@@ -807,11 +871,7 @@ impl ModelStreamPort for OpenAiCompatAdapter {
         let eff_dialect =
             *dialect_timeout::effective_prompt_dialect(&prompt.dialect, &self.descriptor.dialect);
         self.ensure_agent_timeout(&eff_dialect);
-        let affinity = if eff_dialect.require_sticky_session_affinity {
-            prompt.session_affinity_key.as_deref()
-        } else {
-            None
-        };
+        let affinity = self.resolve_sticky_affinity(prompt, &eff_dialect);
         let mut stream = self.send_stream_with_retry(
             &endpoint,
             prompt.attempt_id,
@@ -819,12 +879,8 @@ impl ModelStreamPort for OpenAiCompatAdapter {
             false,
             cache_hit_bytes,
             |tier| {
-                let (wire_model, wire_tier) =
-                    resolve_provider_wire_target(&self.config.base_url, &self.config.model, tier);
-                let cache_key = (is_fireworks_endpoint(&self.config.base_url)
-                    || self.config.model.trim().starts_with("accounts/fireworks/"))
-                .then_some(affinity)
-                .flatten();
+                let (wire_model, wire_tier, cache_key) =
+                    self.wire_target_and_cache_key(tier, affinity);
                 if let Some(view) = &prompt.structured {
                     build_structured_payload_with_wire(
                         &wire_model,
@@ -888,7 +944,7 @@ impl OpenAiSseStream {
         model_fingerprint: Box<str>,
     ) -> Self {
         Self {
-            reader: BufReader::new(reader),
+            reader: BufReader::with_capacity(egress_pool::SSE_READ_BUFFER_BYTES, reader),
             pending: VecDeque::new(),
             line_buf: String::new(),
             partial_visible_bytes: 0,

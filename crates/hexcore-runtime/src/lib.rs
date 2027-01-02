@@ -6,6 +6,7 @@ pub mod cloud_tools;
 mod composite_lanes;
 mod composite_pipeline;
 pub mod config;
+mod config_codec;
 pub mod credentials;
 pub mod dialect_registry;
 pub mod fs_tools;
