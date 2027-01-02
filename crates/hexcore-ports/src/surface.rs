@@ -860,6 +860,26 @@ pub mod wire {
         out.push('}');
     }
 
+    fn push_kv(out: &mut String, key: &str, val: &str) {
+        out.push_str(",\"");
+        out.push_str(key);
+        out.push_str("\":");
+        push_json_escaped(out, val);
+    }
+
+    fn push_opt_kv(out: &mut String, key: &str, val: Option<&str>) {
+        if let Some(v) = val {
+            push_kv(out, key, v);
+        }
+    }
+
+    fn field_str_or(obj: &Json, key: &str, default: &str) -> String {
+        obj.field(key)
+            .and_then(Json::as_str)
+            .unwrap_or(default)
+            .to_owned()
+    }
+
     pub fn decode_control_command(obj: &Json) -> Result<ControlCommand, String> {
         let op = obj
             .field("op")
@@ -867,18 +887,10 @@ pub mod wire {
             .ok_or_else(|| String::from("missing `op` in ControlCommand"))?;
         match op {
             "session_new" => Ok(ControlCommand::SessionNew {
-                name: obj
-                    .field("name")
-                    .and_then(Json::as_str)
-                    .unwrap_or("new")
-                    .to_owned(),
+                name: field_str_or(obj, "name", "new"),
             }),
             "session_switch" => Ok(ControlCommand::SessionSwitch {
-                name: obj
-                    .field("name")
-                    .and_then(Json::as_str)
-                    .unwrap_or("default")
-                    .to_owned(),
+                name: field_str_or(obj, "name", "default"),
             }),
             "session_fork" => Ok(ControlCommand::SessionFork {
                 name: obj
@@ -898,48 +910,24 @@ pub mod wire {
                     .unwrap_or(80) as u8,
             }),
             "switch_model" => Ok(ControlCommand::SwitchModel {
-                model_id: obj
-                    .field("model_id")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
+                model_id: field_str_or(obj, "model_id", ""),
             }),
             "set_reasoning" => Ok(ControlCommand::SetReasoning {
-                effort: obj
-                    .field("effort")
-                    .and_then(Json::as_str)
-                    .unwrap_or("auto")
-                    .to_owned(),
+                effort: field_str_or(obj, "effort", "auto"),
             }),
             "set_posture" => Ok(ControlCommand::SetPosture {
-                posture: obj
-                    .field("posture")
-                    .and_then(Json::as_str)
-                    .unwrap_or("ask-edits")
-                    .to_owned(),
+                posture: field_str_or(obj, "posture", "ask-edits"),
                 confirmed_nobars: obj
                     .field("confirmed_nobars")
                     .and_then(Json::as_bool)
                     .unwrap_or(false),
             }),
             "set_phase" => Ok(ControlCommand::SetPhase {
-                phase: obj
-                    .field("phase")
-                    .and_then(Json::as_str)
-                    .unwrap_or("open")
-                    .to_owned(),
+                phase: field_str_or(obj, "phase", "open"),
             }),
             "pin_fact" => Ok(ControlCommand::PinFact {
-                kind: obj
-                    .field("pin_kind")
-                    .and_then(Json::as_str)
-                    .unwrap_or("fact")
-                    .to_owned(),
-                value: obj
-                    .field("value")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
+                kind: field_str_or(obj, "pin_kind", "fact"),
+                value: field_str_or(obj, "value", ""),
             }),
             "undo_turn" => Ok(ControlCommand::UndoTurn),
             other => Err(format!("unknown ControlCommand op `{other}`")),
@@ -1208,30 +1196,21 @@ pub mod wire {
             } => {
                 let _ = write!(
                     out,
-                    ",\"type\":\"tool_call_card\",\"turn_id\":{},\"running\":{},\"call_id\":",
+                    ",\"type\":\"tool_call_card\",\"turn_id\":{},\"running\":{}",
                     turn_id.0, running
                 );
-                push_json_escaped(&mut out, call_id);
-                out.push_str(",\"tool_name\":");
-                push_json_escaped(&mut out, tool_name);
-                out.push_str(",\"args_preview\":");
-                push_json_escaped(&mut out, args_preview);
+                push_kv(&mut out, "call_id", call_id);
+                push_kv(&mut out, "tool_name", tool_name);
+                push_kv(&mut out, "args_preview", args_preview);
                 if let Some(code) = exit_code {
                     let _ = write!(out, ",\"exit_code\":{code}");
                 }
                 if let Some(ms) = duration_ms {
                     let _ = write!(out, ",\"duration_ms\":{ms}");
                 }
-                if let Some(sha) = stdout_sha256 {
-                    out.push_str(",\"stdout_sha256\":");
-                    push_json_escaped(&mut out, sha);
-                }
-                if let Some(diff) = diff_preview {
-                    out.push_str(",\"diff_preview\":");
-                    push_json_escaped(&mut out, diff);
-                }
-                out.push_str(",\"output_preview\":");
-                push_json_escaped(&mut out, output_preview);
+                push_opt_kv(&mut out, "stdout_sha256", stdout_sha256.as_deref());
+                push_opt_kv(&mut out, "diff_preview", diff_preview.as_deref());
+                push_kv(&mut out, "output_preview", output_preview);
             }
             SurfaceEvent::WorkflowProgress {
                 turn_id,
@@ -1271,16 +1250,12 @@ pub mod wire {
             } => {
                 let _ = write!(
                     out,
-                    ",\"type\":\"evidence_published\",\"turn_id\":{},\"title\":",
+                    ",\"type\":\"evidence_published\",\"turn_id\":{}",
                     turn_id.0
                 );
-                push_json_escaped(&mut out, title);
-                out.push_str(",\"summary\":");
-                push_json_escaped(&mut out, summary);
-                if let Some(a) = artifact_ref {
-                    out.push_str(",\"artifact_ref\":");
-                    push_json_escaped(&mut out, a);
-                }
+                push_kv(&mut out, "title", title);
+                push_kv(&mut out, "summary", summary);
+                push_opt_kv(&mut out, "artifact_ref", artifact_ref.as_deref());
             }
             SurfaceEvent::RuntimeTelemetry {
                 turn_id,
@@ -1321,18 +1296,9 @@ pub mod wire {
                 if let Some(ap) = approval {
                     out.push_str(",\"approval\":{\"tool_name\":");
                     push_json_escaped(&mut out, &ap.tool_name);
-                    if let Some(ref p) = ap.target_path {
-                        out.push_str(",\"target_path\":");
-                        push_json_escaped(&mut out, p);
-                    }
-                    if let Some(ref diff) = ap.unified_diff {
-                        out.push_str(",\"unified_diff\":");
-                        push_json_escaped(&mut out, diff);
-                    }
-                    if let Some(ref cmd) = ap.command_preview {
-                        out.push_str(",\"command_preview\":");
-                        push_json_escaped(&mut out, cmd);
-                    }
+                    push_opt_kv(&mut out, "target_path", ap.target_path.as_deref());
+                    push_opt_kv(&mut out, "unified_diff", ap.unified_diff.as_deref());
+                    push_opt_kv(&mut out, "command_preview", ap.command_preview.as_deref());
                     out.push('}');
                 }
             }
