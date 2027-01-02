@@ -37,17 +37,24 @@ pub const fn is_idempotent_read(kind: MeshFrameKind) -> bool {
     )
 }
 
+mod sealed {
+    pub trait Phase {}
+}
+
 /// Zero-sized typestate marker before `HandshakeConfirmed` (0-RTT early data).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ZeroRttPhase;
+#[derive(Debug, PartialEq, Eq)]
+pub struct ZeroRttPhase(());
 
 /// Zero-sized typestate marker after `HandshakeConfirmed` (1-RTT forward secrecy).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Confirmed1RttPhase;
+#[derive(Debug, PartialEq, Eq)]
+pub struct Confirmed1RttPhase(());
 
-/// Zero-sized frame admission gate parameterized by QUIC handshake phase.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FrameGate<Phase>(PhantomData<Phase>);
+impl sealed::Phase for ZeroRttPhase {}
+impl sealed::Phase for Confirmed1RttPhase {}
+
+/// Zero-sized linear frame admission gate parameterized by QUIC handshake phase.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FrameGate<Phase: sealed::Phase>(PhantomData<Phase>);
 
 impl Default for FrameGate<ZeroRttPhase> {
     fn default() -> Self {

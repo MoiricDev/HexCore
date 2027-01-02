@@ -46,6 +46,10 @@ pub fn build_bao_manifest(data: &[u8]) -> BaoManifest {
     } else {
         data.chunks(BAO_CHUNK_BYTES).collect()
     };
+    assert!(
+        slices.len() <= u32::MAX as usize,
+        "Bao chunk count exceeds u32::MAX"
+    );
     let leaves: Vec<[u8; 32]> = (0u32..)
         .zip(&slices)
         .map(|(idx, payload)| domain_hash(0x00, &idx.to_le_bytes(), payload))
