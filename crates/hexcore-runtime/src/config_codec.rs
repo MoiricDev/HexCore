@@ -198,3 +198,41 @@ pub(crate) fn validate_profile_runtime_bounds(
     }
     Ok(())
 }
+
+/// Validates resolved runtime bounds against `RetryPolicy::default()` when one backoff side is omitted.
+pub(crate) fn validate_effective_runtime_bounds(
+    resolved: &crate::config::ResolvedUserConfig,
+    scope: &str,
+) -> Result<(), String> {
+    let def = hexcore_ports::provider::RetryPolicy::default();
+    validate_profile_runtime_bounds(
+        resolved.timeout_secs,
+        resolved
+            .base_backoff_ms
+            .or(Some(def.base_backoff_ms as u32)),
+        resolved.max_backoff_ms.or(Some(def.max_backoff_ms as u32)),
+        resolved.embedding_dimensions,
+        scope,
+    )
+}
+
+/// Validates top-level and all named profile runtime bounds inside `cfg` (`O(P)`).
+pub(crate) fn validate_user_runtime_bounds(cfg: &crate::config::UserConfig) -> Result<(), String> {
+    validate_profile_runtime_bounds(
+        cfg.timeout_secs,
+        cfg.base_backoff_ms,
+        cfg.max_backoff_ms,
+        cfg.embedding_dimensions,
+        "top-level config",
+    )?;
+    for (name, p) in &cfg.profiles {
+        validate_profile_runtime_bounds(
+            p.timeout_secs,
+            p.base_backoff_ms,
+            p.max_backoff_ms,
+            p.embedding_dimensions,
+            &format!("profile `{name}`"),
+        )?;
+    }
+    Ok(())
+}

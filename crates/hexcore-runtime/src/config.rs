@@ -117,7 +117,7 @@ impl UserConfig {
             None => self.active_profile.as_deref(),
         };
         let Some(name) = selected_name else {
-            return Ok(ResolvedUserConfig {
+            let resolved = ResolvedUserConfig {
                 active_profile: None,
                 provider: self.provider,
                 model: self.model.clone(),
@@ -136,7 +136,9 @@ impl UserConfig {
                 embedding_model: self.embedding_model.clone(),
                 embedding_dimensions: self.embedding_dimensions,
                 request_compression: self.request_compression,
-            });
+            };
+            config_codec::validate_effective_runtime_bounds(&resolved, "top-level config")?;
+            return Ok(resolved);
         };
         let Some(profile) = self.profiles.get(name) else {
             return Err(format!("unknown profile `{name}` in config.toml"));
@@ -146,23 +148,7 @@ impl UserConfig {
             p.clone()
                 .or_else(|| same_provider.then(|| top.clone()).flatten())
         };
-        let (timeout_secs, base_backoff_ms, max_backoff_ms) = (
-            profile.timeout_secs.or(self.timeout_secs),
-            profile.base_backoff_ms.or(self.base_backoff_ms),
-            profile.max_backoff_ms.or(self.max_backoff_ms),
-        );
-        let emb_dims = profile
-            .embedding_dimensions
-            .or_else(|| same_provider.then_some(self.embedding_dimensions).flatten());
-        let rp_def = hexcore_ports::provider::RetryPolicy::default();
-        config_codec::validate_profile_runtime_bounds(
-            timeout_secs,
-            base_backoff_ms.or(Some(rp_def.base_backoff_ms as u32)),
-            max_backoff_ms.or(Some(rp_def.max_backoff_ms as u32)),
-            emb_dims,
-            &format!("resolved profile `{name}`"),
-        )?;
-        Ok(ResolvedUserConfig {
+        let resolved = ResolvedUserConfig {
             active_profile: Some(name.to_owned()),
             provider: profile.provider.or(self.provider),
             model: inh_str(&profile.model, &self.model),
@@ -180,16 +166,23 @@ impl UserConfig {
             reasoning_effort: profile
                 .reasoning_effort
                 .or_else(|| same_provider.then_some(self.reasoning_effort).flatten()),
-            timeout_secs,
-            base_backoff_ms,
-            max_backoff_ms,
+            timeout_secs: profile.timeout_secs.or(self.timeout_secs),
+            base_backoff_ms: profile.base_backoff_ms.or(self.base_backoff_ms),
+            max_backoff_ms: profile.max_backoff_ms.or(self.max_backoff_ms),
             drex_model: inh_str(&profile.drex_model, &self.drex_model),
             embedding_model: inh_str(&profile.embedding_model, &self.embedding_model),
-            embedding_dimensions: emb_dims,
+            embedding_dimensions: profile
+                .embedding_dimensions
+                .or_else(|| same_provider.then_some(self.embedding_dimensions).flatten()),
             request_compression: profile
                 .request_compression
                 .or_else(|| same_provider.then_some(self.request_compression).flatten()),
-        })
+        };
+        config_codec::validate_effective_runtime_bounds(
+            &resolved,
+            &format!("resolved profile `{name}`"),
+        )?;
+        Ok(resolved)
     }
 }
 
@@ -514,22 +507,7 @@ pub fn save_config(path: &Path, cfg: &UserConfig) -> Result<(), String> {
     for name in cfg.profiles.keys() {
         validate_profile_name(name)?;
     }
-    config_codec::validate_profile_runtime_bounds(
-        cfg.timeout_secs,
-        cfg.base_backoff_ms,
-        cfg.max_backoff_ms,
-        cfg.embedding_dimensions,
-        "top-level config",
-    )?;
-    for (name, p) in &cfg.profiles {
-        config_codec::validate_profile_runtime_bounds(
-            p.timeout_secs,
-            p.base_backoff_ms,
-            p.max_backoff_ms,
-            p.embedding_dimensions,
-            &format!("profile `{name}`"),
-        )?;
-    }
+    config_codec::validate_user_runtime_bounds(cfg)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
