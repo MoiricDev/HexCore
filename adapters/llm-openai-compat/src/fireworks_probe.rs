@@ -120,11 +120,13 @@ fn split_unquoted_commas(s: &str) -> Vec<&str> {
     out
 }
 
-fn parse_object_keys(body: &str) -> Option<Vec<String>> {
-    Json::parse(body)
-        .ok()?
-        .as_object()
-        .map(|m| m.keys().take(MAX_OBSERVED_KEYS).cloned().collect())
+fn parse_object_keys(body: &str) -> (Vec<String>, bool) {
+    if let Ok(doc) = Json::parse(body)
+        && let Some(m) = doc.as_object()
+    {
+        return (m.keys().take(MAX_OBSERVED_KEYS).cloned().collect(), true);
+    }
+    (Vec::new(), false)
 }
 
 fn build_gzip_probe_payload(model: &str, target: usize) -> Vec<u8> {
@@ -158,13 +160,9 @@ fn finish_probe(
             status,
             message: format!("probe body read error: {e}"),
         })?;
-    let parsed_keys = parse_object_keys(&body);
+    let (observed_keys, has_object) = parse_object_keys(&body);
     let ok_http = (200..300).contains(&status);
-    let verified = ok_http && (gzip.is_some() || parsed_keys.is_some());
-    let observed_keys = match parsed_keys {
-        Some(k) => k,
-        None => Vec::new(),
-    };
+    let verified = ok_http && (gzip.is_some() || has_object);
     Ok(ProbeFinding {
         contract_id,
         status,
