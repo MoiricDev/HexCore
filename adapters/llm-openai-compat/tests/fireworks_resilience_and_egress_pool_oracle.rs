@@ -47,6 +47,26 @@ fn parses_retry_after_and_ratelimit_reset_headers() {
         parse_retry_after_ms(&headers(&[("x-ratelimit-reset-tokens", "2s")]), 500),
         2_000
     );
+    assert_eq!(
+        parse_retry_after_ms(&headers(&[("x-ratelimit-reset-requests", "1m30s")]), 500),
+        90_000
+    );
+    assert_eq!(
+        parse_retry_after_ms(&headers(&[("x-ratelimit-reset-requests", "6m0s")]), 500),
+        360_000
+    );
+    assert_eq!(
+        parse_retry_after_ms(&headers(&[("x-ratelimit-reset-tokens", "1.5")]), 500),
+        1_500
+    );
+    assert_eq!(
+        parse_retry_after_ms(&headers(&[("retry-after", "-5")]), 750),
+        750
+    );
+    assert_eq!(
+        parse_retry_after_ms(&headers(&[("retry-after", "18446744073709552")]), 500),
+        u64::MAX
+    );
     assert_eq!(parse_retry_after_ms(&headers(&[]), 750), 750);
 }
 
@@ -74,10 +94,18 @@ fn classifies_http_status_codes_and_spot_fallback_deterministically() {
                 no_fb
             ),
             RetryDisposition::RetryAfter {
+                status,
                 retry_after_ms: 2_000
-            }
+            } if status == code
         ));
     }
+    assert!(matches!(
+        classify_http_error(503, &headers(&[]), "down", false, no_fb),
+        RetryDisposition::RetryAfter {
+            status: 503,
+            retry_after_ms: 0
+        }
+    ));
     for code in [400u16, 401, 404, 422, 500] {
         assert!(!is_retryable_status(code), "status {code} must not retry");
         assert!(matches!(
@@ -223,4 +251,86 @@ fn adapter_new_fails_fast_on_invalid_runtime_bounds() {
         OpenAiCompatAdapter::new(bad_backoff),
         Err(ModelPortError::InvalidSchema(_))
     ));
+}
+
+#[test]
+fn persistent_502_exhausts_to_provider_fault_and_caps_huge_retry_after() {
+    use hexcore_ports::model::{
+        DeliberativeStreamPort, SamplingPolicy, StratifiedPrompt, ToolGrammarMode,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 502");
+    let addr = listener.local_addr().expect("addr");
+    let srv = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nRetry-After: 86400\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    let mut cfg = OpenAiCompatConfig::from_preset(ProviderPreset::Local, None);
+    cfg.base_url = format!("http://{addr}/v1");
+    cfg.model = String::from("test-model");
+    cfg.timeout_secs = 2;
+    cfg.retry_policy = RetryPolicy {
+        max_capacity_retries: 1,
+        base_backoff_ms: 5,
+        max_backoff_ms: 20,
+        spot_fallback: SpotFallback::None,
+    };
+    let mut adapter = OpenAiCompatAdapter::new(cfg).expect("adapter");
+    let prompt = StratifiedPrompt::flat(b"sys".to_vec(), b"usr".to_vec(), 1, vec![], 16, 1);
+    let t0 = Instant::now();
+    let res = adapter.stream_turn(&prompt, ToolGrammarMode::None, SamplingPolicy::default());
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "Retry-After: 86400 must be capped to max_backoff_ms, took {elapsed:?}"
+    );
+    assert!(matches!(
+        res,
+        Err(ModelPortError::ProviderFault { status: 502, .. })
+    ));
+    srv.join().expect("srv");
+}
+
+#[test]
+fn oversized_sse_line_fails_closed() {
+    use hexcore_ports::model::{
+        DeliberativeStreamPort, SamplingPolicy, StratifiedPrompt, ToolGrammarMode,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind sse");
+    let addr = listener.local_addr().expect("addr");
+    let big_line = format!(
+        "data: {}\n\n",
+        "x".repeat(llm_openai_compat::egress_pool::SSE_MAX_PENDING_BYTES + 1024)
+    );
+    let srv = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf);
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            big_line.len()
+        );
+        let _ = sock.write_all(hdr.as_bytes());
+        let _ = sock.write_all(big_line.as_bytes());
+    });
+    let mut cfg = OpenAiCompatConfig::from_preset(ProviderPreset::Local, None);
+    cfg.base_url = format!("http://{addr}/v1");
+    cfg.model = String::from("test-model");
+    cfg.timeout_secs = 2;
+    let mut adapter = OpenAiCompatAdapter::new(cfg).expect("adapter");
+    let prompt = StratifiedPrompt::flat(b"sys".to_vec(), b"usr".to_vec(), 1, vec![], 16, 1);
+    let mut stream = adapter
+        .stream_turn(&prompt, ToolGrammarMode::None, SamplingPolicy::default())
+        .expect("stream opened");
+    let first = stream.next().expect("item");
+    assert!(matches!(
+        first,
+        Err(ModelPortError::MalformedProtocolFrame(_))
+    ));
+    srv.join().expect("srv");
 }
