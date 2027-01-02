@@ -27,6 +27,7 @@ members = [
     "adapters/web-knowledge",
     "adapters/workspace",
     "adapters/code-index",
+    "adapters/transport-quic",
     "xtask",
 ]
 default-members = [
