@@ -1016,17 +1016,10 @@ pub mod wire {
 
     /// Decodes a [`SubmissionReceipt`] from JSON (`O(1)`).
     pub fn decode_receipt(raw: &str) -> Result<SubmissionReceipt, String> {
-        let doc = Json::parse(raw)?;
-        let request_id = RequestId(decode_u128_field(&doc, "request_id")?);
-        let accepted_seq = doc
-            .field("accepted_seq")
-            .and_then(Json::as_u64_lenient)
-            .ok_or_else(|| String::from("missing `accepted_seq`"))?;
-        let lane = InboxLane::parse(
-            doc.field("lane")
-                .and_then(Json::as_str)
-                .ok_or_else(|| String::from("missing `lane`"))?,
-        )?;
+        let d = Json::parse(raw)?;
+        let request_id = RequestId(decode_u128_field(&d, "request_id")?);
+        let accepted_seq = field_opt_u64(&d, "accepted_seq").ok_or("missing `accepted_seq`")?;
+        let lane = InboxLane::parse(&field_req_str(&d, "lane", "SubmissionReceipt")?)?;
         Ok(SubmissionReceipt {
             request_id,
             accepted_seq,
@@ -1055,9 +1048,7 @@ pub mod wire {
                     active_turn.0
                 );
             }
-            SubmissionError::NoActiveTurnForSteer => {
-                out.push_str("\"no_active_turn_for_steer\"}");
-            }
+            SubmissionError::NoActiveTurnForSteer => out.push_str("\"no_active_turn_for_steer\"}"),
             SubmissionError::InvalidParkResolution { turn_id } => {
                 let _ = write!(
                     out,
@@ -1065,9 +1056,7 @@ pub mod wire {
                     turn_id.0
                 );
             }
-            SubmissionError::EmptyPayload => {
-                out.push_str("\"empty_payload\"}");
-            }
+            SubmissionError::EmptyPayload => out.push_str("\"empty_payload\"}"),
             SubmissionError::Transport(msg) => {
                 out.push_str("\"transport\",\"detail\":");
                 push_json_escaped(&mut out, msg);
@@ -1079,45 +1068,25 @@ pub mod wire {
 
     /// Decodes a [`SubmissionError`] from JSON (`O(|B|)`).
     pub fn decode_submission_error(raw: &str) -> Result<SubmissionError, String> {
-        let doc = Json::parse(raw)?;
-        let code = doc
+        let d = Json::parse(raw)?;
+        let code = d
             .field("error")
             .and_then(Json::as_str)
             .unwrap_or("transport");
         match code {
             "queue_full" => Ok(SubmissionError::QueueFull {
-                lane: InboxLane::parse(
-                    doc.field("lane")
-                        .and_then(Json::as_str)
-                        .unwrap_or("immediate"),
-                )?,
-                capacity: doc
-                    .field("capacity")
-                    .and_then(Json::as_u64_lenient)
-                    .unwrap_or(0) as usize,
+                lane: InboxLane::parse(&field_str_or(&d, "lane", "immediate"))?,
+                capacity: field_u64_or(&d, "capacity", 0) as usize,
             }),
             "turn_in_progress" => Ok(SubmissionError::TurnInProgress {
-                active_turn: TurnId(
-                    doc.field("active_turn")
-                        .and_then(Json::as_u64_lenient)
-                        .unwrap_or(0),
-                ),
+                active_turn: TurnId(field_u64_or(&d, "active_turn", 0)),
             }),
             "no_active_turn_for_steer" => Ok(SubmissionError::NoActiveTurnForSteer),
             "invalid_park_resolution" => Ok(SubmissionError::InvalidParkResolution {
-                turn_id: TurnId(
-                    doc.field("turn_id")
-                        .and_then(Json::as_u64_lenient)
-                        .unwrap_or(0),
-                ),
+                turn_id: TurnId(field_u64_or(&d, "turn_id", 0)),
             }),
             "empty_payload" => Ok(SubmissionError::EmptyPayload),
-            _ => Ok(SubmissionError::Transport(
-                doc.field("detail")
-                    .and_then(Json::as_str)
-                    .unwrap_or(code)
-                    .to_owned(),
-            )),
+            _ => Ok(SubmissionError::Transport(field_str_or(&d, "detail", code))),
         }
     }
 
@@ -1570,21 +1539,15 @@ pub mod wire {
 
     /// Decodes a [`DeltaBatch`] from canonical JSON (`O(|B|)`).
     pub fn decode_delta_batch(raw: &str) -> Result<DeltaBatch, String> {
-        let doc = Json::parse(raw)?;
-        let mode = doc
-            .field("mode")
-            .and_then(Json::as_str)
-            .ok_or_else(|| String::from("missing `mode` in DeltaBatch"))?;
-        let head_seq = doc
-            .field("head_seq")
-            .and_then(Json::as_u64_lenient)
-            .unwrap_or(0);
-        match mode {
+        let d = Json::parse(raw)?;
+        let mode = field_req_str(&d, "mode", "DeltaBatch")?;
+        let head_seq = field_u64_or(&d, "head_seq", 0);
+        match mode.as_str() {
             "events" => {
-                let arr = doc
+                let arr = d
                     .field("events")
                     .and_then(Json::as_array)
-                    .ok_or_else(|| String::from("missing `events` array"))?;
+                    .ok_or("missing `events` array")?;
                 let mut events = Vec::with_capacity(arr.len());
                 for item in arr {
                     events.push(decode_sequenced_event_obj(item)?);
@@ -1592,10 +1555,7 @@ pub mod wire {
                 Ok(DeltaBatch::Events { events, head_seq })
             }
             "snapshot_required" => Ok(DeltaBatch::SnapshotRequired {
-                earliest_retained_seq: doc
-                    .field("earliest_retained_seq")
-                    .and_then(Json::as_u64_lenient)
-                    .unwrap_or(0),
+                earliest_retained_seq: field_u64_or(&d, "earliest_retained_seq", 0),
                 head_seq,
             }),
             other => Err(format!("unknown DeltaBatch mode `{other}`")),

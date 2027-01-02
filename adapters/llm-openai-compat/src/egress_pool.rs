@@ -23,6 +23,31 @@ use hexcore_ports::egress_policy::{EgressTrafficClass, RequestCompressionPolicy}
 use hexcore_ports::model::{ModelDialect, ModelPortError};
 use hexcore_ports::provider::ReasoningEffort;
 
+impl crate::OpenAiCompatAdapter {
+    /// Selects the isolated egress pool (`ControlPlane`, `InteractiveStream`, `BulkAndCompaction`).
+    #[must_use]
+    pub fn with_traffic_class(mut self, class: EgressTrafficClass) -> Self {
+        self.traffic_class = class;
+        self
+    }
+
+    /// Configures opt-in request body compression (`None` by default until `UC-FW-05` verifies live).
+    #[must_use]
+    pub fn with_request_compression(mut self, policy: RequestCompressionPolicy) -> Self {
+        self.request_compression = policy;
+        self
+    }
+
+    /// Applies an optional `RequestCompressionPolicy` from validated `config.toml`.
+    #[must_use]
+    pub fn with_optional_compression(self, policy: Option<RequestCompressionPolicy>) -> Self {
+        match policy {
+            Some(p) => self.with_request_compression(p),
+            None => self,
+        }
+    }
+}
+
 /// Bounded `BufReader` capacity (`64 KiB`) keeping TCP receive-window backpressure responsive.
 pub const SSE_READ_BUFFER_BYTES: usize = 64 * 1024;
 /// Maximum queued decoded delta bytes (`256 KiB`) buffered inside `OpenAiSseStream`.
@@ -107,25 +132,27 @@ impl SplitEgressPool {
     }
 }
 
+/// Compresses `payload` with fast `gzip` encoding (`O(B)`).
+pub(crate) fn gzip_compress_bytes(payload: &[u8]) -> Result<Vec<u8>, ModelPortError> {
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity(payload.len() / 2),
+        flate2::Compression::fast(),
+    );
+    encoder.write_all(payload).map_err(|err| {
+        ModelPortError::MalformedProtocolFrame(format!("gzip encoding failed: {err}"))
+    })?;
+    encoder.finish().map_err(|err| {
+        ModelPortError::MalformedProtocolFrame(format!("gzip finalization failed: {err}"))
+    })
+}
+
 /// Optionally gzip-compresses large request payloads when `RequestCompressionPolicy::Gzip` is active.
 pub fn encode_request_body(
     payload: &[u8],
     policy: RequestCompressionPolicy,
 ) -> Result<(Vec<u8>, bool), ModelPortError> {
     if policy == RequestCompressionPolicy::Gzip && payload.len() >= GZIP_MIN_PAYLOAD_BYTES {
-        let mut encoder = flate2::write::GzEncoder::new(
-            Vec::with_capacity(payload.len() / 2),
-            flate2::Compression::fast(),
-        );
-        encoder.write_all(payload).map_err(|err| {
-            ModelPortError::MalformedProtocolFrame(format!("gzip request encoding failed: {err}"))
-        })?;
-        let compressed = encoder.finish().map_err(|err| {
-            ModelPortError::MalformedProtocolFrame(format!(
-                "gzip request finalization failed: {err}"
-            ))
-        })?;
-        return Ok((compressed, true));
+        return Ok((gzip_compress_bytes(payload)?, true));
     }
     Ok((payload.to_vec(), false))
 }

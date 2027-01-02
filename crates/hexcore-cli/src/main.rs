@@ -947,11 +947,11 @@ fn build_cloud_openai_config(
 ) -> Result<OpenAiCompatConfig, String> {
     let api_key = credentials::resolve_api_key(preset, opts.ask_key, opts.save_key)?;
     let mut cfg = OpenAiCompatConfig::from_preset(preset, api_key);
-    if let Some(url) = opts.base_url.as_ref().or(eff.base_url.as_ref()) {
-        cfg.base_url.clone_from(url);
+    if let Some(u) = opts.base_url.as_deref().or(eff.base_url.as_deref()) {
+        cfg.base_url = u.into();
     }
-    if let Some(model) = opts.model.as_ref().or(eff.model.as_ref()) {
-        cfg.model.clone_from(model);
+    if let Some(m) = opts.model.as_deref().or(eff.model.as_deref()) {
+        cfg.model = m.into();
     }
     (cfg.service_tier, cfg.reasoning_effort) = (tier, effort);
     cfg.timeout_secs = eff.timeout_secs.map_or(cfg.timeout_secs, u64::from);
@@ -1190,11 +1190,11 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
         let requested_model = cfg.model.clone();
         let provider_url = cfg.base_url.clone();
 
-        let mut adapter =
-            OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
-        if let Some(compression) = effective.request_compression {
-            adapter = adapter.with_request_compression(compression);
-        }
+        let e = &effective;
+        let mut adapter = OpenAiCompatAdapter::new(cfg)
+            .map_err(|err| format!("adapter: {err:?}"))?
+            .with_optional_embedding(e.embedding_model.as_deref(), e.embedding_dimensions)
+            .with_optional_compression(e.request_compression);
         let mut session_cfg = build_session_config(
             "cli-run",
             &system,
