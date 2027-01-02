@@ -7,17 +7,17 @@
 //! - Sticky prefix affinity (`derive_sticky_affinity_key`): `O(|Zone1|)` time / `O(1)` auxiliary
 //!   space once per compaction epoch, memoized to `O(1)` per repeat turn inside
 //!   [`crate::OpenAiCompatAdapter`].
-//! - Request compression (`encode_request_body`): `O(B_payload)` time and space when
-//!   `RequestCompressionPolicy::Gzip` is active and `payload.len() >= GZIP_MIN_PAYLOAD_BYTES`.
-//! - SSE stream buffering: `O(1)` bounded stream memory via `64 KiB` `BufReader`
-//!   (`SSE_READ_BUFFER_BYTES`) + `<= 256 KiB` pending delta queue (`SSE_MAX_PENDING_BYTES`).
+//! - Request compression (`encode_request_body`): `O(B_payload)` time and owned `Vec<u8>` buffer
+//!   space (gzip when `RequestCompressionPolicy::Gzip` is active and `payload.len() >= GZIP_MIN_PAYLOAD_BYTES`).
+//! - SSE stream buffering: `O(1)` bounded per-line memory via `64 KiB` `BufReader`
+//!   (`SSE_READ_BUFFER_BYTES`) + bounded `<= 256 KiB` line reads (`SSE_MAX_PENDING_BYTES`).
 //!
 //! Driving Complexity Lower:
 //! Reducing outbound wire bytes per turn from `O(B_z1 + B_z2 + B_z3)` to `O(B_delta)` requires
 //! server-side `previous_response_id` / prefix-slot handles so clients transmit only incremental
 //! delta turns rather than re-sending immutable Zone 1 and Zone 2 prefixes.
 
-use std::io::Write;
+use std::io::{BufRead, Read, Write};
 
 use hexcore_ports::egress_policy::{EgressTrafficClass, RequestCompressionPolicy};
 use hexcore_ports::model::{ModelDialect, ModelPortError};
@@ -130,6 +130,25 @@ pub fn encode_request_body(
     Ok((payload.to_vec(), false))
 }
 
+/// Reads a single SSE line bounded to `SSE_MAX_PENDING_BYTES` (`256 KiB`) to prevent unbounded RAM growth.
+pub(crate) fn read_bounded_sse_line<R: BufRead>(
+    reader: &mut R,
+    line_buf: &mut String,
+) -> Result<usize, ModelPortError> {
+    let n = reader
+        .take((SSE_MAX_PENDING_BYTES + 1) as u64)
+        .read_line(line_buf)
+        .map_err(|_| ModelPortError::StreamDisconnected {
+            partial_visible_bytes: 0,
+        })?;
+    if n > SSE_MAX_PENDING_BYTES {
+        return Err(ModelPortError::MalformedProtocolFrame(format!(
+            "SSE line exceeded maximum {SSE_MAX_PENDING_BYTES} bytes"
+        )));
+    }
+    Ok(n)
+}
+
 /// Derives a deterministic non-secret sticky session/prefix affinity token from `zone1` bytes.
 #[must_use]
 pub fn derive_sticky_affinity_key(
@@ -137,9 +156,7 @@ pub fn derive_sticky_affinity_key(
     zone1: &[u8],
     epoch: u64,
 ) -> Option<String> {
-    if let Some(key) = explicit
-        && !key.trim().is_empty()
-    {
+    if let Some(key) = explicit.map(str::trim).filter(|k| !k.is_empty()) {
         return Some(key.to_owned());
     }
     let mut hash = FNV1A_64_OFFSET_BASIS;

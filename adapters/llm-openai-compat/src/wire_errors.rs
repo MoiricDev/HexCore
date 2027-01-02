@@ -10,8 +10,8 @@ use hexcore_ports::provider::{RetryPolicy, SpotFallback};
 /// Retry/fallback decision derived from an upstream HTTP status and headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RetryDisposition {
-    /// Retry up to `max_capacity_retries` with at least `retry_after_ms` delay.
-    RetryAfter { retry_after_ms: u64 },
+    /// Retry up to `max_capacity_retries` with server-requested `retry_after_ms` hint (`0` = none).
+    RetryAfter { status: u16, retry_after_ms: u64 },
     /// Explicitly allowed Spot -> Standard fallback after `403`.
     SpotFallback403,
     /// Terminal non-retryable fault returned directly to caller.
@@ -44,25 +44,41 @@ fn parse_seconds_to_ms(raw: &str) -> Option<u64> {
     Some(whole_secs.saturating_mul(1_000).saturating_add(frac_ms))
 }
 
+/// Parses Go-style duration tokens (`1h2m3s`, `1m30s`, `250ms`, `1.5s`, `1.5`, `4`).
 fn parse_reset_duration_ms(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.len() > 2 && trimmed[trimmed.len() - 2..].eq_ignore_ascii_case("ms") {
-        return trimmed[..trimmed.len() - 2].trim().parse::<u64>().ok();
+    if let Some(ms) = parse_seconds_to_ms(trimmed) {
+        return Some(ms);
     }
-    if trimmed
-        .as_bytes()
-        .last()
-        .is_some_and(|b| b.eq_ignore_ascii_case(&b's'))
-    {
-        return parse_seconds_to_ms(&trimmed[..trimmed.len() - 1]);
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut total_ms = 0u64;
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            i += 1;
+        }
+        if i == num_start || i >= bytes.len() {
+            return None;
+        }
+        let num = &trimmed[num_start..i];
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let part_ms = match trimmed[unit_start..i].to_ascii_lowercase().as_str() {
+            "ms" => num.parse::<u64>().ok()?,
+            "s" => parse_seconds_to_ms(num)?,
+            "m" => parse_seconds_to_ms(num)?.saturating_mul(60),
+            "h" => parse_seconds_to_ms(num)?.saturating_mul(3_600),
+            _ => return None,
+        };
+        total_ms = total_ms.saturating_add(part_ms);
     }
-    trimmed
-        .parse::<u64>()
-        .ok()
-        .map(|secs| secs.saturating_mul(1_000))
+    Some(total_ms)
 }
 
 /// Parses `Retry-After` (seconds) or fallback rate-limit reset headers into milliseconds.
@@ -99,7 +115,8 @@ pub fn classify_http_error(
 ) -> RetryDisposition {
     if is_retryable_status(status) {
         return RetryDisposition::RetryAfter {
-            retry_after_ms: parse_retry_after_ms(headers, 1_000),
+            status,
+            retry_after_ms: parse_retry_after_ms(headers, 0),
         };
     }
     if status == 403 && active_is_spot && policy.spot_fallback == SpotFallback::Standard {
@@ -112,7 +129,7 @@ pub fn classify_http_error(
 }
 
 /// Validates a received HTTP response, returning `Ok(response)` for 2xx or a classified
-/// [`RetryDisposition`] for non-2xx statuses without blocking to read retryable error bodies.
+/// [`RetryDisposition`] without blocking to read retryable or spot-fallback error bodies.
 pub(crate) fn classify_response(
     response: ureq::http::Response<ureq::Body>,
     active_is_spot: bool,
@@ -123,7 +140,9 @@ pub(crate) fn classify_response(
         return Ok(response);
     }
     let headers = response.headers().clone();
-    let body_preview = if is_retryable_status(status) {
+    let skip_body = is_retryable_status(status)
+        || (status == 403 && active_is_spot && policy.spot_fallback == SpotFallback::Standard);
+    let body_preview = if skip_body {
         String::new()
     } else {
         let body = response

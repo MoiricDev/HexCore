@@ -478,12 +478,18 @@ impl OpenAiCompatAdapter {
                 active_tier.is_spot_family(),
             ) {
                 Ok((resp, instant)) => return Ok((resp, instant, attempt)),
-                Err(wire_errors::RetryDisposition::RetryAfter { retry_after_ms }) => {
+                Err(wire_errors::RetryDisposition::RetryAfter {
+                    status,
+                    retry_after_ms,
+                }) => {
+                    let bounded_hint = retry_after_ms.min(policy.max_backoff_ms);
                     if attempt < policy.max_capacity_retries {
                         let seed = attempt_seed
                             .wrapping_add(u64::from(attempt))
                             .wrapping_add(u64::from(std::process::id()));
-                        let delay_ms = policy.compute_backoff_ms(attempt, retry_after_ms, seed);
+                        let delay_ms = policy
+                            .compute_backoff_ms(attempt, bounded_hint, seed)
+                            .min(policy.max_backoff_ms);
                         std::thread::sleep(Duration::from_millis(delay_ms));
                         attempt += 1;
                         continue;
@@ -495,7 +501,15 @@ impl OpenAiCompatAdapter {
                         attempt = 0;
                         continue;
                     }
-                    return Err(ModelPortError::RateLimited { retry_after_ms });
+                    if status == 429 {
+                        return Err(ModelPortError::RateLimited { retry_after_ms });
+                    }
+                    return Err(ModelPortError::ProviderFault {
+                        status,
+                        message: format!(
+                            "upstream HTTP {status} persisted after {attempt} retries"
+                        ),
+                    });
                 }
                 Err(wire_errors::RetryDisposition::SpotFallback403) => {
                     active_tier = active_tier.without_spot();
@@ -1158,7 +1172,7 @@ impl Iterator for OpenAiSseStream {
                 return None;
             }
             self.line_buf.clear();
-            match self.reader.read_line(&mut self.line_buf) {
+            match egress_pool::read_bounded_sse_line(&mut self.reader, &mut self.line_buf) {
                 Ok(0) => {
                     self.stream_ns = self.elapsed_ns();
                     self.finished = true;
@@ -1183,12 +1197,17 @@ impl Iterator for OpenAiSseStream {
                         return Some(Err(err));
                     }
                 }
-                Err(_) => {
+                Err(ModelPortError::StreamDisconnected { .. }) => {
                     self.stream_ns = self.elapsed_ns();
                     self.finished = true;
                     return Some(Err(ModelStreamError::StreamDisconnected {
                         partial_visible_bytes: self.partial_visible_bytes,
                     }));
+                }
+                Err(err) => {
+                    self.stream_ns = self.elapsed_ns();
+                    self.finished = true;
+                    return Some(Err(err));
                 }
             }
         }
@@ -1410,29 +1429,6 @@ fn build_structured_payload(
     max_output_tokens: u32,
     service_tier: ServiceTier,
 ) -> String {
-    build_structured_payload_with_options(
-        model,
-        view,
-        dialect,
-        max_output_tokens,
-        service_tier,
-        ToolGrammarMode::from(view.tool_choice),
-        SamplingPolicy::default(),
-        false,
-    )
-}
-
-#[cfg(test)]
-fn build_structured_payload_with_options(
-    model: &str,
-    view: &StructuredPromptView,
-    dialect: &ModelDialect,
-    max_output_tokens: u32,
-    service_tier: ServiceTier,
-    tool_grammar: ToolGrammarMode<'_>,
-    sampling: SamplingPolicy,
-    supports_logit_tool_subset: bool,
-) -> String {
     build_structured_payload_with_wire(
         model,
         service_tier.wire_value(),
@@ -1441,9 +1437,9 @@ fn build_structured_payload_with_options(
         view,
         dialect,
         max_output_tokens,
-        tool_grammar,
-        sampling,
-        supports_logit_tool_subset,
+        ToolGrammarMode::from(view.tool_choice),
+        SamplingPolicy::default(),
+        false,
     )
 }
 
@@ -2491,12 +2487,14 @@ mod tests {
         thinking_dialect.omit_temperature_when_thinking = true;
         thinking_dialect.reasoning_wire_mode =
             hexcore_ports::model::ReasoningWireMode::SeparateField("reasoning_content");
-        let subset_payload = build_structured_payload_with_options(
+        let subset_payload = build_structured_payload_with_wire(
             "local-model",
+            ServiceTier::Standard.wire_value(),
+            ReasoningEffort::Auto,
+            None,
             view,
             &thinking_dialect,
             256,
-            ServiceTier::Standard,
             ToolGrammarMode::AllowedSubset(&["read_slice"]),
             SamplingPolicy::deterministic(),
             true,

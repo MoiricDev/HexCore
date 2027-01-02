@@ -146,46 +146,49 @@ impl UserConfig {
             p.clone()
                 .or_else(|| same_provider.then(|| top.clone()).flatten())
         };
-        let inh_val = |same: bool| same;
+        let (timeout_secs, base_backoff_ms, max_backoff_ms) = (
+            profile.timeout_secs.or(self.timeout_secs),
+            profile.base_backoff_ms.or(self.base_backoff_ms),
+            profile.max_backoff_ms.or(self.max_backoff_ms),
+        );
+        let emb_dims = profile
+            .embedding_dimensions
+            .or_else(|| same_provider.then_some(self.embedding_dimensions).flatten());
+        let rp_def = hexcore_ports::provider::RetryPolicy::default();
+        config_codec::validate_profile_runtime_bounds(
+            timeout_secs,
+            base_backoff_ms.or(Some(rp_def.base_backoff_ms as u32)),
+            max_backoff_ms.or(Some(rp_def.max_backoff_ms as u32)),
+            emb_dims,
+            &format!("resolved profile `{name}`"),
+        )?;
         Ok(ResolvedUserConfig {
             active_profile: Some(name.to_owned()),
             provider: profile.provider.or(self.provider),
             model: inh_str(&profile.model, &self.model),
             base_model: inh_str(&profile.base_model, &self.base_model),
             base_url: inh_str(&profile.base_url, &self.base_url),
-            service_tier: profile.service_tier.or_else(|| {
-                inh_val(same_provider)
-                    .then_some(self.service_tier)
-                    .flatten()
-            }),
-            spot_fallback: profile.spot_fallback.or_else(|| {
-                inh_val(same_provider)
-                    .then_some(self.spot_fallback)
-                    .flatten()
-            }),
+            service_tier: profile
+                .service_tier
+                .or_else(|| same_provider.then_some(self.service_tier).flatten()),
+            spot_fallback: profile
+                .spot_fallback
+                .or_else(|| same_provider.then_some(self.spot_fallback).flatten()),
             max_tokens: profile.max_tokens.or(self.max_tokens),
             max_retries: profile.max_retries.or(self.max_retries),
             show_reasoning: profile.show_reasoning.or(self.show_reasoning),
-            reasoning_effort: profile.reasoning_effort.or_else(|| {
-                inh_val(same_provider)
-                    .then_some(self.reasoning_effort)
-                    .flatten()
-            }),
-            timeout_secs: profile.timeout_secs.or(self.timeout_secs),
-            base_backoff_ms: profile.base_backoff_ms.or(self.base_backoff_ms),
-            max_backoff_ms: profile.max_backoff_ms.or(self.max_backoff_ms),
+            reasoning_effort: profile
+                .reasoning_effort
+                .or_else(|| same_provider.then_some(self.reasoning_effort).flatten()),
+            timeout_secs,
+            base_backoff_ms,
+            max_backoff_ms,
             drex_model: inh_str(&profile.drex_model, &self.drex_model),
             embedding_model: inh_str(&profile.embedding_model, &self.embedding_model),
-            embedding_dimensions: profile.embedding_dimensions.or_else(|| {
-                inh_val(same_provider)
-                    .then_some(self.embedding_dimensions)
-                    .flatten()
-            }),
-            request_compression: profile.request_compression.or_else(|| {
-                inh_val(same_provider)
-                    .then_some(self.request_compression)
-                    .flatten()
-            }),
+            embedding_dimensions: emb_dims,
+            request_compression: profile
+                .request_compression
+                .or_else(|| same_provider.then_some(self.request_compression).flatten()),
         })
     }
 }
@@ -449,15 +452,14 @@ fn apply_profile_kv(
                 v_raw, key, path,
             )?)?)
         }
-        "model" | "base_model" | "base_url" => {
-            let s = parse_toml_string(v_raw, key, path)?;
-            if s.is_empty() {
-                return Err(format!("empty `{key}` in {scope}"));
-            }
+        "model" | "base_model" | "base_url" | "drex_model" | "embedding_model" => {
+            let s = config_codec::parse_clean_toml_string(v_raw, key, path, scope)?;
             match key {
                 "model" => dst.model = Some(s),
                 "base_model" => dst.base_model = Some(s),
-                _ => dst.base_url = Some(s),
+                "base_url" => dst.base_url = Some(s),
+                "drex_model" => dst.drex_model = Some(s),
+                _ => dst.embedding_model = Some(s),
             }
         }
         "service_tier" => {
@@ -489,17 +491,6 @@ fn apply_profile_kv(
                 _ => dst.embedding_dimensions = Some(n),
             }
         }
-        "drex_model" | "embedding_model" => {
-            let s = parse_toml_string(v_raw, key, path)?;
-            if s.is_empty() {
-                return Err(format!("empty `{key}` in {scope}"));
-            }
-            if key == "drex_model" {
-                dst.drex_model = Some(s);
-            } else {
-                dst.embedding_model = Some(s);
-            }
-        }
         "request_compression" => {
             dst.request_compression = Some(config_codec::parse_request_compression_toml(
                 v_raw, key, path,
@@ -522,6 +513,22 @@ pub fn save_config(path: &Path, cfg: &UserConfig) -> Result<(), String> {
     }
     for name in cfg.profiles.keys() {
         validate_profile_name(name)?;
+    }
+    config_codec::validate_profile_runtime_bounds(
+        cfg.timeout_secs,
+        cfg.base_backoff_ms,
+        cfg.max_backoff_ms,
+        cfg.embedding_dimensions,
+        "top-level config",
+    )?;
+    for (name, p) in &cfg.profiles {
+        config_codec::validate_profile_runtime_bounds(
+            p.timeout_secs,
+            p.base_backoff_ms,
+            p.max_backoff_ms,
+            p.embedding_dimensions,
+            &format!("profile `{name}`"),
+        )?;
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)

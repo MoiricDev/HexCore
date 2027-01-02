@@ -97,6 +97,11 @@ pub(crate) fn parse_toml_string(raw: &str, key: &str, path: &Path) -> Result<Str
                     ));
                 }
             }
+        } else if ch == '"' {
+            return Err(format!(
+                "unescaped quote forbidden in `{key}` in {}",
+                path.display()
+            ));
         } else if (ch as u32) < 0x20 || ch == '\x7f' {
             return Err(format!(
                 "control character forbidden in `{key}` in {}",
@@ -150,6 +155,20 @@ pub(crate) fn parse_request_compression_toml(
     path: &Path,
 ) -> Result<RequestCompressionPolicy, String> {
     RequestCompressionPolicy::parse(&parse_toml_string(raw, key, path)?)
+}
+
+/// Parses a non-blank, control-character-free TOML string value (`O(|raw|)`).
+pub(crate) fn parse_clean_toml_string(
+    raw: &str,
+    key: &str,
+    path: &Path,
+    scope: &str,
+) -> Result<String, String> {
+    let s = parse_toml_string(raw, key, path)?;
+    if s.trim().is_empty() || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!("invalid or empty `{key}` in {scope}"));
+    }
+    Ok(s)
 }
 
 /// Validates optional backoff/dimension/timeout bounds on a loaded profile section (`O(1)`).
