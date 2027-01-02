@@ -8,7 +8,7 @@ use std::thread;
 
 use telemetry_fabrico11y::{
     CacheAlignedAtomicU64, InferenceTurnFacets, SpscTelemetryFact, SpscTelemetryRing,
-    encode_fabric_facets_v1,
+    encode_fabric_facets_v1, sanitize_facets_model_slug,
 };
 
 #[test]
@@ -127,4 +127,41 @@ fn fabric_facets_v1_validates_inputs_and_escapes_model() {
     let mut bad_kv = valid;
     bad_kv.kv_cache_pct = 100.1;
     assert!(encode_fabric_facets_v1(&bad_kv).is_err());
+}
+
+#[test]
+fn sanitize_facets_model_slug_normalizes_fireworks_ids() {
+    assert_eq!(
+        sanitize_facets_model_slug("accounts/fireworks/models/deepseek-v4p1-flash"),
+        "deepseek-v4p1-flash"
+    );
+    assert_eq!(
+        sanitize_facets_model_slug("  accounts/fireworks/models/qwen4-35b-a3b/  "),
+        "qwen4-35b-a3b"
+    );
+    assert_eq!(
+        sanitize_facets_model_slug("vendor/bad\"chars\\and spaces"),
+        "bad-chars-and-spaces"
+    );
+    for empty_or_punct in ["", "   ", "///", "---"] {
+        assert_eq!(sanitize_facets_model_slug(empty_or_punct), "unknown-model");
+    }
+
+    let long_raw = "x".repeat(90);
+    let slug = sanitize_facets_model_slug(&long_raw);
+    assert_eq!(slug.len(), 64);
+    assert_eq!(slug, "x".repeat(64));
+
+    let json = encode_fabric_facets_v1(&InferenceTurnFacets {
+        model: slug.clone(),
+        at_ms: 1_798_854_261_235,
+        output_tokens_per_s: 34.78,
+        requests_running: 1,
+        ttft_ms: 460.01,
+        inter_token_ms: 47.97,
+        kv_cache_pct: 0.0,
+        prompt_tokens_per_s: 82.6,
+    })
+    .expect("sanitized slug encodes cleanly");
+    assert!(json.contains(&format!("\"model\":\"{slug}\"")));
 }
