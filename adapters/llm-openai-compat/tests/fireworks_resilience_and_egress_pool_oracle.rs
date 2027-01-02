@@ -307,9 +307,11 @@ fn oversized_sse_line_fails_closed() {
         "data: {}\n\n",
         "x".repeat(llm_openai_compat::egress_pool::SSE_MAX_PENDING_BYTES + 1024)
     );
+    let done = Arc::new(AtomicBool::new(false));
+    let done_srv = Arc::clone(&done);
     let srv = thread::spawn(move || {
         let (mut sock, _) = listener.accept().expect("accept");
-        let mut buf = [0u8; 2048];
+        let mut buf = [0u8; 4096];
         let _ = sock.read(&mut buf);
         let hdr = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -317,6 +319,11 @@ fn oversized_sse_line_fails_closed() {
         );
         let _ = sock.write_all(hdr.as_bytes());
         let _ = sock.write_all(big_line.as_bytes());
+        let _ = sock.flush();
+        let t0 = Instant::now();
+        while !done_srv.load(Ordering::Relaxed) && t0.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(5));
+        }
     });
     let mut cfg = OpenAiCompatConfig::from_preset(ProviderPreset::Local, None);
     cfg.base_url = format!("http://{addr}/v1");
@@ -328,9 +335,10 @@ fn oversized_sse_line_fails_closed() {
         .stream_turn(&prompt, ToolGrammarMode::None, SamplingPolicy::default())
         .expect("stream opened");
     let first = stream.next().expect("item");
-    assert!(matches!(
-        first,
-        Err(ModelPortError::MalformedProtocolFrame(_))
-    ));
+    done.store(true, Ordering::Relaxed);
+    assert!(
+        matches!(first, Err(ModelPortError::MalformedProtocolFrame(_))),
+        "expected MalformedProtocolFrame, got {first:?}"
+    );
     srv.join().expect("srv");
 }
