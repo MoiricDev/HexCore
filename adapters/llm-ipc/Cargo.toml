@@ -4,7 +4,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 version.workspace = true
-description = "Host-local HXIP frame codec and sealed memfd (SCM_RIGHTS) blob primitives."
+description = "Host-local AF_UNIX SOCK_SEQPACKET IPC adapter with SO_PEERCRED authentication and sealed memfd SCM_RIGHTS zero-copy blob passing."
 
 [lints]
 workspace = true
@@ -13,4 +13,8 @@ workspace = true
 hexcore-protocol.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1.6", features = ["fs"] }
+nix = { version = "0.31.4", default-features = false, features = ["socket"] }
+rustix = { version = "1.1.6", features = ["fs", "net"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1.1.6", features = ["fs", "net", "process"] }
