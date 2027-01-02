@@ -161,7 +161,10 @@ fn finish_probe(
     let parsed_keys = parse_object_keys(&body);
     let ok_http = (200..300).contains(&status);
     let verified = ok_http && (gzip.is_some() || parsed_keys.is_some());
-    let observed_keys = parsed_keys.map_or_else(Vec::new, |k| k);
+    let observed_keys = match parsed_keys {
+        Some(k) => k,
+        None => Vec::new(),
+    };
     Ok(ProbeFinding {
         contract_id,
         status,
