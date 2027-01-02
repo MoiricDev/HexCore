@@ -75,6 +75,24 @@ pub fn encode_fabric_facets_v1(input: &InferenceTurnFacets) -> Result<String, &'
 
 /// Normalizes a raw provider model identifier into a `fabric.facets.v1`-safe slug (`<= 64` ASCII bytes).
 #[must_use]
-pub fn sanitize_facets_model_slug(_raw: &str) -> String {
-    String::new()
+pub fn sanitize_facets_model_slug(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('/');
+    let Some(segment) = trimmed.rsplit('/').next() else {
+        return "unknown-model".to_string();
+    };
+    let slug: String = segment
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect();
+    if slug.is_empty() || !slug.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return "unknown-model".to_string();
+    }
+    slug
 }
