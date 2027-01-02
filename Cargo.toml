@@ -55,6 +55,7 @@ default-members = [
     "adapters/web-knowledge",
     "adapters/workspace",
     "adapters/code-index",
+    "adapters/transport-quic",
 ]
 
 [workspace.package]
