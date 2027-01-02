@@ -12,7 +12,7 @@
 //! producer and consumer run on separate cores. Next lowering batches `B` facts per
 //! consumer-visible sequence publish to amortize cross-core invalidation by `1/B`.
 
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Cache-line-aligned (`64 B`) atomic cursor eliminating false sharing between cores.
 #[repr(align(64))]
@@ -76,23 +76,42 @@ impl SpscTelemetryRing {
     }
 
     /// Non-blocking producer enqueue; increments `dropped_facts_count` on full ring.
-    pub fn try_push(&self, _fact: SpscTelemetryFact) -> bool {
-        self.mask == usize::MAX
-            && self.slots.is_empty()
-            && self.head.0.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX
-            && self.tail.0.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX
-            && self.dropped.0.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX
+    pub fn try_push(&self, fact: SpscTelemetryFact) -> bool {
+        let pos = self.head.0.load(Ordering::Relaxed);
+        let slot = &self.slots[(pos as usize) & self.mask];
+        if slot.seq.load(Ordering::Acquire) != pos {
+            self.dropped.0.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        slot.kind_and_seq
+            .store(fact.kind_and_seq, Ordering::Relaxed);
+        slot.value_ns.store(fact.value_ns, Ordering::Relaxed);
+        slot.seq.store(pos.wrapping_add(1), Ordering::Release);
+        self.head.0.store(pos.wrapping_add(1), Ordering::Relaxed);
+        true
     }
 
     /// Non-blocking consumer dequeue; returns `None` when empty.
     pub fn try_pop(&self) -> Option<SpscTelemetryFact> {
-        None
+        let pos = self.tail.0.load(Ordering::Relaxed);
+        let slot = &self.slots[(pos as usize) & self.mask];
+        if slot.seq.load(Ordering::Acquire) != pos.wrapping_add(1) {
+            return None;
+        }
+        let fact = SpscTelemetryFact {
+            kind_and_seq: slot.kind_and_seq.load(Ordering::Relaxed),
+            value_ns: slot.value_ns.load(Ordering::Relaxed),
+        };
+        slot.seq
+            .store(pos.wrapping_add(self.slots.len() as u64), Ordering::Release);
+        self.tail.0.store(pos.wrapping_add(1), Ordering::Relaxed);
+        Some(fact)
     }
 
     /// Number of facts dropped due to full-ring backpressure.
     #[must_use]
     pub fn dropped_facts_count(&self) -> u64 {
-        0
+        self.dropped.0.load(Ordering::Relaxed)
     }
 
     /// Ring slot capacity.
@@ -104,12 +123,14 @@ impl SpscTelemetryRing {
     /// Approximate queued fact count.
     #[must_use]
     pub fn len(&self) -> usize {
-        0
+        let h = self.head.0.load(Ordering::Acquire);
+        let t = self.tail.0.load(Ordering::Acquire);
+        (h.wrapping_sub(t) as usize).min(self.slots.len())
     }
 
     /// Returns whether the ring appears empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        true
+        self.len() == 0
     }
 }
