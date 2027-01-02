@@ -20,6 +20,7 @@
 mod dialect_timeout;
 pub mod dialect_wire;
 pub mod egress_pool;
+pub mod embeddings;
 pub mod typed_decision;
 pub mod wire_errors;
 pub use dialect_wire::{RunawayThinkingGuard, effective_timeout_secs, step_down_effort_for_codec};
@@ -91,12 +92,13 @@ impl OpenAiCompatConfig {
 /// Driven HTTP/SSE adapter implementing [`DeliberativeStreamPort`],
 /// [`StructuredDecisionPort`], [`SpanCompressionPort`], and [`ModelStreamPort`].
 pub struct OpenAiCompatAdapter {
-    config: OpenAiCompatConfig,
+    pub(crate) config: OpenAiCompatConfig,
     descriptor: ModelDescriptor,
     fingerprint: Box<str>,
-    egress_pool: egress_pool::SplitEgressPool,
+    pub(crate) egress_pool: egress_pool::SplitEgressPool,
     traffic_class: EgressTrafficClass,
     request_compression: RequestCompressionPolicy,
+    pub(crate) embedding: Option<(String, usize)>,
     is_private_or_local: bool,
     committed_session: Option<String>,
     committed_epoch: u64,
@@ -142,6 +144,7 @@ impl OpenAiCompatAdapter {
             egress_pool,
             traffic_class: EgressTrafficClass::default(),
             request_compression: RequestCompressionPolicy::default(),
+            embedding: None,
             is_private_or_local,
             committed_session: None,
             committed_epoch: 0,
@@ -168,20 +171,6 @@ impl OpenAiCompatAdapter {
         self.descriptor = descriptor;
         let d = self.descriptor.dialect;
         self.ensure_agent_timeout(&d);
-        self
-    }
-
-    /// Selects the isolated egress pool (`ControlPlane`, `InteractiveStream`, `BulkAndCompaction`).
-    #[must_use]
-    pub fn with_traffic_class(mut self, class: EgressTrafficClass) -> Self {
-        self.traffic_class = class;
-        self
-    }
-
-    /// Configures opt-in request body compression (`None` by default until `UC-FW-05` verifies live).
-    #[must_use]
-    pub fn with_request_compression(mut self, policy: RequestCompressionPolicy) -> Self {
-        self.request_compression = policy;
         self
     }
 
@@ -451,7 +440,7 @@ impl OpenAiCompatAdapter {
         )
     }
 
-    fn send_http_with_retry_for_class<F>(
+    pub(crate) fn send_http_with_retry_for_class<F>(
         &self,
         class: EgressTrafficClass,
         endpoint: &str,
@@ -800,6 +789,14 @@ impl hexcore_ports::model::ModelBackendPort for OpenAiCompatAdapter {
 
     fn as_compressor_mut(&mut self) -> Option<&mut dyn hexcore_ports::model::DynCompressionPort> {
         Some(self)
+    }
+
+    fn as_embedder_mut(&mut self) -> Option<&mut dyn hexcore_ports::model::DynEmbeddingPort> {
+        if self.embedding.is_some() {
+            Some(self)
+        } else {
+            None
+        }
     }
 
     fn switch_model(&mut self, model_id: &str) -> Result<(), ModelPortError> {
