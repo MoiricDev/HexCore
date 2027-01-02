@@ -28,7 +28,7 @@ pub use encode::{
     MAX_JSON_LOG_FIELDS, MAX_JSON_LOG_KEY_BYTES, encode_stored_observation_v2,
     encode_turn_log_with_stage_timings_json,
 };
-pub use facets::{InferenceTurnFacets, encode_fabric_facets_v1};
+pub use facets::{InferenceTurnFacets, encode_fabric_facets_v1, sanitize_facets_model_slug};
 pub use hexcore_kernel::telemetry::{HEXCORE_FAST_PATH_BUDGET_US, HexCoreStageTimingsUs};
 pub use spindle::{DEFAULT_PIPELINE_CAPACITY, DirectSpindleSink};
 pub use spsc_ring::{CacheAlignedAtomicU64, SpscTelemetryFact, SpscTelemetryRing};
