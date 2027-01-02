@@ -46,6 +46,13 @@ fn non_destructive_named_profiles_preserve_top_level_defaults_and_resolve_cleanl
             max_retries: None,
             show_reasoning: Some(false),
             reasoning_effort: None,
+            timeout_secs: None,
+            base_backoff_ms: None,
+            max_backoff_ms: None,
+            drex_model: None,
+            embedding_model: None,
+            embedding_dimensions: None,
+            request_compression: None,
         },
     );
     profiles.insert(
@@ -61,6 +68,13 @@ fn non_destructive_named_profiles_preserve_top_level_defaults_and_resolve_cleanl
             max_retries: None,
             show_reasoning: None,
             reasoning_effort: None,
+            timeout_secs: None,
+            base_backoff_ms: None,
+            max_backoff_ms: None,
+            drex_model: None,
+            embedding_model: None,
+            embedding_dimensions: None,
+            request_compression: None,
         },
     );
 
@@ -80,6 +94,13 @@ fn non_destructive_named_profiles_preserve_top_level_defaults_and_resolve_cleanl
         max_retries: Some(3),
         show_reasoning: Some(true),
         reasoning_effort: Some(hexcore_ports::provider::ReasoningEffort::Max),
+        timeout_secs: None,
+        base_backoff_ms: None,
+        max_backoff_ms: None,
+        drex_model: None,
+        embedding_model: None,
+        embedding_dimensions: None,
+        request_compression: None,
         profiles,
     };
 
