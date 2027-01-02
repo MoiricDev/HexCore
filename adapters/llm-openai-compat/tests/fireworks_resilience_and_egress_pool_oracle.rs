@@ -13,8 +13,7 @@ use std::time::{Duration, Instant};
 use hexcore_ports::egress_policy::{EgressTrafficClass, RequestCompressionPolicy};
 use hexcore_ports::model::{ModelDialect, ModelPortError};
 use hexcore_ports::provider::{
-    FIREWORKS_DEFAULT_MODEL, ProviderPreset, ReasoningEffort, RetryPolicy, ServiceTier,
-    SpotFallback,
+    FIREWORKS_DEFAULT_MODEL, ProviderPreset, ReasoningEffort, RetryPolicy, SpotFallback,
 };
 use llm_openai_compat::egress_pool::{
     GZIP_MIN_PAYLOAD_BYTES, SplitEgressPool, derive_sticky_affinity_key, encode_request_body,
