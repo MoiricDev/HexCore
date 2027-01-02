@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 hexcore-ports = { workspace = true }
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 

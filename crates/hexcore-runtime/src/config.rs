@@ -2,11 +2,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 
+use hexcore_ports::egress_policy::RequestCompressionPolicy;
 use hexcore_ports::provider::{ProviderPreset, ReasoningEffort, ServiceTier, SpotFallback};
+
+#[path = "config_codec.rs"]
+pub(crate) mod config_codec;
+use self::config_codec::{
+    escape_toml, parse_bool_toml, parse_canonical_u32_toml, parse_toml_string,
+    read_bounded_utf8_file, strip_toml_comment,
+};
 
 /// Hard size cap for `config.toml` to stay `ulimit -v 524288` safe (`256 KiB`).
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
@@ -36,6 +43,13 @@ pub struct ProfileConfig {
     pub max_retries: Option<u32>,
     pub show_reasoning: Option<bool>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub timeout_secs: Option<u32>,
+    pub base_backoff_ms: Option<u32>,
+    pub max_backoff_ms: Option<u32>,
+    pub drex_model: Option<String>,
+    pub embedding_model: Option<String>,
+    pub embedding_dimensions: Option<u32>,
+    pub request_compression: Option<RequestCompressionPolicy>,
 }
 
 /// Effective non-secret configuration after merging an optional named profile
@@ -53,6 +67,13 @@ pub struct ResolvedUserConfig {
     pub max_retries: Option<u32>,
     pub show_reasoning: Option<bool>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub timeout_secs: Option<u32>,
+    pub base_backoff_ms: Option<u32>,
+    pub max_backoff_ms: Option<u32>,
+    pub drex_model: Option<String>,
+    pub embedding_model: Option<String>,
+    pub embedding_dimensions: Option<u32>,
+    pub request_compression: Option<RequestCompressionPolicy>,
 }
 
 /// Saved non-secret defaults and named profiles for `hexcore`.
@@ -69,6 +90,13 @@ pub struct UserConfig {
     pub max_retries: Option<u32>,
     pub show_reasoning: Option<bool>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub timeout_secs: Option<u32>,
+    pub base_backoff_ms: Option<u32>,
+    pub max_backoff_ms: Option<u32>,
+    pub drex_model: Option<String>,
+    pub embedding_model: Option<String>,
+    pub embedding_dimensions: Option<u32>,
+    pub request_compression: Option<RequestCompressionPolicy>,
     pub profiles: BTreeMap<String, ProfileConfig>,
 }
 
@@ -103,6 +131,13 @@ impl UserConfig {
                 max_retries: self.max_retries,
                 show_reasoning: self.show_reasoning,
                 reasoning_effort: self.reasoning_effort,
+                timeout_secs: self.timeout_secs,
+                base_backoff_ms: self.base_backoff_ms,
+                max_backoff_ms: self.max_backoff_ms,
+                drex_model: self.drex_model.clone(),
+                embedding_model: self.embedding_model.clone(),
+                embedding_dimensions: self.embedding_dimensions,
+                request_compression: self.request_compression,
             });
         };
         let Some(profile) = self.profiles.get(name) else {
@@ -136,6 +171,21 @@ impl UserConfig {
             reasoning_effort: profile.reasoning_effort.or_else(|| {
                 inh_val(same_provider)
                     .then_some(self.reasoning_effort)
+                    .flatten()
+            }),
+            timeout_secs: profile.timeout_secs.or(self.timeout_secs),
+            base_backoff_ms: profile.base_backoff_ms.or(self.base_backoff_ms),
+            max_backoff_ms: profile.max_backoff_ms.or(self.max_backoff_ms),
+            drex_model: inh_str(&profile.drex_model, &self.drex_model),
+            embedding_model: inh_str(&profile.embedding_model, &self.embedding_model),
+            embedding_dimensions: profile.embedding_dimensions.or_else(|| {
+                inh_val(same_provider)
+                    .then_some(self.embedding_dimensions)
+                    .flatten()
+            }),
+            request_compression: profile.request_compression.or_else(|| {
+                inh_val(same_provider)
+                    .then_some(self.request_compression)
                     .flatten()
             }),
         })
@@ -208,135 +258,6 @@ pub fn default_config_path() -> Result<PathBuf, String> {
         Err(String::from(
             "config path requires HEXCORE_CONFIG_PATH on this platform",
         ))
-    }
-}
-
-fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Result<String, String> {
-    let pre_meta =
-        fs::metadata(path).map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileTypeExt;
-        let ft = pre_meta.file_type();
-        if ft.is_fifo() || ft.is_socket() {
-            return Err(format!(
-                "refusing non-regular FIFO/socket config file {}",
-                path.display()
-            ));
-        }
-    }
-    if pre_meta.is_file() && pre_meta.len() > max_bytes as u64 {
-        return Err(format!(
-            "config file {} exceeds maximum size ({max_bytes} bytes)",
-            path.display()
-        ));
-    }
-    let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
-    if meta.is_file() && meta.len() > max_bytes as u64 {
-        return Err(format!(
-            "config file {} exceeds maximum size ({max_bytes} bytes)",
-            path.display()
-        ));
-    }
-    let mut buf = Vec::new();
-    file.take((max_bytes + 1) as u64)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    if buf.len() > max_bytes {
-        return Err(format!(
-            "config file {} exceeds maximum size ({max_bytes} bytes)",
-            path.display()
-        ));
-    }
-    String::from_utf8(buf)
-        .map_err(|e| format!("config file {} is not valid UTF-8: {e}", path.display()))
-}
-
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_quotes => escaped = true,
-            '"' => in_quotes = !in_quotes,
-            '#' if !in_quotes => return &line[..idx],
-            _ => {}
-        }
-    }
-    line
-}
-
-fn parse_toml_string(raw: &str, key: &str, path: &Path) -> Result<String, String> {
-    let trimmed = raw.trim();
-    let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
-        return Err(format!(
-            "key `{key}` in {} must be a double-quoted TOML string",
-            path.display()
-        ));
-    };
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('\\') => out.push('\\'),
-                Some('"') => out.push('"'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                other => {
-                    return Err(format!(
-                        "invalid escape `{other:?}` in `{key}` in {}",
-                        path.display()
-                    ));
-                }
-            }
-        } else if (ch as u32) < 0x20 || ch == '\x7f' {
-            return Err(format!(
-                "control character forbidden in `{key}` in {}",
-                path.display()
-            ));
-        } else {
-            out.push(ch);
-        }
-    }
-    Ok(out)
-}
-
-fn parse_canonical_u32_toml(raw: &str, key: &str, path: &Path) -> Result<u32, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!(
-            "invalid canonical integer `{trimmed}` for `{key}` in {}",
-            path.display()
-        ));
-    }
-    if trimmed.len() > 1 && trimmed.starts_with('0') {
-        return Err(format!(
-            "leading zero forbidden for `{key}` (`{trimmed}`) in {}",
-            path.display()
-        ));
-    }
-    trimmed
-        .parse::<u32>()
-        .map_err(|_| format!("invalid `{key}` `{trimmed}` in {}", path.display()))
-}
-
-fn parse_bool_toml(raw: &str, key: &str, path: &Path) -> Result<bool, String> {
-    match raw.trim() {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        other => Err(format!(
-            "invalid boolean `{other}` for `{key}` in {}",
-            path.display()
-        )),
     }
 }
 
@@ -455,6 +376,13 @@ pub fn load_config(path: &Path) -> Result<UserConfig, String> {
                     max_retries: cfg.max_retries,
                     show_reasoning: cfg.show_reasoning,
                     reasoning_effort: cfg.reasoning_effort,
+                    timeout_secs: cfg.timeout_secs,
+                    base_backoff_ms: cfg.base_backoff_ms,
+                    max_backoff_ms: cfg.max_backoff_ms,
+                    drex_model: cfg.drex_model.take(),
+                    embedding_model: cfg.embedding_model.take(),
+                    embedding_dimensions: cfg.embedding_dimensions,
+                    request_compression: cfg.request_compression,
                 };
                 let scope = path.display().to_string();
                 apply_profile_kv(&mut top_prof, key, v_raw, &scope, path)?;
@@ -468,6 +396,13 @@ pub fn load_config(path: &Path) -> Result<UserConfig, String> {
                 cfg.max_retries = top_prof.max_retries;
                 cfg.show_reasoning = top_prof.show_reasoning;
                 cfg.reasoning_effort = top_prof.reasoning_effort;
+                cfg.timeout_secs = top_prof.timeout_secs;
+                cfg.base_backoff_ms = top_prof.base_backoff_ms;
+                cfg.max_backoff_ms = top_prof.max_backoff_ms;
+                cfg.drex_model = top_prof.drex_model;
+                cfg.embedding_model = top_prof.embedding_model;
+                cfg.embedding_dimensions = top_prof.embedding_dimensions;
+                cfg.request_compression = top_prof.request_compression;
             }
         }
     }
@@ -528,6 +463,38 @@ fn apply_profile_kv(
                 v_raw, key, path,
             )?)?);
         }
+        "timeout_secs" | "base_backoff_ms" | "max_backoff_ms" | "embedding_dimensions" => {
+            let n = parse_canonical_u32_toml(v_raw, key, path)?;
+            config_codec::validate_profile_runtime_bounds(
+                (key == "timeout_secs").then_some(n),
+                (key == "base_backoff_ms").then_some(n),
+                (key == "max_backoff_ms").then_some(n),
+                (key == "embedding_dimensions").then_some(n),
+                scope,
+            )?;
+            match key {
+                "timeout_secs" => dst.timeout_secs = Some(n),
+                "base_backoff_ms" => dst.base_backoff_ms = Some(n),
+                "max_backoff_ms" => dst.max_backoff_ms = Some(n),
+                _ => dst.embedding_dimensions = Some(n),
+            }
+        }
+        "drex_model" | "embedding_model" => {
+            let s = parse_toml_string(v_raw, key, path)?;
+            if s.is_empty() {
+                return Err(format!("empty `{key}` in {scope}"));
+            }
+            if key == "drex_model" {
+                dst.drex_model = Some(s);
+            } else {
+                dst.embedding_model = Some(s);
+            }
+        }
+        "request_compression" => {
+            dst.request_compression = Some(config_codec::parse_request_compression_toml(
+                v_raw, key, path,
+            )?);
+        }
         other => return Err(format!("unknown key `{other}` in {scope}")),
     }
     Ok(())
@@ -565,6 +532,13 @@ pub fn save_config(path: &Path, cfg: &UserConfig) -> Result<(), String> {
         max_retries: cfg.max_retries,
         show_reasoning: cfg.show_reasoning,
         reasoning_effort: cfg.reasoning_effort,
+        timeout_secs: cfg.timeout_secs,
+        base_backoff_ms: cfg.base_backoff_ms,
+        max_backoff_ms: cfg.max_backoff_ms,
+        drex_model: cfg.drex_model.clone(),
+        embedding_model: cfg.embedding_model.clone(),
+        embedding_dimensions: cfg.embedding_dimensions,
+        request_compression: cfg.request_compression,
     };
     push_toml_fields(&mut out, &top_prof);
     for (name, prof) in &cfg.profiles {
@@ -582,6 +556,8 @@ fn push_toml_fields(out: &mut String, p: &ProfileConfig) {
         ("model", p.model.as_deref()),
         ("base_model", p.base_model.as_deref()),
         ("base_url", p.base_url.as_deref()),
+        ("drex_model", p.drex_model.as_deref()),
+        ("embedding_model", p.embedding_model.as_deref()),
     ] {
         if let Some(s) = v {
             out.push_str(&format!("{k} = \"{}\"\n", escape_toml(s)));
@@ -593,11 +569,20 @@ fn push_toml_fields(out: &mut String, p: &ProfileConfig) {
     if let Some(f) = p.spot_fallback {
         out.push_str(&format!("spot_fallback = \"{}\"\n", f.as_str()));
     }
-    if let Some(n) = p.max_tokens {
-        out.push_str(&format!("max_tokens = {n}\n"));
+    if let Some(c) = p.request_compression {
+        out.push_str(&format!("request_compression = \"{}\"\n", c.as_str()));
     }
-    if let Some(n) = p.max_retries {
-        out.push_str(&format!("max_retries = {n}\n"));
+    for (k, v) in [
+        ("max_tokens", p.max_tokens),
+        ("max_retries", p.max_retries),
+        ("timeout_secs", p.timeout_secs),
+        ("base_backoff_ms", p.base_backoff_ms),
+        ("max_backoff_ms", p.max_backoff_ms),
+        ("embedding_dimensions", p.embedding_dimensions),
+    ] {
+        if let Some(n) = v {
+            out.push_str(&format!("{k} = {n}\n"));
+        }
     }
     if let Some(b) = p.show_reasoning {
         out.push_str(&format!("show_reasoning = {b}\n"));
@@ -608,10 +593,6 @@ fn push_toml_fields(out: &mut String, p: &ProfileConfig) {
             r.as_config_string()
         ));
     }
-}
-
-fn escape_toml(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 #[cfg(test)]
@@ -640,6 +621,13 @@ mod tests {
             max_retries: Some(4),
             show_reasoning: Some(true),
             reasoning_effort: Some(ReasoningEffort::Max),
+            timeout_secs: None,
+            base_backoff_ms: None,
+            max_backoff_ms: None,
+            drex_model: None,
+            embedding_model: None,
+            embedding_dimensions: None,
+            request_compression: None,
             profiles: BTreeMap::new(),
         };
         save_config(&path, &cfg).expect("save");

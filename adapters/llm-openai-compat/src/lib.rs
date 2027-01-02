@@ -19,7 +19,9 @@
 //! bytes and a single bounded SSE line buffer.
 mod dialect_timeout;
 pub mod dialect_wire;
+pub mod egress_pool;
 pub mod typed_decision;
+pub mod wire_errors;
 pub use dialect_wire::{RunawayThinkingGuard, effective_timeout_secs, step_down_effort_for_codec};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
@@ -154,6 +156,24 @@ impl OpenAiCompatAdapter {
         self.descriptor = descriptor;
         let d = self.descriptor.dialect;
         self.ensure_agent_timeout(&d);
+        self
+    }
+
+    /// Selects the isolated egress pool (`ControlPlane`, `InteractiveStream`, `BulkAndCompaction`).
+    #[must_use]
+    pub fn with_traffic_class(
+        self,
+        _class: hexcore_ports::egress_policy::EgressTrafficClass,
+    ) -> Self {
+        self
+    }
+
+    /// Configures opt-in request body compression (`None` by default until `UC-FW-05` verifies live).
+    #[must_use]
+    pub fn with_request_compression(
+        self,
+        _policy: hexcore_ports::egress_policy::RequestCompressionPolicy,
+    ) -> Self {
         self
     }
 
@@ -1305,37 +1325,7 @@ pub(crate) fn push_sampling_fields(
     }
 }
 
-#[allow(dead_code)]
-fn build_chat_completions_payload(
-    model: &str,
-    prompt: &StratifiedPrompt,
-    service_tier: ServiceTier,
-) -> String {
-    build_chat_completions_payload_with_sampling(
-        model,
-        prompt,
-        service_tier,
-        SamplingPolicy::default(),
-    )
-}
-
-#[allow(dead_code)]
-fn build_chat_completions_payload_with_sampling(
-    model: &str,
-    prompt: &StratifiedPrompt,
-    service_tier: ServiceTier,
-    sampling: SamplingPolicy,
-) -> String {
-    build_chat_completions_payload_with_wire(
-        model,
-        service_tier.wire_value(),
-        ReasoningEffort::Auto,
-        None,
-        prompt,
-        sampling,
-    )
-}
-
+#[cfg(test)]
 fn build_chat_completions_payload_with_wire(
     model: &str,
     wire_tier: Option<&str>,
@@ -1356,7 +1346,7 @@ fn build_chat_completions_payload_with_wire(
 
 pub use hexcore_ports::json::push_json_escaped;
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn build_structured_payload(
     model: &str,
     view: &StructuredPromptView,
@@ -1376,7 +1366,7 @@ fn build_structured_payload(
     )
 }
 
-#[allow(dead_code, clippy::too_many_arguments)]
+#[cfg(test)]
 fn build_structured_payload_with_options(
     model: &str,
     view: &StructuredPromptView,
@@ -1558,26 +1548,6 @@ fn append_projected_messages(
     }
 }
 
-#[allow(dead_code)]
-fn build_decision_payload(
-    model: &str,
-    prompt: &StratifiedPrompt,
-    schema: &CanonicalJsonSchema,
-    sampling: SamplingPolicy,
-    service_tier: ServiceTier,
-) -> String {
-    build_decision_payload_with_wire(
-        model,
-        service_tier.wire_value(),
-        ReasoningEffort::Auto,
-        None,
-        prompt,
-        &prompt.dialect,
-        schema,
-        sampling,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_decision_payload_with_wire(
     model: &str,
@@ -1643,16 +1613,6 @@ fn build_decision_payload_with_wire(
     }
     out.push_str("]}");
     out
-}
-
-#[allow(dead_code)]
-fn build_compression_payload(
-    model: &str,
-    dialect: &ModelDialect,
-    req: CompactionRequest<'_>,
-    service_tier: ServiceTier,
-) -> String {
-    build_compression_payload_with_wire(model, service_tier.wire_value(), dialect, req)
 }
 
 fn build_compression_payload_with_wire(

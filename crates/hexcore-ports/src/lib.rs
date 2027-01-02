@@ -16,6 +16,7 @@ pub mod compaction;
 pub mod composite;
 pub mod containment;
 pub mod dialect;
+pub mod egress_policy;
 pub mod escalation;
 pub mod github_forge;
 pub mod intervention;
