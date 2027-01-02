@@ -12,13 +12,13 @@ use hexcore_runtime::{
 use hexcore_surface_http::{SurfaceDaemonConfig, SurfaceDaemonHandle};
 
 #[cfg(feature = "cloud-openai")]
-use hexcore_ports::containment::SecretLeaseMaterial;
-#[cfg(feature = "cloud-openai")]
-use hexcore_ports::provider::{FIREWORKS_DEFAULT_MODEL, ProviderPreset, ServiceTier};
-#[cfg(feature = "cloud-openai")]
-use hexcore_runtime::resolve_lane_tier_with_fallback;
-#[cfg(feature = "cloud-openai")]
-use llm_openai_compat::{OpenAiCompatAdapter, OpenAiCompatConfig};
+use {
+    hexcore_ports::containment::SecretLeaseMaterial,
+    hexcore_ports::egress_policy::RequestCompressionPolicy,
+    hexcore_ports::provider::{FIREWORKS_DEFAULT_MODEL, ProviderPreset, ServiceTier},
+    hexcore_runtime::resolve_lane_tier_with_fallback,
+    llm_openai_compat::{OpenAiCompatAdapter, OpenAiCompatConfig},
+};
 
 /// Resolves daemon config, accepting explicit `local-only` or `egress-permitted` custody flags
 /// even without a `[profiles.<name>]` table in `config.toml`.
@@ -127,6 +127,7 @@ pub(crate) fn build_cloud_substrate_pool(
     base_cfg: &OpenAiCompatConfig,
     preset: ProviderPreset,
     probe: Option<&ModelHealthProbe>,
+    request_compression: Option<RequestCompressionPolicy>,
 ) -> Result<SubstrateBackendPool, String> {
     let live = probe.and_then(|p| p().ok());
     let primary_model = if !base_cfg.model.trim().is_empty() {
@@ -137,7 +138,7 @@ pub(crate) fn build_cloud_substrate_pool(
         String::from("local-endpoint")
     };
     let eff_tier = endpoint_tier_or_warn("ep-primary", &primary_model, live.as_deref(), base_cfg);
-    let adapter = OpenAiCompatAdapter::new(OpenAiCompatConfig {
+    let cfg = OpenAiCompatConfig {
         base_url: base_cfg.base_url.clone(),
         model: primary_model.clone(),
         api_key: base_cfg.api_key.as_ref().map(clone_secret),
@@ -145,8 +146,12 @@ pub(crate) fn build_cloud_substrate_pool(
         reasoning_effort: base_cfg.reasoning_effort,
         retry_policy: base_cfg.retry_policy,
         timeout_secs: base_cfg.timeout_secs,
-    })
-    .map_err(|err| format!("endpoint adapter init failed for `{primary_model}`: {err:?}"))?;
+    };
+    let mut adapter = OpenAiCompatAdapter::new(cfg)
+        .map_err(|err| format!("endpoint adapter init failed for `{primary_model}`: {err:?}"))?;
+    if let Some(c) = request_compression {
+        adapter = adapter.with_request_compression(c);
+    }
     let is_local = preset == ProviderPreset::Local;
     let custody = if is_local {
         CustodyMode::LocalOnly
@@ -181,7 +186,7 @@ mod tests {
     #[test]
     fn build_cloud_substrate_pool_registers_neutral_capability_addressed_endpoint() {
         let cfg = test_base_cfg(FIREWORKS_DEFAULT_MODEL);
-        let pool = build_cloud_substrate_pool(&cfg, ProviderPreset::Fireworks, None)
+        let pool = build_cloud_substrate_pool(&cfg, ProviderPreset::Fireworks, None, None)
             .expect("fireworks substrate pool builds cleanly");
         assert_eq!(pool.custody_mode(), CustodyMode::EgressPermitted);
         assert_eq!(pool.endpoint_count(), 1);
@@ -192,7 +197,7 @@ mod tests {
     #[test]
     fn build_cloud_substrate_pool_locks_local_only_custody_for_local_preset() {
         let cfg = test_base_cfg("local-qwen-4b");
-        let pool = build_cloud_substrate_pool(&cfg, ProviderPreset::Local, None)
+        let pool = build_cloud_substrate_pool(&cfg, ProviderPreset::Local, None, None)
             .expect("local substrate pool builds cleanly");
         assert_eq!(pool.custody_mode(), CustodyMode::LocalOnly);
         assert_eq!(pool.active_model_id(), Some("local-qwen-4b"));

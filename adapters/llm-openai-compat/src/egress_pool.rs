@@ -1,5 +1,23 @@
 //! Split-pool outbound egress isolating `ControlPlane`, `InteractiveStream`, and
 //! `BulkAndCompaction` onto distinct kernel TCP/TLS socket pools (zero cross-class HoL).
+//!
+//! Time & space complexity:
+//! - Pool dispatch (`SplitEgressPool::agent_for`): `O(1)` time / `O(1)` space via enum-indexed
+//!   3-slot lookup over three independently constructed `ureq::Agent` connection pools.
+//! - Sticky prefix affinity (`derive_sticky_affinity_key`): `O(|Zone1|)` time / `O(1)` auxiliary
+//!   space once per compaction epoch, memoized to `O(1)` per repeat turn inside
+//!   [`crate::OpenAiCompatAdapter`].
+//! - Request compression (`encode_request_body`): `O(B_payload)` time and space when
+//!   `RequestCompressionPolicy::Gzip` is active and `payload.len() >= GZIP_MIN_PAYLOAD_BYTES`.
+//! - SSE stream buffering: `O(1)` bounded stream memory via `64 KiB` `BufReader`
+//!   (`SSE_READ_BUFFER_BYTES`) + `<= 256 KiB` pending delta queue (`SSE_MAX_PENDING_BYTES`).
+//!
+//! Driving Complexity Lower:
+//! Reducing outbound wire bytes per turn from `O(B_z1 + B_z2 + B_z3)` to `O(B_delta)` requires
+//! server-side `previous_response_id` / prefix-slot handles so clients transmit only incremental
+//! delta turns rather than re-sending immutable Zone 1 and Zone 2 prefixes.
+
+use std::io::Write;
 
 use hexcore_ports::egress_policy::{EgressTrafficClass, RequestCompressionPolicy};
 use hexcore_ports::model::{ModelDialect, ModelPortError};
@@ -12,6 +30,9 @@ pub const SSE_MAX_PENDING_BYTES: usize = 256 * 1024;
 /// Minimum JSON request payload size eligible for opt-in `gzip` body compression (`32 KiB`).
 pub const GZIP_MIN_PAYLOAD_BYTES: usize = 32 * 1024;
 
+const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_64_PRIME: u64 = 0x0100_0000_01b3;
+
 /// Three isolated `ureq::Agent` pools keyed by [`EgressTrafficClass`].
 pub struct SplitEgressPool {
     control_plane: ureq::Agent,
@@ -21,6 +42,8 @@ pub struct SplitEgressPool {
 }
 
 impl SplitEgressPool {
+    /// Builds three distinct `ureq::Agent` instances with independent connection pools and
+    /// TCP/TLS sockets so stalled `BulkAndCompaction` traffic never blocks `ControlPlane`.
     #[must_use]
     pub fn new(
         base_timeout_secs: u64,
@@ -28,20 +51,35 @@ impl SplitEgressPool {
         dialect: &ModelDialect,
         is_private_or_local: bool,
     ) -> Self {
-        let agent = crate::dialect_timeout::build_ureq_agent(
+        let timeout_secs =
+            crate::dialect_wire::effective_timeout_secs(base_timeout_secs, effort, dialect);
+        let control_plane = crate::dialect_timeout::build_ureq_agent(
+            base_timeout_secs,
+            effort,
+            dialect,
+            is_private_or_local,
+        );
+        let interactive = crate::dialect_timeout::build_ureq_agent(
+            base_timeout_secs,
+            effort,
+            dialect,
+            is_private_or_local,
+        );
+        let bulk_compaction = crate::dialect_timeout::build_ureq_agent(
             base_timeout_secs,
             effort,
             dialect,
             is_private_or_local,
         );
         Self {
-            control_plane: agent.clone(),
-            interactive: agent.clone(),
-            bulk_compaction: agent,
-            timeout_secs: base_timeout_secs,
+            control_plane,
+            interactive,
+            bulk_compaction,
+            timeout_secs,
         }
     }
 
+    /// Returns the isolated [`ureq::Agent`] pool for `class` in `O(1)`.
     #[must_use]
     pub fn agent_for(&self, class: EgressTrafficClass) -> &ureq::Agent {
         match class {
@@ -51,11 +89,13 @@ impl SplitEgressPool {
         }
     }
 
+    /// Returns the effective read timeout configured across all three pools.
     #[must_use]
     pub const fn timeout_secs(&self) -> u64 {
         self.timeout_secs
     }
 
+    /// Rebuilds all three isolated pools after a dialect or effort timeout change.
     pub fn rebuild(
         &mut self,
         base_timeout_secs: u64,
@@ -69,20 +109,47 @@ impl SplitEgressPool {
 
 /// Optionally gzip-compresses large request payloads when `RequestCompressionPolicy::Gzip` is active.
 pub fn encode_request_body(
-    _payload: &[u8],
-    _policy: RequestCompressionPolicy,
+    payload: &[u8],
+    policy: RequestCompressionPolicy,
 ) -> Result<(Vec<u8>, bool), ModelPortError> {
-    Err(ModelPortError::MalformedProtocolFrame(String::from(
-        "Unimplemented",
-    )))
+    if policy == RequestCompressionPolicy::Gzip && payload.len() >= GZIP_MIN_PAYLOAD_BYTES {
+        let mut encoder = flate2::write::GzEncoder::new(
+            Vec::with_capacity(payload.len() / 2),
+            flate2::Compression::fast(),
+        );
+        encoder.write_all(payload).map_err(|err| {
+            ModelPortError::MalformedProtocolFrame(format!("gzip request encoding failed: {err}"))
+        })?;
+        let compressed = encoder.finish().map_err(|err| {
+            ModelPortError::MalformedProtocolFrame(format!(
+                "gzip request finalization failed: {err}"
+            ))
+        })?;
+        return Ok((compressed, true));
+    }
+    Ok((payload.to_vec(), false))
 }
 
 /// Derives a deterministic non-secret sticky session/prefix affinity token from `zone1` bytes.
 #[must_use]
 pub fn derive_sticky_affinity_key(
-    _explicit: Option<&str>,
-    _zone1: &[u8],
-    _epoch: u64,
+    explicit: Option<&str>,
+    zone1: &[u8],
+    epoch: u64,
 ) -> Option<String> {
-    None
+    if let Some(key) = explicit
+        && !key.trim().is_empty()
+    {
+        return Some(key.to_owned());
+    }
+    let mut hash = FNV1A_64_OFFSET_BASIS;
+    for byte in epoch.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV1A_64_PRIME);
+    }
+    for &byte in zone1 {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV1A_64_PRIME);
+    }
+    Some(format!("hx-z1-{epoch}-{hash:016x}"))
 }

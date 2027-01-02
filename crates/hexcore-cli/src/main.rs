@@ -37,7 +37,7 @@ use hexcore_runtime::{
 use hexcore_surface_http::resolve_daemon_socket_path;
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
 #[cfg(feature = "cloud-openai")]
-use llm_openai_compat::{OpenAiCompatAdapter, OpenAiCompatConfig, RetryPolicy, suggest_models};
+use llm_openai_compat::{OpenAiCompatAdapter, OpenAiCompatConfig, suggest_models};
 use telemetry_fabrico11y::{FabricSpindlePipeline, resolve_spindle_socket};
 
 use crate::bootstrap::CliSandboxBootstrap;
@@ -937,6 +937,33 @@ fn emit_edit_posture_warning(posture: EditPosture) {
     }
 }
 
+#[cfg(feature = "cloud-openai")]
+fn build_cloud_openai_config(
+    preset: ProviderPreset,
+    opts: &RunOptions,
+    eff: &hexcore_runtime::config::ResolvedUserConfig,
+    tier: ServiceTier,
+    effort: ReasoningEffort,
+) -> Result<OpenAiCompatConfig, String> {
+    let api_key = credentials::resolve_api_key(preset, opts.ask_key, opts.save_key)?;
+    let mut cfg = OpenAiCompatConfig::from_preset(preset, api_key);
+    if let Some(url) = opts.base_url.as_ref().or(eff.base_url.as_ref()) {
+        cfg.base_url.clone_from(url);
+    }
+    if let Some(model) = opts.model.as_ref().or(eff.model.as_ref()) {
+        cfg.model.clone_from(model);
+    }
+    (cfg.service_tier, cfg.reasoning_effort) = (tier, effort);
+    cfg.timeout_secs = eff.timeout_secs.map_or(cfg.timeout_secs, u64::from);
+    let rp = &mut cfg.retry_policy;
+    let mr = opts.max_retries.or(eff.max_retries).unwrap_or(3);
+    let fb = opts.spot_fallback.or(eff.spot_fallback);
+    (rp.max_capacity_retries, rp.spot_fallback) = (mr, fb.unwrap_or(SpotFallback::None));
+    rp.base_backoff_ms = eff.base_backoff_ms.map_or(rp.base_backoff_ms, u64::from);
+    rp.max_backoff_ms = eff.max_backoff_ms.map_or(rp.max_backoff_ms, u64::from);
+    Ok(cfg)
+}
+
 fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), String> {
     let edit_posture = resolve_edit_posture(opts.edit_mode, opts.allow_write);
     let effective_allow_write = match edit_posture {
@@ -1158,29 +1185,16 @@ fn dispatch_run(opts: RunOptions, dialects: &DialectRegistry) -> Result<(), Stri
 
     #[cfg(feature = "cloud-openai")]
     {
-        let api_key = credentials::resolve_api_key(preset, opts.ask_key, opts.save_key)?;
-        let mut cfg = OpenAiCompatConfig::from_preset(preset, api_key);
-        if let Some(url) = opts.base_url.or(effective.base_url) {
-            cfg.base_url = url;
-        }
-        if let Some(model) = opts.model.or(effective.model) {
-            cfg.model = model;
-        }
-        cfg.service_tier = resolved_tier;
-        cfg.reasoning_effort = reasoning_effort;
-        cfg.retry_policy = RetryPolicy {
-            max_capacity_retries: opts.max_retries.or(effective.max_retries).unwrap_or(3),
-            spot_fallback: opts
-                .spot_fallback
-                .or(effective.spot_fallback)
-                .unwrap_or(SpotFallback::None),
-            ..RetryPolicy::default()
-        };
+        let cfg =
+            build_cloud_openai_config(preset, &opts, &effective, resolved_tier, reasoning_effort)?;
         let requested_model = cfg.model.clone();
         let provider_url = cfg.base_url.clone();
 
         let mut adapter =
             OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
+        if let Some(compression) = effective.request_compression {
+            adapter = adapter.with_request_compression(compression);
+        }
         let mut session_cfg = build_session_config(
             "cli-run",
             &system,
@@ -1591,27 +1605,13 @@ fn dispatch_daemon(dopts: DaemonOptions, dialects: &DialectRegistry) -> Result<(
 
     #[cfg(feature = "cloud-openai")]
     {
-        let api_key = credentials::resolve_api_key(preset, opts.ask_key, opts.save_key)?;
-        let mut cfg = OpenAiCompatConfig::from_preset(preset, api_key);
-        if let Some(url) = opts.base_url.or(effective.base_url) {
-            cfg.base_url = url;
-        }
-        if let Some(model) = opts.model.or(effective.model) {
-            cfg.model = model;
-        }
-        cfg.service_tier = resolved_tier;
-        cfg.reasoning_effort = reasoning_effort;
-        cfg.retry_policy = RetryPolicy {
-            max_capacity_retries: opts.max_retries.or(effective.max_retries).unwrap_or(3),
-            spot_fallback: opts
-                .spot_fallback
-                .or(effective.spot_fallback)
-                .unwrap_or(SpotFallback::None),
-            ..RetryPolicy::default()
-        };
+        let cfg =
+            build_cloud_openai_config(preset, &opts, &effective, resolved_tier, reasoning_effort)?;
         let provider_url = cfg.base_url.clone();
         let probe = model_health::openai_health_probe(&cfg);
-        let mut pool = substrate_daemon::build_cloud_substrate_pool(&cfg, preset, probe.as_ref())?;
+        let comp = effective.request_compression;
+        let mut pool =
+            substrate_daemon::build_cloud_substrate_pool(&cfg, preset, probe.as_ref(), comp)?;
         let primary_backing = pool
             .active_model_id()
             .map_or_else(|| cfg.model.clone(), str::to_owned);

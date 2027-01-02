@@ -660,7 +660,7 @@ impl EventStreamPort for BoundedSurfaceQueue {
 pub mod wire {
     use core::fmt::Write as _;
     use hexcore_kernel::json::{Json, push_json_escaped};
-    use hexcore_kernel::ledger::{CompositeEntryId, EventVisibility, SessionEvent};
+    use hexcore_kernel::ledger::{EventVisibility, SessionEvent};
 
     use super::*;
 
@@ -752,20 +752,17 @@ pub mod wire {
         encode_u128_str(&mut out, sub.work_item_id.0);
         match &sub.kind {
             SubmissionKind::NewTurn { text, workflow } => {
-                out.push_str(",\"kind\":\"new_turn\",\"text\":");
-                push_json_escaped(&mut out, text);
-                if let Some(wf) = workflow {
-                    out.push_str(",\"workflow\":");
-                    push_json_escaped(&mut out, wf.as_str());
-                }
+                out.push_str(",\"kind\":\"new_turn\"");
+                push_kv(&mut out, "text", text);
+                push_opt_kv(&mut out, "workflow", workflow.map(WorkflowKind::as_str));
             }
             SubmissionKind::Steer { text } => {
-                out.push_str(",\"kind\":\"steer\",\"text\":");
-                push_json_escaped(&mut out, text);
+                out.push_str(",\"kind\":\"steer\"");
+                push_kv(&mut out, "text", text);
             }
             SubmissionKind::FollowUp { text } => {
-                out.push_str(",\"kind\":\"followup\",\"text\":");
-                push_json_escaped(&mut out, text);
+                out.push_str(",\"kind\":\"followup\"");
+                push_kv(&mut out, "text", text);
             }
             SubmissionKind::ResolvePark {
                 turn_id,
@@ -779,13 +776,9 @@ pub mod wire {
                     turn_id.0, approved
                 );
                 if let Some(d) = approved_digest {
-                    out.push_str(",\"approved_digest\":");
-                    push_json_escaped(&mut out, &encode_hex_32(d));
+                    push_kv(&mut out, "approved_digest", &encode_hex_32(d));
                 }
-                if let Some(n) = note {
-                    out.push_str(",\"note\":");
-                    push_json_escaped(&mut out, n);
-                }
+                push_opt_kv(&mut out, "note", note.as_deref());
             }
             SubmissionKind::AbortTurn { turn_id } => {
                 let _ = write!(out, ",\"kind\":\"abort_turn\",\"turn_id\":{}", turn_id.0);
@@ -806,20 +799,22 @@ pub mod wire {
         out
     }
 
+    fn push_op_kv(out: &mut String, op: &str, key: &str, val: &str) {
+        out.push_str("\"op\":\"");
+        out.push_str(op);
+        out.push('"');
+        push_kv(out, key, val);
+    }
+
     pub fn encode_control_command(out: &mut String, cmd: &ControlCommand) {
         out.push('{');
         match cmd {
-            ControlCommand::SessionNew { name } => {
-                out.push_str("\"op\":\"session_new\",\"name\":");
-                push_json_escaped(out, name);
-            }
+            ControlCommand::SessionNew { name } => push_op_kv(out, "session_new", "name", name),
             ControlCommand::SessionSwitch { name } => {
-                out.push_str("\"op\":\"session_switch\",\"name\":");
-                push_json_escaped(out, name);
+                push_op_kv(out, "session_switch", "name", name);
             }
             ControlCommand::SessionFork { name, from_event } => {
-                out.push_str("\"op\":\"session_fork\",\"name\":");
-                push_json_escaped(out, name);
+                push_op_kv(out, "session_fork", "name", name);
                 if let Some(ev) = from_event {
                     let _ = write!(out, ",\"from_event\":{}", ev.0);
                 }
@@ -828,34 +823,24 @@ pub mod wire {
                 let _ = write!(out, "\"op\":\"compact_zone2\",\"target_pct\":{target_pct}");
             }
             ControlCommand::SwitchModel { model_id } => {
-                out.push_str("\"op\":\"switch_model\",\"model_id\":");
-                push_json_escaped(out, model_id);
+                push_op_kv(out, "switch_model", "model_id", model_id);
             }
             ControlCommand::SetReasoning { effort } => {
-                out.push_str("\"op\":\"set_reasoning\",\"effort\":");
-                push_json_escaped(out, effort);
+                push_op_kv(out, "set_reasoning", "effort", effort);
             }
             ControlCommand::SetPosture {
                 posture,
                 confirmed_nobars,
             } => {
-                out.push_str("\"op\":\"set_posture\",\"posture\":");
-                push_json_escaped(out, posture);
+                push_op_kv(out, "set_posture", "posture", posture);
                 let _ = write!(out, ",\"confirmed_nobars\":{confirmed_nobars}");
             }
-            ControlCommand::SetPhase { phase } => {
-                out.push_str("\"op\":\"set_phase\",\"phase\":");
-                push_json_escaped(out, phase);
-            }
+            ControlCommand::SetPhase { phase } => push_op_kv(out, "set_phase", "phase", phase),
             ControlCommand::PinFact { kind, value } => {
-                out.push_str("\"op\":\"pin_fact\",\"pin_kind\":");
-                push_json_escaped(out, kind);
-                out.push_str(",\"value\":");
-                push_json_escaped(out, value);
+                push_op_kv(out, "pin_fact", "pin_kind", kind);
+                push_kv(out, "value", value);
             }
-            ControlCommand::UndoTurn => {
-                out.push_str("\"op\":\"undo_turn\"");
-            }
+            ControlCommand::UndoTurn => out.push_str("\"op\":\"undo_turn\""),
         }
         out.push('}');
     }
@@ -880,6 +865,22 @@ pub mod wire {
             .to_owned()
     }
 
+    fn field_opt_str(obj: &Json, key: &str) -> Option<String> {
+        obj.field(key).and_then(Json::as_str).map(str::to_owned)
+    }
+
+    fn field_req_str(obj: &Json, key: &str, ctx: &str) -> Result<String, String> {
+        field_opt_str(obj, key).ok_or_else(|| format!("missing `{key}` in {ctx}"))
+    }
+
+    fn field_opt_u64(obj: &Json, key: &str) -> Option<u64> {
+        obj.field(key).and_then(Json::as_u64_lenient)
+    }
+
+    fn field_u64_or(obj: &Json, key: &str, default: u64) -> u64 {
+        field_opt_u64(obj, key).unwrap_or(default)
+    }
+
     pub fn decode_control_command(obj: &Json) -> Result<ControlCommand, String> {
         let op = obj
             .field("op")
@@ -893,21 +894,11 @@ pub mod wire {
                 name: field_str_or(obj, "name", "default"),
             }),
             "session_fork" => Ok(ControlCommand::SessionFork {
-                name: obj
-                    .field("name")
-                    .and_then(Json::as_str)
-                    .unwrap_or("fork")
-                    .to_owned(),
-                from_event: obj
-                    .field("from_event")
-                    .and_then(Json::as_u64_lenient)
-                    .map(EventId),
+                name: field_str_or(obj, "name", "fork"),
+                from_event: field_opt_u64(obj, "from_event").map(EventId),
             }),
             "compact_zone2" => Ok(ControlCommand::CompactZone2 {
-                target_pct: obj
-                    .field("target_pct")
-                    .and_then(Json::as_u64_lenient)
-                    .unwrap_or(80) as u8,
+                target_pct: field_opt_u64(obj, "target_pct").unwrap_or(80) as u8,
             }),
             "switch_model" => Ok(ControlCommand::SwitchModel {
                 model_id: field_str_or(obj, "model_id", ""),
@@ -945,11 +936,7 @@ pub mod wire {
             .ok_or_else(|| String::from("missing `kind` in Submission"))?;
         let kind = match kind_tag {
             "new_turn" => {
-                let text = doc
-                    .field("text")
-                    .and_then(Json::as_str)
-                    .ok_or_else(|| String::from("missing `text` in new_turn"))?
-                    .to_owned();
+                let text = field_req_str(&doc, "text", "new_turn")?;
                 let workflow = match doc.field("workflow").and_then(Json::as_str) {
                     Some(w) if !w.is_empty() => Some(
                         WorkflowKind::parse(w).ok_or_else(|| format!("unknown workflow `{w}`"))?,
@@ -959,23 +946,14 @@ pub mod wire {
                 SubmissionKind::NewTurn { text, workflow }
             }
             "steer" => SubmissionKind::Steer {
-                text: doc
-                    .field("text")
-                    .and_then(Json::as_str)
-                    .ok_or_else(|| String::from("missing `text` in steer"))?
-                    .to_owned(),
+                text: field_req_str(&doc, "text", "steer")?,
             },
             "followup" => SubmissionKind::FollowUp {
-                text: doc
-                    .field("text")
-                    .and_then(Json::as_str)
-                    .ok_or_else(|| String::from("missing `text` in followup"))?
-                    .to_owned(),
+                text: field_req_str(&doc, "text", "followup")?,
             },
             "resolve_park" => {
                 let turn_id = TurnId(
-                    doc.field("turn_id")
-                        .and_then(Json::as_u64_lenient)
+                    field_opt_u64(&doc, "turn_id")
                         .ok_or_else(|| String::from("missing `turn_id` in resolve_park"))?,
                 );
                 let approved = doc
@@ -986,7 +964,7 @@ pub mod wire {
                     Some(h) if !h.is_empty() => Some(decode_hex_32(h)?),
                     _ => None,
                 };
-                let note = doc.field("note").and_then(Json::as_str).map(str::to_owned);
+                let note = field_opt_str(&doc, "note");
                 SubmissionKind::ResolvePark {
                     turn_id,
                     approved,
@@ -996,15 +974,13 @@ pub mod wire {
             }
             "abort_turn" => SubmissionKind::AbortTurn {
                 turn_id: TurnId(
-                    doc.field("turn_id")
-                        .and_then(Json::as_u64_lenient)
+                    field_opt_u64(&doc, "turn_id")
                         .ok_or_else(|| String::from("missing `turn_id` in abort_turn"))?,
                 ),
             },
             "fork_session" => SubmissionKind::ForkSession {
                 from_event: EventId(
-                    doc.field("from_event")
-                        .and_then(Json::as_u64_lenient)
+                    field_opt_u64(&doc, "from_event")
                         .ok_or_else(|| String::from("missing `from_event` in fork_session"))?,
                 ),
             },
@@ -1283,15 +1259,13 @@ pub mod wire {
                 prompt_digest,
                 approval,
             } => {
-                let _ = write!(
-                    out,
-                    ",\"type\":\"turn_parked\",\"turn_id\":{},\"reason_summary\":",
+                out.push_str(&format!(
+                    ",\"type\":\"turn_parked\",\"turn_id\":{}",
                     turn_id.0
-                );
-                push_json_escaped(&mut out, reason_summary);
+                ));
+                push_kv(&mut out, "reason_summary", reason_summary);
                 if let Some(d) = prompt_digest {
-                    out.push_str(",\"prompt_digest\":");
-                    push_json_escaped(&mut out, &encode_hex_32(d));
+                    push_kv(&mut out, "prompt_digest", &encode_hex_32(d));
                 }
                 if let Some(ap) = approval {
                     out.push_str(",\"approval\":{\"tool_name\":");
@@ -1325,8 +1299,7 @@ pub mod wire {
                     ",\"type\":\"control_applied\",\"ok\":{ok},\"command\":"
                 );
                 encode_control_command(&mut out, command);
-                out.push_str(",\"active_session\":");
-                push_json_escaped(&mut out, active_session);
+                push_kv(&mut out, "active_session", active_session);
                 out.push_str(",\"sessions\":[");
                 for (i, s) in sessions.iter().enumerate() {
                     if i > 0 {
@@ -1343,15 +1316,12 @@ pub mod wire {
                     push_json_escaped(&mut out, s);
                     let _ = write!(out, ",\"cards\":{count}}}");
                 }
-                out.push_str("],\"summary\":");
-                push_json_escaped(&mut out, summary);
+                out.push(']');
+                push_kv(&mut out, "summary", summary);
                 if let Some(z2) = zone2_pct {
                     let _ = write!(out, ",\"zone2_pct\":{z2}");
                 }
-                if let Some(eff) = reasoning_effort {
-                    out.push_str(",\"reasoning_effort\":");
-                    push_json_escaped(&mut out, eff);
-                }
+                push_opt_kv(&mut out, "reasoning_effort", reasoning_effort.as_deref());
             }
             SurfaceEvent::BackpressureNotice { dropped_or_lagged } => {
                 let _ = write!(
@@ -1393,49 +1363,21 @@ pub mod wire {
             },
             "reasoning_delta" => SurfaceEvent::ReasoningDelta {
                 turn_id: turn_id()?,
-                delta: doc
-                    .field("delta")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
+                delta: field_str_or(doc, "delta", ""),
             },
             "text_delta" => SurfaceEvent::TextDelta {
                 turn_id: turn_id()?,
-                delta: doc
-                    .field("delta")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
+                delta: field_str_or(doc, "delta", ""),
             },
             "tool_progress" => SurfaceEvent::ToolProgress {
-                tool_call_id: ToolCallId(
-                    doc.field("tool_call_id")
-                        .and_then(Json::as_u64_lenient)
-                        .unwrap_or(0),
-                ),
-                preview: doc
-                    .field("preview")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
+                tool_call_id: ToolCallId(field_u64_or(doc, "tool_call_id", 0)),
+                preview: field_str_or(doc, "preview", ""),
             },
             "tool_call_card" => SurfaceEvent::ToolCallCard {
                 turn_id: turn_id()?,
-                call_id: doc
-                    .field("call_id")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                tool_name: doc
-                    .field("tool_name")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                args_preview: doc
-                    .field("args_preview")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
+                call_id: field_str_or(doc, "call_id", ""),
+                tool_name: field_str_or(doc, "tool_name", ""),
+                args_preview: field_str_or(doc, "args_preview", ""),
                 running: doc
                     .field("running")
                     .and_then(Json::as_bool)
@@ -1445,20 +1387,10 @@ pub mod wire {
                     Json::Uint(u) => Some(*u as i32),
                     _ => None,
                 }),
-                duration_ms: doc.field("duration_ms").and_then(Json::as_u64_lenient),
-                stdout_sha256: doc
-                    .field("stdout_sha256")
-                    .and_then(Json::as_str)
-                    .map(str::to_owned),
-                diff_preview: doc
-                    .field("diff_preview")
-                    .and_then(Json::as_str)
-                    .map(str::to_owned),
-                output_preview: doc
-                    .field("output_preview")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
+                duration_ms: field_opt_u64(doc, "duration_ms"),
+                stdout_sha256: field_opt_str(doc, "stdout_sha256"),
+                diff_preview: field_opt_str(doc, "diff_preview"),
+                output_preview: field_str_or(doc, "output_preview", ""),
             },
             "workflow_progress" => {
                 let wf_raw = doc
@@ -1473,11 +1405,7 @@ pub mod wire {
                     .map(|arr| {
                         let mut out = Vec::with_capacity(arr.len());
                         for item in arr {
-                            let label = item
-                                .field("label")
-                                .and_then(Json::as_str)
-                                .unwrap_or("")
-                                .to_owned();
+                            let label = field_str_or(item, "label", "");
                             let state = WorkflowStepState::parse(
                                 item.field("state")
                                     .and_then(Json::as_str)
@@ -1492,41 +1420,20 @@ pub mod wire {
                 SurfaceEvent::WorkflowProgress {
                     turn_id: turn_id()?,
                     workflow: wf,
-                    label: doc
-                        .field("label")
-                        .and_then(Json::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    completed_steps: doc
-                        .field("completed_steps")
-                        .and_then(Json::as_u64_lenient)
-                        .unwrap_or(0) as u8,
-                    total_steps: doc
-                        .field("total_steps")
-                        .and_then(Json::as_u64_lenient)
-                        .unwrap_or(0) as u8,
+                    label: field_str_or(doc, "label", ""),
+                    completed_steps: field_u64_or(doc, "completed_steps", 0) as u8,
+                    total_steps: field_u64_or(doc, "total_steps", 0) as u8,
                     steps,
                 }
             }
             "evidence_published" => SurfaceEvent::EvidencePublished {
                 turn_id: turn_id()?,
-                title: doc
-                    .field("title")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                summary: doc
-                    .field("summary")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                artifact_ref: doc
-                    .field("artifact_ref")
-                    .and_then(Json::as_str)
-                    .map(str::to_owned),
+                title: field_str_or(doc, "title", ""),
+                summary: field_str_or(doc, "summary", ""),
+                artifact_ref: field_opt_str(doc, "artifact_ref"),
             },
             "runtime_telemetry" => {
-                let u64_f = |k| doc.field(k).and_then(Json::as_u64_lenient).unwrap_or(0);
+                let u64_f = |k| field_u64_or(doc, k, 0);
                 SurfaceEvent::RuntimeTelemetry {
                     turn_id: turn_id()?,
                     total_tokens: u64_f("total_tokens"),
@@ -1548,31 +1455,14 @@ pub mod wire {
                     _ => None,
                 };
                 let approval = doc.field("approval").map(|ap| ApprovalPayload {
-                    tool_name: ap
-                        .field("tool_name")
-                        .and_then(Json::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    target_path: ap
-                        .field("target_path")
-                        .and_then(Json::as_str)
-                        .map(str::to_owned),
-                    unified_diff: ap
-                        .field("unified_diff")
-                        .and_then(Json::as_str)
-                        .map(str::to_owned),
-                    command_preview: ap
-                        .field("command_preview")
-                        .and_then(Json::as_str)
-                        .map(str::to_owned),
+                    tool_name: field_str_or(ap, "tool_name", ""),
+                    target_path: field_opt_str(ap, "target_path"),
+                    unified_diff: field_opt_str(ap, "unified_diff"),
+                    command_preview: field_opt_str(ap, "command_preview"),
                 });
                 SurfaceEvent::TurnParked {
                     turn_id: turn_id()?,
-                    reason_summary: doc
-                        .field("reason_summary")
-                        .and_then(Json::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
+                    reason_summary: field_str_or(doc, "reason_summary", ""),
                     prompt_digest,
                     approval,
                 }
@@ -1606,8 +1496,7 @@ pub mod wire {
                         arr.iter()
                             .filter_map(|item| {
                                 let name = item.field("name").and_then(Json::as_str)?;
-                                let cards =
-                                    item.field("cards").and_then(Json::as_u64_lenient)? as usize;
+                                let cards = field_opt_u64(item, "cards")? as usize;
                                 Some((name.to_owned(), cards))
                             })
                             .collect()
@@ -1616,33 +1505,16 @@ pub mod wire {
                 SurfaceEvent::ControlApplied {
                     command: decode_control_command(cmd_obj)?,
                     ok: doc.field("ok").and_then(Json::as_bool).unwrap_or(true),
-                    active_session: doc
-                        .field("active_session")
-                        .and_then(Json::as_str)
-                        .unwrap_or("default")
-                        .to_owned(),
+                    active_session: field_str_or(doc, "active_session", "default"),
                     sessions,
                     session_cards,
-                    summary: doc
-                        .field("summary")
-                        .and_then(Json::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    zone2_pct: doc
-                        .field("zone2_pct")
-                        .and_then(Json::as_u64_lenient)
-                        .map(|v| v as u8),
-                    reasoning_effort: doc
-                        .field("reasoning_effort")
-                        .and_then(Json::as_str)
-                        .map(str::to_owned),
+                    summary: field_str_or(doc, "summary", ""),
+                    zone2_pct: field_opt_u64(doc, "zone2_pct").map(|v| v as u8),
+                    reasoning_effort: field_opt_str(doc, "reasoning_effort"),
                 }
             }
             "backpressure_notice" => SurfaceEvent::BackpressureNotice {
-                dropped_or_lagged: doc
-                    .field("dropped_or_lagged")
-                    .and_then(Json::as_u64_lenient)
-                    .unwrap_or(0),
+                dropped_or_lagged: field_u64_or(doc, "dropped_or_lagged", 0),
             },
             other => return Err(format!("unknown SurfaceEvent type `{other}`")),
         };
@@ -1777,8 +1649,8 @@ pub mod wire {
         }
         match &rec.kind {
             SessionEvent::UserMessage { content } => {
-                out.push_str(",\"kind\":\"user_message\",\"content\":");
-                push_json_escaped(&mut out, content);
+                out.push_str(",\"kind\":\"user_message\"");
+                push_kv(&mut out, "content", content);
             }
             SessionEvent::SteerInjected {
                 request_id,
@@ -1786,20 +1658,16 @@ pub mod wire {
             } => {
                 out.push_str(",\"kind\":\"steer_injected\",\"request_id\":");
                 encode_u128_str(&mut out, request_id.0);
-                out.push_str(",\"content\":");
-                push_json_escaped(&mut out, content);
+                push_kv(&mut out, "content", content);
             }
             SessionEvent::AssistantMessage {
                 visible_text,
                 reasoning_content,
                 interrupted,
             } => {
-                out.push_str(",\"kind\":\"assistant_message\",\"visible_text\":");
-                push_json_escaped(&mut out, visible_text);
-                if let Some(r) = reasoning_content {
-                    out.push_str(",\"reasoning_content\":");
-                    push_json_escaped(&mut out, r);
-                }
+                out.push_str(",\"kind\":\"assistant_message\"");
+                push_kv(&mut out, "visible_text", visible_text);
+                push_opt_kv(&mut out, "reasoning_content", reasoning_content.as_deref());
                 let _ = write!(out, ",\"interrupted\":{interrupted}");
             }
             SessionEvent::ToolCallProposed {
@@ -1809,12 +1677,11 @@ pub mod wire {
             } => {
                 let _ = write!(
                     out,
-                    ",\"kind\":\"tool_call_proposed\",\"tool_call_id\":{},\"tool_name\":",
+                    ",\"kind\":\"tool_call_proposed\",\"tool_call_id\":{}",
                     tool_call_id.0
                 );
-                push_json_escaped(&mut out, tool_name);
-                out.push_str(",\"concrete_args_json\":");
-                push_json_escaped(&mut out, concrete_args_json);
+                push_kv(&mut out, "tool_name", tool_name);
+                push_kv(&mut out, "concrete_args_json", concrete_args_json);
             }
             SessionEvent::ToolCallSettled {
                 tool_call_id,
@@ -1824,22 +1691,19 @@ pub mod wire {
             } => {
                 let _ = write!(
                     out,
-                    ",\"kind\":\"tool_call_settled\",\"tool_call_id\":{},\"inline_preview\":",
+                    ",\"kind\":\"tool_call_settled\",\"tool_call_id\":{}",
                     tool_call_id.0
                 );
-                push_json_escaped(&mut out, inline_preview);
-                if let Some(h) = handle_ref {
-                    out.push_str(",\"handle_ref\":");
-                    push_json_escaped(&mut out, h);
-                }
+                push_kv(&mut out, "inline_preview", inline_preview);
+                push_opt_kv(&mut out, "handle_ref", handle_ref.as_deref());
                 let _ = write!(out, ",\"is_error\":{is_error}");
             }
             SessionEvent::CompactionSummary {
                 summary_text,
                 covered_through_event,
             } => {
-                out.push_str(",\"kind\":\"compaction_summary\",\"summary_text\":");
-                push_json_escaped(&mut out, summary_text);
+                out.push_str(",\"kind\":\"compaction_summary\"");
+                push_kv(&mut out, "summary_text", summary_text);
                 let _ = write!(
                     out,
                     ",\"covered_through_event\":{}",
@@ -1886,113 +1750,51 @@ pub mod wire {
 
     fn decode_surface_record(item: &Json) -> Result<SessionEventRecord, String> {
         let id = EventId(
-            item.field("id")
-                .and_then(Json::as_u64_lenient)
+            field_opt_u64(item, "id")
                 .ok_or_else(|| String::from("missing `id` in surface record"))?,
         );
-        let seq = item
-            .field("seq")
-            .and_then(Json::as_u64_lenient)
-            .unwrap_or(0);
-        let parent_id = item
-            .field("parent_id")
-            .and_then(Json::as_u64_lenient)
-            .map(EventId);
-        let turn_id = item
-            .field("turn_id")
-            .and_then(Json::as_u64_lenient)
-            .map(TurnId);
+        let seq = field_u64_or(item, "seq", 0);
+        let parent_id = field_opt_u64(item, "parent_id").map(EventId);
+        let turn_id = field_opt_u64(item, "turn_id").map(TurnId);
         let kind_tag = item
             .field("kind")
             .and_then(Json::as_str)
             .ok_or_else(|| String::from("missing `kind` in surface record"))?;
         let kind = match kind_tag {
             "user_message" => SessionEvent::UserMessage {
-                content: item
-                    .field("content")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
+                content: field_str_or(item, "content", ""),
             },
             "steer_injected" => SessionEvent::SteerInjected {
                 request_id: RequestId(decode_u128_field(item, "request_id")?),
-                content: item
-                    .field("content")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
+                content: field_str_or(item, "content", ""),
             },
             "assistant_message" => SessionEvent::AssistantMessage {
-                visible_text: item
-                    .field("visible_text")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                reasoning_content: item
-                    .field("reasoning_content")
-                    .and_then(Json::as_str)
-                    .map(str::to_owned),
+                visible_text: field_str_or(item, "visible_text", ""),
+                reasoning_content: field_opt_str(item, "reasoning_content"),
                 interrupted: item
                     .field("interrupted")
                     .and_then(Json::as_bool)
                     .unwrap_or(false),
             },
             "tool_call_proposed" => SessionEvent::ToolCallProposed {
-                tool_call_id: ToolCallId(
-                    item.field("tool_call_id")
-                        .and_then(Json::as_u64_lenient)
-                        .unwrap_or(0),
-                ),
-                tool_name: item
-                    .field("tool_name")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                concrete_args_json: item
-                    .field("concrete_args_json")
-                    .and_then(Json::as_str)
-                    .unwrap_or("{}")
-                    .to_owned(),
+                tool_call_id: ToolCallId(field_u64_or(item, "tool_call_id", 0)),
+                tool_name: field_str_or(item, "tool_name", ""),
+                concrete_args_json: field_str_or(item, "concrete_args_json", "{}"),
             },
             "tool_call_settled" => SessionEvent::ToolCallSettled {
-                tool_call_id: ToolCallId(
-                    item.field("tool_call_id")
-                        .and_then(Json::as_u64_lenient)
-                        .unwrap_or(0),
-                ),
-                inline_preview: item
-                    .field("inline_preview")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                handle_ref: item
-                    .field("handle_ref")
-                    .and_then(Json::as_str)
-                    .map(str::to_owned),
+                tool_call_id: ToolCallId(field_u64_or(item, "tool_call_id", 0)),
+                inline_preview: field_str_or(item, "inline_preview", ""),
+                handle_ref: field_opt_str(item, "handle_ref"),
                 is_error: item
                     .field("is_error")
                     .and_then(Json::as_bool)
                     .unwrap_or(false),
             },
             "compaction_summary" => SessionEvent::CompactionSummary {
-                summary_text: item
-                    .field("summary_text")
-                    .and_then(Json::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                covered_through_event: EventId(
-                    item.field("covered_through_event")
-                        .and_then(Json::as_u64_lenient)
-                        .unwrap_or(0),
-                ),
+                summary_text: field_str_or(item, "summary_text", ""),
+                covered_through_event: EventId(field_u64_or(item, "covered_through_event", 0)),
             },
             other => return Err(format!("unknown surface record kind `{other}`")),
-        };
-        let _ = CompositeEntryId {
-            turn_seq: 0,
-            step_seq: 0,
-            attempt_seq: 0,
-            slot: 0,
         };
         Ok(SessionEventRecord {
             id,
