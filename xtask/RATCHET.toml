@@ -9,7 +9,7 @@ ports_total_non_test_max = 5310
 frozen_cli_modes = ["Auth", "Ci", "Composable", "Config", "Context", "Daemon", "Home", "InternalSandboxReexec", "Mcp", "Models", "Rpc", "Run"]
 quarantined_runtime_modules = []
 network_capable_adapters = ["llm-acumen", "llm-openai-compat", "telemetry-fabrico11y", "web-knowledge"]
-uds_only_adapters = ["surface-http"]
+uds_only_adapters = ["llm-ipc", "surface-http"]
 
 [files]
 "adapters/arena/src/counting_alloc.rs" = { max_lines = 299, max_masks = 6, max_loops = 3 }
