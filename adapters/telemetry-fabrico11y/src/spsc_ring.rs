@@ -1,11 +1,17 @@
 //! Lock-free, `#![forbid(unsafe_code)]`, cache-line-aligned SPSC telemetry ring.
 //!
 //! Producer stalls never propagate into LLM token ingestion: when the ring is full,
-//! `try_push` atomically increments `dropped_facts_count` and returns `false`.
+//! `try_push` drops conservatively if the next slot's consumer has not yet released
+//! `slot.seq`, atomically increments `dropped_facts_count`, and returns `false`.
+//! `Slot` is `64`-byte aligned (`#[repr(align(64))]`) to eliminate adjacent-slot false
+//! sharing and split-cache-line tears.
 //!
 //! # Time and Space Complexity
-//! - `try_push` / `try_pop`: `O(1)` wait-free (`Acquire`/`Release` atomic sequence tags).
-//! - Space: `O(C)` for power-of-two capacity `C`, plus `64`-byte padded head/tail/drop cursors.
+//! - `try_push` / `try_pop`: `O(1)` lock-free under single-producer / single-consumer
+//!   execution (bounded Vyukov sequence-tagged CAS slots safe for concurrent `&self`
+//!   callers; not wait-free under contention).
+//! - Space: `O(C)` for power-of-two capacity `C`, with `64`-byte aligned slots plus
+//!   `64`-byte padded head/tail/drop cursors.
 //!
 //! # Driving Complexity Lower
 //! Lower bound is `Omega(1)` per fact with `Omega(1)` cross-core cache-line bounce when
@@ -36,12 +42,15 @@ pub struct SpscTelemetryFact {
     pub value_ns: u64,
 }
 
+#[repr(align(64))]
 #[derive(Debug)]
 struct Slot {
     seq: AtomicU64,
     kind_and_seq: AtomicU64,
     value_ns: AtomicU64,
 }
+
+const _: () = assert!(core::mem::align_of::<Slot>() == 64 && core::mem::size_of::<Slot>() == 64);
 
 /// Bounded `#![forbid(unsafe_code)]` lock-free SPSC ring buffer for telemetry facts.
 #[derive(Debug)]
@@ -86,7 +95,7 @@ impl SpscTelemetryRing {
                 match self.head.0.compare_exchange_weak(
                     pos,
                     pos.wrapping_add(1),
-                    Ordering::Relaxed,
+                    Ordering::Release,
                     Ordering::Relaxed,
                 ) {
                     Ok(_) => {
@@ -118,7 +127,7 @@ impl SpscTelemetryRing {
                 match self.tail.0.compare_exchange_weak(
                     pos,
                     pos.wrapping_add(1),
-                    Ordering::Relaxed,
+                    Ordering::Release,
                     Ordering::Relaxed,
                 ) {
                     Ok(_) => {
@@ -155,9 +164,14 @@ impl SpscTelemetryRing {
     /// Approximate queued fact count.
     #[must_use]
     pub fn len(&self) -> usize {
-        let h = self.head.0.load(Ordering::Acquire);
         let t = self.tail.0.load(Ordering::Acquire);
-        (h.wrapping_sub(t) as usize).min(self.slots.len())
+        let h = self.head.0.load(Ordering::Acquire);
+        let diff = h.wrapping_sub(t);
+        if diff > (u64::MAX / 2) {
+            0
+        } else {
+            (diff as usize).min(self.slots.len())
+        }
     }
 
     /// Returns whether the ring appears empty.
