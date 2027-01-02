@@ -15,6 +15,7 @@ members = [
     "adapters/dialect-pool",
     "adapters/dialect-qwen4",
     "adapters/llm-openai-compat",
+    "adapters/llm-ipc",
     "adapters/telemetry-fabrico11y",
     "adapters/arena",
     "adapters/cloud-compute",
