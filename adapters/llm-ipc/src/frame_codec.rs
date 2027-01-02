@@ -1,6 +1,15 @@
 //! Fixed 16-byte `HXIP` binary frame header codec.
+//!
+//! Wire layout (little-endian, 16 bytes exact):
+//! - `[0..4]`: magic `b"HXIP"`
+//! - `[4]`: version (`1`)
+//! - `[5]`: [`FrameKind`] discriminant
+//! - `[6]`: flags (`FLAG_HAS_SEALED_FD = 1 << 0`)
+//! - `[7]`: reserved (must be `0`)
+//! - `[8..12]`: `payload_len: u32`
+//! - `[12..16]`: `epoch_id: u32`
 
-use crate::IpcError as E;
+use crate::{IpcError as E, check};
 
 /// Protocol magic bytes for host-local HexCore IPC frames.
 pub const FRAME_MAGIC: [u8; 4] = *b"HXIP";
@@ -48,12 +57,50 @@ pub struct FrameHeader {
     pub epoch_id: u32,
 }
 
+fn check_len(flags: u8, len: usize) -> Result<(), E> {
+    check(flags & !FLAG_HAS_SEALED_FD == 0, E::InvalidFlags(flags))?;
+    let max = [MAX_INLINE_PAYLOAD_BYTES, MAX_SEALED_BLOB_BYTES][usize::from(flags != 0)];
+    check(len <= max, E::PayloadTooLarge { len, max })
+}
+
+pub(crate) fn encode_parts(k: FrameKind, fl: u8, len: usize, ep: u32) -> Result<[u8; 16], E> {
+    check_len(fl, len)?;
+    let mut out = [0u8; HEADER_LEN];
+    out[0..4].copy_from_slice(&FRAME_MAGIC);
+    out[4..8].copy_from_slice(&[FRAME_VERSION, k as u8, fl, 0]);
+    out[8..12].copy_from_slice(&(len as u32).to_le_bytes());
+    out[12..16].copy_from_slice(&ep.to_le_bytes());
+    Ok(out)
+}
+
 /// Encode a validated [`FrameHeader`] into a stack-allocated 16-byte array.
-pub fn encode_header(_h: &FrameHeader) -> Result<[u8; HEADER_LEN], E> {
-    Err(E::Unimplemented("encode_header"))
+pub fn encode_header(h: &FrameHeader) -> Result<[u8; HEADER_LEN], E> {
+    encode_parts(h.kind, h.flags, h.payload_len as usize, h.epoch_id)
 }
 
 /// Decode and strictly validate a 16-byte `HXIP` frame header.
-pub fn decode_header(_b: &[u8; HEADER_LEN]) -> Result<FrameHeader, E> {
-    Err(E::Unimplemented("decode_header"))
+pub fn decode_header(b: &[u8; HEADER_LEN]) -> Result<FrameHeader, E> {
+    check(b[0..4] == FRAME_MAGIC, E::InvalidMagic)?;
+    check(b[4] == FRAME_VERSION, E::UnsupportedVersion(b[4]))?;
+    let kind = match b[5] {
+        1 => FrameKind::Request,
+        2 => FrameKind::ReasoningDelta,
+        3 => FrameKind::VisibleTextDelta,
+        4 => FrameKind::ToolCallFragment,
+        5 => FrameKind::UsageReceipt,
+        6 => FrameKind::Control,
+        k => return Err(E::InvalidFrameKind(k)),
+    };
+    let flags = b[6];
+    check(flags & !FLAG_HAS_SEALED_FD == 0, E::InvalidFlags(flags))?;
+    check(b[7] == 0, E::NonZeroReserved(b[7]))?;
+    let payload_len = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+    let epoch_id = u32::from_le_bytes([b[12], b[13], b[14], b[15]]);
+    check_len(flags, payload_len as usize)?;
+    Ok(FrameHeader {
+        kind,
+        flags,
+        payload_len,
+        epoch_id,
+    })
 }
