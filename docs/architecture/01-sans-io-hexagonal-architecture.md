@@ -319,3 +319,22 @@ Default zero-dependency sovereign builds of `hexcore` connect directly to local 
 - **Platonic Reasoning (`arXiv:2611.41696`) & Warrant Abstention.** Research posture and `moirai_route` separate invariant formal constraints, metrics, and `ExecutionReceipt`s from surface model dialect for lossless `Clotho` <-> `Lachesis` <-> `Atropos` (`deepseek-v4p1-flash-1214`) handoffs, enforcing an orthogonal-residual warrant abstention gate (`residual_ratio > tau_warrant` -> `Indeterminate` fallback to full-text handoff).
 - **Bounded self-improvement (`--improve <plane|repo>`).** Activates `OperatingPosture::Engineer` + `WorkflowKind::BoundedRsi` and dispatches a grounded plan-edit-verify-receipt loop.
 
+## Boundary-Matched Packet & Transport Engineering
+
+`HexCore` matches each physical link to the minimal transport that eliminates head-of-line blocking, double serialization, and ambient privilege without introducing CRDTs or heavy codegen inside `hexcore-kernel`:
+
+- **Boundary A — Host-Local Worker <-> Supervisor (`adapters/llm-ipc`, optional `local-ipc` feature, `#![forbid(unsafe_code)]`).**
+  - Uses `AF_UNIX` `SOCK_SEQPACKET` via safe `rustix` wrappers for discrete kernel-framed `16`-byte binary header packets (`HXIP` v1), eliminating double SSE/JSON parsing across local hops.
+  - Authenticates connecting peers via `SO_PEERCRED` (`effective_uid` match + worktree capability token mapping to `WorktreeRole`).
+  - Passes prompt blobs `> 16 KiB` zero-copy on Linux via `memfd_create(ALLOW_SEALING | CLOEXEC)` sealed with `F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` over `SCM_RIGHTS` (verifying seals on receive before mapping/reading), with automatic chunked `SEQPACKET` fallback on non-Linux targets.
+  - Telemetry hot path uses a safe `#[repr(align(64))]` cache-line-padded SPSC ring (`adapters/telemetry-fabrico11y/src/spsc_ring.rs`) with atomic drop-on-full counting (`dropped_facts_count`).
+- **Boundary B — Cross-Node Mesh & Remote UI (`adapters/transport-quic`, optional `mesh-quic` feature, `#![forbid(unsafe_code)]`).**
+  - Wraps Sans-I/O `quinn-proto = "=0.11.19"` (incorporating the `RUSTSEC-2026-0524` fix) with Cubic congestion control default and zero ambient OS sockets or clocks.
+  - Partitions traffic across four explicit classes: `Urgency 0` preemptive bidirectional control stream (`CancelWorktree`, `CircuitBreakerAbort`, `PolicyGate` warrants), `Urgency 1` per-turn unidirectional delta streams preventing cross-turn HoL stalls, `Urgency 4` `1 KiB` `blake3` Merkle-chunk verified CAS streaming (`bao_cas`), and RFC 9221 unreliable `DATAGRAM` pulses.
+  - Enforces a compile-time typestate guard (`ZeroRtt` vs. `OneRttConfirmed`) rejecting non-idempotent mutating commands prior to `HandshakeConfirmed`, and uses RFC 9000 connection migration for Wi-Fi-to-cellular failover.
+- **Boundary C — Outbound Cloud Inference Egress (`adapters/llm-openai-compat`, optional `cloud-openai` feature).**
+  - Isolates `ureq` TLS keep-alive connections into three separate `SplitEgressPool` agents (`ControlPlane`, `InteractiveStream`, `BulkAndCompaction`), giving each class independent kernel TCP sockets (`cwnd` / `RCV.WND`) so large compaction or embedding uploads never stall latency-critical preflight or probe calls.
+  - Bounds `OpenAiSseStream` `BufReader` (`64 KiB`) and pending delta queue (`<= 256 KiB`) to push L4 receive-window backpressure upstream rather than buffering unbounded reasoning traces in proxy RAM.
+  - Keeps runtime timeouts, retry backoff bounds, Drex/embedding model slugs, and optional `gzip` request compression (`flate2`, disabled by default until verified live) strictly in validated `config.toml` fields with zero hardcoded magic literals.
+  - Tags unverified vendor endpoints explicitly with `UNVERIFIED_CONTRACT` (`FW-RESPONSES-01`, `FW-DEPLOYMENT-02`, `UC-FW-05`) behind the pure `#![no_std]` `InferenceProbePort`.
+
