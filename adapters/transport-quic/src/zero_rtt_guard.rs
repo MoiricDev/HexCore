@@ -62,8 +62,8 @@ impl FrameGate<ZeroRttPhase> {
     }
 
     /// Admits `kind` only if it is idempotent; rejects mutating frames fail-closed.
-    pub fn admit_early(&self, _kind: MeshFrameKind) -> Result<MeshFrameKind, QuicMeshError> {
-        Err(QuicMeshError::Unimplemented("FrameGate::admit_early"))
+    pub fn admit_early(&self, kind: MeshFrameKind) -> Result<MeshFrameKind, QuicMeshError> {
+        validate_early_data_frame(false, kind)
     }
 
     /// Transitions into `Confirmed1RttPhase` strictly after QUIC `HandshakeConfirmed`.
@@ -81,8 +81,12 @@ impl FrameGate<Confirmed1RttPhase> {
 
 /// Runtime admission guard matching [`FrameGate`] for decoded incoming frames.
 pub fn validate_early_data_frame(
-    _confirmed: bool,
-    _kind: MeshFrameKind,
+    confirmed: bool,
+    kind: MeshFrameKind,
 ) -> Result<MeshFrameKind, QuicMeshError> {
-    Err(QuicMeshError::Unimplemented("validate_early_data_frame"))
+    if confirmed || is_idempotent_read(kind) {
+        Ok(kind)
+    } else {
+        Err(QuicMeshError::ZeroRttMutationForbidden(kind))
+    }
 }
