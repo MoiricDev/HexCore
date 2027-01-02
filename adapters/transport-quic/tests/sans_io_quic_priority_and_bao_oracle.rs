@@ -464,6 +464,10 @@ fn sans_io_quinn_proto_handshake_loss_jitter_reorder_and_nat_migration() {
                 .write(b"after-nat-rebind")
                 .expect("w3");
             client_conn.send_stream(s3).finish().expect("f3");
+            client_conn
+                .datagrams()
+                .send(Bytes::from_static(b"gauge:143tps"), true)
+                .expect("dgram pulse");
         }
 
         if server_got_cancel
