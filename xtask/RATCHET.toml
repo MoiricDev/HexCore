@@ -5,7 +5,7 @@
 new_file_max_lines = 350
 new_port_file_max_lines = 200
 auto_decay_delta = 25
-ports_total_non_test_max = 5350
+ports_total_non_test_max = 5310
 frozen_cli_modes = ["Auth", "Ci", "Composable", "Config", "Context", "Daemon", "Home", "InternalSandboxReexec", "Mcp", "Models", "Rpc", "Run"]
 quarantined_runtime_modules = []
 network_capable_adapters = ["llm-acumen", "llm-openai-compat", "telemetry-fabrico11y", "web-knowledge"]
@@ -35,10 +35,11 @@ uds_only_adapters = ["surface-http"]
 "adapters/llm-fake/src/script.rs" = { max_lines = 104, max_masks = 0, max_loops = 2 }
 "adapters/llm-openai-compat/src/dialect_timeout.rs" = { max_lines = 350, max_masks = 0, max_loops = 0 }
 "adapters/llm-openai-compat/src/dialect_wire.rs" = { max_lines = 198, max_masks = 0, max_loops = 0 }
-"adapters/llm-openai-compat/src/egress_pool.rs" = { max_lines = 155, max_masks = 0, max_loops = 2 }
-"adapters/llm-openai-compat/src/lib.rs" = { max_lines = 1698, max_masks = 11, max_loops = 18 }
+"adapters/llm-openai-compat/src/egress_pool.rs" = { max_lines = 200, max_masks = 0, max_loops = 2 }
+"adapters/llm-openai-compat/src/embeddings.rs" = { max_lines = 233, max_masks = 0, max_loops = 5 }
+"adapters/llm-openai-compat/src/lib.rs" = { max_lines = 1684, max_masks = 11, max_loops = 18 }
 "adapters/llm-openai-compat/src/typed_decision.rs" = { max_lines = 268, max_masks = 0, max_loops = 7 }
-"adapters/llm-openai-compat/src/wire_errors.rs" = { max_lines = 142, max_masks = 0, max_loops = 2 }
+"adapters/llm-openai-compat/src/wire_errors.rs" = { max_lines = 218, max_masks = 0, max_loops = 5 }
 "adapters/memory/src/bitemporal_replay.rs" = { max_lines = 340, max_masks = 0, max_loops = 7 }
 "adapters/memory/src/fast_weight.rs" = { max_lines = 490, max_masks = 1, max_loops = 22 }
 "adapters/memory/src/imprint_export.rs" = { max_lines = 198, max_masks = 0, max_loops = 3 }
@@ -109,7 +110,7 @@ uds_only_adapters = ["surface-http"]
 "crates/hexcore-cli/src/cli_help.rs" = { max_lines = 311, max_masks = 0, max_loops = 0 }
 "crates/hexcore-cli/src/cmd_composable.rs" = { max_lines = 173, max_masks = 0, max_loops = 5 }
 "crates/hexcore-cli/src/cmd_composite.rs" = { max_lines = 297, max_masks = 0, max_loops = 6 }
-"crates/hexcore-cli/src/cmd_composite_drex.rs" = { max_lines = 101, max_masks = 0, max_loops = 0 }
+"crates/hexcore-cli/src/cmd_composite_drex.rs" = { max_lines = 104, max_masks = 0, max_loops = 0 }
 "crates/hexcore-cli/src/cmd_home.rs" = { max_lines = 60, max_masks = 0, max_loops = 2 }
 "crates/hexcore-cli/src/config.rs" = { max_lines = 5, max_masks = 0, max_loops = 0 }
 "crates/hexcore-cli/src/credentials.rs" = { max_lines = 225, max_masks = 2, max_loops = 1 }
@@ -163,7 +164,7 @@ uds_only_adapters = ["surface-http"]
 "crates/hexcore-ports/src/model.rs" = { max_lines = 587, max_masks = 0, max_loops = 7 }
 "crates/hexcore-ports/src/provider.rs" = { max_lines = 439, max_masks = 0, max_loops = 1 }
 "crates/hexcore-ports/src/seam.rs" = { max_lines = 239, max_masks = 0, max_loops = 0 }
-"crates/hexcore-ports/src/surface.rs" = { max_lines = 1812, max_masks = 53, max_loops = 12 }
+"crates/hexcore-ports/src/surface.rs" = { max_lines = 1772, max_masks = 48, max_loops = 12 }
 "crates/hexcore-ports/src/telemetry.rs" = { max_lines = 162, max_masks = 0, max_loops = 2 }
 "crates/hexcore-ports/src/topology.rs" = { max_lines = 422, max_masks = 0, max_loops = 3 }
 "crates/hexcore-ports/src/verification.rs" = { max_lines = 369, max_masks = 1, max_loops = 4 }
@@ -190,8 +191,8 @@ uds_only_adapters = ["surface-http"]
 "crates/hexcore-runtime/src/cloud_tools.rs" = { max_lines = 247, max_masks = 0, max_loops = 1 }
 "crates/hexcore-runtime/src/composite_lanes.rs" = { max_lines = 233, max_masks = 0, max_loops = 5 }
 "crates/hexcore-runtime/src/composite_pipeline.rs" = { max_lines = 319, max_masks = 0, max_loops = 3 }
-"crates/hexcore-runtime/src/config.rs" = { max_lines = 608, max_masks = 0, max_loops = 6 }
-"crates/hexcore-runtime/src/config_codec.rs" = { max_lines = 181, max_masks = 0, max_loops = 2 }
+"crates/hexcore-runtime/src/config.rs" = { max_lines = 593, max_masks = 0, max_loops = 6 }
+"crates/hexcore-runtime/src/config_codec.rs" = { max_lines = 238, max_masks = 0, max_loops = 3 }
 "crates/hexcore-runtime/src/credentials.rs" = { max_lines = 364, max_masks = 1, max_loops = 8 }
 "crates/hexcore-runtime/src/dialect_registry.rs" = { max_lines = 86, max_masks = 1, max_loops = 0 }
 "crates/hexcore-runtime/src/fs_tools.rs" = { max_lines = 244, max_masks = 1, max_loops = 3 }
