@@ -25,8 +25,6 @@ pub use sealed_blob::*;
 /// Explicit error type for host-local `HXIP` framing and sealed `memfd` primitives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcError {
-    /// Skeleton placeholder returned prior to Stage 4 implementation.
-    Unimplemented(&'static str),
     /// Frame magic did not equal `b"HXIP"`.
     InvalidMagic,
     /// Frame version byte is unsupported.
@@ -58,3 +56,12 @@ impl fmt::Display for IpcError {
 }
 
 impl std::error::Error for IpcError {}
+
+pub(crate) fn check(ok: bool, err: IpcError) -> Result<(), IpcError> {
+    if ok { Ok(()) } else { Err(err) }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn io_err(err: impl fmt::Display) -> IpcError {
+    IpcError::Io(err.to_string())
+}
