@@ -1,0 +1,16 @@
+[package]
+name = "hexcore-llm-ipc"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+description = "Host-local HXIP frame codec and sealed memfd (SCM_RIGHTS) blob primitives."
+
+[lints]
+workspace = true
+
+[dependencies]
+hexcore-protocol.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }

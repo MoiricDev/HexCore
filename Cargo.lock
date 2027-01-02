@@ -363,6 +363,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hexcore-llm-ipc"
+version = "0.1.0"
+dependencies = [
+ "hexcore-protocol",
+ "rustix",
+]
+
+[[package]]
 name = "hexcore-memory"
 version = "0.1.0"
 dependencies = [
