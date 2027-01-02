@@ -42,7 +42,7 @@ pub(crate) fn run_optional_drex(
     if let Some(url) = effective.base_url {
         cfg.base_url = url;
     }
-    cfg.model = drex_model;
+    cfg.model = drex_model.trim().to_owned();
     cfg.service_tier = effective.service_tier.unwrap_or(ServiceTier::Standard);
     cfg.reasoning_effort = ReasoningEffort::Low;
     if let Some(t) = effective.timeout_secs {
@@ -50,6 +50,9 @@ pub(crate) fn run_optional_drex(
     }
     if let Some(r) = effective.max_retries {
         cfg.retry_policy.max_capacity_retries = r;
+    }
+    if let Some(fb) = effective.spot_fallback {
+        cfg.retry_policy.spot_fallback = fb;
     }
     if let Some(b) = effective.base_backoff_ms {
         cfg.retry_policy.base_backoff_ms = u64::from(b);
