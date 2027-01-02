@@ -191,6 +191,20 @@ fn bao_manifest_verifies_out_of_order_and_aborts_on_first_bit_flip() {
         verify_bao_chunk(&manifest.root, manifest.total_len + 1, &manifest.chunks[0]),
         Err(QuicMeshError::BaoLengthMismatch)
     );
+
+    let mut flipped_side = manifest.chunks[2].clone();
+    flipped_side.siblings[0].0 = !flipped_side.siblings[0].0;
+    assert_eq!(
+        verify_bao_chunk(&manifest.root, manifest.total_len, &flipped_side),
+        Err(QuicMeshError::BaoChunkCorrupted { chunk_index: 2 })
+    );
+
+    let mut extra_sibling = manifest.chunks[2].clone();
+    extra_sibling.siblings.push((false, [0xaa; 32]));
+    assert_eq!(
+        verify_bao_chunk(&manifest.root, manifest.total_len, &extra_sibling),
+        Err(QuicMeshError::BaoChunkCorrupted { chunk_index: 2 })
+    );
 }
 
 #[derive(Clone)]
@@ -284,6 +298,7 @@ fn sans_io_quinn_proto_handshake_loss_jitter_reorder_and_nat_migration() {
             let drop_it = client_connected && next_rand() % 20 == 0 && drop_budget > 0;
             if drop_it {
                 drop_budget = drop_budget.saturating_sub(1);
+                buf.clear();
                 continue;
             }
             let jitter_ms = (next_rand() % 200) * u64::from(step % 3 == 0);
@@ -330,9 +345,8 @@ fn sans_io_quinn_proto_handshake_loss_jitter_reorder_and_nat_migration() {
                 }
             }
             while let Some(ev) = srv.poll() {
-                match ev {
-                    Event::Connected => server_connected = true,
-                    Event::Stream(StreamEvent::Readable { id }) => {
+                let mut drain_stream =
+                    |srv: &mut quinn_proto::Connection, id: quinn_proto::StreamId| {
                         let entry = rx_streams.entry(id).or_default();
                         let mut rd = srv.recv_stream(id);
                         if let Ok(mut chunks) = rd.read(true) {
@@ -357,7 +371,15 @@ fn sans_io_quinn_proto_handshake_loss_jitter_reorder_and_nat_migration() {
                                 server_got_bao_ok = true;
                             }
                         }
+                    };
+                match ev {
+                    Event::Connected => server_connected = true,
+                    Event::Stream(StreamEvent::Opened { dir }) => {
+                        while let Some(id) = srv.streams().accept(dir) {
+                            drain_stream(srv, id);
+                        }
                     }
+                    Event::Stream(StreamEvent::Readable { id }) => drain_stream(srv, id),
                     Event::DatagramReceived => {
                         while let Some(dg) = srv.datagrams().recv() {
                             if dg.as_ref() == b"gauge:143tps" {
